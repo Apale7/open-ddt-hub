@@ -1,0 +1,1007 @@
+//go:build windows
+
+package shell
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"net"
+	"net/http"
+	"strings"
+	"time"
+
+	"ddt-hub/internal/account"
+	"ddt-hub/internal/flashhost"
+	appruntime "ddt-hub/internal/runtime"
+	"ddt-hub/internal/worker"
+)
+
+// Server serves the embedded Vue 3 SPA and local REST + SSE control APIs on 127.0.0.1.
+type Server struct {
+	mgr    *Manager
+	ln     net.Listener
+	srv    *http.Server
+	url    string
+	uiFS   fs.FS
+	devURL string
+}
+
+func StartServer(mgr *Manager, uiFS fs.FS) (*Server, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, fmt.Errorf("listen shell http server: %w", err)
+	}
+	s := &Server{
+		mgr:  mgr,
+		ln:   ln,
+		url:  "http://" + ln.Addr().String(),
+		uiFS: uiFS,
+	}
+	mgr.SetReportURL(s.url + "/internal/worker/report")
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/state", s.handleState)
+	mux.HandleFunc("/api/events", s.handleSSE)
+	mux.HandleFunc("/api/groups", s.handleGroups)
+	mux.HandleFunc("/api/groups/reorder", s.handleReorderGroups)
+	mux.HandleFunc("/api/groups/", s.handleGroupByID)
+	mux.HandleFunc("/api/accounts", s.handleAccounts)
+	mux.HandleFunc("/api/accounts/batch", s.handleBatchAccounts)
+	mux.HandleFunc("/api/accounts/reorder", s.handleReorderAccounts)
+	mux.HandleFunc("/api/accounts/", s.handleAccountByID)
+	mux.HandleFunc("/api/sessions/launch", s.handleLaunchAccount)
+	mux.HandleFunc("/api/sessions/launch-group", s.handleLaunchGroup)
+	mux.HandleFunc("/api/sessions/reorder", s.handleReorderSessions)
+	mux.HandleFunc("/api/sessions/reset-order", s.handleResetSessionOrder)
+	mux.HandleFunc("/api/sessions/cycle", s.handleCycleSession)
+	mux.HandleFunc("/api/sessions/", s.handleSessionAction)
+	mux.HandleFunc("/api/speed", s.handleSpeed)
+	mux.HandleFunc("/api/preferences", s.handlePreferences)
+	mux.HandleFunc("/api/window/preset", s.handleWindowPreset)
+	mux.HandleFunc("/api/window/settings", s.handleWindowSettings)
+	mux.HandleFunc("/api/dialog/pick-ocx", s.handlePickOCX)
+	mux.HandleFunc("/api/actions/open-datadir", s.handleOpenDataDir)
+	mux.HandleFunc("/api/actions/clear-cache", s.handleClearCache)
+	mux.HandleFunc("/api/actions/open-url", s.handleOpenURL)
+	mux.HandleFunc("/api/actions/test-turn-sound", s.handleTestTurnSound)
+	mux.HandleFunc("/api/diagnostics", s.handleDiagnostics)
+	mux.HandleFunc("/api/runtime/import-ocx", s.handleImportOCX)
+	s.registerProRoutes(mux)
+	mux.HandleFunc("/internal/worker/report", s.handleWorkerReport)
+
+	if uiFS != nil {
+		fileSrv := http.FileServer(http.FS(uiFS))
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			p := strings.TrimPrefix(r.URL.Path, "/")
+			if p == "" {
+				p = "index.html"
+			}
+			if _, err := fs.Stat(uiFS, p); err != nil {
+				r.URL.Path = "/"
+			}
+			fileSrv.ServeHTTP(w, r)
+		})
+	}
+
+	s.srv = &http.Server{Handler: withCORS(mux)}
+	go func() { _ = s.srv.Serve(ln) }()
+	return s, nil
+}
+
+func (s *Server) URL() string { return s.url }
+
+func (s *Server) Close() error {
+	if s.srv == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	return s.srv.Shutdown(ctx)
+}
+
+func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.mgr.State())
+}
+
+func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+
+	ch, unsub := s.mgr.Subscribe()
+	defer unsub()
+
+	// Send initial full state immediately
+	if raw, err := json.Marshal(s.mgr.State()); err == nil {
+		_, _ = fmt.Fprintf(w, "event: state\ndata: %s\n\n", raw)
+		flusher.Flush()
+	}
+
+	ctx := r.Context()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case st, ok := <-ch:
+			if !ok {
+				return
+			}
+			if raw, err := json.Marshal(st); err == nil {
+				_, _ = fmt.Fprintf(w, "event: state\ndata: %s\n\n", raw)
+				flusher.Flush()
+			}
+		}
+	}
+}
+
+func (s *Server) handleGroups(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req struct {
+		Name      string `json:"name"`
+		Channel   string `json:"channel"`
+		ServerKey string `json:"server_key"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	grp, err := s.mgr.Store().CreateGroupWithChannel(req.Name, req.Channel, req.ServerKey)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.mgr.BroadcastState()
+	writeJSON(w, http.StatusOK, grp)
+}
+
+func (s *Server) handleGroupByID(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimPrefix(r.URL.Path, "/api/groups/")
+	if id == "" {
+		writeErr(w, http.StatusBadRequest, "missing group id")
+		return
+	}
+	switch r.Method {
+	case http.MethodPut, http.MethodPatch:
+		var req struct {
+			Name      string `json:"name"`
+			Channel   string `json:"channel"`
+			ServerKey string `json:"server_key"`
+			Collapsed *bool  `json:"collapsed"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		grp, err := s.mgr.Store().UpdateGroupWithChannel(id, req.Name, req.Channel, req.ServerKey, req.Collapsed)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		s.mgr.RefreshAccountLabels()
+		s.mgr.SyncSessionsToAccountOrder()
+		s.mgr.BroadcastState()
+		writeJSON(w, http.StatusOK, grp)
+
+	case http.MethodDelete:
+		if err := s.mgr.Store().DeleteGroup(id); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		s.mgr.BroadcastState()
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+
+	default:
+		writeErr(w, http.StatusMethodNotAllowed, "PUT/DELETE required")
+	}
+}
+
+func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req struct {
+		GroupID   string `json:"group_id"`
+		Channel   string `json:"channel"`
+		ServerKey string `json:"server_key"`
+		Username  string `json:"username"`
+		Password  string `json:"password"`
+		Remark    string `json:"remark"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	acc, err := s.mgr.Store().CreateAccountWithChannel(req.GroupID, req.Channel, req.ServerKey, req.Username, req.Password, req.Remark)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.mgr.BroadcastState()
+	writeJSON(w, http.StatusOK, acc)
+}
+
+func (s *Server) handleBatchAccounts(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req struct {
+		GroupID   string                      `json:"group_id"`
+		Channel   string                      `json:"channel"`
+		ServerKey string                      `json:"server_key"`
+		Accounts  []account.BatchAccountInput `json:"accounts"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	created, err := s.mgr.Store().BatchCreateAccountsWithChannel(req.GroupID, req.Channel, req.ServerKey, req.Accounts)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.mgr.BroadcastState()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"imported": len(created),
+		"accounts": created,
+	})
+}
+
+func (s *Server) handleReorderGroups(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req struct {
+		IDs []string `json:"ids"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.mgr.Store().ReorderGroups(req.IDs); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.mgr.SyncSessionsToAccountOrder()
+	s.mgr.BroadcastState()
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleReorderAccounts(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req struct {
+		GroupID string   `json:"group_id"`
+		IDs     []string `json:"ids"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.mgr.Store().ReorderGroupAccounts(req.GroupID, req.IDs); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.mgr.SyncSessionsToAccountOrder()
+	s.mgr.BroadcastState()
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleAccountByID(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/api/accounts/")
+	if rest == "" {
+		writeErr(w, http.StatusBadRequest, "missing account id")
+		return
+	}
+	// Sub-action: POST /api/accounts/{id}/clear-profile
+	if parts := strings.Split(rest, "/"); len(parts) == 2 && parts[1] == "clear-profile" {
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "POST required")
+			return
+		}
+		if err := s.mgr.ClearAccountLoginCache(parts[0], false); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return
+	}
+
+	id := rest
+	switch r.Method {
+	case http.MethodPut, http.MethodPatch:
+		var req struct {
+			GroupID       string `json:"group_id"`
+			Username      string `json:"username"`
+			Password      string `json:"password"`
+			Remark        string `json:"remark"`
+			ClearRemark   bool   `json:"clear_remark"`
+			ClearPassword bool   `json:"clear_password"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		acc, err := s.mgr.Store().UpdateAccountWithOptions(id, req.GroupID, req.Username, req.Password, req.Remark, req.ClearRemark, req.ClearPassword)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		s.mgr.RefreshAccountLabels()
+		s.mgr.SyncSessionsToAccountOrder()
+		s.mgr.BroadcastState()
+		writeJSON(w, http.StatusOK, acc)
+
+	case http.MethodDelete:
+		if err := s.mgr.Store().DeleteAccount(id); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		go func(accID string) { _ = s.mgr.ClearAccountLoginCache(accID, false) }(id)
+		s.mgr.BroadcastState()
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+
+	default:
+		writeErr(w, http.StatusMethodNotAllowed, "PUT/DELETE required")
+	}
+}
+
+func (s *Server) handleLaunchAccount(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req struct {
+		AccountID string `json:"account_id"`
+		Focus     *bool  `json:"focus"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	focus := true
+	if req.Focus != nil {
+		focus = *req.Focus
+	}
+	sv, err := s.mgr.LaunchAccount(req.AccountID, focus)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, sv)
+}
+
+func (s *Server) handleLaunchGroup(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req struct {
+		GroupID string `json:"group_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	n, err := s.mgr.LaunchGroup(req.GroupID)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]int{"started": n})
+}
+
+func (s *Server) handleReorderSessions(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req struct {
+		IDs []string `json:"ids"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.mgr.ReorderSessions(req.IDs); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleResetSessionOrder(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	s.mgr.ResetSessionOrder()
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleCycleSession(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req struct {
+		Delta int `json:"delta"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.Delta == 0 {
+		req.Delta = 1
+	}
+	s.mgr.ActivateRelativeSession(req.Delta)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleSpeed(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost && r.Method != http.MethodPatch {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req struct {
+		Enabled    *bool    `json:"enabled"`
+		Multiplier *float64 `json:"multiplier"`
+		Scope      *string  `json:"scope"`
+		Toggle     bool     `json:"toggle"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.Toggle {
+		s.mgr.ToggleSpeedHotkey()
+		writeJSON(w, http.StatusOK, s.mgr.Store().Preferences())
+		return
+	}
+	prefs, err := s.mgr.UpdateSpeedState(req.Enabled, req.Multiplier, req.Scope)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, prefs)
+}
+
+func (s *Server) handleSessionAction(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	rest := strings.TrimPrefix(r.URL.Path, "/api/sessions/")
+	parts := strings.Split(rest, "/")
+	if len(parts) != 2 {
+		writeErr(w, http.StatusBadRequest, "invalid session path")
+		return
+	}
+	sid, action := parts[0], parts[1]
+	switch action {
+	case "activate":
+		if err := s.mgr.ActivateSession(sid); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	case "mute":
+		var req struct {
+			Muted bool `json:"muted"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if err := s.mgr.SetSessionMuted(sid, req.Muted); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	case "reload":
+		if err := s.mgr.ReloadSession(sid); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	case "restart":
+		if err := s.mgr.RestartSession(sid); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	case "clear-login":
+		if err := s.mgr.ClearSessionLoginAndRelaunch(sid); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	case "close":
+		if err := s.mgr.CloseSession(sid); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	default:
+		writeErr(w, http.StatusNotFound, "unknown session action")
+	}
+}
+
+func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost && r.Method != http.MethodPatch {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req struct {
+		FlashQuality       *string `json:"flash_quality"`
+		BackgroundSyncMode *string `json:"background_sync_mode"`
+		FontEnhance        *bool   `json:"font_enhance"`
+		SidebarWidth       *int    `json:"sidebar_width"`
+		SidebarCollapsed   *bool   `json:"sidebar_collapsed"`
+		ActivePaneHeight   *int    `json:"active_pane_height"`
+		SecActiveOpen      *bool   `json:"sec_active_open"`
+		SecExplorerOpen    *bool   `json:"sec_explorer_open"`
+		GlobalMute         *bool   `json:"global_mute"`
+		AudioFollow        *bool   `json:"audio_follow"`
+		TurnAlertEnabled   *bool   `json:"turn_alert_enabled"`
+		TurnAlertSound     *bool   `json:"turn_alert_sound"`
+		RulerEnabled          *bool   `json:"ruler_enabled"`
+		GuidesEnabled         *bool   `json:"guides_enabled"`
+		GuidesShowLabels      *bool   `json:"guides_show_labels"`
+		GuidesColor           *string `json:"guides_color"`
+		GuidesOpacity         *int    `json:"guides_opacity"`
+		HotkeyToggleGuides    *string `json:"hotkey_toggle_guides"`
+		HeightGuidesEnabled    *bool     `json:"height_guides_enabled"`
+		HeightGuidesDivisions  *int      `json:"height_guides_divisions"`
+		PowerTableEnabled      *bool     `json:"power_table_enabled"`
+		PowerTableMode         *string   `json:"power_table_mode"`
+		PowerTableMethods      *[]string `json:"power_table_methods"`
+		PowerTableShowNotes    *bool     `json:"power_table_show_notes"`
+		PowerTableFloatTopmost *bool     `json:"power_table_float_topmost"`
+		PowerTableFloatLayout  *string   `json:"power_table_float_layout"`
+		HotkeyTogglePowerTable *string   `json:"hotkey_toggle_power_table"`
+		SpeedEnabled       *bool      `json:"speed_enabled"`
+		SpeedMultiplier    *float64   `json:"speed_multiplier"`
+		SpeedScope         *string    `json:"speed_scope"`
+		SpeedPresets       *[]float64 `json:"speed_presets"`
+		SecSpeedOpen       *bool      `json:"sec_speed_open"`
+		HotkeyToggleSpeed  *string    `json:"hotkey_toggle_speed"`
+		HotkeyPrevSession  *string    `json:"hotkey_prev_session"`
+		HotkeyNextSession  *string    `json:"hotkey_next_session"`
+		proPreferencesPatch
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	if req.HeightGuidesDivisions != nil {
+		switch *req.HeightGuidesDivisions {
+		case 3, 4, 5, 6:
+		default:
+			writeErr(w, http.StatusBadRequest, "高差辅助线分割模式仅支持 3、4、5、6 等分")
+			return
+		}
+	}
+
+	cur := s.mgr.Store().Preferences()
+	nextHKGuides := cur.HotkeyToggleGuides
+	nextHKSpeed := cur.HotkeyToggleSpeed
+	nextHKPrev := cur.HotkeyPrevSession
+	nextHKNext := cur.HotkeyNextSession
+	nextHKPower := cur.HotkeyTogglePowerTable
+
+	if req.HotkeyToggleGuides != nil {
+		canon, _, err := flashhost.NormalizeHotkey(*req.HotkeyToggleGuides)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		nextHKGuides = canon
+	}
+	if req.HotkeyToggleSpeed != nil {
+		canon, _, err := flashhost.NormalizeHotkey(*req.HotkeyToggleSpeed)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		nextHKSpeed = canon
+	}
+	if req.HotkeyPrevSession != nil {
+		canon, _, err := flashhost.NormalizeHotkey(*req.HotkeyPrevSession)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		nextHKPrev = canon
+	}
+	if req.HotkeyNextSession != nil {
+		canon, _, err := flashhost.NormalizeHotkey(*req.HotkeyNextSession)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		nextHKNext = canon
+	}
+	if req.HotkeyTogglePowerTable != nil {
+		canon, _, err := flashhost.NormalizeHotkey(*req.HotkeyTogglePowerTable)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		nextHKPower = canon
+	}
+
+	// Prevent duplicate hotkey bindings across features
+	type hkEntry struct {
+		label string
+		canon string
+	}
+	hkCheck := []hkEntry{
+		{"辅助线开关", nextHKGuides},
+		{"开启/关闭变速", nextHKSpeed},
+		{"上一个账号", nextHKPrev},
+		{"下一个账号", nextHKNext},
+		{"开启/关闭力度表", nextHKPower},
+	}
+	for i := 0; i < len(hkCheck); i++ {
+		if hkCheck[i].canon == "" {
+			continue
+		}
+		for j := i + 1; j < len(hkCheck); j++ {
+			if hkCheck[j].canon != "" && strings.EqualFold(hkCheck[i].canon, hkCheck[j].canon) {
+				writeErr(w, http.StatusBadRequest, fmt.Sprintf("快捷键 %s 已绑定给「%s」，请更换按键", hkCheck[i].canon, hkCheck[i].label))
+				return
+			}
+		}
+	}
+
+	if req.SpeedEnabled != nil || req.SpeedMultiplier != nil || req.SpeedScope != nil {
+		if _, err := s.mgr.UpdateSpeedState(req.SpeedEnabled, req.SpeedMultiplier, req.SpeedScope); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+
+	if req.FlashQuality != nil {
+		if _, err := s.mgr.SetFlashQuality(*req.FlashQuality); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	if req.BackgroundSyncMode != nil {
+		if _, err := s.mgr.SetBackgroundSyncMode(*req.BackgroundSyncMode); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	if req.FontEnhance != nil {
+		if _, err := s.mgr.SetFontEnhance(*req.FontEnhance); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	if req.GlobalMute != nil {
+		s.mgr.SetGlobalMute(*req.GlobalMute)
+	}
+	if req.AudioFollow != nil {
+		s.mgr.SetAudioFollow(*req.AudioFollow)
+	}
+	if req.SidebarWidth != nil || req.SidebarCollapsed != nil {
+		curPref := s.mgr.Store().Preferences()
+		wVal := curPref.SidebarWidth
+		cVal := curPref.SidebarCollapsed
+		if req.SidebarWidth != nil {
+			wVal = *req.SidebarWidth
+		}
+		if req.SidebarCollapsed != nil {
+			cVal = *req.SidebarCollapsed
+		}
+		if _, err := s.mgr.SetSidebarLayout(wVal, cVal, true); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+
+	visualChanged := req.RulerEnabled != nil || req.GuidesEnabled != nil || req.GuidesShowLabels != nil || req.GuidesColor != nil || req.GuidesOpacity != nil ||
+		req.HeightGuidesEnabled != nil || req.HeightGuidesDivisions != nil ||
+		req.PowerTableEnabled != nil || req.PowerTableMode != nil || req.PowerTableMethods != nil ||
+		req.PowerTableShowNotes != nil || req.PowerTableFloatTopmost != nil || req.PowerTableFloatLayout != nil
+	hotkeysChanged := req.HotkeyToggleGuides != nil || req.HotkeyToggleSpeed != nil || req.HotkeyPrevSession != nil || req.HotkeyNextSession != nil || req.HotkeyTogglePowerTable != nil
+	miscChanged := req.ActivePaneHeight != nil || req.SecActiveOpen != nil || req.SecExplorerOpen != nil ||
+		req.TurnAlertEnabled != nil || req.TurnAlertSound != nil ||
+		req.SpeedPresets != nil || req.SecSpeedOpen != nil ||
+		visualChanged || hotkeysChanged ||
+		hasProPreferencesPatch(req.proPreferencesPatch)
+
+	if miscChanged {
+		_, err := s.mgr.Store().UpdatePreferences(func(p *account.Preferences) {
+			if req.ActivePaneHeight != nil {
+				p.ActivePaneHeight = *req.ActivePaneHeight
+			}
+			if req.SecActiveOpen != nil {
+				p.SecActiveOpen = *req.SecActiveOpen
+			}
+			if req.SecExplorerOpen != nil {
+				p.SecExplorerOpen = *req.SecExplorerOpen
+			}
+			if req.TurnAlertEnabled != nil {
+				p.TurnAlertEnabled = *req.TurnAlertEnabled
+			}
+			if req.TurnAlertSound != nil {
+				p.TurnAlertSound = *req.TurnAlertSound
+			}
+			if req.RulerEnabled != nil {
+				p.RulerEnabled = *req.RulerEnabled
+			}
+			if req.GuidesEnabled != nil {
+				p.GuidesEnabled = *req.GuidesEnabled
+			}
+			if req.GuidesShowLabels != nil {
+				p.GuidesShowLabels = *req.GuidesShowLabels
+			}
+			if req.GuidesColor != nil {
+				p.GuidesColor = *req.GuidesColor
+			}
+			if req.GuidesOpacity != nil {
+				p.GuidesOpacity = *req.GuidesOpacity
+			}
+			if req.HotkeyToggleGuides != nil {
+				p.HotkeyToggleGuides = nextHKGuides
+			}
+			if req.HeightGuidesEnabled != nil {
+				p.HeightGuidesEnabled = *req.HeightGuidesEnabled
+			}
+			if req.HeightGuidesDivisions != nil {
+				p.HeightGuidesDivisions = *req.HeightGuidesDivisions
+			}
+			if req.PowerTableEnabled != nil {
+				p.PowerTableEnabled = *req.PowerTableEnabled
+			}
+			if req.PowerTableMode != nil {
+				p.PowerTableMode = *req.PowerTableMode
+			}
+			if req.PowerTableMethods != nil {
+				p.PowerTableMethods = append([]string(nil), (*req.PowerTableMethods)...)
+			}
+			if req.PowerTableShowNotes != nil {
+				p.PowerTableShowNotes = *req.PowerTableShowNotes
+			}
+			if req.PowerTableFloatTopmost != nil {
+				p.PowerTableFloatTopmost = *req.PowerTableFloatTopmost
+			}
+			if req.PowerTableFloatLayout != nil {
+				p.PowerTableFloatLayout = *req.PowerTableFloatLayout
+			}
+			if req.HotkeyTogglePowerTable != nil {
+				p.HotkeyTogglePowerTable = nextHKPower
+			}
+			if req.SpeedPresets != nil {
+				p.SpeedPresets = *req.SpeedPresets
+			}
+			if req.SecSpeedOpen != nil {
+				p.SecSpeedOpen = *req.SecSpeedOpen
+			}
+			if req.HotkeyToggleSpeed != nil {
+				p.HotkeyToggleSpeed = nextHKSpeed
+			}
+			if req.HotkeyPrevSession != nil {
+				p.HotkeyPrevSession = nextHKPrev
+			}
+			if req.HotkeyNextSession != nil {
+				p.HotkeyNextSession = nextHKNext
+			}
+			applyProPreferencesPatch(p, req.proPreferencesPatch)
+		})
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if hotkeysChanged {
+			s.mgr.SyncWorkerHotkeys()
+		}
+		if visualChanged {
+			s.mgr.NotifyVisualPrefsChanged()
+		}
+		afterProPreferencesUpdate(s.mgr, cur, req.proPreferencesPatch)
+		s.mgr.BroadcastState()
+	}
+	writeJSON(w, http.StatusOK, s.mgr.Store().Preferences())
+}
+
+func (s *Server) handleWindowPreset(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req struct {
+		Preset string `json:"preset"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.mgr.ApplyWindowPreset(req.Preset); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleClearCache(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	n, err := s.mgr.ClearFlashCache()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]int{"removed": n})
+}
+
+func (s *Server) handleImportOCX(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req struct {
+		Path string `json:"path"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	dst, err := appruntime.ImportOCX(req.Path)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	st := s.mgr.RefreshRuntime()
+	writeJSON(w, http.StatusOK, map[string]any{"path": dst, "runtime": st})
+}
+
+func (s *Server) handleWorkerReport(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	if r.Header.Get("X-DDTHub-Token") != s.mgr.AuthToken() {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	var rep worker.WorkerReport
+	if err := json.NewDecoder(r.Body).Decode(&rep); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.mgr.HandleWorkerReport(rep)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleWindowSettings(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req struct {
+		Tab string `json:"tab"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	s.mgr.OpenSettingsWindow(req.Tab)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handlePickOCX(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	chosen, err := s.mgr.PickOCXFile()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if chosen == "" {
+		writeJSON(w, http.StatusOK, map[string]any{"cancelled": true})
+		return
+	}
+	dst, err := appruntime.ImportOCX(chosen)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	st := s.mgr.RefreshRuntime()
+	writeJSON(w, http.StatusOK, map[string]any{"cancelled": false, "path": dst, "runtime": st})
+}
+
+func (s *Server) handleOpenURL(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req struct {
+		URL string `json:"url"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.mgr.OpenExternalURL(req.URL); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleTestTurnSound(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	res := s.mgr.TestTurnAlertSound(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":               true,
+		"source":           res.Source,
+		"volume":           res.Volume,
+		"volume_source":    res.VolumeSource,
+		"game_sound_muted": res.GameSoundMuted,
+	})
+}
+
+func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "GET required")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{
+		"text": s.mgr.BuildDiagnosticsText(),
+	})
+}
+
+func (s *Server) handleOpenDataDir(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	if err := s.mgr.OpenDataDir(); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func withCORS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-DDTHub-Token")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, code int, msg string) {
+	writeJSON(w, code, map[string]string{"error": msg})
+}

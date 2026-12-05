@@ -1,0 +1,2013 @@
+//go:build windows
+
+package shell
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"ddt-hub/internal/account"
+	"ddt-hub/internal/flashhost"
+	"ddt-hub/internal/protocol"
+	appruntime "ddt-hub/internal/runtime"
+	"ddt-hub/internal/version"
+	"ddt-hub/internal/worker"
+)
+
+const createNoWindowFlag = 0x08000000
+
+// SessionView is the UI-facing snapshot of one running multi-account worker or channel browser-login instance.
+type SessionView struct {
+	ID              string  `json:"id"`
+	AccountID       string  `json:"account_id"`
+	Channel         string  `json:"channel"`
+	Username        string  `json:"username"`
+	Remark          string  `json:"remark"`
+	ServerKey       string  `json:"server_key"`
+	ServerName      string  `json:"server_name"`
+	ServerShort     string  `json:"server_short"`
+	Stage           string  `json:"stage"` // "browser_login" | "logging_in" | "resolving" | "loading" | "online" | "error"
+	Error           string  `json:"error,omitempty"`
+	Muted           bool    `json:"muted"`
+	Active          bool    `json:"active"`
+	RoleNick        string  `json:"role_nick,omitempty"`
+	RoleGrade       int     `json:"role_grade,omitempty"`
+	RoleFightPower  int64   `json:"role_fight_power,omitempty"`
+	TCPKeyReady     bool    `json:"tcp_key_ready"`
+	ChannelNo       int     `json:"channel_no,omitempty"`
+	ChannelName     string  `json:"channel_name,omitempty"`
+	InRoom          bool    `json:"in_room"`
+	InBattle        bool    `json:"in_battle"`
+	RoomNo          int     `json:"room_no,omitempty"`
+	DungeonName     string  `json:"dungeon_name,omitempty"`
+	Difficulty      string  `json:"difficulty,omitempty"`
+	RoomStarted     bool    `json:"room_started,omitempty"`
+	ProSessionView
+	Attention       string  `json:"attention,omitempty"`        // "" | "my_turn"
+	TurnCountdown   int     `json:"turn_countdown,omitempty"`   // initial seconds for current turn
+	TurnDeadlineMs  int64   `json:"turn_deadline_ms,omitempty"` // unix ms when current turn expires
+	SpeedEnabled    bool    `json:"speed_enabled"`
+	SpeedMultiplier float64 `json:"speed_multiplier"`
+	EffectiveSpeed  float64 `json:"effective_speed"`
+}
+
+type managedSession struct {
+	view         SessionView
+	manualMuted  bool // preserved per-session mute preference when GlobalMute overrides audio
+	speedEnabled bool
+	speedTarget  float64
+	movieHost    string
+	room         protocol.RoomState
+	shm          *worker.FrameChannel
+	cmd          *exec.Cmd
+	proSessionFields
+}
+
+// AppState is the single unified state payload pushed over SSE and returned by GET /api/state.
+type AppState struct {
+	AppVersion             string                         `json:"app_version,omitempty"`
+	Groups                 []account.Group                `json:"groups"`
+	Accounts        []account.AccountView          `json:"accounts"`
+	Servers         []protocol.ClassicServerOption `json:"servers"`
+	Channels        []protocol.ChannelOption       `json:"channels"`
+	Preferences     account.Preferences            `json:"preferences"`
+	Runtime         appruntime.Status              `json:"runtime"`
+	Sessions               []SessionView                  `json:"sessions"`
+	ActiveSessionID        string                         `json:"active_session_id"`
+	SessionOrderCustomized bool                           `json:"session_order_customized"`
+	ProAppState
+}
+
+// StageLayoutInfo holds physical screen geometry of the centered 5:3 game stage for DirectNative workers.
+type StageLayoutInfo struct {
+	MainHWND    uintptr
+	HostVisible bool
+	StageX      int32
+	StageY      int32
+	StageW      int32
+	StageH      int32
+}
+
+// ShellHooks bridges the Manager to the native Win32/WebView2 host window.
+type ShellHooks interface {
+	OnActiveChannelChanged(ch *worker.FrameChannel, activeView *SessionView, focusStage bool)
+	OnSessionStateUpdated()
+	OnSidebarLayoutChanged(widthDIP int, collapsed bool)
+	OnVisualPrefsChanged()
+	ApplyWindowPreset(preset string)
+	OpenSettingsWindow(tab string)
+	PickOCXFile() (string, error)
+	StageScreenLayout() StageLayoutInfo
+	RequestCloseWindow()
+	OpenChannelBrowser(req ChannelBrowserRequest)
+	ReloadChannelBrowser(sessionID, entryURL string)
+	CloseChannelBrowser(sessionID string)
+	CloseChannelBrowserSync(sessionID string, clearCookies bool)
+}
+
+func wakeWorkerHost(ch *worker.FrameChannel) {
+	if ch == nil {
+		return
+	}
+	if hostHWND := ch.FlashHostHWND(); hostHWND != 0 {
+		procPostMessageW.Call(hostHWND, flashhost.WmHostSyncLayout, 0, 0)
+	}
+}
+
+// Manager coordinates the account store, multi-process Flash workers, and live SSE state fan-out.
+type Manager struct {
+	store     *account.Store
+	job       *worker.ProcessJob
+	authToken string
+	exePath   string
+	turnSound *turnSoundPlayer
+	proManagerFields
+
+	mu                  sync.RWMutex
+	reportURL           string
+	rtStatus            appruntime.Status
+	sessions            []*managedSession
+	sessionsManualOrder bool
+	manualAccountOrder  []string
+	launchingAccounts   map[string]chan struct{}
+	activeSessionID     string
+	hooks               ShellHooks
+
+	subMu       sync.RWMutex
+	subscribers map[chan AppState]struct{}
+}
+
+func NewManager(store *account.Store) (*Manager, error) {
+	job, err := worker.NewProcessJob()
+	if err != nil {
+		log.Printf("[shell] WARN CreateJobObject failed (workers will still be cleaned on normal exit): %v", err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return nil, fmt.Errorf("resolve executable path: %w", err)
+	}
+	var tokBytes [16]byte
+	_, _ = rand.Read(tokBytes[:])
+
+	rt := appruntime.EnsureRuntime()
+	m := &Manager{
+		store:             store,
+		job:               job,
+		authToken:         hex.EncodeToString(tokBytes[:]),
+		exePath:           exe,
+		rtStatus:          rt,
+		sessions:          make([]*managedSession, 0),
+		launchingAccounts: make(map[string]chan struct{}),
+		subscribers:       make(map[chan AppState]struct{}),
+	}
+	m.turnSound = newTurnSoundPlayer(filepath.Join(filepath.Dir(store.Path()), "cache"))
+	m.initPro(rt)
+	return m, nil
+}
+
+func (m *Manager) SetHooks(h ShellHooks) {
+	m.mu.Lock()
+	m.hooks = h
+	m.mu.Unlock()
+}
+
+func (m *Manager) SetReportURL(u string) {
+	m.mu.Lock()
+	m.reportURL = u
+	m.mu.Unlock()
+}
+
+func (m *Manager) AuthToken() string { return m.authToken }
+
+func (m *Manager) Store() *account.Store { return m.store }
+
+func (m *Manager) SessionCount() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return len(m.sessions)
+}
+
+func (m *Manager) HasSession(sessionID string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, ms := range m.sessions {
+		if ms.view.ID == sessionID {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) ActiveSessionSummary() (sessionID, stage string) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, ms := range m.sessions {
+		if ms.view.ID == m.activeSessionID {
+			return ms.view.ID, ms.view.Stage
+		}
+	}
+	return "", ""
+}
+
+func (m *Manager) RuntimeStatus() appruntime.Status {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.rtStatus
+}
+
+func (m *Manager) RefreshRuntime() appruntime.Status {
+	st := appruntime.Inspect()
+	m.mu.Lock()
+	m.rtStatus = st
+	m.mu.Unlock()
+	m.BroadcastState()
+	return st
+}
+
+// Close shuts down all worker processes cleanly and releases shared memory & Job Object.
+func (m *Manager) Close() {
+	m.mu.Lock()
+	list := append([]*managedSession(nil), m.sessions...)
+	m.sessions = nil
+	m.sessionsManualOrder = false
+	m.manualAccountOrder = nil
+	m.activeSessionID = ""
+	hooks := m.hooks
+	m.mu.Unlock()
+
+	if m.turnSound != nil {
+		m.turnSound.Close()
+	}
+	m.closeProBeforeWorkers()
+	if hooks != nil {
+		hooks.OnActiveChannelChanged(nil, nil, false)
+	}
+	for _, ms := range list {
+		terminateSession(ms)
+	}
+	if m.job != nil {
+		m.job.Close()
+	}
+	m.closeProAfterWorkers()
+}
+
+func terminateSession(ms *managedSession) {
+	if ms == nil {
+		return
+	}
+	if ms.shm != nil {
+		ms.shm.RequestShutdown()
+	}
+	if ms.cmd != nil && ms.cmd.Process != nil {
+		done := make(chan struct{})
+		go func() {
+			_ = ms.cmd.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(1200 * time.Millisecond):
+			_ = ms.cmd.Process.Kill()
+			<-done
+		}
+	}
+	if ms.shm != nil {
+		ms.shm.Close()
+		ms.shm = nil
+	}
+}
+
+// State builds a thread-safe full snapshot for REST and SSE consumers.
+func (m *Manager) State() AppState {
+	snap := m.store.Snapshot()
+	m.mu.RLock()
+	rt := m.rtStatus
+	activeID := m.activeSessionID
+	orderCustomized := m.sessionsManualOrder
+	nowMs := time.Now().UnixMilli()
+	sessViews := make([]SessionView, len(m.sessions))
+	for i, ms := range m.sessions {
+		v := ms.view
+		v.Active = (v.ID == activeID)
+		if v.Attention == "my_turn" && v.TurnDeadlineMs > 0 && nowMs > v.TurnDeadlineMs+3000 {
+			v.Attention = ""
+			v.TurnCountdown = 0
+			v.TurnDeadlineMs = 0
+		}
+		sessViews[i] = v
+	}
+	m.mu.RUnlock()
+
+	st := AppState{
+		AppVersion:             version.Current(),
+		Groups:                 snap.Groups,
+		Accounts:               snap.Accounts,
+		Servers:                snap.Servers,
+		Channels:               snap.Channels,
+		Preferences:            snap.Preferences,
+		Runtime:                rt,
+		Sessions:               sessViews,
+		ActiveSessionID:        activeID,
+		SessionOrderCustomized: orderCustomized,
+	}
+	m.fillProAppState(&st)
+	return st
+}
+
+func (m *Manager) Subscribe() (<-chan AppState, func()) {
+	ch := make(chan AppState, 16)
+	m.subMu.Lock()
+	m.subscribers[ch] = struct{}{}
+	m.subMu.Unlock()
+	return ch, func() {
+		m.subMu.Lock()
+		delete(m.subscribers, ch)
+		m.subMu.Unlock()
+		close(ch)
+	}
+}
+
+func (m *Manager) BroadcastState() {
+	st := m.State()
+	m.subMu.RLock()
+	for ch := range m.subscribers {
+		select {
+		case ch <- st:
+		default:
+			// Drop stale frame if consumer is behind, push latest
+			select {
+			case <-ch:
+			default:
+			}
+			select {
+			case ch <- st:
+			default:
+			}
+		}
+	}
+	m.subMu.RUnlock()
+}
+
+// LaunchAccount starts a new isolated worker process or browser-login view for accountID, or activates it if already running.
+func (m *Manager) LaunchAccount(accountID string, focus bool) (*SessionView, error) {
+	if err := m.checkLaunchAllowedPro(); err != nil {
+		return nil, err
+	}
+	// Prevent duplicate or concurrent overlapping launches of the same account.
+	for {
+		m.mu.Lock()
+		for _, ms := range m.sessions {
+			if ms.view.AccountID == accountID && ms.view.Stage != "error" {
+				sid := ms.view.ID
+				v := ms.view
+				m.mu.Unlock()
+				if focus {
+					_ = m.ActivateSession(sid)
+				}
+				return &v, nil
+			}
+		}
+		if inflight, busy := m.launchingAccounts[accountID]; busy {
+			m.mu.Unlock()
+			<-inflight
+			continue
+		}
+		doneCh := make(chan struct{})
+		m.launchingAccounts[accountID] = doneCh
+		rt := m.rtStatus
+		m.mu.Unlock()
+
+		defer func() {
+			m.mu.Lock()
+			delete(m.launchingAccounts, accountID)
+			m.mu.Unlock()
+			close(doneCh)
+		}()
+
+		if !rt.OCXReady || rt.OCXPath == "" {
+			return nil, errors.New("未找到 Flash64_19_0_0_162.ocx，请先放置或导入运行时文件")
+		}
+		break
+	}
+	m.mu.RLock()
+	reportURL := m.reportURL
+	hooks := m.hooks
+	m.mu.RUnlock()
+
+	resolved, err := m.store.ResolveLaunchCredentials(accountID)
+	if err != nil {
+		return nil, err
+	}
+	accView := resolved.Account
+	prefs := m.store.Preferences()
+
+	var idBytes [5]byte
+	_, _ = rand.Read(idBytes[:])
+	sessID := "sess_" + hex.EncodeToString(idBytes[:])
+
+	manualMuted := prefs.AudioFollow && !focus
+	initialMuted := prefs.GlobalMute || manualMuted
+	sessSpeedTarget := account.NormalizeSpeedValue(prefs.SpeedMultiplier)
+	sessSpeedEnabled := prefs.SpeedEnabled && prefs.SpeedScope != "active"
+	effSpeed := 1.0
+	if sessSpeedEnabled {
+		effSpeed = sessSpeedTarget
+	}
+
+	// Browser-login channel path (e.g. Tencent QQ Game Hall Classic):
+	// embed isolated per-account WebView2 on the right stage first, then seamlessly hand off to native Flash 19.
+	if resolved.Channel.AuthMode == protocol.AuthModeBrowserLogin {
+		ms := &managedSession{
+			view: SessionView{
+				ID:              sessID,
+				AccountID:       accView.ID,
+				Channel:         resolved.Channel.ID,
+				Username:        accView.Username,
+				Remark:          accView.Remark,
+				ServerKey:       resolved.ServerKey,
+				ServerName:      resolved.ServerName,
+				ServerShort:     resolved.ServerShort,
+				Stage:           "browser_login",
+				Muted:           initialMuted,
+				Active:          focus,
+				RoleNick:        accView.RoleNick,
+				RoleGrade:       accView.RoleGrade,
+				RoleFightPower:  accView.RoleFightPower,
+				SpeedEnabled:    sessSpeedEnabled,
+				SpeedMultiplier: sessSpeedTarget,
+				EffectiveSpeed:  effSpeed,
+			},
+			manualMuted:  manualMuted,
+			speedEnabled: sessSpeedEnabled,
+			speedTarget:  sessSpeedTarget,
+		}
+		ms.markLaunchedNowPro()
+
+		rank := buildAccountOrderRank(m.store.Snapshot())
+		m.mu.Lock()
+		kept := m.sessions[:0]
+		for _, old := range m.sessions {
+			if old.view.AccountID == accountID && old.view.Stage == "error" {
+				oldID := old.view.ID
+				if hooks != nil {
+					hooks.CloseChannelBrowser(oldID)
+				}
+				go terminateSession(old)
+				continue
+			}
+			kept = append(kept, old)
+		}
+		m.sessions = append(kept, ms)
+		m.sortSessionsLocked(rank)
+		becomesActive := focus || m.activeSessionID == ""
+		if becomesActive {
+			m.activeSessionID = sessID
+			m.syncActiveAndAudioLocked(prefs.GlobalMute, prefs.AudioFollow, focus)
+		}
+		v := ms.view
+		m.mu.Unlock()
+
+		req := m.buildChannelBrowserRequest(sessID, resolved, becomesActive)
+		resolved.Password = ""
+
+		m.syncEditionSessionContext()
+		m.notifyActiveHooks(becomesActive)
+		m.BroadcastState()
+		if hooks != nil {
+			hooks.OpenChannelBrowser(req)
+		}
+		return &v, nil
+	}
+
+	return m.launchDirectSessionPro(
+		accountID,
+		accView,
+		resolved,
+		prefs,
+		sessID,
+		reportURL,
+		hooks,
+		focus,
+		manualMuted,
+		initialMuted,
+		sessSpeedEnabled,
+		sessSpeedTarget,
+		effSpeed,
+	)
+}
+
+func (m *Manager) buildChannelBrowserRequest(sessionID string, resolved account.ResolvedCredentials, active bool) ChannelBrowserRequest {
+	return ChannelBrowserRequest{
+		SessionID:  sessionID,
+		AccountID:  resolved.Account.ID,
+		Channel:    resolved.Channel.ID,
+		EntryURL:   resolved.PlayURL,
+		ProfileDir: ChannelProfileDir(filepath.Dir(m.store.Path()), resolved.Account.ID),
+		Username:   resolved.Account.Username,
+		Password:   resolved.Password,
+		Active:     active,
+	}
+}
+
+func (m *Manager) startWorkerSubprocess(
+	sessID, reportURL string,
+	prefs account.Preferences,
+	hooks ShellHooks,
+	active bool,
+	initialMuted bool,
+	effSpeed float64,
+	payload worker.LaunchPayload,
+) (*worker.FrameChannel, *exec.Cmd, error) {
+	shmName := fmt.Sprintf("Local\\DDTHub_%d_%s", os.Getpid(), sessID)
+	fc, err := worker.CreateFrameChannel(shmName)
+	if err != nil {
+		return nil, nil, fmt.Errorf("创建共享内存失败: %w", err)
+	}
+
+	fc.SetActive(active)
+	fc.SetFlashQuality(worker.FlashQualityCode(prefs.FlashQuality))
+	fc.SetBackgroundSyncMode(worker.BackgroundSyncCode(prefs.BackgroundSyncMode))
+	fc.SetMuted(initialMuted)
+	fc.SetSpeedCenti(flashhost.SpeedToCenti(effSpeed))
+	fc.SetHotkeyBindings(packHotkeyBindings(prefs))
+	if active {
+		fc.BumpFocus()
+	}
+	var ownerHWND uintptr
+	if hooks != nil {
+		lay := hooks.StageScreenLayout()
+		ownerHWND = lay.MainHWND
+		fc.SetStageLayout(lay.MainHWND, lay.HostVisible, lay.StageX, lay.StageY, lay.StageW, lay.StageH)
+	}
+	payload.OwnerHWND = uint64(ownerHWND)
+
+	exePath, err := m.resolveWorkerExePath()
+	if err != nil {
+		fc.Close()
+		return nil, nil, err
+	}
+
+	cmd, stdin, err := startWorkerCmd(exePath, shmName, reportURL, m.authToken)
+	if err != nil {
+		fc.Close()
+		return nil, nil, err
+	}
+	if m.job != nil && cmd.Process != nil {
+		_ = m.job.AssignPID(cmd.Process.Pid)
+	}
+	if active && cmd.Process != nil {
+		allowForegroundForPID(uint32(cmd.Process.Pid))
+	}
+
+	rawPayload, _ := json.Marshal(payload)
+	_, _ = stdin.Write(append(rawPayload, '\n'))
+	_ = stdin.Close()
+	// Wipe sensitive buffers (passwords / session cookies) ASAP.
+	for i := range rawPayload {
+		rawPayload[i] = 0
+	}
+	return fc, cmd, nil
+}
+
+// CompleteBrowserLogin seamlessly hands off a browser_login session to an isolated native Flash 19 worker
+// using the pre-resolved GameLaunchParams and captured domain cookies.
+func (m *Manager) CompleteBrowserLogin(sessionID string, launch *protocol.GameLaunchParams, cookieMap map[string]string, referer string) {
+	if launch == nil || strings.TrimSpace(launch.MovieURL) == "" {
+		m.FailBrowserLogin(sessionID, "未捕获到有效的 Flash 进服参数")
+		return
+	}
+
+	m.mu.Lock()
+	var target *managedSession
+	for _, ms := range m.sessions {
+		if ms.view.ID == sessionID {
+			target = ms
+			break
+		}
+	}
+	if target == nil || target.view.Stage != "browser_login" {
+		m.mu.Unlock()
+		return
+	}
+	rt := m.rtStatus
+	reportURL := m.reportURL
+	hooks := m.hooks
+	isAct := target.view.ID == m.activeSessionID
+	accID := target.view.AccountID
+	chID := target.view.Channel
+	user := target.view.Username
+	srvKey := target.view.ServerKey
+	srvName := target.view.ServerName
+	muted := target.view.Muted
+	effSpeed := target.view.EffectiveSpeed
+	if effSpeed <= 0 {
+		effSpeed = 1.0
+	}
+	target.view.Stage = "loading"
+	target.view.Error = ""
+	target.markLaunchedNowPro()
+	m.mu.Unlock()
+
+	if !rt.OCXReady || rt.OCXPath == "" {
+		m.FailBrowserLogin(sessionID, "未找到 Flash64_19_0_0_162.ocx，请先放置或导入运行时文件")
+		return
+	}
+
+	prefs := m.store.Preferences()
+	payload := worker.LaunchPayload{
+		SessionID:         sessionID,
+		AccountID:         accID,
+		Channel:           chID,
+		Username:          user,
+		ServerKey:         srvKey,
+		ServerName:        srvName,
+		PreResolvedLaunch: launch,
+		CookieMap:         cookieMap,
+		Referer:           referer,
+		OCXPath:           rt.OCXPath,
+		InitialMuted:       muted,
+		FlashQuality:       prefs.FlashQuality,
+		BackgroundSyncMode: prefs.BackgroundSyncMode,
+		FontEnhance:        prefs.FontEnhance,
+		InitialSpeed:       effSpeed,
+	}
+
+	fc, cmd, err := m.startWorkerSubprocess(sessionID, reportURL, prefs, hooks, isAct, muted, effSpeed, payload)
+	if err != nil {
+		m.FailBrowserLogin(sessionID, err.Error())
+		return
+	}
+
+	m.mu.Lock()
+	stillPresent := false
+	stillActive := false
+	for _, ms := range m.sessions {
+		if ms.view.ID == sessionID {
+			stillPresent = true
+			ms.shm = fc
+			ms.cmd = cmd
+			stillActive = (sessionID == m.activeSessionID)
+			break
+		}
+	}
+	if stillPresent {
+		m.syncActiveAndAudioLocked(prefs.GlobalMute, prefs.AudioFollow, stillActive)
+	}
+	m.mu.Unlock()
+
+	if !stillPresent {
+		go terminateSession(&managedSession{shm: fc, cmd: cmd})
+		return
+	}
+
+	go m.watchWorkerExit(sessionID, cmd)
+	m.syncEditionSessionContext()
+	m.notifyActiveHooks(stillActive)
+	m.BroadcastState()
+}
+
+// FailBrowserLogin marks a browser_login session as errored and refreshes UI state.
+func (m *Manager) FailBrowserLogin(sessionID, msg string) {
+	m.mu.Lock()
+	var hooks ShellHooks
+	updated := false
+	for _, ms := range m.sessions {
+		if ms.view.ID == sessionID {
+			ms.view.Stage = "error"
+			ms.view.Error = msg
+			updated = true
+			hooks = m.hooks
+			break
+		}
+	}
+	m.mu.Unlock()
+	if updated {
+		recordDiagEvent("[browser_login] error: %s", msg)
+		if hooks != nil {
+			hooks.OnSessionStateUpdated()
+		}
+		m.BroadcastState()
+	}
+}
+
+func (m *Manager) watchWorkerExit(sessID string, cmd *exec.Cmd) {
+	err := cmd.Wait()
+	m.mu.Lock()
+	var target *managedSession
+	for _, ms := range m.sessions {
+		if ms.view.ID == sessID {
+			target = ms
+			break
+		}
+	}
+	if target == nil || target.cmd != cmd {
+		m.mu.Unlock()
+		return
+	}
+	if target.shm != nil && target.shm.ShutdownRequested() {
+		m.mu.Unlock()
+		return
+	}
+	var unexpectedExit bool
+	var exitSrvKey string
+	var exitElapsedMs int64
+	var reportMissingFunnel bool
+	if target.view.Stage != "error" {
+		target.view.Stage = "error"
+		target.view.InBattle = false
+		target.view.Attention = ""
+		target.view.TurnCountdown = 0
+		target.view.TurnDeadlineMs = 0
+		unexpectedExit = true
+		exitSrvKey = target.view.ServerKey
+		exitElapsedMs, reportMissingFunnel = target.recordSessionExitPro()
+		if err != nil {
+			target.view.Error = "进程已意外退出"
+			recordDiagEvent("[worker] unexpected exit (%s): %v", exitSrvKey, err)
+		} else {
+			target.view.Error = "游戏连接已关闭"
+			recordDiagEvent("[worker] closed (%s)", exitSrvKey)
+		}
+	}
+	hooks := m.hooks
+	m.mu.Unlock()
+	m.trackWorkerExitPro(unexpectedExit, exitSrvKey, exitElapsedMs, reportMissingFunnel, err)
+	if hooks != nil {
+		hooks.OnSessionStateUpdated()
+	}
+	m.BroadcastState()
+}
+
+// LaunchGroup starts all non-running accounts in the specified group.
+func (m *Manager) LaunchGroup(groupID string) (int, error) {
+	snap := m.store.Snapshot()
+	var targets []string
+	for _, a := range snap.Accounts {
+		if a.GroupID == groupID {
+			targets = append(targets, a.ID)
+		}
+	}
+	if len(targets) == 0 {
+		return 0, errors.New("该分组下暂无账号")
+	}
+	started := 0
+	for i, accID := range targets {
+		if _, err := m.LaunchAccount(accID, i == 0); err == nil {
+			started++
+		}
+	}
+	return started, nil
+}
+
+// buildAccountOrderRank maps each AccountID to its visual 0-based position in the Explorer tree
+// (ordered by group SortOrder, then account SortOrder within each group).
+func buildAccountOrderRank(snap account.Snapshot) map[string]int {
+	byGroup := make(map[string][]string, len(snap.Groups))
+	groupKnown := make(map[string]bool, len(snap.Groups))
+	for _, g := range snap.Groups {
+		groupKnown[g.ID] = true
+	}
+	var orphans []string
+	for _, a := range snap.Accounts {
+		if groupKnown[a.GroupID] {
+			byGroup[a.GroupID] = append(byGroup[a.GroupID], a.ID)
+		} else {
+			orphans = append(orphans, a.ID)
+		}
+	}
+	rank := make(map[string]int, len(snap.Accounts))
+	idx := 0
+	for _, g := range snap.Groups {
+		for _, accID := range byGroup[g.ID] {
+			rank[accID] = idx
+			idx++
+		}
+	}
+	for _, accID := range orphans {
+		rank[accID] = idx
+		idx++
+	}
+	return rank
+}
+
+func (m *Manager) sortSessionsLocked(rank map[string]int) {
+	if len(m.sessions) == 0 {
+		return
+	}
+	rankOf := func(accID string) int {
+		if r, ok := rank[accID]; ok {
+			return r
+		}
+		return int(^uint(0) >> 1)
+	}
+	if !m.sessionsManualOrder {
+		sort.SliceStable(m.sessions, func(i, j int) bool {
+			ri, rj := rankOf(m.sessions[i].view.AccountID), rankOf(m.sessions[j].view.AccountID)
+			if ri != rj {
+				return ri < rj
+			}
+			return m.sessions[i].view.AccountID < m.sessions[j].view.AccountID
+		})
+		return
+	}
+
+	manualIdx := make(map[string]int, len(m.manualAccountOrder))
+	for i, accID := range m.manualAccountOrder {
+		if _, exists := manualIdx[accID]; !exists {
+			manualIdx[accID] = i
+		}
+	}
+	sort.SliceStable(m.sessions, func(i, j int) bool {
+		ai, aj := m.sessions[i].view.AccountID, m.sessions[j].view.AccountID
+		mi, oki := manualIdx[ai]
+		mj, okj := manualIdx[aj]
+		if oki && okj {
+			return mi < mj
+		}
+		if oki != okj {
+			return oki
+		}
+		ri, rj := rankOf(ai), rankOf(aj)
+		if ri != rj {
+			return ri < rj
+		}
+		return ai < aj
+	})
+	for _, ms := range m.sessions {
+		if _, ok := manualIdx[ms.view.AccountID]; !ok {
+			manualIdx[ms.view.AccountID] = len(m.manualAccountOrder)
+			m.manualAccountOrder = append(m.manualAccountOrder, ms.view.AccountID)
+		}
+	}
+}
+
+// SyncSessionsToAccountOrder re-aligns running sessions to the Explorer account order
+// unless the user has temporarily customized the running list order via drag-and-drop.
+func (m *Manager) SyncSessionsToAccountOrder() {
+	rank := buildAccountOrderRank(m.store.Snapshot())
+	m.mu.Lock()
+	if m.sessionsManualOrder || len(m.sessions) <= 1 {
+		m.mu.Unlock()
+		return
+	}
+	m.sortSessionsLocked(rank)
+	hooks := m.hooks
+	m.mu.Unlock()
+	if hooks != nil {
+		hooks.OnSessionStateUpdated()
+	}
+}
+
+// ReorderSessions applies a temporary drag-and-drop ordering to active sessions
+// without modifying the persisted Explorer group/account order.
+func (m *Manager) ReorderSessions(orderedIDs []string) error {
+	if len(orderedIDs) == 0 {
+		return errors.New("会话排序列表不能为空")
+	}
+	rank := buildAccountOrderRank(m.store.Snapshot())
+
+	m.mu.Lock()
+	byID := make(map[string]*managedSession, len(m.sessions))
+	for _, ms := range m.sessions {
+		byID[ms.view.ID] = ms
+	}
+	next := make([]*managedSession, 0, len(m.sessions))
+	seen := make(map[string]bool, len(m.sessions))
+	for _, id := range orderedIDs {
+		if seen[id] {
+			continue
+		}
+		if ms, ok := byID[id]; ok {
+			next = append(next, ms)
+			seen[id] = true
+		}
+	}
+	var tail []*managedSession
+	for _, ms := range m.sessions {
+		if !seen[ms.view.ID] {
+			tail = append(tail, ms)
+		}
+	}
+	sort.SliceStable(tail, func(i, j int) bool {
+		ri, ok1 := rank[tail[i].view.AccountID]
+		rj, ok2 := rank[tail[j].view.AccountID]
+		if ok1 && ok2 && ri != rj {
+			return ri < rj
+		}
+		if ok1 != ok2 {
+			return ok1
+		}
+		return tail[i].view.AccountID < tail[j].view.AccountID
+	})
+	next = append(next, tail...)
+	m.sessions = next
+	m.sessionsManualOrder = true
+	m.manualAccountOrder = make([]string, len(next))
+	for i, ms := range next {
+		m.manualAccountOrder[i] = ms.view.AccountID
+	}
+	hooks := m.hooks
+	m.mu.Unlock()
+
+	if hooks != nil {
+		hooks.OnSessionStateUpdated()
+	}
+	m.BroadcastState()
+	return nil
+}
+
+// ResetSessionOrder clears temporary session drag ordering and snaps back to Explorer account order.
+func (m *Manager) ResetSessionOrder() {
+	rank := buildAccountOrderRank(m.store.Snapshot())
+	m.mu.Lock()
+	m.sessionsManualOrder = false
+	m.manualAccountOrder = nil
+	m.sortSessionsLocked(rank)
+	hooks := m.hooks
+	m.mu.Unlock()
+
+	if hooks != nil {
+		hooks.OnSessionStateUpdated()
+	}
+	m.BroadcastState()
+}
+
+// ActivateSession switches the foreground D3D11 viewport to sessionID (<1ms pointer swap, zero HWND flicker).
+func (m *Manager) ActivateSession(sessionID string) error {
+	prefs := m.store.Preferences()
+	m.mu.Lock()
+	found := false
+	for _, ms := range m.sessions {
+		if ms.view.ID == sessionID {
+			found = true
+			break
+		}
+	}
+	if !found {
+		m.mu.Unlock()
+		return errors.New("会话不存在")
+	}
+	m.activeSessionID = sessionID
+	m.syncActiveAndAudioLocked(prefs.GlobalMute, prefs.AudioFollow, true)
+	m.mu.Unlock()
+
+	m.syncEditionSessionContext()
+	m.notifyActiveHooks(true)
+	m.BroadcastState()
+	return nil
+}
+
+// ActivateSessionByIndex activates the 1-based Nth running session (for Ctrl+1..9 shortcuts).
+func (m *Manager) ActivateSessionByIndex(index1Based int) {
+	if index1Based < 1 {
+		return
+	}
+	m.mu.RLock()
+	if index1Based > len(m.sessions) {
+		m.mu.RUnlock()
+		return
+	}
+	sid := m.sessions[index1Based-1].view.ID
+	m.mu.RUnlock()
+	_ = m.ActivateSession(sid)
+}
+
+// ActivateRelativeSession cycles to the next (+1) or previous (-1) logged-in session with browser-style wrap-around.
+func (m *Manager) ActivateRelativeSession(delta int) {
+	if delta == 0 {
+		return
+	}
+	m.mu.RLock()
+	n := len(m.sessions)
+	if n == 0 {
+		m.mu.RUnlock()
+		return
+	}
+	curIdx := -1
+	for i, ms := range m.sessions {
+		if ms.view.ID == m.activeSessionID {
+			curIdx = i
+			break
+		}
+	}
+	var nextIdx int
+	if curIdx < 0 {
+		if delta > 0 {
+			nextIdx = 0
+		} else {
+			nextIdx = n - 1
+		}
+	} else {
+		step := 1
+		if delta < 0 {
+			step = -1
+		}
+		nextIdx = (curIdx + step + n) % n
+	}
+	sid := m.sessions[nextIdx].view.ID
+	m.mu.RUnlock()
+	_ = m.ActivateSession(sid)
+}
+
+func (m *Manager) syncActiveAndAudioLocked(globalMute bool, audioFollow bool, bumpFocus bool) {
+	// Update all shared-memory flags first, then wake & focus the NEW active worker BEFORE hiding
+	// inactive workers so OS foreground transfers smoothly without a momentary zero-foreground gap.
+	var activeCh *worker.FrameChannel
+	var inactiveChs []*worker.FrameChannel
+	for _, ms := range m.sessions {
+		isAct := ms.view.ID == m.activeSessionID
+		ms.view.Active = isAct
+		if ms.shm != nil {
+			ms.shm.SetActive(isAct)
+			if isAct {
+				activeCh = ms.shm
+			} else {
+				inactiveChs = append(inactiveChs, ms.shm)
+			}
+		}
+		var effectiveMuted bool
+		switch {
+		case globalMute:
+			// L1 Global Mute silences every session without losing each session's manualMuted state.
+			effectiveMuted = true
+		case audioFollow:
+			// L2 Audio Follow mutes background sessions and unmutes the foreground session.
+			effectiveMuted = !isAct
+			ms.manualMuted = !isAct
+		default:
+			// Independent per-session mode restores each session's saved manualMuted flag.
+			effectiveMuted = ms.manualMuted
+		}
+		ms.view.Muted = effectiveMuted
+		if ms.shm != nil {
+			ms.shm.SetMuted(effectiveMuted)
+		}
+	}
+	if activeCh != nil {
+		if bumpFocus {
+			activeCh.BumpFocus()
+		}
+		wakeWorkerHost(activeCh)
+	}
+	// When switching focus to activeCh, defer waking inactiveChs by a few milliseconds (via WakeInactiveWorkers
+	// once activeCh has presented & claimed foreground) so the outgoing foreground worker NEVER hides with
+	// SWP_NOACTIVATE before activeCh claims SetForegroundWindow!
+	if !bumpFocus || activeCh == nil {
+		for _, ch := range inactiveChs {
+			wakeWorkerHost(ch)
+		}
+	}
+}
+
+// WakeInactiveWorkers immediately wakes all non-active worker processes so they execute HideOwned()
+// once the newly active worker has presented above them and claimed foreground focus.
+func (m *Manager) WakeInactiveWorkers() {
+	m.mu.RLock()
+	var inactiveChs []*worker.FrameChannel
+	for _, ms := range m.sessions {
+		if ms.view.ID != m.activeSessionID && ms.shm != nil {
+			inactiveChs = append(inactiveChs, ms.shm)
+		}
+	}
+	m.mu.RUnlock()
+	for _, ch := range inactiveChs {
+		wakeWorkerHost(ch)
+	}
+}
+
+// HasWorkerHostHWND reports whether hwnd belongs to any managed Flash worker session.
+func (m *Manager) HasWorkerHostHWND(hwnd uintptr) bool {
+	if hwnd == 0 {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, ms := range m.sessions {
+		if ms.shm != nil && ms.shm.FlashHostHWND() == hwnd {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) notifyActiveHooks(focusStage bool) {
+	m.mu.RLock()
+	hooks := m.hooks
+	var ch *worker.FrameChannel
+	var viewCopy *SessionView
+	for _, ms := range m.sessions {
+		if ms.view.ID == m.activeSessionID {
+			ch = ms.shm
+			v := ms.view
+			viewCopy = &v
+			break
+		}
+	}
+	m.mu.RUnlock()
+	if hooks != nil {
+		hooks.OnActiveChannelChanged(ch, viewCopy, focusStage)
+	}
+}
+
+// SyncStageLayout broadcasts main window visibility and exact 5:3 stage rect to all workers,
+// waking the active foreground worker immediately via WmHostSyncLayout for lag-free drag/resize tracking
+// (or waking all workers when host visibility drops, e.g. minimize).
+func (m *Manager) SyncStageLayout(info StageLayoutInfo) {
+	m.mu.RLock()
+	activeID := m.activeSessionID
+	for _, ms := range m.sessions {
+		if ms.shm != nil {
+			ms.shm.SetStageLayout(info.MainHWND, info.HostVisible, info.StageX, info.StageY, info.StageW, info.StageH)
+			if !info.HostVisible || ms.view.ID == activeID {
+				wakeWorkerHost(ms.shm)
+			}
+		}
+	}
+	m.mu.RUnlock()
+}
+
+func (m *Manager) SetSessionMuted(sessionID string, muted bool) error {
+	m.mu.RLock()
+	exists := false
+	for _, ms := range m.sessions {
+		if ms.view.ID == sessionID {
+			exists = true
+			break
+		}
+	}
+	m.mu.RUnlock()
+	if !exists {
+		return errors.New("会话不存在")
+	}
+
+	curPrefs := m.store.Preferences()
+	exitingGlobalMute := curPrefs.GlobalMute && !muted
+
+	// Manual mute toggle turns off automatic audio-follow mode so user keeps explicit control.
+	// Explicitly unmuting one session while Global Mute is active exits Global Mute for only that session.
+	p, _ := m.store.UpdatePreferences(func(pref *account.Preferences) {
+		pref.AudioFollow = false
+		if exitingGlobalMute {
+			pref.GlobalMute = false
+		}
+	})
+
+	m.mu.Lock()
+	found := false
+	if exitingGlobalMute {
+		for _, ms := range m.sessions {
+			ms.manualMuted = true
+		}
+	}
+	for _, ms := range m.sessions {
+		if ms.view.ID == sessionID {
+			ms.manualMuted = muted
+			found = true
+			break
+		}
+	}
+	if found {
+		for _, ms := range m.sessions {
+			eff := ms.manualMuted
+			if p.GlobalMute {
+				eff = true
+			}
+			ms.view.Muted = eff
+			if ms.shm != nil {
+				ms.shm.SetMuted(eff)
+			}
+		}
+	}
+	m.mu.Unlock()
+	if !found {
+		return errors.New("会话不存在")
+	}
+	m.BroadcastState()
+	return nil
+}
+
+func (m *Manager) SetGlobalMute(enabled bool) {
+	p, _ := m.store.UpdatePreferences(func(pref *account.Preferences) {
+		pref.GlobalMute = enabled
+	})
+	if enabled && m.turnSound != nil {
+		m.turnSound.Stop()
+	}
+	m.mu.Lock()
+	m.syncActiveAndAudioLocked(p.GlobalMute, p.AudioFollow, false)
+	m.mu.Unlock()
+	m.BroadcastState()
+}
+
+func (m *Manager) SetAudioFollow(enabled bool) {
+	p, _ := m.store.UpdatePreferences(func(pref *account.Preferences) {
+		pref.AudioFollow = enabled
+	})
+	m.mu.Lock()
+	m.syncActiveAndAudioLocked(p.GlobalMute, p.AudioFollow, false)
+	m.mu.Unlock()
+	m.BroadcastState()
+}
+
+// WarmTurnAlertSound asynchronously caches the official Classic turn-start SFX (Sound016).
+func (m *Manager) WarmTurnAlertSound(flashSite string) {
+	if m.turnSound != nil {
+		m.turnSound.WarmAsync(flashSite)
+	}
+}
+
+// TestTurnAlertSound plays the turn alert preview immediately using the active game's
+// in-game SFX volume (road.sol) and returns audio source and resolved volume details.
+func (m *Manager) TestTurnAlertSound(ctx context.Context) TurnSoundResult {
+	if m.turnSound == nil {
+		return TurnSoundResult{
+			Source:       "fallback",
+			Volume:       int(defaultGameSFXVolume),
+			VolumeSource: "default",
+		}
+	}
+	m.mu.RLock()
+	activeHost := ""
+	for _, ms := range m.sessions {
+		if ms.view.ID == m.activeSessionID {
+			activeHost = ms.movieHost
+			break
+		}
+	}
+	m.mu.RUnlock()
+	return m.turnSound.PlayTest(ctx, activeHost)
+}
+
+func (m *Manager) ReloadSession(sessionID string) error {
+	m.mu.RLock()
+	var target *managedSession
+	hooks := m.hooks
+	for _, ms := range m.sessions {
+		if ms.view.ID == sessionID || (sessionID == "" && ms.view.ID == m.activeSessionID) {
+			target = ms
+			break
+		}
+	}
+	var stage, chID, srvKey, accID, sid string
+	var shm *worker.FrameChannel
+	if target != nil {
+		stage = target.view.Stage
+		chID = target.view.Channel
+		srvKey = target.view.ServerKey
+		accID = target.view.AccountID
+		sid = target.view.ID
+		shm = target.shm
+	}
+	m.mu.RUnlock()
+	if target == nil {
+		return errors.New("暂无可刷新的运行中账号")
+	}
+
+	if stage == "browser_login" {
+		if hooks != nil {
+			hooks.ReloadChannelBrowser(sid, protocol.ResolveChannelEntryURL(chID, srvKey))
+		}
+		return nil
+	}
+
+	// Browser-login channels (e.g. QQ Game Hall / 4399 Classic) use short-lived / one-time launch tickets,
+	// so refreshing must re-enter the isolated profile WebView2 login/server-selection flow.
+	if chOpt, ok := protocol.ResolveChannel(chID); ok && chOpt.AuthMode == protocol.AuthModeBrowserLogin {
+		_ = m.CloseSession(sid)
+		_, err := m.LaunchAccount(accID, true)
+		return err
+	}
+
+	if stage == "error" {
+		// Relaunch cleanly if previous worker crashed/errored
+		_ = m.CloseSession(sid)
+		_, err := m.LaunchAccount(accID, true)
+		return err
+	}
+	if shm != nil {
+		shm.RequestReload()
+	}
+	return nil
+}
+
+func (m *Manager) CloseSession(sessionID string) error {
+	prefs := m.store.Preferences()
+	m.mu.Lock()
+	idx := -1
+	for i, ms := range m.sessions {
+		if ms.view.ID == sessionID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		m.mu.Unlock()
+		return errors.New("会话不存在")
+	}
+	closing := m.sessions[idx]
+	hooks := m.hooks
+	m.sessions = append(m.sessions[:idx], m.sessions[idx+1:]...)
+
+	if len(m.sessions) == 0 {
+		m.activeSessionID = ""
+		m.sessionsManualOrder = false
+		m.manualAccountOrder = nil
+	} else if m.activeSessionID == sessionID {
+		nextIdx := idx
+		if nextIdx >= len(m.sessions) {
+			nextIdx = len(m.sessions) - 1
+		}
+		m.activeSessionID = m.sessions[nextIdx].view.ID
+		m.syncActiveAndAudioLocked(prefs.GlobalMute, prefs.AudioFollow, true)
+	}
+	m.mu.Unlock()
+
+	if hooks != nil {
+		hooks.CloseChannelBrowser(closing.view.ID)
+	}
+
+	// Detach foreground renderer from closing shared memory BEFORE unmapping it!
+	m.syncEditionSessionContext()
+	m.notifyActiveHooks(len(m.sessions) > 0)
+	go terminateSession(closing)
+	m.BroadcastState()
+	return nil
+}
+
+// ClearAccountLoginCache clears the isolated WebView2 profile cache for accountID (closing any open browser_login
+// view first so WebView2 releases directory locks) and optionally relaunches a fresh login flow.
+func (m *Manager) ClearAccountLoginCache(accountID string, relaunch bool) error {
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" {
+		return errors.New("缺少账号 ID")
+	}
+
+	m.mu.RLock()
+	hooks := m.hooks
+	var matchingSessions []struct {
+		id    string
+		stage string
+	}
+	for _, ms := range m.sessions {
+		if ms.view.AccountID == accountID {
+			matchingSessions = append(matchingSessions, struct {
+				id    string
+				stage string
+			}{id: ms.view.ID, stage: ms.view.Stage})
+		}
+	}
+	m.mu.RUnlock()
+
+	for _, s := range matchingSessions {
+		if hooks != nil && s.stage == "browser_login" {
+			hooks.CloseChannelBrowserSync(s.id, true)
+		}
+		if relaunch || s.stage == "browser_login" {
+			_ = m.CloseSession(s.id)
+		}
+	}
+
+	profileDir := ChannelProfileDir(filepath.Dir(m.store.Path()), accountID)
+	var lastErr error
+	for attempt := 0; attempt < 8; attempt++ {
+		err := os.RemoveAll(profileDir)
+		if err == nil || errors.Is(err, os.ErrNotExist) {
+			lastErr = nil
+			break
+		}
+		lastErr = err
+		time.Sleep(150 * time.Millisecond)
+	}
+	if lastErr != nil {
+		return fmt.Errorf("清理渠道登录缓存失败（请稍后重试）: %w", lastErr)
+	}
+	if relaunch {
+		_, err := m.LaunchAccount(accountID, true)
+		return err
+	}
+	return nil
+}
+
+// ClearSessionLoginAndRelaunch clears the WebView2 login cache of sessionID's account and restarts login cleanly.
+func (m *Manager) ClearSessionLoginAndRelaunch(sessionID string) error {
+	m.mu.RLock()
+	var accID string
+	for _, ms := range m.sessions {
+		if ms.view.ID == sessionID {
+			accID = ms.view.AccountID
+			break
+		}
+	}
+	m.mu.RUnlock()
+	if accID == "" {
+		return errors.New("会话不存在")
+	}
+	return m.ClearAccountLoginCache(accID, true)
+}
+
+func (m *Manager) HandleWorkerReport(rep worker.WorkerReport) {
+	if rep.FlashSite != "" {
+		m.WarmTurnAlertSound(rep.FlashSite)
+		if rep.MovieHost == "" && rep.Stage == "" && rep.Error == "" && rep.RoleNick == "" && rep.RoleGrade == 0 &&
+			rep.RoleFightPower == 0 && !rep.TCPKeyReady && rep.Room == nil &&
+			rep.Attention == "" && rep.TurnDeadlineMs == 0 {
+			return
+		}
+	}
+
+	if m.tryFallbackDirectLoginPro(rep) {
+		return
+	}
+
+	isAct := false
+	becameActiveOnline := false
+	var activeOnlinePID uint32
+	stageOrBattleChanged := false
+	bgMutedNewTurn := false
+	bgMovieHost := ""
+	var funnelEvent any
+	m.mu.Lock()
+	var found *managedSession
+	for _, ms := range m.sessions {
+		if ms.view.ID == rep.SessionID {
+			found = ms
+			break
+		}
+	}
+	if found != nil {
+		prevStage := found.view.Stage
+		prevErr := found.view.Error
+		prevInBattle := found.view.InBattle
+		prevAttention := found.view.Attention
+		prevDeadline := found.view.TurnDeadlineMs
+
+		isAct = found.view.ID == m.activeSessionID
+		if isAct && rep.Stage == "online" && found.view.Stage != "online" && found.shm != nil {
+			becameActiveOnline = true
+			activeOnlinePID = found.shm.WorkerPID()
+		}
+		if fe := found.buildFunnelEventPro(rep); fe != nil {
+			funnelEvent = fe
+		}
+		if rep.Stage != "" {
+			found.view.Stage = rep.Stage
+		}
+		if rep.MovieHost != "" {
+			found.movieHost = normalizeMovieHost(rep.MovieHost)
+		}
+		if rep.Error != "" {
+			found.view.Error = rep.Error
+		} else if rep.Stage == "online" {
+			found.view.Error = ""
+		}
+		if rep.Stage == "error" && (prevStage != "error" || prevErr != found.view.Error) {
+			recordDiagEvent("[worker] error [%s/%s] code=%s err=%s", found.view.Channel, found.view.ServerKey, rep.ErrorCode, found.view.Error)
+		}
+		if rep.RoleNick != "" {
+			found.view.RoleNick = rep.RoleNick
+		}
+		if rep.RoleGrade > 0 {
+			found.view.RoleGrade = rep.RoleGrade
+		}
+		if rep.RoleFightPower > 0 {
+			found.view.RoleFightPower = rep.RoleFightPower
+		}
+		if rep.TCPKeyReady {
+			found.view.TCPKeyReady = true
+		}
+		if rep.Room != nil {
+			found.room = *rep.Room
+			found.view.ChannelNo = rep.Room.ChannelNo
+			found.view.ChannelName = rep.Room.ChannelName
+			found.view.InRoom = rep.Room.InRoom
+			found.view.InBattle = rep.Room.InBattle
+			found.view.RoomNo = rep.Room.RoomNo
+			found.view.DungeonName = rep.Room.DungeonName
+			found.view.Difficulty = rep.Room.Difficulty
+			found.view.RoomStarted = rep.Room.Started
+			found.applyRoomPro(rep.Room)
+			if rep.Room.MyTurn {
+				found.view.Attention = "my_turn"
+				found.view.TurnCountdown = rep.Room.TurnDuration
+				found.view.TurnDeadlineMs = rep.Room.TurnDeadlineMs
+			} else {
+				found.view.Attention = ""
+				found.view.TurnCountdown = 0
+				found.view.TurnDeadlineMs = 0
+			}
+		} else if rep.AttentionExplicit {
+			found.view.Attention = rep.Attention
+			found.view.TurnCountdown = rep.TurnCountdown
+			found.view.TurnDeadlineMs = rep.TurnDeadlineMs
+		} else if rep.Attention != "" || rep.TurnDeadlineMs > 0 {
+			found.view.Attention = rep.Attention
+			found.view.TurnCountdown = rep.TurnCountdown
+			found.view.TurnDeadlineMs = rep.TurnDeadlineMs
+		}
+
+		stageOrBattleChanged = found.view.Stage != prevStage ||
+			found.view.Error != prevErr ||
+			found.view.InBattle != prevInBattle
+		becameNewTurn := found.view.Attention == "my_turn" &&
+			(prevAttention != "my_turn" || (found.view.TurnDeadlineMs > 0 && found.view.TurnDeadlineMs != prevDeadline))
+		if !isAct && found.view.Muted && becameNewTurn {
+			bgMutedNewTurn = true
+			bgMovieHost = found.movieHost
+		}
+	}
+	m.mu.Unlock()
+
+	if activeOnlinePID != 0 {
+		allowForegroundForPID(activeOnlinePID)
+	}
+	if becameActiveOnline {
+		m.notifyActiveHooks(true)
+	}
+	if rep.RoleNick != "" || rep.RoleGrade > 0 {
+		m.store.UpdateAccountProfile(rep.AccountID, rep.RoleNick, rep.RoleGrade, rep.RoleFightPower)
+	}
+	if isAct && rep.Room != nil {
+		m.syncEditionSessionContext()
+	}
+	if bgMutedNewTurn && m.turnSound != nil {
+		prefs := m.store.Preferences()
+		// Strict 4-tier audio priority:
+		// L1 GlobalMute: silences all game audio AND turn alert sound.
+		// L2 AudioFollow: only play alert when background session is muted by AudioFollow
+		//    (prevents duplicating native game audio and respects explicit manual mute).
+		// L3 TurnAlertEnabled: master switch for turn alerts.
+		// L4 TurnAlertSound: independent audio toggle.
+		if !prefs.GlobalMute && prefs.AudioFollow && prefs.TurnAlertEnabled && prefs.TurnAlertSound {
+			m.turnSound.Play(bgMovieHost)
+		}
+	}
+	if stageOrBattleChanged {
+		m.mu.RLock()
+		hooks := m.hooks
+		m.mu.RUnlock()
+		if hooks != nil {
+			hooks.OnSessionStateUpdated()
+		}
+	}
+	m.flushFunnelEventPro(funnelEvent)
+	m.BroadcastState()
+}
+
+// RefreshAccountLabels updates running session display remarks/usernames when user edits an account.
+func (m *Manager) RefreshAccountLabels() {
+	snap := m.store.Snapshot()
+	accMap := make(map[string]account.AccountView, len(snap.Accounts))
+	for _, a := range snap.Accounts {
+		accMap[a.ID] = a
+	}
+	grpMap := make(map[string]account.Group, len(snap.Groups))
+	for _, g := range snap.Groups {
+		grpMap[g.ID] = g
+	}
+	m.mu.Lock()
+	for _, ms := range m.sessions {
+		if a, ok := accMap[ms.view.AccountID]; ok {
+			ms.view.Username = a.Username
+			ms.view.Remark = a.Remark
+			ms.view.Channel = a.Channel
+			if g, gok := grpMap[a.GroupID]; gok {
+				ms.view.Channel = protocol.NormalizeChannelID(g.Channel)
+				ms.view.ServerKey = g.ServerKey
+				ms.view.ServerName, ms.view.ServerShort = protocol.ResolveChannelServerDisplay(g.Channel, g.ServerKey)
+			}
+		}
+	}
+	m.mu.Unlock()
+}
+
+// RestartSession cleanly terminates and relaunches a running session (e.g. to apply a new font mode).
+func (m *Manager) RestartSession(sessionID string) error {
+	m.mu.RLock()
+	var target *managedSession
+	for _, ms := range m.sessions {
+		if ms.view.ID == sessionID || (sessionID == "" && ms.view.ID == m.activeSessionID) {
+			target = ms
+			break
+		}
+	}
+	m.mu.RUnlock()
+	if target == nil {
+		return errors.New("暂无可重启的运行中账号")
+	}
+	accID := target.view.AccountID
+	sid := target.view.ID
+	if err := m.CloseSession(sid); err != nil {
+		return err
+	}
+	_, err := m.LaunchAccount(accID, true)
+	return err
+}
+
+// SetFlashQuality persists Flash Quality2 ("low"|"medium"|"high"|"best") and hot-switches all running workers live!
+func (m *Manager) SetFlashQuality(quality string) (account.Preferences, error) {
+	q := strings.ToLower(strings.TrimSpace(quality))
+	switch q {
+	case "low", "medium", "high", "best":
+	default:
+		return m.store.Preferences(), fmt.Errorf("无效 Flash 画质档位: %q", quality)
+	}
+	p, err := m.store.UpdatePreferences(func(pref *account.Preferences) {
+		pref.FlashQuality = q
+	})
+	if err != nil {
+		return p, err
+	}
+
+	code := worker.FlashQualityCode(q)
+	m.mu.RLock()
+	sessions := append([]*managedSession(nil), m.sessions...)
+	m.mu.RUnlock()
+
+	for _, ms := range sessions {
+		if ms.shm != nil {
+			ms.shm.SetFlashQuality(code)
+			wakeWorkerHost(ms.shm)
+		}
+	}
+
+	m.BroadcastState()
+	return p, nil
+}
+
+// SetBackgroundSyncMode persists the 3-tier background sync policy ("off" | "smart" | "always")
+// and hot-switches all running Flash workers live without restarting accounts.
+func (m *Manager) SetBackgroundSyncMode(mode string) (account.Preferences, error) {
+	norm := strings.ToLower(strings.TrimSpace(mode))
+	switch norm {
+	case "off", "smart", "always":
+	default:
+		return m.store.Preferences(), fmt.Errorf("无效后台同步模式: %q", mode)
+	}
+	p, err := m.store.UpdatePreferences(func(pref *account.Preferences) {
+		pref.BackgroundSyncMode = norm
+	})
+	if err != nil {
+		return p, err
+	}
+
+	code := worker.BackgroundSyncCode(norm)
+	m.mu.RLock()
+	sessions := append([]*managedSession(nil), m.sessions...)
+	m.mu.RUnlock()
+
+	for _, ms := range sessions {
+		if ms.shm != nil {
+			ms.shm.SetBackgroundSyncMode(code)
+			wakeWorkerHost(ms.shm)
+		}
+	}
+
+	m.BroadcastState()
+	return p, nil
+}
+
+// SetFontEnhance persists whether newly launched Flash worker processes upgrade legacy SimSun to Microsoft YaHei UI.
+func (m *Manager) SetFontEnhance(enabled bool) (account.Preferences, error) {
+	p, err := m.store.UpdatePreferences(func(pref *account.Preferences) {
+		pref.FontEnhance = enabled
+	})
+	if err != nil {
+		return p, err
+	}
+	m.BroadcastState()
+	return p, nil
+}
+
+func (m *Manager) SetSidebarLayout(widthDIP int, collapsed bool, notifyWindow bool) (account.Preferences, error) {
+	p, err := m.store.UpdatePreferences(func(pref *account.Preferences) {
+		if widthDIP >= 175 && widthDIP <= 420 {
+			pref.SidebarWidth = widthDIP
+		}
+		pref.SidebarCollapsed = collapsed
+	})
+	if err != nil {
+		return p, err
+	}
+	if notifyWindow {
+		m.mu.RLock()
+		hooks := m.hooks
+		m.mu.RUnlock()
+		if hooks != nil {
+			hooks.OnSidebarLayoutChanged(p.SidebarWidth, p.SidebarCollapsed)
+		}
+	}
+	m.BroadcastState()
+	return p, nil
+}
+
+func (m *Manager) ApplyWindowPreset(preset string) error {
+	p, err := m.store.UpdatePreferences(func(pref *account.Preferences) {
+		pref.WindowPreset = preset
+		pref.WindowMaximized = (preset == "maximized")
+	})
+	if err != nil {
+		return err
+	}
+	_ = p
+	m.mu.RLock()
+	hooks := m.hooks
+	m.mu.RUnlock()
+	if hooks != nil {
+		hooks.ApplyWindowPreset(preset)
+	}
+	m.trackFeaturePro("window_preset", preset)
+	m.BroadcastState()
+	return nil
+}
+
+func (m *Manager) ActiveFlashHostHWND() uintptr {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, ms := range m.sessions {
+		if ms.view.ID == m.activeSessionID && ms.shm != nil {
+			return ms.shm.FlashHostHWND()
+		}
+	}
+	return 0
+}
+
+func (m *Manager) ActiveFrameChannel() *worker.FrameChannel {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, ms := range m.sessions {
+		if ms.view.ID == m.activeSessionID {
+			return ms.shm
+		}
+	}
+	return nil
+}
+
+func (m *Manager) MarkWindowPresetIfChanged(preset string) {
+	cur := m.store.Preferences()
+	if cur.WindowPreset == preset {
+		return
+	}
+	_, err := m.store.UpdatePreferences(func(p *account.Preferences) {
+		p.WindowPreset = preset
+		p.WindowMaximized = (preset == "maximized")
+	})
+	if err == nil {
+		m.BroadcastState()
+	}
+}
+
+func packHotkeyBindings(prefs account.Preferences) flashhost.HotkeyBindings {
+	_, hkGuides, _ := flashhost.NormalizeHotkey(prefs.HotkeyToggleGuides)
+	_, hkSpeed, _ := flashhost.NormalizeHotkey(prefs.HotkeyToggleSpeed)
+	_, hkPrev, _ := flashhost.NormalizeHotkey(prefs.HotkeyPrevSession)
+	_, hkNext, _ := flashhost.NormalizeHotkey(prefs.HotkeyNextSession)
+	_, hkPower, _ := flashhost.NormalizeHotkey(prefs.HotkeyTogglePowerTable)
+	return flashhost.HotkeyBindings{
+		ToggleGuides:     hkGuides,
+		ToggleSpeed:      hkSpeed,
+		PrevSession:      hkPrev,
+		NextSession:      hkNext,
+		TogglePowerTable: hkPower,
+	}
+}
+
+func applySessionSpeedLocked(ms *managedSession) {
+	eff := 1.0
+	if ms.speedEnabled {
+		eff = ms.speedTarget
+	}
+	ms.view.SpeedEnabled = ms.speedEnabled
+	ms.view.SpeedMultiplier = ms.speedTarget
+	ms.view.EffectiveSpeed = eff
+	if ms.shm != nil {
+		ms.shm.SetSpeedCenti(flashhost.SpeedToCenti(eff))
+		wakeWorkerHost(ms.shm)
+	}
+}
+
+// UpdateSpeedState updates global or per-session speed state, persists preferences, and hot-switches workers immediately.
+func (m *Manager) UpdateSpeedState(enabled *bool, multiplier *float64, scope *string) (account.Preferences, error) {
+	curPrefs := m.store.Preferences()
+	nextScope := curPrefs.SpeedScope
+	if scope != nil {
+		if strings.EqualFold(strings.TrimSpace(*scope), "active") {
+			nextScope = "active"
+		} else {
+			nextScope = "all"
+		}
+	}
+
+	var normMult float64
+	if multiplier != nil {
+		normMult = account.NormalizeSpeedValue(*multiplier)
+	}
+
+	m.mu.Lock()
+	var activeSess *managedSession
+	for _, ms := range m.sessions {
+		if ms.view.ID == m.activeSessionID {
+			activeSess = ms
+			break
+		}
+	}
+
+	nextPrefEnabled := curPrefs.SpeedEnabled
+	nextPrefMult := curPrefs.SpeedMultiplier
+	if multiplier != nil {
+		nextPrefMult = normMult
+	}
+	if enabled != nil {
+		nextPrefEnabled = *enabled
+	}
+
+	if nextScope == "active" {
+		if activeSess != nil {
+			if multiplier != nil {
+				activeSess.speedTarget = normMult
+			} else if activeSess.speedTarget <= 0 {
+				activeSess.speedTarget = nextPrefMult
+			}
+			if enabled != nil {
+				activeSess.speedEnabled = *enabled
+			}
+			applySessionSpeedLocked(activeSess)
+			nextPrefEnabled = activeSess.speedEnabled
+			nextPrefMult = activeSess.speedTarget
+		}
+	} else {
+		// Scope == "all": synchronize every running session to the unified speed state.
+		if scope != nil && curPrefs.SpeedScope == "active" && activeSess != nil && enabled == nil && multiplier == nil {
+			// Adopting global scope from per-session mode inherits the currently active session's state.
+			nextPrefEnabled = activeSess.speedEnabled
+			nextPrefMult = activeSess.speedTarget
+		}
+		for _, ms := range m.sessions {
+			ms.speedEnabled = nextPrefEnabled
+			ms.speedTarget = nextPrefMult
+			applySessionSpeedLocked(ms)
+		}
+	}
+	m.mu.Unlock()
+
+	updated, err := m.store.UpdatePreferences(func(p *account.Preferences) {
+		p.SpeedScope = nextScope
+		p.SpeedEnabled = nextPrefEnabled
+		p.SpeedMultiplier = nextPrefMult
+	})
+	if err != nil {
+		return updated, err
+	}
+	m.BroadcastState()
+	return updated, nil
+}
+
+func (m *Manager) ToggleSpeedHotkey() {
+	prefs := m.store.Preferences()
+	m.mu.RLock()
+	var curEnabled bool
+	foundActive := false
+	if prefs.SpeedScope == "active" {
+		for _, ms := range m.sessions {
+			if ms.view.ID == m.activeSessionID {
+				curEnabled = ms.speedEnabled
+				foundActive = true
+				break
+			}
+		}
+	}
+	m.mu.RUnlock()
+	if !foundActive {
+		curEnabled = prefs.SpeedEnabled
+	}
+	next := !curEnabled
+	updated, err := m.UpdateSpeedState(&next, nil, nil)
+	if err != nil {
+		return
+	}
+	res := "disabled"
+	if next {
+		res = fmt.Sprintf("enabled_%.2fx", updated.SpeedMultiplier)
+	}
+	m.trackFeaturePro("speed_toggle", res)
+}
+
+func (m *Manager) ToggleGuidesHotkey() {
+	next, err := m.store.ToggleGuidesByHotkey()
+	if err != nil {
+		return
+	}
+	res := "disabled"
+	if next.GuidesEnabled || next.HeightGuidesEnabled {
+		res = "enabled"
+	}
+	m.trackFeaturePro("guides_toggle", res)
+	m.NotifyVisualPrefsChanged()
+	m.BroadcastState()
+}
+
+func (m *Manager) TogglePowerTableHotkey() {
+	next, err := m.store.UpdatePreferences(func(p *account.Preferences) {
+		p.PowerTableEnabled = !p.PowerTableEnabled
+	})
+	if err != nil {
+		return
+	}
+	res := "disabled"
+	if next.PowerTableEnabled {
+		res = next.PowerTableMode
+	}
+	m.trackFeaturePro("power_table_toggle", res)
+	m.NotifyVisualPrefsChanged()
+	m.BroadcastState()
+}
+
+func (m *Manager) NotifyVisualPrefsChanged() {
+	m.mu.RLock()
+	hooks := m.hooks
+	m.mu.RUnlock()
+	if hooks != nil {
+		hooks.OnVisualPrefsChanged()
+	}
+}
+
+func (m *Manager) SyncWorkerHotkeys() {
+	prefs := m.store.Preferences()
+	bindings := packHotkeyBindings(prefs)
+	m.mu.RLock()
+	sessions := append([]*managedSession(nil), m.sessions...)
+	m.mu.RUnlock()
+	for _, ms := range sessions {
+		if ms.shm != nil {
+			ms.shm.SetHotkeyBindings(bindings)
+			wakeWorkerHost(ms.shm)
+		}
+	}
+}
+
+func (m *Manager) OpenSettingsWindow(tab string) {
+	m.mu.RLock()
+	hooks := m.hooks
+	m.mu.RUnlock()
+	if hooks != nil {
+		hooks.OpenSettingsWindow(tab)
+	}
+}
+
+func (m *Manager) PickOCXFile() (string, error) {
+	m.mu.RLock()
+	hooks := m.hooks
+	m.mu.RUnlock()
+	if hooks == nil {
+		return "", errors.New("主窗口尚未初始化")
+	}
+	return hooks.PickOCXFile()
+}
+
+func (m *Manager) OpenExternalURL(rawURL string) error {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		return errors.New("仅支持打开合法的 http/https 链接")
+	}
+	return exec.Command("rundll32", "url.dll,FileProtocolHandler", u.String()).Start()
+}
+
+// StartChannelRefresh asynchronously refreshes dynamic channel server lists (e.g. 4399 ddts)
+// without blocking client startup, pushing updates to the UI via SSE when changed.
+func (m *Manager) StartChannelRefresh() {
+	protocol.Refresh4399ClassicServersAsync(m.BroadcastState)
+}
+
+func (m *Manager) OpenDataDir() error {
+	dir := filepath.Dir(m.store.Path())
+	_ = os.MkdirAll(dir, 0o755)
+	return exec.Command("explorer.exe", dir).Start()
+}
+
+// ClearFlashCache removes Adobe Flash SharedObjects & temporary cache files safely for the current user.
+func (m *Manager) ClearFlashCache() (int, error) {
+	removed := 0
+	if appData, err := os.UserConfigDir(); err == nil && appData != "" {
+		flashCache := filepath.Join(appData, "Macromedia", "Flash Player", "#SharedObjects")
+		if entries, err := os.ReadDir(flashCache); err == nil {
+			for _, e := range entries {
+				if err := os.RemoveAll(filepath.Join(flashCache, e.Name())); err == nil {
+					removed++
+				}
+			}
+		}
+	}
+	return removed, nil
+}

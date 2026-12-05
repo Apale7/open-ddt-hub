@@ -1,0 +1,28 @@
+# Binaries and build artifacts
+*.exe
+*.dll
+*.ocx
+*.zst
+*.syso
+/ddthub
+/OpenDDTHub
+/dist/
+
+# Web frontend dependencies & generated dist (rebuilt during release/build)
+/web/node_modules/
+/web/.vite/
+
+# Local runtime & user account files
+/runtime/*
+!/runtime/.gitkeep
+/ddthub-data/
+.portable
+store.json
+*.log
+
+# IDE & OS temporary files
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+.DS_Store

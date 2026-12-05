@@ -1,0 +1,65 @@
+@import "tailwindcss";
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  font-family: "Segoe UI", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, sans-serif;
+  font-size: 12px;
+}
+
+.thin-scroll::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+.thin-scroll::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.28);
+}
+
+.thin-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(100, 116, 139, 0.48);
+}
+
+.thin-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.h-sash {
+  height: 5px;
+  cursor: row-resize;
+  position: relative;
+  z-index: 20;
+  margin-top: -2px;
+  margin-bottom: -3px;
+  background: transparent;
+  transition: background-color 0.1s ease;
+}
+
+.h-sash:hover,
+.h-sash.dragging {
+  background: #0066b8;
+}
+
+@keyframes turnPulse {
+  0%, 100% {
+    background-color: #fff7ed;
+    border-color: #ea580c;
+  }
+  50% {
+    background-color: #ffedd5;
+    border-color: #fdba74;
+  }
+}
+
+.turn-alert {
+  animation: turnPulse 1.2s ease-in-out infinite;
+}

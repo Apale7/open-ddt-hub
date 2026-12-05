@@ -1,0 +1,318 @@
+//go:build windows
+
+package flashhost
+
+import (
+	"bytes"
+	"encoding/binary"
+	"math"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestSpeedMultiplierNormalizationAndCentiEncoding(t *testing.T) {
+	cases := []struct {
+		in      float64
+		wantUI  float64
+		wantEff float64
+		centi   uint32
+	}{
+		{0.001, 0.01, 0.01, 1},
+		{0.01, 0.01, 0.01, 1},
+		{0.126, 0.13, 0.13, 13},
+		{0.25, 0.25, 0.25, 25},
+		{0.994, 0.99, 0.99, 99},
+		{0.996, 1.0, 1.0, 100},
+		{1.0, 1.0, 1.0, 100},
+		{1.26, 1.3, 1.3, 130}, // >= 1 supports 1 decimal place only!
+		{2.0, 2.0, 2.0, 200},
+		{15.84, 15.8, 15.8, 1580},
+		{40.0, 40.0, 40.0, 4000},
+		{100.0, 100.0, 40.0, 10000}, // > 40 silently caps engine at 40.0x
+		{256.0, 256.0, 40.0, 25600},
+		{999.9, 256.0, 40.0, 25600},
+	}
+
+	for _, tc := range cases {
+		gotUI := NormalizeSpeedMultiplier(tc.in)
+		if math.Abs(gotUI-tc.wantUI) > 1e-6 {
+			t.Fatalf("NormalizeSpeedMultiplier(%v) = %v, want %v", tc.in, gotUI, tc.wantUI)
+		}
+		gotEff := EffectiveEngineMultiplier(tc.in)
+		if math.Abs(gotEff-tc.wantEff) > 1e-6 {
+			t.Fatalf("EffectiveEngineMultiplier(%v) = %v, want %v", tc.in, gotEff, tc.wantEff)
+		}
+		gotCenti := SpeedToCenti(tc.in)
+		if gotCenti != tc.centi {
+			t.Fatalf("SpeedToCenti(%v) = %d, want %d", tc.in, gotCenti, tc.centi)
+		}
+		roundtrip := SpeedFromCenti(gotCenti)
+		if math.Abs(roundtrip-tc.wantUI) > 1e-6 {
+			t.Fatalf("SpeedFromCenti(%d) = %v, want %v", gotCenti, roundtrip, tc.wantUI)
+		}
+	}
+}
+
+func TestHotkeyExtensionsAndBuiltinTabCycle(t *testing.T) {
+	canon, packed, err := NormalizeHotkey(" alt + s ")
+	if err != nil || canon != "Alt+S" || packed == 0 {
+		t.Fatalf("expected Alt+S valid, got canon=%q packed=0x%X err=%v", canon, packed, err)
+	}
+	if !MatchPackedHotkey(packed, 'S', false, true, false) {
+		t.Fatalf("expected Alt+S to match VK 'S' with Alt")
+	}
+
+	canonNav, packedNav, err := NormalizeHotkey("Alt+Left")
+	if err != nil || canonNav != "Alt+Left" || packedNav == 0 {
+		t.Fatalf("expected Alt+Left valid, got canon=%q err=%v", canonNav, err)
+	}
+
+	// Built-in browser tab shortcuts must be recognized and reserved
+	if d, ok := IsBuiltinCycleSessionKey(vkTabKey, true, false, false); !ok || d != 1 {
+		t.Fatalf("expected Ctrl+Tab -> +1, got %d %v", d, ok)
+	}
+	if d, ok := IsBuiltinCycleSessionKey(vkTabKey, true, false, true); !ok || d != -1 {
+		t.Fatalf("expected Ctrl+Shift+Tab -> -1, got %d %v", d, ok)
+	}
+	if d, ok := IsBuiltinCycleSessionKey(vkNextKey, true, false, false); !ok || d != 1 {
+		t.Fatalf("expected Ctrl+PageDown -> +1, got %d %v", d, ok)
+	}
+	if d, ok := IsBuiltinCycleSessionKey(vkPriorKey, true, false, false); !ok || d != -1 {
+		t.Fatalf("expected Ctrl+PageUp -> -1, got %d %v", d, ok)
+	}
+	for _, reserved := range []string{"Ctrl+Tab", "Ctrl+Shift+Tab", "Ctrl+PageUp", "Ctrl+PageDown", "Ctrl+1"} {
+		if _, _, err := NormalizeHotkey(reserved); err == nil {
+			t.Fatalf("expected reserved shortcut %q to be rejected for custom rebinding", reserved)
+		}
+	}
+}
+
+func buildSpeedVerifySWF(fps uint8) []byte {
+	pushStr := func(s string) []byte {
+		var buf bytes.Buffer
+		buf.WriteByte(0x96)
+		_ = binary.Write(&buf, binary.LittleEndian, uint16(len(s)+2))
+		buf.WriteByte(0x00)
+		buf.WriteString(s)
+		buf.WriteByte(0x00)
+		return buf.Bytes()
+	}
+	pushInt := func(v int32) []byte {
+		var buf bytes.Buffer
+		buf.WriteByte(0x96)
+		_ = binary.Write(&buf, binary.LittleEndian, uint16(5))
+		buf.WriteByte(0x07)
+		_ = binary.Write(&buf, binary.LittleEndian, v)
+		return buf.Bytes()
+	}
+	defineFn := func(body []byte) []byte {
+		body = append(body, 0x00)
+		var hdr bytes.Buffer
+		hdr.WriteByte(0x00)
+		_ = binary.Write(&hdr, binary.LittleEndian, uint16(0))
+		_ = binary.Write(&hdr, binary.LittleEndian, uint16(len(body)))
+		var out bytes.Buffer
+		out.WriteByte(0x9B)
+		_ = binary.Write(&out, binary.LittleEndian, uint16(hdr.Len()))
+		out.Write(hdr.Bytes())
+		out.Write(body)
+		return out.Bytes()
+	}
+	makeTag := func(code uint16, payload []byte) []byte {
+		var buf bytes.Buffer
+		if len(payload) < 0x3F {
+			_ = binary.Write(&buf, binary.LittleEndian, (code<<6)|uint16(len(payload)))
+		} else {
+			_ = binary.Write(&buf, binary.LittleEndian, (code<<6)|0x3F)
+			_ = binary.Write(&buf, binary.LittleEndian, uint32(len(payload)))
+		}
+		buf.Write(payload)
+		return buf.Bytes()
+	}
+
+	var action bytes.Buffer
+	action.Write(pushStr("_root"))
+	action.WriteByte(0x1C)
+	action.Write(pushStr("fc"))
+	action.Write(pushInt(0))
+	action.WriteByte(0x4F)
+
+	var efBody bytes.Buffer
+	efBody.Write(pushStr("_root"))
+	efBody.WriteByte(0x1C)
+	efBody.Write(pushStr("fc"))
+	efBody.Write(pushStr("_root"))
+	efBody.WriteByte(0x1C)
+	efBody.Write(pushStr("fc"))
+	efBody.WriteByte(0x4E)
+	efBody.Write(pushInt(1))
+	efBody.WriteByte(0x47)
+	efBody.WriteByte(0x4F)
+
+	action.Write(pushStr("_root"))
+	action.WriteByte(0x1C)
+	action.Write(pushStr("onEnterFrame"))
+	action.Write(defineFn(efBody.Bytes()))
+	action.WriteByte(0x4F)
+
+	var clickBody bytes.Buffer
+	clickBody.Write(pushStr("FSCommand:stat"))
+	clickBody.Write(pushStr("_root"))
+	clickBody.WriteByte(0x1C)
+	clickBody.Write(pushStr("fc"))
+	clickBody.WriteByte(0x4E)
+	clickBody.Write(pushStr("|"))
+	clickBody.WriteByte(0x47)
+	clickBody.WriteByte(0x34) // getTimer()
+	clickBody.WriteByte(0x47)
+	clickBody.Write([]byte{0x9A, 0x01, 0x00, 0x00})
+
+	action.Write(pushStr("_root"))
+	action.WriteByte(0x1C)
+	action.Write(pushStr("onMouseDown"))
+	action.Write(defineFn(clickBody.Bytes()))
+	action.WriteByte(0x4F)
+	action.Write([]byte{0x07, 0x00})
+
+	var tags bytes.Buffer
+	tags.Write(makeTag(9, []byte{0x11, 0x22, 0x33}))
+	tags.Write(makeTag(12, action.Bytes()))
+	tags.Write(makeTag(1, nil))
+	tags.Write(makeTag(0, nil))
+
+	rectBytes := []byte{0x78, 0x00, 0x04, 0xE2, 0x00, 0x00, 0x02, 0xEE, 0x00}
+	var body bytes.Buffer
+	body.Write(rectBytes)
+	_ = binary.Write(&body, binary.LittleEndian, uint16(fps)<<8)
+	_ = binary.Write(&body, binary.LittleEndian, uint16(1))
+	body.Write(tags.Bytes())
+
+	var swf bytes.Buffer
+	swf.WriteString("FWS")
+	swf.WriteByte(8)
+	_ = binary.Write(&swf, binary.LittleEndian, uint32(8+body.Len()))
+	swf.Write(body.Bytes())
+	return swf.Bytes()
+}
+
+func TestFlashOCXLiveSpeedControlAndInstantSlowdownWakeup(t *testing.T) {
+	ocxPath := filepath.Join("..", "..", "runtime", "flash", "Flash64_19_0_0_162.ocx")
+	if _, err := os.Stat(ocxPath); err != nil {
+		t.Skipf("local Flash OCX not present at %s: %v", ocxPath, err)
+	}
+	defer SetSpeedMultiplier(1.0)
+
+	swfPath := filepath.Join(t.TempDir(), "speed_verify.swf")
+	if err := os.WriteFile(swfPath, buildSpeedVerifySWF(25), 0o600); err != nil {
+		t.Fatalf("write swf: %v", err)
+	}
+
+	SetHighResTimer(true)
+	defer SetHighResTimer(false)
+
+	statCh := make(chan string, 8)
+	host, err := Start(Config{
+		OCXPath:         ocxPath,
+		Title:           "Speed Hook Live Test",
+		Movie:           swfPath,
+		WMode:           "Direct",
+		Scale:           "ShowAll",
+		InitialSpeed:    1.0,
+		Width:           1000,
+		Height:          600,
+		BorderlessPopup: true,
+		InitialMuted:    true,
+		OnEvent: func(h *Host, ev Event) {
+			if ev.Type == EventFSCommand && ev.Arg1 == "stat" {
+				select {
+				case statCh <- ev.Arg2:
+				default:
+				}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() {
+		SetSpeedMultiplier(1.0)
+		host.Close()
+		host.Wait()
+	}()
+
+	readStat := func() (fc, gt int) {
+		for len(statCh) > 0 {
+			<-statCh
+		}
+		if err := host.ClickStage(200, 150); err != nil {
+			t.Fatalf("ClickStage: %v", err)
+		}
+		select {
+		case raw := <-statCh:
+			parts := strings.Split(raw, "|")
+			fc, _ = strconv.Atoi(parts[0])
+			gt, _ = strconv.Atoi(parts[1])
+			return fc, gt
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for Flash click response")
+			return 0, 0
+		}
+	}
+
+	measureRate := func(rate float64) (fps float64, dTimer int) {
+		host.SetSpeedMultiplier(rate)
+		time.Sleep(60 * time.Millisecond)
+		f0, t0 := readStat()
+		time.Sleep(400 * time.Millisecond)
+		f1, t1 := readStat()
+		return float64(f1-f0) / 0.4, t1 - t0
+	}
+
+	time.Sleep(150 * time.Millisecond)
+
+	fps1, dt1 := measureRate(1.0)
+	t.Logf("1.00x -> %.1f fps, dTimer=%dms", fps1, dt1)
+	if fps1 < 18 || fps1 > 33 {
+		t.Fatalf("expected ~25fps at 1.0x, got %.1f fps", fps1)
+	}
+
+	fpsSlow, dtSlow := measureRate(0.25)
+	t.Logf("0.25x -> %.1f fps, dTimer=%dms", fpsSlow, dtSlow)
+	if fpsSlow > 11 || dtSlow > 180 {
+		t.Fatalf("expected ~6.25fps & ~100ms virtual delta at 0.25x, got %.1f fps / %dms", fpsSlow, dtSlow)
+	}
+
+	// Verify extreme 0.01x slowdown followed by Alt+S toggle back to 1.0x wakes up in <150ms (NOT 4s!)
+	host.SetSpeedMultiplier(0.01)
+	time.Sleep(120 * time.Millisecond)
+	wakeStart := time.Now()
+	host.SetSpeedMultiplier(1.0)
+	_, _ = readStat()
+	wakeElapsed := time.Since(wakeStart)
+	t.Logf("0.01x -> 1.0x wakeup latency = %v", wakeElapsed)
+	if wakeElapsed > 250*time.Millisecond {
+		t.Fatalf("0.01x -> 1.0x wakeup took too long (%v); waitable timer immediate signal failed!", wakeElapsed)
+	}
+
+	fps5, dt5 := measureRate(5.0)
+	t.Logf("5.00x -> %.1f fps, dTimer=%dms", fps5, dt5)
+	if fps5 < 90 || fps5 > 165 {
+		t.Fatalf("expected ~125fps at 5.0x, got %.1f fps", fps5)
+	}
+
+	fps40, dt40 := measureRate(40.0)
+	fps256, dt256 := measureRate(256.0)
+	t.Logf("40.0x -> %.1f fps (dTimer=%dms) | 256.0x (capped at 40x engine) -> %.1f fps (dTimer=%dms)",
+		fps40, dt40, fps256, dt256)
+	if fps40 < 400 || fps256 < 400 {
+		t.Fatalf("expected high-speed ~1000fps engine rate at 40x/256x, got %.1f / %.1f", fps40, fps256)
+	}
+	// Verify 256.0x virtual timer matches ~40.0x engine ceiling (~16000ms in 0.4s), NOT runaway 102400ms
+	if dt256 > 22000 || dt256 < 12000 {
+		t.Fatalf("expected 256.0x virtual timer to match 40x ceiling (~16000ms), got %dms", dt256)
+	}
+}

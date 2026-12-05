@@ -1,0 +1,101 @@
+//go:build windows
+
+package main
+
+import (
+	"flag"
+	"log"
+	"os"
+	"path/filepath"
+
+	"ddt-hub/internal/account"
+	appruntime "ddt-hub/internal/runtime"
+	"ddt-hub/internal/shell"
+	"ddt-hub/internal/worker"
+	"ddt-hub/web"
+)
+
+func main() {
+	isWorker := flag.Bool("worker", false, "Run as an isolated single-account Flash worker subprocess")
+	shmName := flag.String("shm", "", "Shared memory mapping name (worker mode)")
+	reportURL := flag.String("report", "", "Main shell callback URL (worker mode)")
+	authToken := flag.String("token", "", "Per-run auth token (worker mode)")
+
+	proFlags := registerProMainFlags()
+
+	devUIURL := flag.String("dev-ui", "", "Optional Vite dev server URL (e.g. http://127.0.0.1:5173)")
+	debugUI := flag.Bool("debug-ui", false, "Enable WebView2 DevTools and context menu")
+	storePath := flag.String("store", "", "Optional override path for store.json")
+	flag.Parse()
+
+	if *isWorker {
+		code := worker.RunWorker(*shmName, *reportURL, *authToken)
+		os.Exit(code)
+	}
+
+	maybeHandleProMode(proFlags, *storePath)
+
+	// Derive deterministic per-DataDir mutex name so separate Portable Mode folders never collide,
+	// while duplicate double-clicks on the same installation cleanly bring the existing window forward.
+	activeDataDir := appruntime.DefaultDataDir()
+	if *storePath != "" {
+		activeDataDir = filepath.Dir(*storePath)
+	}
+	releaseMutex, ok := shell.AcquireSingleInstance(appruntime.MutexNameForDataDir(activeDataDir))
+	if !ok {
+		os.Exit(0)
+	}
+
+	if err := shell.EnsureWebView2Runtime(); err != nil {
+		releaseMutex()
+		os.Exit(1)
+	}
+	shell.InstallDiagLogCapture()
+
+	store, err := account.OpenStore(*storePath)
+	if err != nil {
+		releaseMutex()
+		log.Fatalf("[ddthub] failed to open account store: %v", err)
+	}
+
+	mgr, err := shell.NewManager(store)
+	if err != nil {
+		releaseMutex()
+		log.Fatalf("[ddthub] failed to initialize shell manager: %v", err)
+	}
+	startProServices(mgr, *storePath)
+	mgr.StartChannelRefresh()
+	mgr.WarmTurnAlertSound("")
+
+	uiFS, err := web.DistFS()
+	if err != nil {
+		mgr.Close()
+		releaseMutex()
+		log.Fatalf("[ddthub] failed to load embedded web UI: %v", err)
+	}
+
+	srv, err := shell.StartServer(mgr, uiFS)
+	if err != nil {
+		mgr.Close()
+		releaseMutex()
+		log.Fatalf("[ddthub] failed to start local API server: %v", err)
+	}
+
+	targetURL := srv.URL()
+	if *devUIURL != "" {
+		targetURL = *devUIURL
+	}
+	log.Printf("[ddthub] Local UI/API server ready at %s", srv.URL())
+
+	winErr := shell.RunAppWindow(mgr, targetURL, *debugUI)
+
+	// Explicitly tear down HTTP server & worker processes BEFORE spawning exit-time silent update
+	_ = srv.Close()
+	mgr.Close()
+	finishProOnExit(mgr, *storePath)
+	releaseMutex()
+
+	if winErr != nil {
+		log.Fatalf("[ddthub] main window failed: %v", winErr)
+	}
+}

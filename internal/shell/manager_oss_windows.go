@@ -1,0 +1,70 @@
+//go:build windows
+
+package shell
+
+import (
+	"errors"
+
+	"ddt-hub/internal/account"
+	"ddt-hub/internal/protocol"
+	appruntime "ddt-hub/internal/runtime"
+	"ddt-hub/internal/worker"
+)
+
+type ProSessionView struct{}
+
+type proSessionFields struct{}
+
+type ProAppState struct{}
+
+type proManagerFields struct{}
+
+func (m *Manager) initPro(rt appruntime.Status) {}
+
+func (m *Manager) closeProBeforeWorkers() {}
+
+func (m *Manager) closeProAfterWorkers() {}
+
+func (m *Manager) fillProAppState(st *AppState) {}
+
+func (m *Manager) checkLaunchAllowedPro() error {
+	return nil
+}
+
+func (m *Manager) launchDirectSessionPro(
+	accountID string,
+	accView account.AccountView,
+	resolved account.ResolvedCredentials,
+	prefs account.Preferences,
+	sessID, reportURL string,
+	hooks ShellHooks,
+	focus, manualMuted, initialMuted, sessSpeedEnabled bool,
+	sessSpeedTarget, effSpeed float64,
+) (*SessionView, error) {
+	return nil, errors.New("当前渠道需要使用内嵌浏览器完成登录")
+}
+
+func (m *Manager) tryFallbackDirectLoginPro(rep worker.WorkerReport) bool {
+	return false
+}
+
+func (ms *managedSession) markLaunchedNowPro() {}
+
+func (ms *managedSession) recordSessionExitPro() (int64, bool) {
+	return 0, false
+}
+
+func (m *Manager) trackWorkerExitPro(unexpectedExit bool, exitSrvKey string, exitElapsedMs int64, reportMissingFunnel bool, err error) {
+}
+
+func (ms *managedSession) buildFunnelEventPro(rep worker.WorkerReport) any {
+	return nil
+}
+
+func (ms *managedSession) applyRoomPro(room *protocol.RoomState) {}
+
+func (m *Manager) flushFunnelEventPro(ev any) {}
+
+func (m *Manager) trackFeaturePro(view, result string) {}
+
+func (m *Manager) syncEditionSessionContext() {}

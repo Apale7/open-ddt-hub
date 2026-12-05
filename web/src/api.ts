@@ -1,0 +1,147 @@
+import type { AccountView, AppState, Preferences, RuntimeStatus, SpeedScope } from './types'
+import { editionApi } from './edition/api'
+
+async function req<T = unknown>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
+    ...init,
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) {
+    throw new Error((data as { error?: string }).error || `HTTP ${res.status}`)
+  }
+  return data as T
+}
+
+export const api = {
+  getState: () => req<AppState>('/api/state'),
+
+  createGroup: (name: string, server_key: string, channel = '7road_classic') =>
+    req('/api/groups', { method: 'POST', body: JSON.stringify({ name, channel, server_key }) }),
+
+  updateGroup: (id: string, payload: { name?: string; channel?: string; server_key?: string; collapsed?: boolean }) =>
+    req(`/api/groups/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(payload) }),
+
+  deleteGroup: (id: string) =>
+    req(`/api/groups/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  reorderGroups: (ids: string[]) =>
+    req<{ ok: boolean }>('/api/groups/reorder', { method: 'POST', body: JSON.stringify({ ids }) }),
+
+  createAccount: (payload: {
+    group_id: string
+    channel?: string
+    server_key?: string
+    username: string
+    password: string
+    remark: string
+  }) => req<AccountView>('/api/accounts', { method: 'POST', body: JSON.stringify(payload) }),
+
+  batchCreateAccounts: (payload: {
+    group_id: string
+    channel?: string
+    server_key?: string
+    accounts: Array<{ username: string; password: string; remark: string }>
+  }) =>
+    req<{ imported: number; accounts: AccountView[] }>('/api/accounts/batch', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateAccount: (
+    id: string,
+    payload: {
+      group_id?: string
+      username?: string
+      password?: string
+      remark?: string
+      clear_remark?: boolean
+      clear_password?: boolean
+    }
+  ) => req(`/api/accounts/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(payload) }),
+
+  deleteAccount: (id: string) =>
+    req(`/api/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  clearAccountProfile: (id: string) =>
+    req<{ ok: boolean }>(`/api/accounts/${encodeURIComponent(id)}/clear-profile`, { method: 'POST' }),
+
+  reorderAccounts: (group_id: string, ids: string[]) =>
+    req<{ ok: boolean }>('/api/accounts/reorder', {
+      method: 'POST',
+      body: JSON.stringify({ group_id, ids }),
+    }),
+
+  launchAccount: (account_id: string, focus = true) =>
+    req('/api/sessions/launch', { method: 'POST', body: JSON.stringify({ account_id, focus }) }),
+
+  launchGroup: (group_id: string) =>
+    req<{ started: number }>('/api/sessions/launch-group', { method: 'POST', body: JSON.stringify({ group_id }) }),
+
+  reorderSessions: (ids: string[]) =>
+    req<{ ok: boolean }>('/api/sessions/reorder', { method: 'POST', body: JSON.stringify({ ids }) }),
+
+  resetSessionOrder: () =>
+    req<{ ok: boolean }>('/api/sessions/reset-order', { method: 'POST' }),
+
+  activateSession: (id: string) =>
+    req(`/api/sessions/${encodeURIComponent(id)}/activate`, { method: 'POST' }),
+
+  muteSession: (id: string, muted: boolean) =>
+    req(`/api/sessions/${encodeURIComponent(id)}/mute`, { method: 'POST', body: JSON.stringify({ muted }) }),
+
+  reloadSession: (id: string) =>
+    req(`/api/sessions/${encodeURIComponent(id)}/reload`, { method: 'POST' }),
+
+  restartSession: (id: string) =>
+    req(`/api/sessions/${encodeURIComponent(id)}/restart`, { method: 'POST' }),
+
+  clearSessionLogin: (id: string) =>
+    req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}/clear-login`, { method: 'POST' }),
+
+  closeSession: (id: string) =>
+    req(`/api/sessions/${encodeURIComponent(id)}/close`, { method: 'POST' }),
+
+  cycleSession: (delta: 1 | -1) =>
+    req<{ ok: boolean }>('/api/sessions/cycle', { method: 'POST', body: JSON.stringify({ delta }) }),
+
+  updateSpeed: (payload: { enabled?: boolean; multiplier?: number; scope?: SpeedScope; toggle?: boolean }) =>
+    req<Preferences>('/api/speed', { method: 'POST', body: JSON.stringify(payload) }),
+
+  updatePreferences: (patch: Partial<Preferences>) =>
+    req<Preferences>('/api/preferences', { method: 'POST', body: JSON.stringify(patch) }),
+
+  applyWindowPreset: (preset: string) =>
+    req('/api/window/preset', { method: 'POST', body: JSON.stringify({ preset }) }),
+
+  openSettingsWindow: (tab = '') =>
+    req('/api/window/settings', { method: 'POST', body: JSON.stringify({ tab }) }),
+
+  pickOCX: () =>
+    req<{ cancelled: boolean; path?: string; runtime?: RuntimeStatus }>('/api/dialog/pick-ocx', {
+      method: 'POST',
+    }),
+
+  openExternalURL: (url: string) =>
+    req('/api/actions/open-url', { method: 'POST', body: JSON.stringify({ url }) }),
+
+  openDataDir: () => req('/api/actions/open-datadir', { method: 'POST' }),
+
+  testTurnSound: () =>
+    req<{
+      ok: boolean
+      source?: 'game' | 'fallback'
+      volume?: number
+      volume_source?: 'game' | 'default'
+      game_sound_muted?: boolean
+    }>('/api/actions/test-turn-sound', { method: 'POST' }),
+
+  clearCache: () => req<{ removed: number }>('/api/actions/clear-cache', { method: 'POST' }),
+
+  getDiagnostics: () => req<{ text: string }>('/api/diagnostics'),
+
+  importOCX: (path: string) =>
+    req('/api/runtime/import-ocx', { method: 'POST', body: JSON.stringify({ path }) }),
+
+  ...editionApi,
+}

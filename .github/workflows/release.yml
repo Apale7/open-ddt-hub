@@ -1,0 +1,301 @@
+name: 自动构建与发布 Open DDT Hub
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: 检出仓库与完整提交历史
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 安装 Go 环境
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: 安装 pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: 安装 Node.js 并缓存依赖
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+          cache-dependency-path: 'web/pnpm-lock.yaml'
+
+      - name: 解析版本号与发布模式
+        id: meta
+        run: |
+          $ErrorActionPreference = "Stop"
+          $shortSha = $env:GITHUB_SHA.Substring(0, 7)
+
+          $versionFile = Get-Content -Raw -Path "internal/version/version.go"
+          if ($versionFile -match 'Version\s*=\s*"([^"]+)"') {
+            $baseVer = $matches[1].Trim()
+          } else {
+            throw "无法从 internal/version/version.go 解析版本号"
+          }
+
+          $releaseTag = ""
+          $ver = $baseVer
+          $prerelease = $false
+
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $releaseTag = $env:GITHUB_REF_NAME
+            $ver = $releaseTag.TrimStart('v')
+          } else {
+            $candidateTag = "v$baseVer"
+            $existing = git tag -l $candidateTag
+            if (-not $existing) {
+              $releaseTag = $candidateTag
+              $ver = $baseVer
+              $prerelease = $false
+            } else {
+              $ahead = [int](git rev-list --count "$candidateTag..HEAD")
+              if ($ahead -gt 0) {
+                $releaseTag = "preview"
+                $ver = "$baseVer-preview.$shortSha"
+                $prerelease = $true
+              } else {
+                $releaseTag = $candidateTag
+                $ver = $baseVer
+                $prerelease = $false
+              }
+            }
+          }
+
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "base_version=$baseVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$releaseTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "short_sha=$shortSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "prerelease=$($prerelease.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "发布目标: tag=$releaseTag version=$ver prerelease=$prerelease sha=$shortSha"
+
+      - name: 构建 Vue 3 前端工作台
+        run: |
+          $ErrorActionPreference = "Stop"
+          pnpm --dir web install --frozen-lockfile
+          pnpm --dir web build
+
+      - name: 运行全量单元测试
+        run: |
+          $ErrorActionPreference = "Stop"
+          go test ./...
+
+      - name: 生成资源与编译 Windows 可执行程序
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "${{ steps.meta.outputs.version }}"
+          $baseVer = "${{ steps.meta.outputs.base_version }}"
+          $shortSha = "${{ steps.meta.outputs.short_sha }}"
+          $tag = "${{ steps.meta.outputs.tag }}"
+
+          go run ./cmd/genwinres -ver "$baseVer"
+
+          $env:CGO_ENABLED = "0"
+          New-Item -ItemType Directory -Force -Path "out/pkg" | Out-Null
+          go build -trimpath -ldflags "-H=windowsgui -s -w -X ddt-hub/internal/version.Version=$ver" -o "out/pkg/OpenDDTHub.exe" ./cmd/ddthub
+
+          Copy-Item "README.md" -Destination "out/pkg/README.md"
+          Copy-Item "LICENSE" -Destination "out/pkg/LICENSE"
+
+          $zipName = "OpenDDTHub-$tag-windows-amd64.zip"
+          if ($tag -eq "preview") {
+            $zipName = "OpenDDTHub-v$baseVer-preview-$shortSha-windows-amd64.zip"
+          }
+          $zipPath = "out/$zipName"
+          Compress-Archive -Path "out/pkg/*" -DestinationPath $zipPath -Force
+
+          $exeHash = (Get-FileHash "out/pkg/OpenDDTHub.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $zipHash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+
+          @("$zipHash  $zipName", "$exeHash  OpenDDTHub.exe") | Out-File -FilePath "out/SHA256SUMS.txt" -Encoding utf8
+
+          "zip_name=$zipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "zip_path=$zipPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "zip_hash=$zipHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "exe_hash=$exeHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+        id: build
+
+      - name: 生成中文版更新日志
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $ver = "${{ steps.meta.outputs.version }}"
+          $shortSha = "${{ steps.meta.outputs.short_sha }}"
+          $zipName = "${{ steps.build.outputs.zip_name }}"
+          $zipHash = "${{ steps.build.outputs.zip_hash }}"
+          $exeHash = "${{ steps.build.outputs.exe_hash }}"
+
+          $versionTags = @(git tag --list "v*" --sort=-v:refname | Where-Object { $_ -and $_ -ne $tag })
+          $prevTag = ""
+          if ($versionTags.Count -gt 0) {
+            $prevTag = $versionTags[0]
+          }
+
+          if ($prevTag) {
+            $range = "$prevTag..HEAD"
+            $rawLines = @(git log $range --no-merges --pretty=format:"%h%x09%s")
+          } else {
+            $rawLines = @(git log -n 20 --no-merges --pretty=format:"%h%x09%s")
+          }
+
+          $feats = [System.Collections.Generic.List[string]]::new()
+          $fixes = [System.Collections.Generic.List[string]]::new()
+          $perfs = [System.Collections.Generic.List[string]]::new()
+          $docs  = [System.Collections.Generic.List[string]]::new()
+          $other = [System.Collections.Generic.List[string]]::new()
+
+          foreach ($line in $rawLines) {
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            $parts = $line -split "`t", 2
+            if ($parts.Count -lt 2) { continue }
+            $sha = $parts[0].Trim()
+            $msg = $parts[1].Trim()
+            if ($msg -match '^feat(\([^)]+\))?:\s*(.+)$') {
+              $feats.Add("- $($matches[2]) (``$sha``)")
+            } elseif ($msg -match '^fix(\([^)]+\))?:\s*(.+)$') {
+              $fixes.Add("- $($matches[2]) (``$sha``)")
+            } elseif ($msg -match '^(perf|refactor)(\([^)]+\))?:\s*(.+)$') {
+              $perfs.Add("- $($matches[3]) (``$sha``)")
+            } elseif ($msg -match '^(docs|ci|build|chore)(\([^)]+\))?:\s*(.+)$') {
+              $docs.Add("- $($matches[3]) (``$sha``)")
+            } else {
+              $other.Add("- $msg (``$sha``)")
+            }
+          }
+
+          $sb = [System.Text.StringBuilder]::new()
+          if ($prevTag) {
+            [void]$sb.AppendLine("## 📋 更新日志（基于 ``$prevTag``）")
+          } else {
+            [void]$sb.AppendLine("## 📋 更新日志（``Open DDT Hub v$ver``）")
+          }
+          [void]$sb.AppendLine("")
+
+          $hasItems = $false
+          $sections = @(
+            @{ Title = "### ✨ 新增功能"; Items = $feats },
+            @{ Title = "### 🐛 问题修复"; Items = $fixes },
+            @{ Title = "### ⚡ 性能优化与重构"; Items = $perfs },
+            @{ Title = "### 📝 文档与流水线"; Items = $docs },
+            @{ Title = "### 🔹 其他变更"; Items = $other }
+          )
+          foreach ($sec in $sections) {
+            if ($sec.Items.Count -gt 0) {
+              $hasItems = $true
+              [void]$sb.AppendLine($sec.Title)
+              foreach ($item in $sec.Items) {
+                [void]$sb.AppendLine($item)
+              }
+              [void]$sb.AppendLine("")
+            }
+          }
+          if (-not $hasItems) {
+            [void]$sb.AppendLine("- 例行构建与代码同步 (``$shortSha``)")
+            [void]$sb.AppendLine("")
+          }
+
+          [void]$sb.AppendLine("---")
+          [void]$sb.AppendLine("")
+          [void]$sb.AppendLine("## 📦 构建信息与校验值")
+          [void]$sb.AppendLine("")
+          [void]$sb.AppendLine("- **版本号**：``v$ver``")
+          [void]$sb.AppendLine("- **对应提交**：``$shortSha``")
+          [void]$sb.AppendLine("- **发布包**：``$zipName``")
+          [void]$sb.AppendLine("  - ZIP SHA-256：``$zipHash``")
+          [void]$sb.AppendLine("  - EXE SHA-256：``$exeHash``")
+          [void]$sb.AppendLine("")
+          [void]$sb.AppendLine("## ⚠️ 运行提示（首次必读）")
+          [void]$sb.AppendLine("")
+          [void]$sb.AppendLine("1. 开源发布包**不内置**任何 Adobe Flash 运行时文件。")
+          [void]$sb.AppendLine("2. 解压后运行 ``OpenDDTHub.exe``，进入「设置 → 存储与运维」导入本地 64 位 ``Flash64_19_0_0_162.ocx`` 即可使用。")
+          [void]$sb.AppendLine("3. 预期 ``Flash64_19_0_0_162.ocx`` SHA-256：``fe228f6e53ea364a3a225104c4ff8831b23370f1b95cdb9e4023d87ae2d64aab``。")
+
+          $sb.ToString() | Out-File -FilePath "out/release-notes.md" -Encoding utf8
+          Get-Content "out/release-notes.md" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: 上传构建工作流产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.build.outputs.zip_name }}
+          path: |
+            ${{ steps.build.outputs.zip_path }}
+            out/SHA256SUMS.txt
+            out/release-notes.md
+
+      - name: 发布或更新 GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $ver = "${{ steps.meta.outputs.version }}"
+          $prerelease = "${{ steps.meta.outputs.prerelease }}" -eq "true"
+          $zipPath = "${{ steps.build.outputs.zip_path }}"
+
+          if ($prerelease) {
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -f $tag $env:GITHUB_SHA
+            git push origin "refs/tags/$tag" --force
+            $title = "Open DDT Hub 预览版 ($ver)"
+          } else {
+            $title = "Open DDT Hub $tag"
+          }
+
+          $prevEAP = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          gh release view $tag *> $null
+          $releaseExists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevEAP
+
+          if ($releaseExists) {
+            if ($prerelease) {
+              $ErrorActionPreference = "Continue"
+              $oldAssets = @(gh release view $tag --json assets --jq '.assets[].name')
+              $ErrorActionPreference = $prevEAP
+              foreach ($a in $oldAssets) {
+                if ($a -and ($a -like 'OpenDDTHub-*')) {
+                  gh release delete-asset $tag $a -y
+                  if ($LASTEXITCODE -ne 0) { throw "gh release delete-asset failed" }
+                }
+              }
+            }
+            gh release upload $tag $zipPath "out/SHA256SUMS.txt" --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
+            gh release edit $tag --title $title --notes-file "out/release-notes.md"
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit failed" }
+          } else {
+            $argsList = @(
+              "release", "create", $tag,
+              $zipPath, "out/SHA256SUMS.txt",
+              "--title", $title,
+              "--notes-file", "out/release-notes.md",
+              "--target", $env:GITHUB_SHA
+            )
+            if ($prerelease) {
+              $argsList += "--prerelease"
+            }
+            & gh @argsList
+            if ($LASTEXITCODE -ne 0) {
+              throw "gh release create failed with exit code $LASTEXITCODE"
+            }
+          }

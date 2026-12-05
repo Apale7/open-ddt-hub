@@ -1,0 +1,157 @@
+import type {
+  EditionAppStateFields,
+  EditionChannelOptionFields,
+  EditionPreferencesFields,
+  EditionSessionViewFields,
+} from './edition/types'
+
+export * from './edition/types'
+
+export interface ClassicServerOption {
+  key: string
+  name: string
+  short_name: string
+  endpoint_id: string
+  play_url: string
+}
+
+export interface ChannelOption extends EditionChannelOptionFields {
+  id: string
+  name: string
+  short_name: string
+  auth_mode: string
+  entry_url?: string
+  requires_server: boolean
+  default_server_key: string
+  password_optional: boolean
+  account_label: string
+  account_hint?: string
+  password_hint?: string
+  servers?: ClassicServerOption[]
+}
+
+export interface Group {
+  id: string
+  name: string
+  channel?: string
+  server_key: string
+  collapsed: boolean
+  sort_order: number
+}
+
+export interface AccountView {
+  id: string
+  group_id: string
+  channel?: string
+  username: string
+  has_password: boolean
+  remark: string
+  role_nick?: string
+  role_grade?: number
+  role_fight_power?: number
+  last_login_at?: string
+  sort_order: number
+}
+
+export type FlashQuality = 'low' | 'medium' | 'high' | 'best'
+export type BackgroundSyncMode = 'off' | 'smart' | 'always'
+export type SpeedScope = 'all' | 'active'
+export type PowerTableMode = 'dock' | 'float'
+export type PowerTableFloatLayout = 'split' | 'wide'
+
+export interface Preferences extends EditionPreferencesFields {
+  flash_quality: FlashQuality
+  background_sync_mode: BackgroundSyncMode
+  font_enhance: boolean
+  window_preset: string
+  window_width: number
+  window_height: number
+  window_maximized: boolean
+  sidebar_width: number
+  sidebar_collapsed: boolean
+  active_pane_height: number
+  sec_active_open: boolean
+  sec_explorer_open: boolean
+  global_mute: boolean
+  audio_follow: boolean
+  turn_alert_enabled: boolean
+  turn_alert_sound: boolean
+  ruler_enabled: boolean
+  guides_enabled: boolean
+  guides_show_labels: boolean
+  guides_color: string
+  guides_opacity: number
+  hotkey_toggle_guides: string
+  height_guides_enabled: boolean
+  height_guides_divisions: 3 | 4 | 5 | 6
+  power_table_enabled: boolean
+  power_table_mode: PowerTableMode
+  power_table_methods: string[]
+  power_table_show_notes: boolean
+  power_table_float_topmost: boolean
+  power_table_float_layout: PowerTableFloatLayout
+  hotkey_toggle_power_table: string
+  speed_enabled: boolean
+  speed_multiplier: number
+  speed_scope: SpeedScope
+  speed_presets: number[]
+  sec_speed_open: boolean
+  hotkey_toggle_speed: string
+  hotkey_prev_session: string
+  hotkey_next_session: string
+}
+
+export interface RuntimeStatus {
+  ocx_ready: boolean
+  ocx_path?: string
+  data_dir: string
+  portable: boolean
+  bundled_ocx: boolean
+  ocx_expect_dir: string
+}
+
+export interface SessionView extends EditionSessionViewFields {
+  id: string
+  account_id: string
+  channel?: string
+  username: string
+  remark: string
+  server_key: string
+  server_name: string
+  server_short: string
+  stage: 'browser_login' | 'logging_in' | 'resolving' | 'loading' | 'online' | 'error'
+  error?: string
+  muted: boolean
+  active: boolean
+  role_nick?: string
+  role_grade?: number
+  role_fight_power?: number
+  tcp_key_ready: boolean
+  channel_no?: number
+  channel_name?: string
+  in_room: boolean
+  in_battle?: boolean
+  room_no?: number
+  dungeon_name?: string
+  difficulty?: string
+  room_started?: boolean
+  attention?: string
+  turn_countdown?: number
+  turn_deadline_ms?: number
+  speed_enabled: boolean
+  speed_multiplier: number
+  effective_speed: number
+}
+
+export interface AppState extends EditionAppStateFields {
+  app_version?: string
+  groups: Group[]
+  accounts: AccountView[]
+  servers: ClassicServerOption[]
+  channels?: ChannelOption[]
+  preferences: Preferences
+  runtime: RuntimeStatus
+  sessions: SessionView[]
+  active_session_id: string
+  session_order_customized?: boolean
+}

@@ -1,0 +1,1738 @@
+//go:build windows
+
+package shell
+
+import (
+	"bytes"
+	"compress/zlib"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"ddt-hub/internal/account"
+	"ddt-hub/internal/protocol"
+	"ddt-hub/internal/worker"
+	"ddt-hub/web"
+)
+
+func TestShellServerAPIEndToEnd(t *testing.T) {
+	store, err := account.OpenStore(filepath.Join(t.TempDir(), "store.json"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	mgr, err := NewManager(store)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	uiFS, err := web.DistFS()
+	if err != nil {
+		t.Fatalf("DistFS: %v", err)
+	}
+	srv, err := StartServer(mgr, uiFS)
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+
+	// 1. Embedded Vue index.html served cleanly
+	resp, err := http.Get(srv.URL() + "/")
+	if err != nil {
+		t.Fatalf("GET /: %v", err)
+	}
+	htmlBody, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 || !strings.Contains(string(htmlBody), `<div id="app">`) {
+		t.Fatalf("unexpected index.html response status=%d", resp.StatusCode)
+	}
+
+	// 2. GET /api/state verifies 3 merged classic servers
+	resp, err = http.Get(srv.URL() + "/api/state")
+	if err != nil {
+		t.Fatalf("GET /api/state: %v", err)
+	}
+	var st AppState
+	if err := json.NewDecoder(resp.Body).Decode(&st); err != nil {
+		t.Fatalf("decode state: %v", err)
+	}
+	_ = resp.Body.Close()
+	if len(st.Servers) != 3 {
+		t.Fatalf("expected 3 merged classic servers, got %d", len(st.Servers))
+	}
+	if st.Servers[0].EndpointID != "4048" || st.Servers[1].EndpointID != "11141" || st.Servers[2].EndpointID != "11309" {
+		t.Fatalf("unexpected merged classic server endpoints: %+v", st.Servers)
+	}
+	if len(st.Groups) != 6 {
+		t.Fatalf("expected 6 seeded default groups on initial state, got %d", len(st.Groups))
+	}
+	if st.Groups[3].Name != "QQ游戏大厅" || st.Groups[3].Channel != protocol.ChannelQQGameClassic {
+		t.Fatalf("expected 4th default group to be QQ游戏大厅, got %+v", st.Groups[3])
+	}
+	if st.Groups[4].Name != "4399 1-2服" || st.Groups[4].Channel != protocol.Channel4399Classic || st.Groups[4].ServerKey != "4399_s1" {
+		t.Fatalf("expected 5th default group to be 4399 1-2服, got %+v", st.Groups[4])
+	}
+	if st.Groups[5].Name != "4399 3服" || st.Groups[5].Channel != protocol.Channel4399Classic || st.Groups[5].ServerKey != "4399_s3" {
+		t.Fatalf("expected 6th default group to be 4399 3服, got %+v", st.Groups[5])
+	}
+
+	// 2b. POST /api/accounts/batch imports multiple accounts atomically
+	bResp, err := http.Post(srv.URL()+"/api/accounts/batch", "application/json",
+		bytes.NewBufferString(`{"group_id":"`+st.Groups[1].ID+`","accounts":[{"username":"batch_a","password":"pa","remark":"A"},{"username":"batch_b","password":"pb","remark":"B"}]}`))
+	if err != nil || bResp.StatusCode != 200 {
+		t.Fatalf("POST /api/accounts/batch failed: err=%v status=%v", err, bResp)
+	}
+	var batchPayload struct {
+		Imported int                   `json:"imported"`
+		Accounts []account.AccountView `json:"accounts"`
+	}
+	_ = json.NewDecoder(bResp.Body).Decode(&batchPayload)
+	_ = bResp.Body.Close()
+
+	// 2c. Reorder groups and accounts via HTTP and verify GET /api/state reflects new order
+	rgResp, err := http.Post(srv.URL()+"/api/groups/reorder", "application/json",
+		bytes.NewBufferString(`{"ids":["`+st.Groups[2].ID+`","`+st.Groups[0].ID+`","`+st.Groups[1].ID+`"]}`))
+	if err != nil || rgResp.StatusCode != 200 {
+		t.Fatalf("POST /api/groups/reorder failed: err=%v status=%v", err, rgResp)
+	}
+	_ = rgResp.Body.Close()
+
+	raResp, err := http.Post(srv.URL()+"/api/accounts/reorder", "application/json",
+		bytes.NewBufferString(`{"group_id":"`+st.Groups[1].ID+`","ids":["`+batchPayload.Accounts[1].ID+`","`+batchPayload.Accounts[0].ID+`"]}`))
+	if err != nil || raResp.StatusCode != 200 {
+		t.Fatalf("POST /api/accounts/reorder failed: err=%v status=%v", err, raResp)
+	}
+	_ = raResp.Body.Close()
+
+	stAfterReorderResp, err := http.Get(srv.URL() + "/api/state")
+	if err != nil {
+		t.Fatalf("GET /api/state after reorder: %v", err)
+	}
+	var stReordered AppState
+	_ = json.NewDecoder(stAfterReorderResp.Body).Decode(&stReordered)
+	_ = stAfterReorderResp.Body.Close()
+	if len(stReordered.Groups) < 3 || stReordered.Groups[0].ID != st.Groups[2].ID || stReordered.Groups[1].ID != st.Groups[0].ID {
+		t.Fatalf("expected reordered groups in /api/state, got %+v", stReordered.Groups)
+	}
+	if len(stReordered.Accounts) < 2 || stReordered.Accounts[0].ID != batchPayload.Accounts[1].ID || stReordered.Accounts[1].ID != batchPayload.Accounts[0].ID {
+		t.Fatalf("expected reordered accounts in /api/state, got %+v", stReordered.Accounts)
+	}
+
+	// 3. Create group + account via HTTP and verify password is never exposed in GET /api/state
+	gResp, err := http.Post(srv.URL()+"/api/groups", "application/json",
+		bytes.NewBufferString(`{"name":"一至三区主力","server_key":"classic_1_3"}`))
+	if err != nil || gResp.StatusCode != 200 {
+		t.Fatalf("POST /api/groups failed: err=%v status=%v", err, gResp)
+	}
+	var grp account.Group
+	_ = json.NewDecoder(gResp.Body).Decode(&grp)
+	_ = gResp.Body.Close()
+
+	secret := "MyTopSecretPass_99"
+	aResp, err := http.Post(srv.URL()+"/api/accounts", "application/json",
+		bytes.NewBufferString(`{"group_id":"`+grp.ID+`","username":"testuser01","password":"`+secret+`","remark":"大号烈火"}`))
+	if err != nil || aResp.StatusCode != 200 {
+		t.Fatalf("POST /api/accounts failed: err=%v status=%v", err, aResp)
+	}
+	_ = aResp.Body.Close()
+
+	rawResp, _ := http.Get(srv.URL() + "/api/state")
+	rawBytes, _ := io.ReadAll(rawResp.Body)
+	_ = rawResp.Body.Close()
+	if strings.Contains(string(rawBytes), secret) || strings.Contains(string(rawBytes), "enc_password") {
+		t.Fatalf("sensitive password leaked in /api/state response!")
+	}
+
+	// 4. Verify Flash quality hot-switch & FontEnhance settings persistence
+	if st.Preferences.FlashQuality != "best" || !st.Preferences.FontEnhance {
+		t.Fatalf("expected default flash_quality='best' font_enhance=true, got %+v", st.Preferences)
+	}
+	pResp, err := http.Post(srv.URL()+"/api/preferences", "application/json",
+		bytes.NewBufferString(`{"flash_quality":"low","font_enhance":false}`))
+	if err != nil || pResp.StatusCode != 200 {
+		t.Fatalf("POST /api/preferences failed: err=%v status=%v", err, pResp)
+	}
+	var updatedPref account.Preferences
+	_ = json.NewDecoder(pResp.Body).Decode(&updatedPref)
+	_ = pResp.Body.Close()
+	if updatedPref.FlashQuality != "low" || updatedPref.FontEnhance {
+		t.Fatalf("unexpected updated preferences: %+v", updatedPref)
+	}
+	if !updatedPref.TurnAlertEnabled || !updatedPref.TurnAlertSound {
+		t.Fatalf("expected default turn alert preferences true, got %+v", updatedPref)
+	}
+
+	// 5. Verify GlobalMute & TurnAlert preferences update & persistence
+	if updatedPref.GlobalMute {
+		t.Fatalf("expected default global_mute=false, got true")
+	}
+	tResp, err := http.Post(srv.URL()+"/api/preferences", "application/json",
+		bytes.NewBufferString(`{"global_mute":true,"turn_alert_enabled":false,"turn_alert_sound":false}`))
+	if err != nil || tResp.StatusCode != 200 {
+		t.Fatalf("POST /api/preferences (audio/turn alert) failed: err=%v status=%v", err, tResp)
+	}
+	var turnPref account.Preferences
+	_ = json.NewDecoder(tResp.Body).Decode(&turnPref)
+	_ = tResp.Body.Close()
+	if !turnPref.GlobalMute || turnPref.TurnAlertEnabled || turnPref.TurnAlertSound {
+		t.Fatalf("expected global_mute=true and turn alert prefs false, got %+v", turnPref)
+	}
+
+	verifyEditionPreferencesHooks(t, srv, turnPref)
+}
+
+type countingHooks struct {
+	sessionUpdatedCount int
+	focusStageCount     int
+	openedBrowsers      []ChannelBrowserRequest
+	reloadedBrowsers    []string
+	closedBrowsers      []string
+	syncClosedBrowsers  []string
+}
+
+func (h *countingHooks) OnActiveChannelChanged(_ *worker.FrameChannel, _ *SessionView, focusStage bool) {
+	if focusStage {
+		h.focusStageCount++
+	}
+}
+func (h *countingHooks) OnSessionStateUpdated()                                    { h.sessionUpdatedCount++ }
+func (h *countingHooks) OnSidebarLayoutChanged(int, bool)                          {}
+func (h *countingHooks) OnVisualPrefsChanged()                                     {}
+func (h *countingHooks) ApplyWindowPreset(string)                                  {}
+func (h *countingHooks) OpenSettingsWindow(string)                                 {}
+func (h *countingHooks) PickOCXFile() (string, error)                              { return "", nil }
+func (h *countingHooks) StageScreenLayout() StageLayoutInfo                        { return StageLayoutInfo{} }
+func (h *countingHooks) RequestCloseWindow()                                       {}
+func (h *countingHooks) OpenChannelBrowser(req ChannelBrowserRequest) {
+	h.openedBrowsers = append(h.openedBrowsers, req)
+}
+func (h *countingHooks) ReloadChannelBrowser(sessionID, _ string) {
+	h.reloadedBrowsers = append(h.reloadedBrowsers, sessionID)
+}
+func (h *countingHooks) CloseChannelBrowser(sessionID string) {
+	h.closedBrowsers = append(h.closedBrowsers, sessionID)
+}
+func (h *countingHooks) CloseChannelBrowserSync(sessionID string, _ bool) {
+	h.syncClosedBrowsers = append(h.syncClosedBrowsers, sessionID)
+}
+
+func TestManagerTurnAlertReportPreservationAndExpiry(t *testing.T) {
+	store, err := account.OpenStore(filepath.Join(t.TempDir(), "store.json"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	// Disable audio playback in automated unit tests
+	_, _ = store.UpdatePreferences(func(p *account.Preferences) {
+		p.TurnAlertSound = false
+	})
+
+	mgr, err := NewManager(store)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	hooks := &countingHooks{}
+	mgr.SetHooks(hooks)
+
+	mgr.mu.Lock()
+	mgr.activeSessionID = "sess_active"
+	mgr.sessions = []*managedSession{
+		{view: SessionView{ID: "sess_active", Stage: "online", Active: true}},
+		{view: SessionView{ID: "sess_bg", Stage: "online", InBattle: true}},
+	}
+	mgr.mu.Unlock()
+
+	futureDeadline := time.Now().Add(10 * time.Second).UnixMilli()
+	mgr.HandleWorkerReport(worker.WorkerReport{
+		SessionID: "sess_bg",
+		Stage:     "online",
+		Room: &protocol.RoomState{
+			InRoom:         true,
+			InBattle:       true,
+			MyTurn:         true,
+			TurnIndex:      5,
+			TurnDuration:   10,
+			TurnDeadlineMs: futureDeadline,
+		},
+	})
+	// Stage and InBattle did not change -> OnSessionStateUpdated must NOT fire on turn-only updates!
+	if hooks.sessionUpdatedCount != 0 {
+		t.Fatalf("expected 0 stage redraw hooks on turn-only change, got %d", hooks.sessionUpdatedCount)
+	}
+
+	// Subsequent report with Room==nil (e.g. online heartbeat) MUST NOT clobber active turn state
+	mgr.HandleWorkerReport(worker.WorkerReport{
+		SessionID: "sess_bg",
+		Stage:     "online",
+	})
+
+	st := mgr.State()
+	if len(st.Sessions) != 2 || st.Sessions[1].Attention != "my_turn" || st.Sessions[1].TurnDeadlineMs != futureDeadline {
+		t.Fatalf("expected background session to keep my_turn state, got %+v", st.Sessions)
+	}
+
+	// Expired deadline (>3s past) must auto-clear in State() snapshot
+	mgr.HandleWorkerReport(worker.WorkerReport{
+		SessionID: "sess_bg",
+		Stage:     "online",
+		Room: &protocol.RoomState{
+			InRoom:         true,
+			InBattle:       true,
+			MyTurn:         true,
+			TurnIndex:      6,
+			TurnDuration:   10,
+			TurnDeadlineMs: time.Now().Add(-5 * time.Second).UnixMilli(),
+		},
+	})
+	st = mgr.State()
+	if st.Sessions[1].Attention != "" || st.Sessions[1].TurnDeadlineMs != 0 {
+		t.Fatalf("expected expired turn deadline to auto-clear in State(), got %+v", st.Sessions[1])
+	}
+
+	// Verify fallback synthesized WAV header sanity
+	wav := buildFallbackTurnAlertWAV()
+	if !isValidWAV(wav) {
+		t.Fatalf("invalid synthesized WAV header (len=%d)", len(wav))
+	}
+}
+
+func buildSyntheticAudioSWF(t *testing.T, symbol string, nellyBlocks int) []byte {
+	t.Helper()
+	var body bytes.Buffer
+	// Minimal 1-byte RECT (nbits=0) + FrameRate(2) + FrameCount(2)
+	body.Write([]byte{0x00, 0x00, 0x18, 0x01, 0x00})
+
+	// Tag 14: DefineSound (id=42, fmt=6 Nellymoser, rate=3 44100Hz, 16-bit mono)
+	nellyPayload := make([]byte, nellyBlocks*64)
+	for i := range nellyPayload {
+		nellyPayload[i] = byte((i*37 + 19) & 0xFF)
+	}
+	var ds bytes.Buffer
+	_ = binary.Write(&ds, binary.LittleEndian, uint16(42))
+	ds.WriteByte((6 << 4) | (3 << 2) | (1 << 1)) // Nellymoser | 44100Hz | 16-bit | mono
+	_ = binary.Write(&ds, binary.LittleEndian, uint32(nellyBlocks*256-12))
+	ds.Write(nellyPayload)
+
+	writeTag := func(tagType uint16, data []byte) {
+		if len(data) < 0x3F {
+			_ = binary.Write(&body, binary.LittleEndian, uint16((tagType<<6)|uint16(len(data))))
+		} else {
+			_ = binary.Write(&body, binary.LittleEndian, uint16((tagType<<6)|0x3F))
+			_ = binary.Write(&body, binary.LittleEndian, uint32(len(data)))
+		}
+		body.Write(data)
+	}
+	writeTag(14, ds.Bytes())
+
+	// Tag 76: SymbolClass (1 entry: 42 -> symbol)
+	var sc bytes.Buffer
+	_ = binary.Write(&sc, binary.LittleEndian, uint16(1))
+	_ = binary.Write(&sc, binary.LittleEndian, uint16(42))
+	sc.WriteString(symbol)
+	sc.WriteByte(0)
+	writeTag(76, sc.Bytes())
+
+	// Tag 0: End
+	writeTag(0, nil)
+
+	var comp bytes.Buffer
+	zw := zlib.NewWriter(&comp)
+	_, _ = zw.Write(body.Bytes())
+	_ = zw.Close()
+
+	var swf bytes.Buffer
+	swf.WriteString("CWS")
+	swf.WriteByte(10)
+	_ = binary.Write(&swf, binary.LittleEndian, uint32(8+body.Len()))
+	swf.Write(comp.Bytes())
+	return swf.Bytes()
+}
+
+func TestSWFNellymoserExtractAndCache(t *testing.T) {
+	swf := buildSyntheticAudioSWF(t, turnAlertSymbolName, 4)
+	wav, err := extractSWFSoundWAV(swf, turnAlertSymbolName)
+	if err != nil {
+		t.Fatalf("extractSWFSoundWAV: %v", err)
+	}
+	if !isValidWAV(wav) {
+		t.Fatalf("extracted output is not a valid WAV (len=%d)", len(wav))
+	}
+	// Expected trimmed sample count = 4*256 - 12 = 1012 samples -> 44 + 2024 bytes
+	if want := 44 + 1012*2; len(wav) != want {
+		t.Fatalf("expected WAV length %d, got %d", want, len(wav))
+	}
+	if rate := binary.LittleEndian.Uint32(wav[24:28]); rate != 44100 {
+		t.Fatalf("expected 44100Hz sample rate, got %d", rate)
+	}
+	nonZero := false
+	for i := 44; i < len(wav); i++ {
+		if wav[i] != 0 {
+			nonZero = true
+			break
+		}
+	}
+	if !nonZero {
+		t.Fatalf("expected non-zero decoded PCM samples")
+	}
+
+	// Verify HTTP fetch -> disk cache -> cold-start disk cache hit (zero network)
+	var hits atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/audio.swf" {
+			hits.Add(1)
+			_, _ = w.Write(swf)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer ts.Close()
+
+	cacheDir := filepath.Join(t.TempDir(), "cache")
+	p1 := newTurnSoundPlayer(cacheDir)
+	p1.playHook = func(string, []byte, int, string) {}
+	if _, src := p1.currentWAV(); src != "fallback" {
+		t.Fatalf("expected fallback before warm, got %q", src)
+	}
+	p1.WarmAsync(ts.URL + "/")
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, src := p1.currentWAV(); src == "game" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if _, src := p1.currentWAV(); src != "game" {
+		t.Fatalf("expected game source after WarmAsync, got %q", src)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("expected 1 audio.swf fetch, got %d", hits.Load())
+	}
+	cacheFile := filepath.Join(cacheDir, turnAlertCacheFilename)
+	if _, err := os.Stat(cacheFile); err != nil {
+		t.Fatalf("expected cached WAV file at %s: %v", cacheFile, err)
+	}
+
+	// Second player instance loads directly from disk cache with zero HTTP calls
+	p2 := newTurnSoundPlayer(cacheDir)
+	p2.playHook = func(string, []byte, int, string) {}
+	if _, src := p2.currentWAV(); src != "game" {
+		t.Fatalf("expected immediate disk cache hit on new player, got %q", src)
+	}
+	p2.WarmAsync(ts.URL + "/")
+	time.Sleep(30 * time.Millisecond)
+	if hits.Load() != 1 {
+		t.Fatalf("expected zero extra HTTP calls after disk cache hit, got %d", hits.Load())
+	}
+}
+
+func TestManagerGlobalMuteAndFourTierAudioPriority(t *testing.T) {
+	store, err := account.OpenStore(filepath.Join(t.TempDir(), "store.json"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	mgr, err := NewManager(store)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	var playCount atomic.Int32
+	mgr.turnSound.playHook = func(string, []byte, int, string) {
+		playCount.Add(1)
+	}
+
+	mgr.mu.Lock()
+	mgr.activeSessionID = "sess_fg"
+	mgr.sessions = []*managedSession{
+		{view: SessionView{ID: "sess_fg", Stage: "online", Active: true, Muted: false, InBattle: true}, manualMuted: false},
+		{view: SessionView{ID: "sess_bg", Stage: "online", Active: false, Muted: true, InBattle: true}, manualMuted: true},
+	}
+	mgr.mu.Unlock()
+
+	turnIdx := 1
+	sendTurn := func(sessionID string) {
+		turnIdx++
+		// Reset cooldown so rapid test assertions are deterministic
+		mgr.turnSound.mu.Lock()
+		mgr.turnSound.lastPlayAt = time.Time{}
+		mgr.turnSound.mu.Unlock()
+
+		mgr.HandleWorkerReport(worker.WorkerReport{
+			SessionID: sessionID,
+			Stage:     "online",
+			Room: &protocol.RoomState{
+				InRoom:         true,
+				InBattle:       true,
+				MyTurn:         true,
+				TurnIndex:      turnIdx,
+				TurnDuration:   10,
+				TurnDeadlineMs: time.Now().Add(time.Duration(10+turnIdx) * time.Second).UnixMilli(),
+			},
+		})
+	}
+
+	// 1. Default (GlobalMute=false, AudioFollow=true, TurnAlertEnabled=true, TurnAlertSound=true):
+	// Foreground turn must NOT chime (game itself plays native audio)
+	sendTurn("sess_fg")
+	if got := playCount.Load(); got != 0 {
+		t.Fatalf("foreground session should not chime, got %d", got)
+	}
+	// Background muted session under AudioFollow MUST chime
+	sendTurn("sess_bg")
+	if got := playCount.Load(); got != 1 {
+		t.Fatalf("background session muted by AudioFollow should chime once, got %d", got)
+	}
+
+	// 2. L1 GlobalMute=true suppresses all sessions and blocks turn alert sound
+	mgr.SetGlobalMute(true)
+	st := mgr.State()
+	if !st.Sessions[0].Muted || !st.Sessions[1].Muted {
+		t.Fatalf("GlobalMute=true must mute all sessions, got %+v", st.Sessions)
+	}
+	sendTurn("sess_bg")
+	if got := playCount.Load(); got != 1 {
+		t.Fatalf("L1 GlobalMute must suppress turn alert sound, got %d", got)
+	}
+
+	// Turning GlobalMute OFF restores AudioFollow state (fg unmuted, bg muted) and resumes alert sound
+	mgr.SetGlobalMute(false)
+	st = mgr.State()
+	if st.Sessions[0].Muted || !st.Sessions[1].Muted {
+		t.Fatalf("GlobalMute=false should restore AudioFollow mutes, got %+v", st.Sessions)
+	}
+	sendTurn("sess_bg")
+	if got := playCount.Load(); got != 2 {
+		t.Fatalf("expected chime to resume after lifting GlobalMute, got %d", got)
+	}
+
+	// 3. L2 AudioFollow=false (independent mode): never chimes (avoids duplicating native sound
+	//    when bg is unmuted, and respects user's explicit mute when bg is manually muted)
+	mgr.SetAudioFollow(false)
+	sendTurn("sess_bg") // bg is manually muted
+	if got := playCount.Load(); got != 2 {
+		t.Fatalf("AudioFollow=false with manually muted bg must not chime, got %d", got)
+	}
+	if err := mgr.SetSessionMuted("sess_bg", false); err != nil {
+		t.Fatalf("SetSessionMuted(bg, false): %v", err)
+	}
+	sendTurn("sess_bg") // bg is unmuted -> game plays native sound
+	if got := playCount.Load(); got != 2 {
+		t.Fatalf("AudioFollow=false with unmuted bg must not duplicate native sound, got %d", got)
+	}
+
+	// Manual per-session mutes survive GlobalMute ON -> OFF roundtrip!
+	if err := mgr.SetSessionMuted("sess_fg", true); err != nil {
+		t.Fatalf("SetSessionMuted(fg, true): %v", err)
+	}
+	// Now fg=muted, bg=unmuted
+	mgr.SetGlobalMute(true)
+	st = mgr.State()
+	if !st.Sessions[0].Muted || !st.Sessions[1].Muted {
+		t.Fatalf("expected both muted under GlobalMute, got %+v", st.Sessions)
+	}
+	mgr.SetGlobalMute(false)
+	st = mgr.State()
+	if !st.Sessions[0].Muted || st.Sessions[1].Muted {
+		t.Fatalf("expected independent manual mutes (fg=true, bg=false) restored, got %+v", st.Sessions)
+	}
+
+	// Unmuting one session directly while GlobalMute=true exits GlobalMute for ONLY that session
+	mgr.SetGlobalMute(true)
+	if err := mgr.SetSessionMuted("sess_fg", false); err != nil {
+		t.Fatalf("SetSessionMuted(fg, false) while global mute: %v", err)
+	}
+	st = mgr.State()
+	if st.Preferences.GlobalMute || st.Sessions[0].Muted || !st.Sessions[1].Muted {
+		t.Fatalf("expected unmuting fg from GlobalMute to lift GlobalMute only for fg, got prefs=%+v sessions=%+v", st.Preferences, st.Sessions)
+	}
+
+	// 4. L3 TurnAlertEnabled=false & L4 TurnAlertSound=false suppress chime even under AudioFollow=true
+	mgr.SetAudioFollow(true)
+	_, _ = store.UpdatePreferences(func(p *account.Preferences) {
+		p.TurnAlertEnabled = false
+		p.TurnAlertSound = true
+	})
+	sendTurn("sess_bg")
+	if got := playCount.Load(); got != 2 {
+		t.Fatalf("L3 TurnAlertEnabled=false must suppress chime, got %d", got)
+	}
+	_, _ = store.UpdatePreferences(func(p *account.Preferences) {
+		p.TurnAlertEnabled = true
+		p.TurnAlertSound = false
+	})
+	sendTurn("sess_bg")
+	if got := playCount.Load(); got != 2 {
+		t.Fatalf("L4 TurnAlertSound=false must suppress chime, got %d", got)
+	}
+}
+
+func TestManagerSpeedControlTabCyclingAndHotkeyConflicts(t *testing.T) {
+	store, err := account.OpenStore(filepath.Join(t.TempDir(), "store.json"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	mgr, err := NewManager(store)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	srv, err := StartServer(mgr, nil)
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+
+	// Seed 3 running sessions to verify browser-like wrap-around tab cycling & global/per-session speed isolation
+	mgr.mu.Lock()
+	mgr.activeSessionID = "sess_1"
+	mgr.sessions = []*managedSession{
+		{view: SessionView{ID: "sess_1", Stage: "online", Active: true, SpeedMultiplier: 2.0, EffectiveSpeed: 1.0}, speedTarget: 2.0},
+		{view: SessionView{ID: "sess_2", Stage: "online", Active: false, SpeedMultiplier: 2.0, EffectiveSpeed: 1.0}, speedTarget: 2.0},
+		{view: SessionView{ID: "sess_3", Stage: "online", Active: false, SpeedMultiplier: 2.0, EffectiveSpeed: 1.0}, speedTarget: 2.0},
+	}
+	mgr.mu.Unlock()
+
+	// 1. Browser tab cycling (+1 next with wrap-around, -1 prev with wrap-around)
+	postCycle := func(delta int) {
+		r, err := http.Post(srv.URL()+"/api/sessions/cycle", "application/json",
+			bytes.NewBufferString(`{"delta":`+func() string {
+				if delta < 0 {
+					return "-1"
+				}
+				return "1"
+			}()+`}`))
+		if err != nil || r.StatusCode != 200 {
+			t.Fatalf("POST /api/sessions/cycle(%d) failed: err=%v status=%v", delta, err, r)
+		}
+		_ = r.Body.Close()
+	}
+
+	postCycle(1) // sess_1 -> sess_2
+	if got := mgr.State().ActiveSessionID; got != "sess_2" {
+		t.Fatalf("expected sess_2, got %s", got)
+	}
+	postCycle(1) // sess_2 -> sess_3
+	postCycle(1) // sess_3 -> sess_1 (wrap-around!)
+	if got := mgr.State().ActiveSessionID; got != "sess_1" {
+		t.Fatalf("expected wrap-around to sess_1, got %s", got)
+	}
+	postCycle(-1) // sess_1 -> sess_3 (reverse wrap-around!)
+	if got := mgr.State().ActiveSessionID; got != "sess_3" {
+		t.Fatalf("expected reverse wrap-around to sess_3, got %s", got)
+	}
+
+	// 2. Global speed mode ("all"): enabling 5.56x normalizes to 5.6x and updates all 3 sessions
+	spResp, err := http.Post(srv.URL()+"/api/speed", "application/json",
+		bytes.NewBufferString(`{"enabled":true,"multiplier":5.56,"scope":"all"}`))
+	if err != nil || spResp.StatusCode != 200 {
+		t.Fatalf("POST /api/speed failed: err=%v status=%v", err, spResp)
+	}
+	_ = spResp.Body.Close()
+
+	st := mgr.State()
+	for _, s := range st.Sessions {
+		if !s.SpeedEnabled || s.SpeedMultiplier != 5.6 || s.EffectiveSpeed != 5.6 {
+			t.Fatalf("expected global 5.6x on session %s, got %+v", s.ID, s)
+		}
+	}
+
+	// 3. Per-session independent mode ("active"): changing active sess_3 to 0.25x keeps sess_1 & sess_2 at 5.6x!
+	spResp2, err := http.Post(srv.URL()+"/api/speed", "application/json",
+		bytes.NewBufferString(`{"enabled":true,"multiplier":0.25,"scope":"active"}`))
+	if err != nil || spResp2.StatusCode != 200 {
+		t.Fatalf("POST /api/speed (active scope) failed: err=%v status=%v", err, spResp2)
+	}
+	_ = spResp2.Body.Close()
+
+	st = mgr.State()
+	if st.Sessions[0].EffectiveSpeed != 5.6 || st.Sessions[1].EffectiveSpeed != 5.6 || st.Sessions[2].EffectiveSpeed != 0.25 {
+		t.Fatalf("expected independent speeds [5.6, 5.6, 0.25], got [%v, %v, %v]",
+			st.Sessions[0].EffectiveSpeed, st.Sessions[1].EffectiveSpeed, st.Sessions[2].EffectiveSpeed)
+	}
+
+	// Toggle off on active sess_3 via Alt+S handler -> sess_3 returns to 1.0x while sess_1 & sess_2 stay at 5.6x
+	mgr.ToggleSpeedHotkey()
+	st = mgr.State()
+	if st.Sessions[2].SpeedEnabled || st.Sessions[2].EffectiveSpeed != 1.0 || st.Sessions[0].EffectiveSpeed != 5.6 {
+		t.Fatalf("expected toggle off only on active sess_3, got %+v", st.Sessions)
+	}
+
+	// 4. Duplicate hotkey conflict check (e.g. binding speed toggle to Alt+G when guides already uses Alt+G)
+	conflictResp, err := http.Post(srv.URL()+"/api/preferences", "application/json",
+		bytes.NewBufferString(`{"hotkey_toggle_speed":"Alt+G"}`))
+	if err != nil {
+		t.Fatalf("POST /api/preferences conflict check: %v", err)
+	}
+	_ = conflictResp.Body.Close()
+	if conflictResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 BadRequest on conflicting hotkey Alt+G, got %d", conflictResp.StatusCode)
+	}
+
+	verifyEditionSessionHooks(t, srv, mgr)
+
+	// 6. Height-difference guide preferences: valid 3/4/5/6 modes, invalid mode rejection, unified hotkey toggle
+	for _, divs := range []int{3, 4, 5, 6} {
+		body := `{"height_guides_enabled":true,"height_guides_divisions":` + string(rune('0'+divs)) + `}`
+		hResp, err := http.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(body))
+		if err != nil || hResp.StatusCode != http.StatusOK {
+			t.Fatalf("POST /api/preferences height guides div=%d failed: err=%v resp=%v", divs, err, hResp)
+		}
+		var hp account.Preferences
+		_ = json.NewDecoder(hResp.Body).Decode(&hp)
+		_ = hResp.Body.Close()
+		if !hp.HeightGuidesEnabled || hp.HeightGuidesDivisions != divs {
+			t.Fatalf("expected height_guides_enabled=true div=%d, got %+v", divs, hp)
+		}
+	}
+
+	badDivResp, err := http.Post(srv.URL()+"/api/preferences", "application/json",
+		bytes.NewBufferString(`{"height_guides_divisions":7}`))
+	if err != nil {
+		t.Fatalf("POST /api/preferences invalid height_guides_divisions: %v", err)
+	}
+	_ = badDivResp.Body.Close()
+	if badDivResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 BadRequest for invalid height_guides_divisions=7, got %d", badDivResp.StatusCode)
+	}
+
+	// Unified ToggleGuidesHotkey turns active guides off and restores the exact active subset (height-only here)
+	mgr.ToggleGuidesHotkey()
+	stAfterOff := mgr.State().Preferences
+	if stAfterOff.GuidesEnabled || stAfterOff.HeightGuidesEnabled {
+		t.Fatalf("expected ToggleGuidesHotkey to turn off all active guides, got %+v", stAfterOff)
+	}
+	mgr.ToggleGuidesHotkey()
+	stAfterOn := mgr.State().Preferences
+	if stAfterOn.GuidesEnabled || !stAfterOn.HeightGuidesEnabled {
+		t.Fatalf("expected ToggleGuidesHotkey to restore height-only guide, got %+v", stAfterOn)
+	}
+}
+
+func TestQQGameChannelLifecycle(t *testing.T) {
+	tmpDir := t.TempDir()
+	store, err := account.OpenStore(filepath.Join(tmpDir, "store.json"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	_, _ = store.UpdatePreferences(func(p *account.Preferences) {
+		p.TurnAlertSound = false
+	})
+	prepareEditionTestStore(store)
+
+	mgr, err := NewManager(store)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	// Point OCX path to a dummy existing file so LaunchAccount passes OCX readiness check in unit test.
+	dummyOCX := filepath.Join(tmpDir, "Flash64_19_0_0_162.ocx")
+	if err := os.WriteFile(dummyOCX, []byte("dummy"), 0o600); err != nil {
+		t.Fatalf("write dummy ocx: %v", err)
+	}
+	mgr.mu.Lock()
+	mgr.rtStatus.OCXReady = true
+	mgr.rtStatus.OCXPath = dummyOCX
+	mgr.mu.Unlock()
+
+	hooks := &countingHooks{}
+	mgr.SetHooks(hooks)
+
+	srv, err := StartServer(mgr, nil)
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+
+	// 1. GET /api/state exposes all 3 channels (7road_classic + qqgame_classic + 4399_classic)
+	stResp, err := http.Get(srv.URL() + "/api/state")
+	if err != nil {
+		t.Fatalf("GET /api/state: %v", err)
+	}
+	var st0 AppState
+	_ = json.NewDecoder(stResp.Body).Decode(&st0)
+	_ = stResp.Body.Close()
+	if len(st0.Channels) != 3 || st0.Channels[1].ID != protocol.ChannelQQGameClassic || st0.Channels[2].ID != protocol.Channel4399Classic {
+		t.Fatalf("unexpected channels in /api/state: %+v", st0.Channels)
+	}
+	if len(st0.Channels[2].Servers) < 2 {
+		t.Fatalf("expected 4399_classic channel servers populated in /api/state: %+v", st0.Channels[2])
+	}
+
+	// 2. Create QQ group & passwordless account + password-prefill account via REST API
+	gResp, err := http.Post(srv.URL()+"/api/groups", "application/json",
+		bytes.NewBufferString(`{"name":"腾讯大厅组","channel":"qqgame_classic"}`))
+	if err != nil || gResp.StatusCode != 200 {
+		t.Fatalf("POST /api/groups (qqgame) failed: err=%v resp=%v", err, gResp)
+	}
+	var qqGrp account.Group
+	_ = json.NewDecoder(gResp.Body).Decode(&qqGrp)
+	_ = gResp.Body.Close()
+	if qqGrp.Channel != protocol.ChannelQQGameClassic {
+		t.Fatalf("expected qqgame_classic group, got %+v", qqGrp)
+	}
+
+	qqSecret := "QQPrefillPass!2026"
+	a1Resp, err := http.Post(srv.URL()+"/api/accounts", "application/json",
+		bytes.NewBufferString(`{"group_id":"`+qqGrp.ID+`","channel":"qqgame_classic","username":"123456789","password":"","remark":"腾讯扫码号"}`))
+	if err != nil || a1Resp.StatusCode != 200 {
+		t.Fatalf("POST /api/accounts (qq passwordless) failed: err=%v resp=%v", err, a1Resp)
+	}
+	var qqAcc1 account.AccountView
+	_ = json.NewDecoder(a1Resp.Body).Decode(&qqAcc1)
+	_ = a1Resp.Body.Close()
+	if qqAcc1.HasPassword || qqAcc1.Channel != protocol.ChannelQQGameClassic {
+		t.Fatalf("unexpected passwordless qq account: %+v", qqAcc1)
+	}
+
+	a2Resp, err := http.Post(srv.URL()+"/api/accounts", "application/json",
+		bytes.NewBufferString(`{"group_id":"`+qqGrp.ID+`","channel":"qqgame_classic","username":"987654321","password":"`+qqSecret+`","remark":"腾讯预填号"}`))
+	if err != nil || a2Resp.StatusCode != 200 {
+		t.Fatalf("POST /api/accounts (qq password) failed: err=%v resp=%v", err, a2Resp)
+	}
+	var qqAcc2 account.AccountView
+	_ = json.NewDecoder(a2Resp.Body).Decode(&qqAcc2)
+	_ = a2Resp.Body.Close()
+
+	// Ensure password never leaks in /api/state
+	rawStResp, _ := http.Get(srv.URL() + "/api/state")
+	rawStBytes, _ := io.ReadAll(rawStResp.Body)
+	_ = rawStResp.Body.Close()
+	if strings.Contains(string(rawStBytes), qqSecret) {
+		t.Fatalf("QQ password leaked in /api/state!")
+	}
+
+	// 3. Launch both QQ accounts -> enters browser_login with isolated per-account ProfileDir
+	l1Resp, err := http.Post(srv.URL()+"/api/sessions/launch", "application/json",
+		bytes.NewBufferString(`{"account_id":"`+qqAcc1.ID+`","focus":true}`))
+	if err != nil || l1Resp.StatusCode != 200 {
+		t.Fatalf("launch qqAcc1 failed: err=%v resp=%v", err, l1Resp)
+	}
+	var s1 SessionView
+	_ = json.NewDecoder(l1Resp.Body).Decode(&s1)
+	_ = l1Resp.Body.Close()
+
+	l2Resp, err := http.Post(srv.URL()+"/api/sessions/launch", "application/json",
+		bytes.NewBufferString(`{"account_id":"`+qqAcc2.ID+`","focus":true}`))
+	if err != nil || l2Resp.StatusCode != 200 {
+		t.Fatalf("launch qqAcc2 failed: err=%v resp=%v", err, l2Resp)
+	}
+	var s2 SessionView
+	_ = json.NewDecoder(l2Resp.Body).Decode(&s2)
+	_ = l2Resp.Body.Close()
+
+	if s1.Stage != "browser_login" || s2.Stage != "browser_login" {
+		t.Fatalf("expected browser_login stage for QQ sessions, got s1=%q s2=%q", s1.Stage, s2.Stage)
+	}
+	if len(hooks.openedBrowsers) != 2 {
+		t.Fatalf("expected 2 OpenChannelBrowser calls, got %d", len(hooks.openedBrowsers))
+	}
+	if hooks.openedBrowsers[0].ProfileDir == hooks.openedBrowsers[1].ProfileDir {
+		t.Fatalf("expected isolated per-account ProfileDirs, got identical %q", hooks.openedBrowsers[0].ProfileDir)
+	}
+	if hooks.openedBrowsers[0].EntryURL != protocol.QQGameClassicEntryURL || hooks.openedBrowsers[0].Password != "" {
+		t.Fatalf("unexpected open request for passwordless QQ: %+v", hooks.openedBrowsers[0])
+	}
+	if hooks.openedBrowsers[1].Password != qqSecret {
+		t.Fatalf("expected decrypted prefill password passed to OpenChannelBrowser for qqAcc2")
+	}
+
+	verifyEditionChannelIsolation(t, mgr, "QQ", "req_qq_blocked")
+
+	// 5. ReloadSession in browser_login triggers ReloadChannelBrowser
+	if err := mgr.ReloadSession(s1.ID); err != nil {
+		t.Fatalf("ReloadSession(browser_login): %v", err)
+	}
+	if len(hooks.reloadedBrowsers) != 1 || hooks.reloadedBrowsers[0] != s1.ID {
+		t.Fatalf("expected ReloadChannelBrowser(%s), got %v", s1.ID, hooks.reloadedBrowsers)
+	}
+
+	// 6. ReloadSession when QQ session is online re-enters browser_login and reopens WebView2
+	mgr.mu.Lock()
+	mgr.sessions[0].view.Stage = "online"
+	mgr.mu.Unlock()
+	if err := mgr.ReloadSession(s1.ID); err != nil {
+		t.Fatalf("ReloadSession(online QQ): %v", err)
+	}
+	if len(hooks.openedBrowsers) != 3 {
+		t.Fatalf("expected QQ online reload to re-open browser login (3rd call), got %d", len(hooks.openedBrowsers))
+	}
+
+	// 7. FlashCall fallback explicit attention report sets and clears my_turn cleanly
+	findSessionByAccount := func(accID string) SessionView {
+		for _, s := range mgr.State().Sessions {
+			if s.AccountID == accID {
+				return s
+			}
+		}
+		t.Fatalf("session for account %s not found", accID)
+		return SessionView{}
+	}
+	reloadedS1 := findSessionByAccount(qqAcc1.ID)
+	if reloadedS1.Stage != "browser_login" {
+		t.Fatalf("expected reloaded QQ session in browser_login stage, got %+v", reloadedS1)
+	}
+	mgr.mu.Lock()
+	for _, ms := range mgr.sessions {
+		if ms.view.ID == reloadedS1.ID {
+			ms.view.Stage = "online"
+			ms.view.Active = false
+		}
+	}
+	mgr.mu.Unlock()
+	dl := time.Now().Add(10 * time.Second).UnixMilli()
+	mgr.HandleWorkerReport(worker.WorkerReport{
+		SessionID:         reloadedS1.ID,
+		Stage:             "online",
+		AttentionExplicit: true,
+		Attention:         "my_turn",
+		TurnCountdown:     10,
+		TurnDeadlineMs:    dl,
+	})
+	gotAtt := findSessionByAccount(qqAcc1.ID)
+	if gotAtt.Attention != "my_turn" || gotAtt.TurnDeadlineMs != dl {
+		t.Fatalf("expected AttentionExplicit my_turn reflected, got %+v", gotAtt)
+	}
+	mgr.HandleWorkerReport(worker.WorkerReport{
+		SessionID:         reloadedS1.ID,
+		Stage:             "online",
+		AttentionExplicit: true,
+		Attention:         "",
+	})
+	if got := findSessionByAccount(qqAcc1.ID).Attention; got != "" {
+		t.Fatalf("expected AttentionExplicit clear, got %q", got)
+	}
+
+	// 8. Clear-profile & Clear-login endpoints remove isolated profile dir safely
+	mgr.mu.Lock()
+	for _, ms := range mgr.sessions {
+		if ms.view.ID == reloadedS1.ID {
+			ms.view.Stage = "browser_login"
+		}
+	}
+	mgr.mu.Unlock()
+	profDir1 := ChannelProfileDir(filepath.Dir(store.Path()), qqAcc1.ID)
+	if err := os.MkdirAll(profDir1, 0o700); err != nil {
+		t.Fatalf("mkdir fake profile: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(profDir1, "Cookies"), []byte("x"), 0o600); err != nil {
+		t.Fatalf("write fake cookie file: %v", err)
+	}
+	clrResp, err := http.Post(srv.URL()+"/api/sessions/"+reloadedS1.ID+"/clear-login", "application/json", nil)
+	if err != nil || clrResp.StatusCode != 200 {
+		t.Fatalf("POST /api/sessions/{id}/clear-login failed: err=%v resp=%v", err, clrResp)
+	}
+	_ = clrResp.Body.Close()
+	if _, err := os.Stat(profDir1); !os.IsNotExist(err) {
+		t.Fatalf("expected profile dir removed by clear-login, stat err=%v", err)
+	}
+	if len(hooks.syncClosedBrowsers) == 0 || len(hooks.openedBrowsers) != 4 {
+		t.Fatalf("expected sync close + reopen browser on clear-login, got syncClosed=%v opened=%d", hooks.syncClosedBrowsers, len(hooks.openedBrowsers))
+	}
+
+	// Also verify POST /api/accounts/{id}/clear-profile wipes profile dir cleanly
+	profDir2 := ChannelProfileDir(filepath.Dir(store.Path()), qqAcc2.ID)
+	if err := os.MkdirAll(profDir2, 0o700); err != nil {
+		t.Fatalf("mkdir fake profile 2: %v", err)
+	}
+	clrAccResp, err := http.Post(srv.URL()+"/api/accounts/"+qqAcc2.ID+"/clear-profile", "application/json", nil)
+	if err != nil || clrAccResp.StatusCode != 200 {
+		t.Fatalf("POST /api/accounts/{id}/clear-profile failed: err=%v resp=%v", err, clrAccResp)
+	}
+	_ = clrAccResp.Body.Close()
+	if _, err := os.Stat(profDir2); !os.IsNotExist(err) {
+		t.Fatalf("expected profile dir 2 removed by clear-profile, stat err=%v", err)
+	}
+}
+
+func TestChannelBrowserInitScriptAndCookieHelpers(t *testing.T) {
+	// 1. Passwordless script: spoofs Flash 19.0 r0, whitelists xui.ptlogin2.qq.com, embeds NO credentials
+	sNoPwd := buildChannelInitScript(protocol.ChannelQQGameClassic, "10001", "")
+	for _, want := range []string{
+		"Shockwave Flash 19.0 r0",
+		"application/x-shockwave-flash",
+		"xui.ptlogin2.qq.com",
+		"var doPrefill = false;",
+		"swfobject",
+		"AC_FL_RunContent",
+	} {
+		if !strings.Contains(sNoPwd, want) {
+			t.Fatalf("init script missing %q", want)
+		}
+	}
+	if strings.Contains(sNoPwd, `"10001"`) {
+		t.Fatalf("passwordless init script should not embed username for prefill")
+	}
+
+	// 2. Password prefill script: embeds credentials for xui.ptlogin2.qq.com only and never auto-clicks login button
+	sPwd := buildChannelInitScript(protocol.ChannelQQGameClassic, "10001", "Pass#123")
+	if !strings.Contains(sPwd, "var doPrefill = true;") || !strings.Contains(sPwd, "switcher_plogin") {
+		t.Fatalf("prefill init script missing expected prefill hooks")
+	}
+	if strings.Contains(sPwd, "login_button") {
+		t.Fatalf("init script must NEVER auto-click login_button")
+	}
+
+	// 3. parseBrowserFlashMessage handles direct flash_launch and ignores helper SWFs
+	pLaunch, ok := parseBrowserFlashMessage(`{"type":"flash_launch","page_url":"https://app1105673153.qqopenapp.com/Default.aspx?s=1","movie_url":"https://app1105673153.qqopenapp.com/Loading.swf?user=u1&key=k1&config=https://app1105673153.qqopenapp.com/config.xml","flash_vars":"user=u1&key=k1"}`)
+	if !ok || pLaunch == nil || !strings.Contains(pLaunch.MovieURL, "Loading.swf") || pLaunch.BaseURL != "https://app1105673153.qqopenapp.com/" {
+		t.Fatalf("unexpected parsed flash_launch: ok=%v params=%+v", ok, pLaunch)
+	}
+	if _, badOK := parseBrowserFlashMessage(`{"type":"flash_launch","movie_url":"https://app1105673153.qqopenapp.com/expressinstall.swf"}`); badOK {
+		t.Fatalf("expected expressinstall.swf to be ignored")
+	}
+
+	// 4. parseBrowserFlashMessage handles flash_html fallback via ExtractFlashLaunchParams
+	htmlMsg, _ := json.Marshal(browserFlashBridgeMsg{
+		Type:     "flash_html",
+		PageURL:  "https://app1105673153.qqopenapp.com/Default.aspx",
+		PageHTML: `<html><body><object><param name="movie" value="Loading.swf?user=u2&key=k2&config=https://app1105673153.qqopenapp.com/config.xml"/><param name="FlashVars" value="user=u2&key=k2"/></object></body></html>`,
+	})
+	pHTML, ok := parseBrowserFlashMessage(string(htmlMsg))
+	if !ok || pHTML == nil || !strings.Contains(pHTML.MovieURL, "https://app1105673153.qqopenapp.com/Loading.swf") {
+		t.Fatalf("unexpected parsed flash_html: ok=%v params=%+v", ok, pHTML)
+	}
+
+	// 5. buildCookieMapFromEntries preserves HttpOnly CookieManager cookies + fallback headers + parent domain index
+	entries := []wv2CookieEntry{
+		{Name: "uin", Value: "o10001", Domain: ".qqopenapp.com", Path: "/"},
+		{Name: "skey", Value: "@httpOnlyKey", Domain: ".app1105673153.qqopenapp.com", Path: "/"},
+		{Name: "other", Value: "ignored", Domain: ".example.com", Path: "/"},
+	}
+	targets := []string{
+		"https://app1105673153.qqopenapp.com/Default.aspx",
+		"https://quest.qqopenapp.com/config.xml",
+	}
+	fb := map[string]string{
+		"app1105673153.qqopenapp.com": "extra=1; skey=should_not_override",
+	}
+	ckMap := buildCookieMapFromEntries(entries, targets, fb)
+	gotMain := ckMap["https://app1105673153.qqopenapp.com/"]
+	if !strings.Contains(gotMain, "uin=o10001") || !strings.Contains(gotMain, "skey=@httpOnlyKey") || !strings.Contains(gotMain, "extra=1") {
+		t.Fatalf("unexpected main origin cookie map entry: %q", gotMain)
+	}
+	if strings.Contains(gotMain, "ignored") || strings.Contains(gotMain, "should_not_override") {
+		t.Fatalf("unexpected leaked or overridden cookie in %q", gotMain)
+	}
+	if gotParent := ckMap["qqopenapp.com"]; !strings.Contains(gotParent, "uin=o10001") {
+		t.Fatalf("expected parent domain cookie bucket for sibling subdomains, got %q", gotParent)
+	}
+
+	// 6. 4399 init script whitelist, "加载中..." guard, optional password & never auto-submit
+	s4399NoPwd := buildChannelInitScript(protocol.Channel4399Classic, "u4399", "")
+	for _, want := range []string{
+		"Shockwave Flash 19.0 r0",
+		"web.4399.com",
+		"ptlogin.4399.com",
+		"var doPrefill = false;",
+		"var is4399Channel = true;",
+		"加载中...",
+		"auto_login",
+		"game_box",
+		"tryBreakout4399MixedGameBox",
+	} {
+		if !strings.Contains(s4399NoPwd, want) {
+			t.Fatalf("4399 passwordless init script missing %q", want)
+		}
+	}
+	if strings.Contains(s4399NoPwd, `"u4399"`) {
+		t.Fatalf("4399 passwordless init script must not embed username")
+	}
+
+	s4399Pwd := buildChannelInitScript(protocol.Channel4399Classic, "u4399", "Pwd#4399")
+	for _, want := range []string{
+		"var doPrefill = true;",
+		`var prefillChannel = "4399_classic";`,
+		"s_user",
+		"s_password",
+		"s_imgcode",
+		"input_tip",
+		"加载中...",
+	} {
+		if !strings.Contains(s4399Pwd, want) {
+			t.Fatalf("4399 prefill init script missing %q", want)
+		}
+	}
+	if strings.Contains(s4399Pwd, "submitEl.click") || strings.Contains(s4399Pwd, ".submit()") {
+		t.Fatalf("4399 init script must NEVER auto-submit login form")
+	}
+
+	// 7. isCandidateLaunchPageURL excludes 4399 login/static pages and accepts game launch pages
+	for _, rejectURL := range []string{
+		"https://web.4399.com/user/login_game.php?game_src=ddts&server_id=S3",
+		"https://ptlogin.4399.com/ptlogin/loginFrame.do?appId=web",
+		"https://extlogin.4399.com/qzone/redirectToAuthorize.do",
+		"https://web.4399.com/games.php?page=1&totalPage=1&game=ddts&jsoncallback=cb",
+		"https://web.4399.com/index.php?_a=jump&url=abc",
+		"https://web.4399.com/message/?_c=msg",
+		"https://web.4399.com/vip/?a=info",
+		"https://record.4399.com/a.php?u=1",
+		"https://apps.4399.com/online/heartbeat?uid=1",
+		"https://pic.my4399.com/re/cms/web/js/gb_login.js",
+		"https://xui.ptlogin2.qq.com/cgi-bin/xlogin",
+		"https://minigame.qq.com/plat/social_hall/app_frame/index_v4.html?appid=10985",
+	} {
+		if isCandidateLaunchPageURL(rejectURL) {
+			t.Fatalf("expected isCandidateLaunchPageURL(%q) == false", rejectURL)
+		}
+	}
+	for _, acceptURL := range []string{
+		"https://web.4399.com/stat/togame.php?target=ddts&server_id=S3",
+		"http://login.ddts.aiykj.com/4399/Auth?username=u1&time=1&flag=abc&cm=1&server=S1",
+		"https://s3.ddts.4399.com/Default.aspx?user=u1",
+		"https://ddts.4399.com/play.php?sid=S1",
+		"https://s1.ddt.7road.net/Default.aspx",
+		"https://app1105673153.qqopenapp.com/Default.aspx",
+	} {
+		if !isCandidateLaunchPageURL(acceptURL) {
+			t.Fatalf("expected isCandidateLaunchPageURL(%q) == true", acceptURL)
+		}
+	}
+
+	// 8. 4399 cookie collection captures .4399.com HttpOnly cookies alongside game domain cookies
+	entries4399 := []wv2CookieEntry{
+		{Name: "Pauth", Value: "secret4399auth", Domain: ".4399.com", Path: "/"},
+		{Name: "Uauth", Value: "uauth_token", Domain: ".4399.com", Path: "/"},
+		{Name: "game_sid", Value: "sid123", Domain: "s3.ddts.4399.com", Path: "/"},
+		{Name: "unrelated", Value: "skip", Domain: ".other.example", Path: "/"},
+	}
+	targets4399 := []string{
+		"https://s3.ddts.4399.com/Default.aspx",
+		"https://s3.ddts.4399.com/config.xml",
+		"https://web.4399.com/stat/togame.php?target=ddts&server_id=S3",
+		"https://web.4399.com/",
+		"http://web.4399.com/",
+	}
+	ck4399 := buildCookieMapFromEntries(entries4399, targets4399, nil)
+	if !strings.Contains(ck4399["https://web.4399.com/"], "Pauth=secret4399auth") || !strings.Contains(ck4399["4399.com"], "Uauth=uauth_token") {
+		t.Fatalf("expected .4399.com HttpOnly cookies captured, got %+v", ck4399)
+	}
+	if !strings.Contains(ck4399["https://s3.ddts.4399.com/"], "game_sid=sid123") || !strings.Contains(ck4399["https://s3.ddts.4399.com/"], "Pauth=secret4399auth") {
+		t.Fatalf("expected s3.ddts.4399.com cookies merged with .4399.com, got %+v", ck4399)
+	}
+	if strings.Contains(ck4399["https://s3.ddts.4399.com/"], "unrelated") {
+		t.Fatalf("unexpected unrelated domain cookie leaked into 4399 cookie map")
+	}
+}
+
+func TestChannel4399ClassicAPIBrowserFlow(t *testing.T) {
+	tmpDir := t.TempDir()
+	store, err := account.OpenStore(filepath.Join(tmpDir, "store.json"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	mgr, err := NewManager(store)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	dummyOCX := filepath.Join(tmpDir, "Flash64_19_0_0_162.ocx")
+	if err := os.WriteFile(dummyOCX, []byte("dummy"), 0o600); err != nil {
+		t.Fatalf("write dummy ocx: %v", err)
+	}
+	mgr.mu.Lock()
+	mgr.rtStatus.OCXReady = true
+	mgr.rtStatus.OCXPath = dummyOCX
+	mgr.mu.Unlock()
+
+	hooks := &countingHooks{}
+	mgr.SetHooks(hooks)
+
+	srv, err := StartServer(mgr, nil)
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+
+	// Create 4399 S1 and S3 groups and accounts (one QR/SMS passwordless, one password-prefill)
+	g1Resp, err := http.Post(srv.URL()+"/api/groups", "application/json",
+		bytes.NewBufferString(`{"name":"4399一二服组","channel":"4399_classic","server_key":"4399_s1"}`))
+	if err != nil || g1Resp.StatusCode != 200 {
+		t.Fatalf("POST /api/groups (4399 S1) failed: err=%v resp=%v", err, g1Resp)
+	}
+	var g1 account.Group
+	_ = json.NewDecoder(g1Resp.Body).Decode(&g1)
+	_ = g1Resp.Body.Close()
+
+	g3Resp, err := http.Post(srv.URL()+"/api/groups", "application/json",
+		bytes.NewBufferString(`{"name":"4399三服组","channel":"4399_classic","server_key":"4399_s3"}`))
+	if err != nil || g3Resp.StatusCode != 200 {
+		t.Fatalf("POST /api/groups (4399 S3) failed: err=%v resp=%v", err, g3Resp)
+	}
+	var g3 account.Group
+	_ = json.NewDecoder(g3Resp.Body).Decode(&g3)
+	_ = g3Resp.Body.Close()
+
+	secret4399 := "4399Pass#Secret77"
+	a1Resp, err := http.Post(srv.URL()+"/api/accounts", "application/json",
+		bytes.NewBufferString(`{"group_id":"`+g1.ID+`","channel":"4399_classic","username":"p4399_s1","password":"","remark":"4399一服扫码"}`))
+	if err != nil || a1Resp.StatusCode != 200 {
+		t.Fatalf("POST /api/accounts (4399 S1) failed: err=%v resp=%v", err, a1Resp)
+	}
+	var acc1 account.AccountView
+	_ = json.NewDecoder(a1Resp.Body).Decode(&acc1)
+	_ = a1Resp.Body.Close()
+
+	a3Resp, err := http.Post(srv.URL()+"/api/accounts", "application/json",
+		bytes.NewBufferString(`{"group_id":"`+g3.ID+`","channel":"4399_classic","username":"p4399_s3","password":"`+secret4399+`","remark":"4399三服预填"}`))
+	if err != nil || a3Resp.StatusCode != 200 {
+		t.Fatalf("POST /api/accounts (4399 S3) failed: err=%v resp=%v", err, a3Resp)
+	}
+	var acc3 account.AccountView
+	_ = json.NewDecoder(a3Resp.Body).Decode(&acc3)
+	_ = a3Resp.Body.Close()
+
+	// Password must never leak in /api/state
+	rawStResp, _ := http.Get(srv.URL() + "/api/state")
+	rawStBytes, _ := io.ReadAll(rawStResp.Body)
+	_ = rawStResp.Body.Close()
+	if strings.Contains(string(rawStBytes), secret4399) {
+		t.Fatalf("4399 password leaked in /api/state!")
+	}
+
+	// Launch both 4399 accounts -> enters browser_login with exact server_id EntryURL and isolated ProfileDirs
+	s1, err := mgr.LaunchAccount(acc1.ID, true)
+	if err != nil || s1.Stage != "browser_login" || s1.ServerKey != "4399_s1" {
+		t.Fatalf("LaunchAccount 4399 S1 failed: err=%v view=%+v", err, s1)
+	}
+	s3, err := mgr.LaunchAccount(acc3.ID, true)
+	if err != nil || s3.Stage != "browser_login" || s3.ServerKey != "4399_s3" {
+		t.Fatalf("LaunchAccount 4399 S3 failed: err=%v view=%+v", err, s3)
+	}
+	if len(hooks.openedBrowsers) != 2 {
+		t.Fatalf("expected 2 OpenChannelBrowser calls, got %d", len(hooks.openedBrowsers))
+	}
+	if hooks.openedBrowsers[0].EntryURL != "https://web.4399.com/stat/togame.php?target=ddts&server_id=S1" || hooks.openedBrowsers[0].Password != "" {
+		t.Fatalf("unexpected 4399 S1 open request: %+v", hooks.openedBrowsers[0])
+	}
+	if hooks.openedBrowsers[1].EntryURL != "https://web.4399.com/stat/togame.php?target=ddts&server_id=S3" || hooks.openedBrowsers[1].Password != secret4399 {
+		t.Fatalf("unexpected 4399 S3 open request: %+v", hooks.openedBrowsers[1])
+	}
+	if hooks.openedBrowsers[0].ProfileDir == hooks.openedBrowsers[1].ProfileDir {
+		t.Fatalf("expected isolated per-account ProfileDirs for 4399 multi-boxing")
+	}
+
+	verifyEditionChannelIsolation(t, mgr, "4399", "req_4399_blocked")
+
+	// Reload in browser_login reloads the 4399 browser; Reload/Restart when online re-opens WebView2
+	if err := mgr.ReloadSession(s3.ID); err != nil {
+		t.Fatalf("ReloadSession(4399 browser_login): %v", err)
+	}
+	if len(hooks.reloadedBrowsers) != 1 || hooks.reloadedBrowsers[0] != s3.ID {
+		t.Fatalf("expected ReloadChannelBrowser(%s), got %v", s3.ID, hooks.reloadedBrowsers)
+	}
+	mgr.mu.Lock()
+	for _, ms := range mgr.sessions {
+		if ms.view.ID == s3.ID {
+			ms.view.Stage = "online"
+		}
+	}
+	mgr.mu.Unlock()
+	if err := mgr.ReloadSession(s3.ID); err != nil {
+		t.Fatalf("ReloadSession(4399 online): %v", err)
+	}
+	if len(hooks.openedBrowsers) != 3 || hooks.openedBrowsers[2].EntryURL != "https://web.4399.com/stat/togame.php?target=ddts&server_id=S3" {
+		t.Fatalf("expected online ReloadSession to re-open 4399 S3 WebView2, got %+v", hooks.openedBrowsers)
+	}
+
+	// RestartSession on 4399 also re-opens WebView2 cleanly
+	var activeS3ID string
+	for _, sv := range mgr.State().Sessions {
+		if sv.AccountID == acc3.ID {
+			activeS3ID = sv.ID
+		}
+	}
+	if err := mgr.RestartSession(activeS3ID); err != nil {
+		t.Fatalf("RestartSession(4399): %v", err)
+	}
+	if len(hooks.openedBrowsers) != 4 || hooks.openedBrowsers[3].EntryURL != "https://web.4399.com/stat/togame.php?target=ddts&server_id=S3" {
+		t.Fatalf("expected RestartSession to re-open 4399 S3 WebView2, got %+v", hooks.openedBrowsers)
+	}
+}
+
+func Test7RoadBrowserPrefillInitScript(t *testing.T) {
+	// Init script must enable wan.com prefill for 7road_classic without auto-submit.
+	initJS := buildChannelInitScript(protocol.Channel7RoadClassic, "wan_tester", "WanSecret#99")
+	if !strings.Contains(initJS, "var doPrefill = true;") || !strings.Contains(initJS, "prefillChannel === '7road_classic'") {
+		t.Fatalf("expected 7road_classic prefill enabled in init script")
+	}
+}
+
+func TestSessionOrderingConcurrentLaunchAndGroup(t *testing.T) {
+	store, err := account.OpenStore(filepath.Join(t.TempDir(), "store.json"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	mgr, err := NewManager(store)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	hooks := &countingHooks{}
+	mgr.SetHooks(hooks)
+	mgr.mu.Lock()
+	mgr.rtStatus.OCXReady = true
+	mgr.rtStatus.OCXPath = "dummy_flash.ocx"
+	mgr.mu.Unlock()
+
+	grpA, err := store.CreateGroupWithChannel("A组", protocol.ChannelQQGameClassic, protocol.QQGameClassicServerKey)
+	if err != nil {
+		t.Fatalf("CreateGroupWithChannel A: %v", err)
+	}
+	grpB, err := store.CreateGroupWithChannel("B组", protocol.Channel4399Classic, "4399_s1")
+	if err != nil {
+		t.Fatalf("CreateGroupWithChannel B: %v", err)
+	}
+
+	a1, _ := store.CreateAccountWithChannel(grpA.ID, protocol.ChannelQQGameClassic, "", "1001", "", "一号位")
+	a2, _ := store.CreateAccountWithChannel(grpA.ID, protocol.ChannelQQGameClassic, "", "1002", "", "二号位")
+	a3, _ := store.CreateAccountWithChannel(grpA.ID, protocol.ChannelQQGameClassic, "", "1003", "", "三号位")
+	b1, _ := store.CreateAccountWithChannel(grpB.ID, protocol.Channel4399Classic, "4399_s1", "4399_1", "", "四号位")
+
+	// Launch concurrently in reverse order across goroutines to exercise race resistance.
+	targets := []string{b1.ID, a3.ID, a2.ID, a1.ID}
+	errCh := make(chan error, len(targets))
+	for i, accID := range targets {
+		go func(id string, focus bool) {
+			_, lerr := mgr.LaunchAccount(id, focus)
+			errCh <- lerr
+		}(accID, i == len(targets)-1)
+	}
+	for range targets {
+		if lerr := <-errCh; lerr != nil {
+			t.Fatalf("concurrent LaunchAccount failed: %v", lerr)
+		}
+	}
+
+	gotIDs := func() []string {
+		st := mgr.State()
+		out := make([]string, len(st.Sessions))
+		for i, s := range st.Sessions {
+			out[i] = s.AccountID
+		}
+		return out
+	}
+	want := []string{a1.ID, a2.ID, a3.ID, b1.ID}
+	got := gotIDs()
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("expected Explorer order %v after concurrent launches, got %v", want, got)
+	}
+
+	// Reordering accounts in Explorer must immediately sync running sessions when not manually customized.
+	if err := store.ReorderGroupAccounts(grpA.ID, []string{a3.ID, a1.ID, a2.ID}); err != nil {
+		t.Fatalf("ReorderGroupAccounts: %v", err)
+	}
+	mgr.SyncSessionsToAccountOrder()
+	wantReordered := []string{a3.ID, a1.ID, a2.ID, b1.ID}
+	if got = gotIDs(); strings.Join(got, ",") != strings.Join(wantReordered, ",") {
+		t.Fatalf("expected synced order %v after Explorer reorder, got %v", wantReordered, got)
+	}
+
+	// Reordering groups must also sync running sessions.
+	snap := store.Snapshot()
+	var gids []string
+	for _, g := range snap.Groups {
+		if g.ID != grpA.ID && g.ID != grpB.ID {
+			gids = append(gids, g.ID)
+		}
+	}
+	gids = append(gids, grpB.ID, grpA.ID)
+	if err := store.ReorderGroups(gids); err != nil {
+		t.Fatalf("ReorderGroups: %v", err)
+	}
+	mgr.SyncSessionsToAccountOrder()
+	wantGroupSwapped := []string{b1.ID, a3.ID, a1.ID, a2.ID}
+	if got = gotIDs(); strings.Join(got, ",") != strings.Join(wantGroupSwapped, ",") {
+		t.Fatalf("expected synced order %v after group reorder, got %v", wantGroupSwapped, got)
+	}
+}
+
+func TestSessionTemporaryDragReorderAndResetAPI(t *testing.T) {
+	store, err := account.OpenStore(filepath.Join(t.TempDir(), "store.json"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	mgr, err := NewManager(store)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	hooks := &countingHooks{}
+	mgr.SetHooks(hooks)
+	mgr.mu.Lock()
+	mgr.rtStatus.OCXReady = true
+	mgr.rtStatus.OCXPath = "dummy_flash.ocx"
+	mgr.mu.Unlock()
+
+	srv, err := StartServer(mgr, nil)
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+
+	grp, err := store.CreateGroupWithChannel("固定队", protocol.ChannelQQGameClassic, protocol.QQGameClassicServerKey)
+	if err != nil {
+		t.Fatalf("CreateGroupWithChannel: %v", err)
+	}
+	a1, _ := store.CreateAccountWithChannel(grp.ID, protocol.ChannelQQGameClassic, "", "2001", "", "1速")
+	a2, _ := store.CreateAccountWithChannel(grp.ID, protocol.ChannelQQGameClassic, "", "2002", "", "2速")
+	a3, _ := store.CreateAccountWithChannel(grp.ID, protocol.ChannelQQGameClassic, "", "2003", "", "3速")
+	a4, _ := store.CreateAccountWithChannel(grp.ID, protocol.ChannelQQGameClassic, "", "2004", "", "4速")
+
+	if n, err := mgr.LaunchGroup(grp.ID); err != nil || n != 4 {
+		t.Fatalf("LaunchGroup: n=%d err=%v", n, err)
+	}
+	st := mgr.State()
+	if st.SessionOrderCustomized {
+		t.Fatalf("expected SessionOrderCustomized=false initially")
+	}
+
+	// Temporarily drag-reorder sessions: [a3, a1, a4, a2]
+	sessByAcc := make(map[string]string)
+	for _, s := range st.Sessions {
+		sessByAcc[s.AccountID] = s.ID
+	}
+	reorderedSessIDs := []string{sessByAcc[a3.ID], sessByAcc[a1.ID], sessByAcc[a4.ID], sessByAcc[a2.ID]}
+	body, _ := json.Marshal(map[string][]string{"ids": reorderedSessIDs})
+	resp, err := http.Post(srv.URL()+"/api/sessions/reorder", "application/json", bytes.NewReader(body))
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("POST /api/sessions/reorder failed: err=%v resp=%v", err, resp)
+	}
+	_ = resp.Body.Close()
+
+	st = mgr.State()
+	if !st.SessionOrderCustomized {
+		t.Fatalf("expected SessionOrderCustomized=true after drag reorder")
+	}
+	gotAcc := []string{st.Sessions[0].AccountID, st.Sessions[1].AccountID, st.Sessions[2].AccountID, st.Sessions[3].AccountID}
+	wantCustom := []string{a3.ID, a1.ID, a4.ID, a2.ID}
+	if strings.Join(gotAcc, ",") != strings.Join(wantCustom, ",") {
+		t.Fatalf("expected customized order %v, got %v", wantCustom, gotAcc)
+	}
+
+	// Explorer account order must remain untouched.
+	snap := store.Snapshot()
+	var grpAccs []string
+	for _, a := range snap.Accounts {
+		if a.GroupID == grp.ID {
+			grpAccs = append(grpAccs, a.ID)
+		}
+	}
+	wantExplorer := []string{a1.ID, a2.ID, a3.ID, a4.ID}
+	if strings.Join(grpAccs, ",") != strings.Join(wantExplorer, ",") {
+		t.Fatalf("expected Explorer order %v preserved, got %v", wantExplorer, grpAccs)
+	}
+
+	// Reloading/re-launching a customized account preserves its temporary slot.
+	if err := mgr.ReloadSession(sessByAcc[a1.ID]); err != nil {
+		t.Fatalf("ReloadSession(a1): %v", err)
+	}
+	// ReloadSession while in browser_login reloads in place; test Close+Launch explicitly too:
+	if err := mgr.CloseSession(sessByAcc[a1.ID]); err != nil {
+		t.Fatalf("CloseSession(a1): %v", err)
+	}
+	if _, err := mgr.LaunchAccount(a1.ID, true); err != nil {
+		t.Fatalf("LaunchAccount(a1): %v", err)
+	}
+	st = mgr.State()
+	gotAcc = []string{st.Sessions[0].AccountID, st.Sessions[1].AccountID, st.Sessions[2].AccountID, st.Sessions[3].AccountID}
+	if strings.Join(gotAcc, ",") != strings.Join(wantCustom, ",") {
+		t.Fatalf("expected relaunched account to keep manual slot %v, got %v", wantCustom, gotAcc)
+	}
+
+	// Reset via HTTP snaps back to Explorer order and clears SessionOrderCustomized.
+	rResp, err := http.Post(srv.URL()+"/api/sessions/reset-order", "application/json", nil)
+	if err != nil || rResp.StatusCode != 200 {
+		t.Fatalf("POST /api/sessions/reset-order failed: err=%v resp=%v", err, rResp)
+	}
+	_ = rResp.Body.Close()
+
+	st = mgr.State()
+	if st.SessionOrderCustomized {
+		t.Fatalf("expected SessionOrderCustomized=false after reset")
+	}
+	gotAcc = []string{st.Sessions[0].AccountID, st.Sessions[1].AccountID, st.Sessions[2].AccountID, st.Sessions[3].AccountID}
+	if strings.Join(gotAcc, ",") != strings.Join(wantExplorer, ",") {
+		t.Fatalf("expected reset order %v, got %v", wantExplorer, gotAcc)
+	}
+
+	// Re-customize then close all sessions: SessionOrderCustomized must auto-reset when empty.
+	reorderedSessIDs = []string{st.Sessions[2].ID, st.Sessions[0].ID, st.Sessions[1].ID, st.Sessions[3].ID}
+	if err := mgr.ReorderSessions(reorderedSessIDs); err != nil {
+		t.Fatalf("ReorderSessions: %v", err)
+	}
+	for _, s := range mgr.State().Sessions {
+		if err := mgr.CloseSession(s.ID); err != nil {
+			t.Fatalf("CloseSession(%s): %v", s.ID, err)
+		}
+	}
+	if mgr.State().SessionOrderCustomized {
+		t.Fatalf("expected SessionOrderCustomized=false when all sessions are closed")
+	}
+}
+
+func TestDiagnosticsSanitizationAndEndpoint(t *testing.T) {
+	// 1. Verify path & credential sanitization
+	raw := "failed loading C:\\Users\\SecretUser\\AppData\\Local\\test?pwd=MySecretPwd&key=tok123&ticket=abc\nnext line"
+	clean := sanitizeDiagText(raw)
+	if strings.Contains(clean, "SecretUser") || strings.Contains(clean, "MySecretPwd") || strings.Contains(clean, "tok123") || strings.Contains(clean, "abc") {
+		t.Fatalf("sanitizeDiagText leaked sensitive info: %q", clean)
+	}
+	if !strings.Contains(clean, "%UserProfile%") || !strings.Contains(clean, "pwd=***") || !strings.Contains(clean, "key=***") {
+		t.Fatalf("expected sanitized placeholders, got %q", clean)
+	}
+
+	// 2. Verify bounded ring buffer keeps only latest entries
+	ring := newDiagRingBuffer(3)
+	for i := 1; i <= 5; i++ {
+		ring.Record(fmt.Sprintf("event-%d", i))
+	}
+	snapLogs := ring.Snapshot()
+	if len(snapLogs) != 3 || !strings.HasSuffix(snapLogs[0], "event-3") || !strings.HasSuffix(snapLogs[2], "event-5") {
+		t.Fatalf("unexpected ring buffer snapshot: %+v", snapLogs)
+	}
+
+	// 3. Verify GET /api/diagnostics endpoint and absence of account secrets
+	store, err := account.OpenStore(filepath.Join(t.TempDir(), "store.json"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	mgr, err := NewManager(store)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	grp, _ := store.CreateGroupWithChannel("测试区", protocol.Channel7RoadClassic, "classic_4")
+	acc, _ := store.CreateAccount(grp.ID, "private_user_999", "TopSecretPwd!88", "私密大号备注")
+	mgr.mu.Lock()
+	mgr.sessions = append(mgr.sessions, &managedSession{
+		view: SessionView{
+			ID:        "sess_diag_1",
+			AccountID: acc.ID,
+			Channel:   protocol.Channel7RoadClassic,
+			Username:  acc.Username,
+			Remark:    acc.Remark,
+			RoleNick:  "角色隐私昵称",
+			ServerKey: "classic_4",
+			Stage:     "error",
+			Error:     "连接失败 C:\\Users\\Alice\\test.ocx?token=xyz999",
+		},
+	})
+	mgr.mu.Unlock()
+	recordDiagEvent("[test] worker error for %s?pwd=hidden", "C:\\Users\\Alice\\app.log")
+
+	srv, err := StartServer(mgr, nil)
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL() + "/api/diagnostics")
+	if err != nil {
+		t.Fatalf("GET /api/diagnostics: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d", resp.StatusCode)
+	}
+	var payload struct {
+		Text string `json:"text"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	for _, forbidden := range []string{"private_user_999", "TopSecretPwd!88", "私密大号备注", "角色隐私昵称", "Alice", "xyz999", "hidden"} {
+		if strings.Contains(payload.Text, forbidden) {
+			t.Fatalf("diagnostics leaked forbidden string %q in:\n%s", forbidden, payload.Text)
+		}
+	}
+	for _, expected := range []string{"[DDT Hub 诊断信息]", "WebView2", "Flash OCX", "7road_classic/classic_4", "stage=error"} {
+		if !strings.Contains(payload.Text, expected) {
+			t.Fatalf("diagnostics missing expected section %q in:\n%s", expected, payload.Text)
+		}
+	}
+}
+
+func TestSessionSwitchAndOnlineTransitionFocusHooks(t *testing.T) {
+	store, err := account.OpenStore(filepath.Join(t.TempDir(), "store.json"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	mgr, err := NewManager(store)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	hooks := &countingHooks{}
+	mgr.SetHooks(hooks)
+
+	pid := os.Getpid()
+	fc1, err := worker.CreateFrameChannel(fmt.Sprintf("Local\\DDTHub_FocusTest_%d_1", pid))
+	if err != nil {
+		t.Fatalf("CreateFrameChannel 1: %v", err)
+	}
+	defer fc1.Close()
+	fc2, err := worker.CreateFrameChannel(fmt.Sprintf("Local\\DDTHub_FocusTest_%d_2", pid))
+	if err != nil {
+		t.Fatalf("CreateFrameChannel 2: %v", err)
+	}
+	defer fc2.Close()
+
+	fc1.SetActive(true)
+	fc2.SetActive(false)
+
+	mgr.mu.Lock()
+	mgr.activeSessionID = "sess_1"
+	mgr.sessions = []*managedSession{
+		{
+			view: SessionView{ID: "sess_1", AccountID: "acc_1", Username: "u1", ServerKey: "classic_4", Stage: "online", Active: true},
+			shm:  fc1,
+		},
+		{
+			view: SessionView{ID: "sess_2", AccountID: "acc_2", Username: "u2", ServerKey: "classic_4", Stage: "loading", Active: false},
+			shm:  fc2,
+		},
+	}
+	mgr.mu.Unlock()
+
+	// 1. Background session transitioning loading -> online must NOT request stage focus steal!
+	mgr.HandleWorkerReport(worker.WorkerReport{SessionID: "sess_2", AccountID: "acc_2", Stage: "online"})
+	if hooks.focusStageCount != 0 {
+		t.Fatalf("background session becoming online must NOT request stage focus; got focusStageCount=%d", hooks.focusStageCount)
+	}
+	if !fc1.IsActive() || fc2.IsActive() {
+		t.Fatalf("expected strictly only sess_1 active in shm; got fc1=%v fc2=%v", fc1.IsActive(), fc2.IsActive())
+	}
+
+	// 2. Explicit switch via ActivateSession (list click) -> strictly sess_2 active, FocusSeq bumped, focusStage=true
+	seq1Before := fc1.FocusSeq()
+	seq2Before := fc2.FocusSeq()
+	if err := mgr.ActivateSession("sess_2"); err != nil {
+		t.Fatalf("ActivateSession(sess_2): %v", err)
+	}
+	if fc1.IsActive() || !fc2.IsActive() {
+		t.Fatalf("expected strictly only sess_2 active after switch; got fc1=%v fc2=%v", fc1.IsActive(), fc2.IsActive())
+	}
+	if fc2.FocusSeq() != seq2Before+1 || fc1.FocusSeq() != seq1Before {
+		t.Fatalf("expected only target session FocusSeq to increment; fc1=%d->%d fc2=%d->%d",
+			seq1Before, fc1.FocusSeq(), seq2Before, fc2.FocusSeq())
+	}
+	if hooks.focusStageCount != 1 {
+		t.Fatalf("expected focusStageCount=1 after ActivateSession, got %d", hooks.focusStageCount)
+	}
+
+	// 3. Cycle button / Ctrl+Tab switch via ActivateRelativeSession(+1) -> wraps back to sess_1 with focusStage=true
+	mgr.ActivateRelativeSession(1)
+	if !fc1.IsActive() || fc2.IsActive() {
+		t.Fatalf("expected strictly only sess_1 active after cycle; got fc1=%v fc2=%v", fc1.IsActive(), fc2.IsActive())
+	}
+	if fc1.FocusSeq() != seq1Before+1 {
+		t.Fatalf("expected fc1 FocusSeq incremented on cycle; got %d", fc1.FocusSeq())
+	}
+	if hooks.focusStageCount != 2 {
+		t.Fatalf("expected focusStageCount=2 after cycle, got %d", hooks.focusStageCount)
+	}
+
+	// 4. Ctrl+2 shortcut switch via ActivateSessionByIndex(2) while sess_2 is loading -> then online transition re-focuses!
+	mgr.mu.Lock()
+	mgr.sessions[1].view.Stage = "loading"
+	mgr.mu.Unlock()
+	mgr.ActivateSessionByIndex(2)
+	if hooks.focusStageCount != 3 || !fc2.IsActive() || fc1.IsActive() {
+		t.Fatalf("expected ActivateSessionByIndex(2) to activate sess_2 exclusively")
+	}
+	mgr.HandleWorkerReport(worker.WorkerReport{SessionID: "sess_2", AccountID: "acc_2", Stage: "online"})
+	if hooks.focusStageCount != 4 {
+		t.Fatalf("expected active session transitioning loading -> online to trigger stage focus handoff; got %d", hooks.focusStageCount)
+	}
+}
+
+func TestBackgroundSyncModePreferencesAndSHMHotSwitch(t *testing.T) {
+	store, err := account.OpenStore(filepath.Join(t.TempDir(), "store.json"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	mgr, err := NewManager(store)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	uiFS, err := web.DistFS()
+	if err != nil {
+		t.Fatalf("DistFS: %v", err)
+	}
+	srv, err := StartServer(mgr, uiFS)
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+
+	// Default must be "off" (boot loading guard only)
+	if got := store.Preferences().BackgroundSyncMode; got != "off" {
+		t.Fatalf("expected default background_sync_mode='off', got %q", got)
+	}
+
+	fc, err := worker.CreateFrameChannel(fmt.Sprintf("Local\\DDTHubTestBgSync_%d", time.Now().UnixNano()))
+	if err != nil {
+		t.Fatalf("CreateFrameChannel: %v", err)
+	}
+	defer fc.Close()
+
+	mgr.mu.Lock()
+	mgr.sessions = []*managedSession{{
+		view: SessionView{ID: "sess_bg_1", AccountID: "acc_bg_1", Stage: "online"},
+		shm:  fc,
+	}}
+	mgr.mu.Unlock()
+
+	for _, tc := range []struct {
+		mode string
+		code int32
+	}{
+		{"smart", worker.BackgroundSyncSmart},
+		{"always", worker.BackgroundSyncAlways},
+		{"off", worker.BackgroundSyncOff},
+	} {
+		resp, err := http.Post(srv.URL()+"/api/preferences", "application/json",
+			bytes.NewBufferString(`{"background_sync_mode":"`+tc.mode+`"}`))
+		if err != nil || resp.StatusCode != 200 {
+			t.Fatalf("POST /api/preferences (%s) failed: err=%v resp=%v", tc.mode, err, resp)
+		}
+		var pref account.Preferences
+		_ = json.NewDecoder(resp.Body).Decode(&pref)
+		_ = resp.Body.Close()
+		if pref.BackgroundSyncMode != tc.mode {
+			t.Fatalf("expected persisted mode=%q, got %q", tc.mode, pref.BackgroundSyncMode)
+		}
+		if fc.BackgroundSyncMode() != tc.code {
+			t.Fatalf("expected live SHM code=%d for mode=%q, got %d", tc.code, tc.mode, fc.BackgroundSyncMode())
+		}
+	}
+
+	badResp, err := http.Post(srv.URL()+"/api/preferences", "application/json",
+		bytes.NewBufferString(`{"background_sync_mode":"invalid_tier"}`))
+	if err != nil {
+		t.Fatalf("POST invalid background_sync_mode: %v", err)
+	}
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid background_sync_mode, got %d", badResp.StatusCode)
+	}
+}

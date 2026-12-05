@@ -1,0 +1,78 @@
+# Open DDT Hub 架构设计说明
+
+本文档说明 Open DDT Hub 的核心运行架构、原生宿主机制、多账号隔离模型及被动协议感知方案。
+
+---
+
+## 1. 总体分层架构
+
+```text
++-------------------------------------------------------------------+
+|  Main Shell (OpenDDTHub.exe)                                      |
+|  Win32 主窗体 (Per-Monitor DPI v2) + 嵌入式 WebView2 Vue 3 工作台    |
+|  - 分组账号管理 (DPAPI 加密 store.json)                            |
+|  - 本地 HTTP/SSE 控制面 (127.0.0.1)                                |
+|  - WebView2 隔离登录页 (7road / QQGame / 4399)                     |
+|  - 屏幕参考线透明浮层 (GDI+/LayeredWindow) & 独立力度表浮窗           |
++-----------------------------+-------------------------------------+
+                              | stdin (LaunchPayload)
+                              | 256B 无锁 SHM + stdout JSON 事件流
+                              v
++-------------------------------------------------------------------+
+|  Isolated Worker (--worker, per logged-in account, Win32 JobObj)  |
+|  - 独立 WinINet Cookie 环境 + 独立 WASAPI 音频会话                   |
+|  - 本地被动桥接 ClassicBridge (127.0.0.1 HTTP + TCP + 843 Policy)   |
+|  - RoomTracker 只读解帧器 (频道 / 房号 / 副本战斗 / 回合倒计时)       |
+|  - Flash 19 ActiveX 宿主 (LoadLibraryW + DllGetClassObject)        |
+|    * 严格 5:3 StageReferance ScaleGuard 自愈                       |
+|    * GDI32 IAT Hook: 宋体 -> Microsoft YaHei UI 灰度抗锯齿          |
+|    * timeGetTime / QPC IAT Hook: 毫秒级平滑时间轴变速               |
+|    * RectVisible / IsWindowVisible / EcoQoS: 三层后台防降频同步     |
++-------------------------------------------------------------------+
+```
+
+---
+
+## 2. 免注册表 Flash 19 原生宿主与 `DirectNative` 渲染
+
+### 2.1 零注册表 ActiveX 加载（`internal/flashhost`）
+- 传统浏览器或普通 ActiveX 控件容器依赖系统注册表 `HKCR\CLSID\{D27CDB6E-AE6D-11cf-96B8-444553540000}`，未安装系统级 Flash 时无法运行。
+- Open DDT Hub 在工作进程内通过 `LoadLibraryW` 加载本地经过 SHA-256 校验的 `Flash64_19_0_0_162.ocx`，直接调用导出的 `DllGetClassObject` 获取 `IClassFactory` 并创建 `IShockwaveFlash` COM 实例，全程无需管理员权限与注册表写入。
+
+### 2.2 严格 `5:3` 等比缩放与两段式 `ScaleGuard` 自愈
+- 经典服 `Loading.swf` 加载初期会强制将舞台设为 `stage.scaleMode = "noScale"` 且 `stage.align = "TL"`；若此时宿主窗口尺寸并非 `1000×600`，游戏内部的 `StageReferance.stageWidth / stageHeight` 会永久锁死在错误宽高，造成居中弹窗（如系统提示框）明显向右下角偏移。
+- **两段式自愈机制**：`ScaleGuard` 检测到客户端进入 `NoScale` 时，短暂将 ActiveX `SetObjectRects` 归位至 `1000×600` 保持约 2 帧使游戏 `Event.RESIZE` 完成初始化，随后切换 `ScaleMode = "ShowAll"` 并铺满主壳右区严格内接的 `5:3` 游戏视口，兼顾无黑边、锐利矢量渲染与 `0.0px` 鼠标点击映射精度。
+
+### 2.3 Mac 风格字体抗锯齿与时间轴变速
+- **GDI32 IAT 字体映射（`font_hook_windows.go`）**：经典服默认以 `PROOF_QUALITY` 请求 GBK `宋体`/`新宋体` 1 位点阵字体。通过仅对 `Flash64_19_0_0_162.ocx` 自身 PE64 导入表中的 `CreateFontIndirectA/W` 执行进程内 IAT Hook，将其重映射为 `Microsoft YaHei UI` + `ANTIALIASED_QUALITY` + `OUT_TT_ONLY_PRECIS`。可在设置中实时开关（重启对应账号进程恢复 100% 原生宋体输出）。
+- **时间轴变速（`speed_hook_windows.go`）**：拦截 `Flash64_19_0_0_162.ocx` 导入的 `timeGetTime`、`QueryPerformanceCounter` 与 `GetTickCount`，以连续时间累积器（Cumulative Time Accumulator）维持单调不回退的虚拟时钟，避免切倍速瞬间动画闪跳或断流。
+
+### 2.4 三层后台防降频与智能同步（`bg_sync_windows.go` & `internal/worker/bg_policy.go`）
+- Adobe Flash 19 在窗口隐藏时通过 `IsWindowVisible`、`IsIconic` 与 GDI `RectVisible` 识别不可见状态并主动降频至约 `3.3fps`，导致切后台挂机或副本过图卡死。
+- Open DDT Hub 在 `Flash64_19_0_0_162.ocx` 导入表上按需启用可见性响应，结合 `SetProcessInformation(ProcessPowerThrottling)` 关闭 Windows EcoQoS 节流，支持三种后台模式：
+  - `off`：切入后台立即允许降频省电；进服加载期仍自动保护防卡死。
+  - `smart`（推荐）：依据 `RoomTracker` 实时感知，在进入游戏后 15s 加载期或处于副本/战斗状态期间保持 25fps 全速同步，平时在主城或大厅自动回落省电。
+  - `always`：始终维持后台 25fps 同步。
+
+---
+
+## 3. 多渠道 WebView2 登录与无缝接管
+
+- 通过 `internal/protocol/channels.go` 与 `internal/shell/channel_browser_windows.go` 统一抽象 **第七大道经典服**、**QQ 游戏大厅** 与 **4399 怀旧版** 渠道配置。
+- 每个账号使用独立的 `UserDataFolder`，保障 Cookie、扫码态与会话互相隔离；用户完成官方登录页面（支持安全预填账号密码或扫码/短信登录）并选区进入游戏页后，外壳自动提取 `Loading.swf` 与 `FlashVars` 参数并移交给隔离的原生 Flash 工作子进程启动。
+
+---
+
+## 4. 本地被动协议透明桥接与回合提醒
+
+- `internal/protocol/bridge.go` 在工作进程本地启动 `127.0.0.1` 透明 HTTP 与 TCP 转发器（含本地 `843` / 内联 `<policy-file-request/>` 策略响应）：仅在发往 Flash 的 `config.xml` 与 `ServerList.ashx` 响应中将通讯指向本地回环端口，不安装系统驱动，不修改任何 SWF，不向服务端注入额外数据包。
+- `internal/protocol/stream_codec.go` 通过比对经典服服务端下行首包已知 20 字节包头结构纯数学还原出 8 字节滚动会话密钥（并校验 `(0x77 + sum(plain[6:])) & 0x7F7F`），无需内存读取即可连续解码双向明文业务帧。
+- `internal/protocol/room_tracker.go` 基于解帧结果被动维护 `RoomState`（频道号、房间号、副本名称、难度、`InBattle`、`MyTurn` 与回合截止时间戳 `TurnDeadlineMs`），并在界面高亮闪烁提示 + 触发可控 WebAudio 轮到出手音效。
+
+---
+
+## 5. 多账号进程隔离与存储安全
+
+- **主从通信**：主壳不直接读取或解析子进程私有内存；`stdin` 一次性传递 `LaunchPayload`（避免出现在任务管理器命令行参数中），游戏期间仅通过 `stdout` JSON Lines 上报状态及 256 字节无锁共享内存 (`shm_windows.go`) 实时调节视口坐标、焦点与快捷键。
+- **窗口焦点保护与僵尸防护**：每个子进程加入同一个 Windows Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`），主壳意外崩溃或强杀时操作系统自动清理全部后台 Flash 进程。
+- **凭证安全**：`internal/account/dpapi_windows.go` 调用 Windows CryptProtectData/CryptUnprotectData 对保存的密码密文进行本机用户态绑定加密；日志收集与问题排查诊断面板会对所有 URL 参数及 Cookie 凭据执行正则脱敏。

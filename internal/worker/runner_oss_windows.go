@@ -1,0 +1,15 @@
+//go:build windows
+
+package worker
+
+import "ddt-hub/internal/protocol"
+
+func resolveDirectWorkerLaunch(payload *LaunchPayload, sendReport func(WorkerReport)) (*protocol.GameLaunchParams, bool) {
+	payload.Password = ""
+	sendReport(WorkerReport{
+		Stage:     "error",
+		ErrorCode: "browser_login_required",
+		Error:     "请通过内嵌浏览器完成登录后进入游戏",
+	})
+	return nil, false
+}

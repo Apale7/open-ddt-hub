@@ -1,0 +1,84 @@
+import type { Component } from 'vue'
+import type { AppState, ChannelOption, ClassicServerOption } from '../types'
+
+export interface EditionConfig {
+  appName: string
+  missingOcxText: string
+  runtimeSubtitle: string
+  extraDrawerTitle: string
+  extraSettingsTabs: Array<{ key: string; label: string; icon: 'monitor' | 'ruler' | 'keyboard' | 'crown' | 'folder-open'; insertBefore?: string }>
+  buildFallbackChannels: (servers4399: ClassicServerOption[]) => ChannelOption[]
+  trackPV: (view: string) => void
+  settingsButtonTitle: (state: AppState | null, fallback: string) => string
+  settingsButtonTargetTab: (state: AppState | null) => string
+  LaunchpadHeaderExtra: Component | null
+  SettingsBadge: Component | null
+  LaunchpadAlerts: Component | null
+  RailExtra: Component | null
+  SidebarExtra: Component | null
+  ExtDrawer: Component | null
+  SettingsExtraTab: Component | null
+  SettingsVersionCard: Component | null
+  RuntimeSetupAction: Component | null
+  RuntimeFooterSection: Component | null
+}
+
+export const edition: EditionConfig = {
+  appName: 'Open DDT Hub',
+  missingOcxText: '尚未检测到 Flash64_19_0_0_162.ocx 运行时组件，启动游戏前请先在设置中导入本地 OCX 文件。',
+  runtimeSubtitle: '运行数据存储模式、Flash 缓存及本地 OCX 运行时组件管理',
+  extraDrawerTitle: '',
+  extraSettingsTabs: [],
+  buildFallbackChannels: (servers4399: ClassicServerOption[]) => [
+    {
+      id: '7road_classic',
+      name: '第七大道经典服',
+      short_name: '七道',
+      auth_mode: 'browser_login',
+      requires_server: true,
+      default_server_key: 'classic_4',
+      password_optional: true,
+      account_label: '用户名',
+      account_hint: '输入第七大道官网账号',
+      password_hint: '选填：填密码将由本机加密保存并在官网登录页自动预填；留空支持扫码或手动登录',
+    },
+    {
+      id: 'qqgame_classic',
+      name: 'QQ游戏大厅',
+      short_name: '腾讯',
+      auth_mode: 'browser_login',
+      requires_server: false,
+      default_server_key: 'qqgame_classic',
+      password_optional: true,
+      account_label: 'QQ 号',
+      account_hint: '输入 QQ 号或标识，用于区分多开账号',
+      password_hint: '留空支持扫码 / 快捷登录；填密码将由本机加密保存并在 QQ 登录页自动预填',
+    },
+    {
+      id: '4399_classic',
+      name: '4399怀旧版',
+      short_name: '4399',
+      auth_mode: 'browser_login',
+      requires_server: true,
+      default_server_key: '4399_s3',
+      password_optional: true,
+      account_label: '4399 账号',
+      account_hint: '输入 4399 用户名 / 手机号，用于区分多开账号',
+      password_hint: '选填：填密码将由本机加密保存并在 4399 登录页自动预填；留空支持二维码 / 短信登录',
+      servers: servers4399,
+    },
+  ],
+  trackPV: () => {},
+  settingsButtonTitle: (_state: AppState | null, fallback: string) => fallback,
+  settingsButtonTargetTab: () => '',
+  LaunchpadHeaderExtra: null,
+  SettingsBadge: null,
+  LaunchpadAlerts: null,
+  RailExtra: null,
+  SidebarExtra: null,
+  ExtDrawer: null,
+  SettingsExtraTab: null,
+  SettingsVersionCard: null,
+  RuntimeSetupAction: null,
+  RuntimeFooterSection: null,
+}

@@ -1,0 +1,672 @@
+//go:build windows
+
+package shell
+
+import (
+	"bytes"
+	"net/url"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+	"unsafe"
+
+	"github.com/jchv/go-webview2/pkg/edge"
+	"golang.org/x/sys/windows"
+)
+
+// Verified Microsoft WebView2 COM interface IDs and vtable slot offsets (matching WebView2.h ABI).
+const (
+	// IUnknown
+	vtblIUnknownQueryInterface = 0
+	vtblIUnknownAddRef         = 1
+	vtblIUnknownRelease        = 2
+
+	// ICoreWebView2Controller (matching edge/ICoreWebView2Controller.go)
+	vtblControllerClose           = 24
+	vtblControllerGetCoreWebView2 = 25
+
+	// ICoreWebView2 (matching edge/corewebview2.go)
+	vtblWebViewNavigate              = 5
+	vtblWebViewAddNewWindowRequested = 44
+
+	// ICoreWebView2_2 (IID {9E8F0CF8-E670-4B5E-B2BC-73E061E3184C}, matching edge/ICoreWebView2_2.go)
+	vtblWebView2AddWebResourceResponseReceived = 61
+	vtblWebView2GetCookieManager               = 66
+
+	// ICoreWebView2NewWindowRequestedEventArgs
+	vtblNewWindowArgsGetUri     = 3
+	vtblNewWindowArgsPutHandled = 6
+
+	// ICoreWebView2WebResourceRequest (matching edge/ICoreWebView2WebResourceRequest.go)
+	vtblWebResourceRequestGetUri     = 3
+	vtblWebResourceRequestGetHeaders = 9
+
+	// ICoreWebView2HttpRequestHeaders
+	vtblHttpReqHeadersGetHeader = 3
+
+	// ICoreWebView2WebResourceResponseReceivedEventArgs
+	vtblRespReceivedArgsGetRequest  = 3
+	vtblRespReceivedArgsGetResponse = 4
+
+	// ICoreWebView2WebResourceResponseView
+	vtblRespViewGetStatusCode = 4
+	vtblRespViewGetContent    = 6
+
+	// ISequentialStream / IStream
+	vtblStreamRead = 3
+
+	// ICoreWebView2CookieManager
+	vtblCookieMgrGetCookies       = 5
+	vtblCookieMgrDeleteAllCookies = 10
+
+	// ICoreWebView2CookieList
+	vtblCookieListGetCount        = 3
+	vtblCookieListGetValueAtIndex = 4
+
+	// ICoreWebView2Cookie
+	vtblCookieGetName   = 3
+	vtblCookieGetValue  = 4
+	vtblCookieGetDomain = 6
+	vtblCookieGetPath   = 7
+)
+
+var iidICoreWebView2_2 = edge.NewGUID("{9E8F0CF8-E670-4B5E-B2BC-73E061E3184C}")
+
+// wv2CookieEntry represents a single cookie retrieved from WebView2's ICoreWebView2CookieManager (including HttpOnly).
+type wv2CookieEntry struct {
+	Name   string
+	Value  string
+	Domain string
+	Path   string
+}
+
+func comVtblFn(obj uintptr, slot uintptr) uintptr {
+	vtbl := *(*uintptr)(unsafe.Pointer(obj))
+	return *(*uintptr)(unsafe.Pointer(vtbl + slot*unsafe.Sizeof(uintptr(0))))
+}
+
+func comRelease(obj uintptr) {
+	if obj == 0 {
+		return
+	}
+	_, _, _ = syscall.SyscallN(comVtblFn(obj, vtblIUnknownRelease), obj)
+}
+
+func comReadCoTaskString(ptr *uint16) string {
+	if ptr == nil {
+		return ""
+	}
+	s := windows.UTF16PtrToString(ptr)
+	windows.CoTaskMemFree(unsafe.Pointer(ptr))
+	return s
+}
+
+// Generic reusable COM 2-argument event/completion handler (allocates syscall callbacks only once per process).
+type wv2TwoArgVtbl struct {
+	QueryInterface uintptr
+	AddRef         uintptr
+	Release        uintptr
+	Invoke         uintptr
+}
+
+type wv2TwoArgHandler struct {
+	vtbl     *wv2TwoArgVtbl
+	id       uintptr
+	refCount atomic.Int32
+}
+
+type wv2HandlerEntry struct {
+	handler *wv2TwoArgHandler
+	pinner  runtime.Pinner
+	fn      func(arg1, arg2 uintptr) uintptr
+}
+
+var (
+	wv2VtblOnce      sync.Once
+	wv2SharedVtbl    wv2TwoArgVtbl
+	wv2HandlerNextID atomic.Uintptr
+	wv2HandlerStore  sync.Map // id -> *wv2HandlerEntry
+)
+
+func initWV2SharedVtbl() {
+	wv2VtblOnce.Do(func() {
+		wv2SharedVtbl = wv2TwoArgVtbl{
+			QueryInterface: syscall.NewCallback(func(this, riid, ppv uintptr) uintptr {
+				if ppv != 0 {
+					*(*uintptr)(unsafe.Pointer(ppv)) = this
+				}
+				if this != 0 {
+					h := (*wv2TwoArgHandler)(unsafe.Pointer(this))
+					h.refCount.Add(1)
+				}
+				return 0 // S_OK
+			}),
+			AddRef: syscall.NewCallback(func(this uintptr) uintptr {
+				if this == 0 {
+					return 1
+				}
+				h := (*wv2TwoArgHandler)(unsafe.Pointer(this))
+				return uintptr(h.refCount.Add(1))
+			}),
+			Release: syscall.NewCallback(func(this uintptr) uintptr {
+				if this == 0 {
+					return 0
+				}
+				h := (*wv2TwoArgHandler)(unsafe.Pointer(this))
+				rem := h.refCount.Add(-1)
+				if rem <= 0 {
+					if raw, ok := wv2HandlerStore.LoadAndDelete(h.id); ok {
+						entry := raw.(*wv2HandlerEntry)
+						entry.pinner.Unpin()
+					}
+					return 0
+				}
+				return uintptr(rem)
+			}),
+			Invoke: syscall.NewCallback(func(this, arg1, arg2 uintptr) uintptr {
+				if this == 0 {
+					return 0
+				}
+				h := (*wv2TwoArgHandler)(unsafe.Pointer(this))
+				if raw, ok := wv2HandlerStore.Load(h.id); ok {
+					entry := raw.(*wv2HandlerEntry)
+					if entry.fn != nil {
+						return entry.fn(arg1, arg2)
+					}
+				}
+				return 0
+			}),
+		}
+	})
+}
+
+func newWV2TwoArgHandler(fn func(arg1, arg2 uintptr) uintptr) (ptr uintptr, release func()) {
+	initWV2SharedVtbl()
+	id := wv2HandlerNextID.Add(1)
+	h := &wv2TwoArgHandler{
+		vtbl: &wv2SharedVtbl,
+		id:   id,
+	}
+	h.refCount.Store(1)
+	entry := &wv2HandlerEntry{
+		handler: h,
+		fn:      fn,
+	}
+	entry.pinner.Pin(h)
+	entry.pinner.Pin(&wv2SharedVtbl)
+	wv2HandlerStore.Store(id, entry)
+
+	var once sync.Once
+	rel := func() {
+		once.Do(func() {
+			rem := h.refCount.Add(-1)
+			if rem <= 0 {
+				if raw, ok := wv2HandlerStore.LoadAndDelete(id); ok {
+					e := raw.(*wv2HandlerEntry)
+					e.pinner.Unpin()
+				}
+			}
+		})
+	}
+	return uintptr(unsafe.Pointer(h)), rel
+}
+
+// wv2CloseController calls ICoreWebView2Controller::Close so WebView2 terminates its renderer
+// and releases all file locks on the isolated channel profile directory.
+func wv2CloseController(ctrl *edge.ICoreWebView2Controller) {
+	if ctrl == nil {
+		return
+	}
+	obj := uintptr(unsafe.Pointer(ctrl))
+	_, _, _ = syscall.SyscallN(comVtblFn(obj, vtblControllerClose), obj)
+}
+
+// wv2GetCoreWebView2 extracts an AddRef'd ICoreWebView2* from ICoreWebView2Controller.
+// Caller must comRelease the returned pointer.
+func wv2GetCoreWebView2(ctrl *edge.ICoreWebView2Controller) uintptr {
+	if ctrl == nil {
+		return 0
+	}
+	obj := uintptr(unsafe.Pointer(ctrl))
+	var wv uintptr
+	hr, _, _ := syscall.SyscallN(comVtblFn(obj, vtblControllerGetCoreWebView2), obj, uintptr(unsafe.Pointer(&wv)))
+	if int32(hr) < 0 {
+		return 0
+	}
+	return wv
+}
+
+// wv2QueryWebView2_2 queries ICoreWebView2_2* from ICoreWebView2*.
+// Caller must comRelease the returned pointer.
+func wv2QueryWebView2_2(wv uintptr) uintptr {
+	if wv == 0 || iidICoreWebView2_2 == nil {
+		return 0
+	}
+	var wv2 uintptr
+	hr, _, _ := syscall.SyscallN(
+		comVtblFn(wv, vtblIUnknownQueryInterface),
+		wv,
+		uintptr(unsafe.Pointer(iidICoreWebView2_2)),
+		uintptr(unsafe.Pointer(&wv2)),
+	)
+	if int32(hr) < 0 {
+		return 0
+	}
+	return wv2
+}
+
+// wv2Navigate navigates an ICoreWebView2* directly.
+func wv2Navigate(wv uintptr, targetURL string) {
+	if wv == 0 || targetURL == "" {
+		return
+	}
+	u16, err := windows.UTF16PtrFromString(targetURL)
+	if err != nil {
+		return
+	}
+	_, _, _ = syscall.SyscallN(comVtblFn(wv, vtblWebViewNavigate), wv, uintptr(unsafe.Pointer(u16)))
+}
+
+// wv2ReadRequestHeader extracts a single HTTP request header (e.g. "Cookie" or "Referer") from ICoreWebView2WebResourceRequest.
+func wv2ReadRequestHeader(reqObj uintptr, name string) string {
+	if reqObj == 0 || name == "" {
+		return ""
+	}
+	var hdrs uintptr
+	hr, _, _ := syscall.SyscallN(comVtblFn(reqObj, vtblWebResourceRequestGetHeaders), reqObj, uintptr(unsafe.Pointer(&hdrs)))
+	if int32(hr) < 0 || hdrs == 0 {
+		return ""
+	}
+	defer comRelease(hdrs)
+
+	n16, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		return ""
+	}
+	var valPtr *uint16
+	hr, _, _ = syscall.SyscallN(comVtblFn(hdrs, vtblHttpReqHeadersGetHeader), hdrs, uintptr(unsafe.Pointer(n16)), uintptr(unsafe.Pointer(&valPtr)))
+	if int32(hr) < 0 || valPtr == nil {
+		return ""
+	}
+	return comReadCoTaskString(valPtr)
+}
+
+func wv2ReadRequestURI(reqObj uintptr) string {
+	if reqObj == 0 {
+		return ""
+	}
+	var uriPtr *uint16
+	hr, _, _ := syscall.SyscallN(comVtblFn(reqObj, vtblWebResourceRequestGetUri), reqObj, uintptr(unsafe.Pointer(&uriPtr)))
+	if int32(hr) < 0 || uriPtr == nil {
+		return ""
+	}
+	return comReadCoTaskString(uriPtr)
+}
+
+// wv2AddNewWindowRequested registers a handler that cancels external popups and passes the target URI to onPopup.
+func wv2AddNewWindowRequested(wv uintptr, onPopup func(uri string)) (release func()) {
+	if wv == 0 {
+		return func() {}
+	}
+	hPtr, rel := newWV2TwoArgHandler(func(_, args uintptr) uintptr {
+		if args == 0 {
+			return 0
+		}
+		var uriPtr *uint16
+		hr, _, _ := syscall.SyscallN(comVtblFn(args, vtblNewWindowArgsGetUri), args, uintptr(unsafe.Pointer(&uriPtr)))
+		uri := ""
+		if int32(hr) >= 0 && uriPtr != nil {
+			uri = comReadCoTaskString(uriPtr)
+		}
+		// Always block external browser popups; keep navigation inside our controlled WebView2.
+		_, _, _ = syscall.SyscallN(comVtblFn(args, vtblNewWindowArgsPutHandled), args, 1)
+		if onPopup != nil && uri != "" {
+			onPopup(uri)
+		}
+		return 0
+	})
+	var token int64
+	hr, _, _ := syscall.SyscallN(comVtblFn(wv, vtblWebViewAddNewWindowRequested), wv, hPtr, uintptr(unsafe.Pointer(&token)))
+	if int32(hr) < 0 {
+		rel()
+		return func() {}
+	}
+	return rel
+}
+
+// wv2AddWebResourceResponseReceived inspects committed HTTP responses (including Default.aspx HTML)
+// without re-fetching one-time auth URLs.
+func wv2AddWebResourceResponseReceived(wv2 uintptr, onResponse func(uri string, status int, cookieHdr, refererHdr string, respView uintptr)) (release func()) {
+	if wv2 == 0 {
+		return func() {}
+	}
+	hPtr, rel := newWV2TwoArgHandler(func(_, args uintptr) uintptr {
+		if args == 0 || onResponse == nil {
+			return 0
+		}
+		var reqObj uintptr
+		hr, _, _ := syscall.SyscallN(comVtblFn(args, vtblRespReceivedArgsGetRequest), args, uintptr(unsafe.Pointer(&reqObj)))
+		if int32(hr) < 0 || reqObj == 0 {
+			return 0
+		}
+		defer comRelease(reqObj)
+
+		uri := wv2ReadRequestURI(reqObj)
+		if uri == "" {
+			return 0
+		}
+		var respView uintptr
+		hr, _, _ = syscall.SyscallN(comVtblFn(args, vtblRespReceivedArgsGetResponse), args, uintptr(unsafe.Pointer(&respView)))
+		if int32(hr) < 0 || respView == 0 {
+			return 0
+		}
+		defer comRelease(respView)
+
+		var status int32
+		_, _, _ = syscall.SyscallN(comVtblFn(respView, vtblRespViewGetStatusCode), respView, uintptr(unsafe.Pointer(&status)))
+		ck := wv2ReadRequestHeader(reqObj, "Cookie")
+		ref := wv2ReadRequestHeader(reqObj, "Referer")
+		onResponse(uri, int(status), ck, ref, respView)
+		return 0
+	})
+	var token int64
+	hr, _, _ := syscall.SyscallN(comVtblFn(wv2, vtblWebView2AddWebResourceResponseReceived), wv2, hPtr, uintptr(unsafe.Pointer(&token)))
+	if int32(hr) < 0 {
+		rel()
+		return func() {}
+	}
+	return rel
+}
+
+// wv2ReadResponseContentAsync reads up to maxBytes of the committed response body from ICoreWebView2WebResourceResponseView.
+func wv2ReadResponseContentAsync(respView uintptr, maxBytes int, done func(body []byte)) {
+	if respView == 0 || done == nil {
+		return
+	}
+	if maxBytes <= 0 {
+		maxBytes = 512 * 1024
+	}
+	var rel func()
+	var hPtr uintptr
+	hPtr, rel = newWV2TwoArgHandler(func(errCode, stream uintptr) uintptr {
+		time.AfterFunc(2*time.Second, rel)
+		if int32(errCode) < 0 || stream == 0 {
+			return 0
+		}
+		data := readCOMStream(stream, maxBytes)
+		if len(data) > 0 {
+			done(data)
+		}
+		return 0
+	})
+	hr, _, _ := syscall.SyscallN(comVtblFn(respView, vtblRespViewGetContent), respView, hPtr)
+	if int32(hr) < 0 {
+		rel()
+	}
+}
+
+func readCOMStream(stream uintptr, maxBytes int) []byte {
+	if stream == 0 || maxBytes <= 0 {
+		return nil
+	}
+	var out bytes.Buffer
+	buf := make([]byte, 8192)
+	for out.Len() < maxBytes {
+		toRead := len(buf)
+		if rem := maxBytes - out.Len(); rem < toRead {
+			toRead = rem
+		}
+		var nRead uint32
+		hr, _, _ := syscall.SyscallN(
+			comVtblFn(stream, vtblStreamRead),
+			stream,
+			uintptr(unsafe.Pointer(&buf[0])),
+			uintptr(toRead),
+			uintptr(unsafe.Pointer(&nRead)),
+		)
+		if int32(hr) < 0 || nRead == 0 {
+			break
+		}
+		out.Write(buf[:nRead])
+		if nRead < uint32(toRead) {
+			break
+		}
+	}
+	return out.Bytes()
+}
+
+// wv2GetAllCookiesAsync queries ICoreWebView2CookieManager::GetCookies("") to capture all cookies
+// (including HttpOnly & Secure cookies) from this WebView2's isolated profile.
+func wv2GetAllCookiesAsync(wv2 uintptr, done func(cookies []wv2CookieEntry, ok bool)) {
+	if wv2 == 0 {
+		if done != nil {
+			done(nil, false)
+		}
+		return
+	}
+	var mgr uintptr
+	hr, _, _ := syscall.SyscallN(comVtblFn(wv2, vtblWebView2GetCookieManager), wv2, uintptr(unsafe.Pointer(&mgr)))
+	if int32(hr) < 0 || mgr == 0 {
+		if done != nil {
+			done(nil, false)
+		}
+		return
+	}
+	defer comRelease(mgr)
+
+	emptyURI, _ := windows.UTF16PtrFromString("")
+	var rel func()
+	var hPtr uintptr
+	hPtr, rel = newWV2TwoArgHandler(func(errCode, list uintptr) uintptr {
+		time.AfterFunc(2*time.Second, rel)
+		if int32(errCode) < 0 || list == 0 {
+			if done != nil {
+				done(nil, false)
+			}
+			return 0
+		}
+		var count uint32
+		_, _, _ = syscall.SyscallN(comVtblFn(list, vtblCookieListGetCount), list, uintptr(unsafe.Pointer(&count)))
+		entries := make([]wv2CookieEntry, 0, count)
+		for i := uint32(0); i < count; i++ {
+			var ck uintptr
+			hr2, _, _ := syscall.SyscallN(comVtblFn(list, vtblCookieListGetValueAtIndex), list, uintptr(i), uintptr(unsafe.Pointer(&ck)))
+			if int32(hr2) < 0 || ck == 0 {
+				continue
+			}
+			var nameP, valP, domP, pathP *uint16
+			_, _, _ = syscall.SyscallN(comVtblFn(ck, vtblCookieGetName), ck, uintptr(unsafe.Pointer(&nameP)))
+			_, _, _ = syscall.SyscallN(comVtblFn(ck, vtblCookieGetValue), ck, uintptr(unsafe.Pointer(&valP)))
+			_, _, _ = syscall.SyscallN(comVtblFn(ck, vtblCookieGetDomain), ck, uintptr(unsafe.Pointer(&domP)))
+			_, _, _ = syscall.SyscallN(comVtblFn(ck, vtblCookieGetPath), ck, uintptr(unsafe.Pointer(&pathP)))
+			comRelease(ck)
+
+			name := comReadCoTaskString(nameP)
+			val := comReadCoTaskString(valP)
+			dom := comReadCoTaskString(domP)
+			pth := comReadCoTaskString(pathP)
+			if name != "" {
+				entries = append(entries, wv2CookieEntry{
+					Name:   name,
+					Value:  val,
+					Domain: dom,
+					Path:   pth,
+				})
+			}
+		}
+		if done != nil {
+			done(entries, true)
+		}
+		return 0
+	})
+
+	hr, _, _ = syscall.SyscallN(comVtblFn(mgr, vtblCookieMgrGetCookies), mgr, uintptr(unsafe.Pointer(emptyURI)), hPtr)
+	if int32(hr) < 0 {
+		rel()
+		if done != nil {
+			done(nil, false)
+		}
+	}
+}
+
+// wv2DeleteAllCookies clears all cookies via ICoreWebView2CookieManager::DeleteAllCookies (best-effort).
+func wv2DeleteAllCookies(wv2 uintptr) {
+	if wv2 == 0 {
+		return
+	}
+	var mgr uintptr
+	hr, _, _ := syscall.SyscallN(comVtblFn(wv2, vtblWebView2GetCookieManager), wv2, uintptr(unsafe.Pointer(&mgr)))
+	if int32(hr) < 0 || mgr == 0 {
+		return
+	}
+	defer comRelease(mgr)
+	_, _, _ = syscall.SyscallN(comVtblFn(mgr, vtblCookieMgrDeleteAllCookies), mgr)
+}
+
+// buildCookieMapFromEntries constructs a URL/domain -> "k1=v1; k2=v2" map matching the target game launch URLs
+// and their parent/sibling domains for WinINet synchronization and ClassicBridge upstream requests.
+func buildCookieMapFromEntries(entries []wv2CookieEntry, targetURLs []string, fallbackHeaders map[string]string) map[string]string {
+	out := make(map[string]string)
+
+	// Collect unique normalized target URLs + their origins (both http and https schemes for WinINet & bridge).
+	seenURLs := make(map[string]bool)
+	expandedTargets := make([]string, 0, len(targetURLs)*3)
+	relevantHosts := make(map[string]bool)
+
+	addTarget := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" || seenURLs[raw] {
+			return
+		}
+		u, err := url.Parse(raw)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return
+		}
+		seenURLs[raw] = true
+		expandedTargets = append(expandedTargets, raw)
+		host := strings.ToLower(u.Hostname())
+		relevantHosts[host] = true
+
+		for _, scheme := range []string{u.Scheme, "https", "http"} {
+			orig := scheme + "://" + u.Host + "/"
+			if !seenURLs[orig] {
+				seenURLs[orig] = true
+				expandedTargets = append(expandedTargets, orig)
+			}
+		}
+	}
+	for _, raw := range targetURLs {
+		addTarget(raw)
+	}
+
+	// Build per-target-URL Cookie header from CookieManager entries + fallback request headers.
+	for _, raw := range expandedTargets {
+		u, err := url.Parse(raw)
+		if err != nil {
+			continue
+		}
+		host := strings.ToLower(u.Hostname())
+		reqPath := u.Path
+		if reqPath == "" {
+			reqPath = "/"
+		}
+		seenNames := make(map[string]bool)
+		var pairs []string
+		for _, ck := range entries {
+			if !cookieDomainMatches(host, ck.Domain) || !cookiePathMatches(reqPath, ck.Path) {
+				continue
+			}
+			if seenNames[ck.Name] {
+				continue
+			}
+			seenNames[ck.Name] = true
+			pairs = append(pairs, ck.Name+"="+ck.Value)
+		}
+		for fbHost, fbHdr := range fallbackHeaders {
+			fbHost = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(fbHost), "."))
+			if fbHost == "" || (host != fbHost && !strings.HasSuffix(host, "."+fbHost)) {
+				continue
+			}
+			for _, seg := range strings.Split(fbHdr, ";") {
+				seg = strings.TrimSpace(seg)
+				eq := strings.IndexByte(seg, '=')
+				if eq <= 0 {
+					continue
+				}
+				n := strings.TrimSpace(seg[:eq])
+				if n == "" || seenNames[n] {
+					continue
+				}
+				seenNames[n] = true
+				pairs = append(pairs, seg)
+			}
+		}
+		if len(pairs) > 0 {
+			out[raw] = strings.Join(pairs, "; ")
+		}
+	}
+
+	// Also index domain-scoped cookies matching any relevant game/channel host so ClassicBridge
+	// can forward cookies to sibling subdomains referenced in config.xml (e.g. quest*.qqopenapp.com).
+	domainBuckets := make(map[string][]string)
+	domainSeen := make(map[string]map[string]bool)
+	for _, ck := range entries {
+		dom := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(ck.Domain), "."))
+		if dom == "" {
+			continue
+		}
+		matched := false
+		for h := range relevantHosts {
+			if cookieDomainMatches(h, ck.Domain) || strings.HasSuffix(dom, "."+h) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		if domainSeen[dom] == nil {
+			domainSeen[dom] = make(map[string]bool)
+		}
+		if domainSeen[dom][ck.Name] {
+			continue
+		}
+		domainSeen[dom][ck.Name] = true
+		domainBuckets[dom] = append(domainBuckets[dom], ck.Name+"="+ck.Value)
+	}
+	for dom, pairs := range domainBuckets {
+		if len(pairs) > 0 && out[dom] == "" {
+			out[dom] = strings.Join(pairs, "; ")
+		}
+	}
+
+	return out
+}
+
+func cookieDomainMatches(reqHost, cookieDomain string) bool {
+	reqHost = strings.ToLower(strings.TrimSpace(reqHost))
+	dom := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(cookieDomain), "."))
+	if reqHost == "" || dom == "" {
+		return false
+	}
+	return reqHost == dom || strings.HasSuffix(reqHost, "."+dom)
+}
+
+func cookiePathMatches(reqPath, cookiePath string) bool {
+	if cookiePath == "" || cookiePath == "/" {
+		return true
+	}
+	if reqPath == "" {
+		reqPath = "/"
+	}
+	if !strings.HasPrefix(reqPath, cookiePath) {
+		return false
+	}
+	if len(reqPath) == len(cookiePath) || strings.HasSuffix(cookiePath, "/") {
+		return true
+	}
+	return reqPath[len(cookiePath)] == '/'
+}

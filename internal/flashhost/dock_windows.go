@@ -1,0 +1,722 @@
+//go:build windows
+
+package flashhost
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"syscall"
+	"unsafe"
+)
+
+const (
+	// WmShellSwitchSession is posted to the main shell OwnerHWND when user presses Ctrl+1..9 inside a DirectNative Flash window.
+	WmShellSwitchSession = wmApp + 310
+	// WmShellHotkey is posted to the main shell OwnerHWND when a configured app shortcut (e.g. toggle guides/speed) is pressed inside Flash.
+	WmShellHotkey = wmApp + 311
+	// WmShellCycleSession is posted to the main shell OwnerHWND on browser tab-cycle shortcuts (Ctrl+Tab / Ctrl+Shift+Tab / Ctrl+PgUp / Ctrl+PgDn).
+	WmShellCycleSession = wmApp + 312
+	// WmHostSyncLayout wakes the worker UI thread immediately when the main shell moves/resizes or hot-switches quality/speed.
+	WmHostSyncLayout = wmApp + 105
+	// WmHostActivateFocus asks a visible foreground worker to claim OS foreground and UI-activate/focus its Flash child HWND.
+	WmHostActivateFocus = wmApp + 106
+	// WmHostYieldForeground asks the currently foreground sibling worker to directly hand OS foreground to targetHWND (lParam) of targetPID (wParam).
+	WmHostYieldForeground = wmApp + 107
+
+	hwndTop               = 0
+	gwlpHwndParent        = ^uintptr(7) // -8: sets/clears Owner HWND on a top-level WS_POPUP window
+	swpFrameChanged       = 0x0020
+	swpNoOwnerZOrder      = 0x0200
+	wsExTopMost           = 0x00000008
+	gwHwndNext            = 2
+	gwHwndPrev            = 3
+	gwOwner               = 4
+	rdwInvalidate         = 0x0001
+	rdwAllChildren        = 0x0080
+	rdwUpdatenow          = 0x0100
+	vkShiftFH             = 0x10
+	vkControlFH           = 0x11
+	vkMenuFH              = 0x12
+	wmKeyDownFH           = 0x0100
+	wmSysKeyDownFH        = 0x0104
+	wmSysCommandFH        = 0x0112
+	scKeyMenuFH           = 0xF100
+	asfwAnyFH             = 0xFFFFFFFF
+	settingsWindowClassFH = "DDTHubSettingsWindow"
+)
+
+var (
+	procSetWindowLongPtrW          = modUser32.NewProc("SetWindowLongPtrW")
+	procGetWindowLongPtrW          = modUser32.NewProc("GetWindowLongPtrW")
+	procSetForegroundWindowFH      = modUser32.NewProc("SetForegroundWindow")
+	procGetForegroundWindowFH      = modUser32.NewProc("GetForegroundWindow")
+	procAllowSetForegroundWindowFH = modUser32.NewProc("AllowSetForegroundWindow")
+	procSetFocusFH                 = modUser32.NewProc("SetFocus")
+	procGetFocusFH                 = modUser32.NewProc("GetFocus")
+	procIsChildFH                  = modUser32.NewProc("IsChild")
+	procGetKeyStateFH              = modUser32.NewProc("GetKeyState")
+	procGetAsyncKeyStateFH         = modUser32.NewProc("GetAsyncKeyState")
+	procIsWindowVisibleFH          = modUser32.NewProc("IsWindowVisible")
+	procGetClassNameW              = modUser32.NewProc("GetClassNameW")
+	procRedrawWindow               = modUser32.NewProc("RedrawWindow")
+	procTimeBeginPeriod            = modWinMM.NewProc("timeBeginPeriod")
+	procTimeEndPeriod              = modWinMM.NewProc("timeEndPeriod")
+)
+
+func isVKDownFH(vk uintptr) bool {
+	ks, _, _ := procGetKeyStateFH.Call(vk)
+	if (int16(ks) & ^int16(0x7FFF)) != 0 {
+		return true
+	}
+	aks, _, _ := procGetAsyncKeyStateFH.Call(vk)
+	return (int16(aks) & ^int16(0x7FFF)) != 0
+}
+
+// SetHighResTimer toggles 1ms Windows multimedia timer resolution for this process.
+// Flash 19's 25fps (40ms) frame scheduler drifts to 46.875ms (~21fps) under Windows' default
+// 15.625ms tick; enabling 1ms precision while foreground keeps 40ms frame pacing rock-steady.
+func SetHighResTimer(enable bool) bool {
+	if enable {
+		r, _, _ := procTimeBeginPeriod.Call(1)
+		return r == 0
+	}
+	r, _, _ := procTimeEndPeriod.Call(1)
+	return r == 0
+}
+
+// GetWMode returns the active Flash ActiveX WMode ("Window" | "Direct" | "GPU" | "Opaque" | "Transparent").
+func (h *Host) GetWMode() (string, error) {
+	var s string
+	var hr uintptr
+	ok := h.runOnUI(func() {
+		if h.flash == 0 {
+			hr = ePointer
+			return
+		}
+		s, hr = h.getBSTRProp(40) // IShockwaveFlash::get_WMode
+	})
+	if !ok {
+		return "", errors.New("host closed")
+	}
+	if !hrSucceeded(hr) {
+		return "", fmt.Errorf("get_WMode failed: 0x%08X", uint32(hr))
+	}
+	return s, nil
+}
+
+// NormalizeFlashQuality maps user-facing quality identifiers to Flash ActiveX Quality2 BSTR values.
+func NormalizeFlashQuality(q string) string {
+	switch strings.ToLower(strings.TrimSpace(q)) {
+	case "low":
+		return "Low"
+	case "medium", "med":
+		return "Medium"
+	case "high":
+		return "High"
+	default:
+		return "Best"
+	}
+}
+
+// SetQuality2 hot-switches Flash 19's native Stage.quality ("Low" | "Medium" | "High" | "Best")
+// live without reloading or disconnecting the game.
+// Note: Flash 19 ActiveX's put_Quality2("High") has a known quirk where it fails to clear
+// CorePlayer's internal best-quality flag after "Best" was set; pairing it with
+// IShockwaveFlash::SetVariable("_quality", UPPER) ensures clean bidirectional switching across all 4 tiers.
+func (h *Host) SetQuality2(quality string) error {
+	q := NormalizeFlashQuality(quality)
+	upper := strings.ToUpper(q)
+	var hr uintptr
+	ok := h.runOnUI(func() {
+		if h.flash == 0 {
+			hr = ePointer
+			return
+		}
+		hr = h.putBSTRProp(57, q) // IShockwaveFlash::put_Quality2
+		bn := toBSTR("_quality")
+		bv := toBSTR(upper)
+		comCall(h.flash, 65, bn, bv) // IShockwaveFlash::SetVariable("_quality", "LOW"|"MEDIUM"|"HIGH"|"BEST")
+		freeBSTR(bn)
+		freeBSTR(bv)
+	})
+	if !ok {
+		return errors.New("host closed")
+	}
+	if !hrSucceeded(hr) {
+		return fmt.Errorf("put_Quality2(%s) failed: 0x%08X", q, uint32(hr))
+	}
+	return nil
+}
+
+// GetQuality2 returns the current Flash 19 stage quality ("Low" | "Medium" | "High" | "Best").
+// Prefers GetVariable("_quality") because ActiveX get_Quality2() maps internal "BEST" to "High".
+func (h *Host) GetQuality2() (string, error) {
+	var s string
+	var hr uintptr
+	ok := h.runOnUI(func() {
+		if h.flash == 0 {
+			hr = ePointer
+			return
+		}
+		bn := toBSTR("_quality")
+		var bv uintptr
+		vhr := comCall(h.flash, 66, bn, uintptr(unsafe.Pointer(&bv))) // IShockwaveFlash::GetVariable
+		freeBSTR(bn)
+		if hrSucceeded(vhr) && bv != 0 {
+			raw := strings.TrimSpace(fromBSTR(bv))
+			freeBSTR(bv)
+			if raw != "" {
+				s = NormalizeFlashQuality(raw)
+				hr = sOK
+				return
+			}
+		} else if bv != 0 {
+			freeBSTR(bv)
+		}
+		s, hr = h.getBSTRProp(56) // fallback: IShockwaveFlash::get_Quality2
+	})
+	if !ok {
+		return "", errors.New("host closed")
+	}
+	if !hrSucceeded(hr) {
+		return "", fmt.Errorf("get_Quality2 failed: 0x%08X", uint32(hr))
+	}
+	return s, nil
+}
+
+func isWindowVisible(hwnd uintptr) bool {
+	if hwnd == 0 {
+		return false
+	}
+	r, _, _ := procIsWindowVisibleFH.Call(hwnd)
+	return r != 0
+}
+
+func isWindowTopMost(hwnd uintptr) bool {
+	if hwnd == 0 {
+		return false
+	}
+	ex, _, _ := procGetWindowLongW.Call(hwnd, gwlExStyle)
+	return (ex & wsExTopMost) != 0
+}
+
+// isBehindInZOrder reports whether target sits strictly after (behind) reference in desktop Z-order.
+func isBehindInZOrder(target, reference uintptr) bool {
+	if target == 0 || reference == 0 || target == reference {
+		return false
+	}
+	cur := reference
+	for i := 0; i < 4096 && cur != 0; i++ {
+		next, _, _ := procGetWindow.Call(cur, gwHwndNext)
+		if next == target {
+			return true
+		}
+		cur = next
+	}
+	return false
+}
+
+// insertAfterAboveOwner finds the exact hwndInsertAfter needed to place self directly above owner
+// in the non-topmost Z-order band, without leaping over unrelated external apps or an open Settings window.
+func insertAfterAboveOwner(self, owner uintptr) uintptr {
+	if owner == 0 {
+		return hwndTop
+	}
+	cur := owner
+	for i := 0; i < 64; i++ {
+		prev, _, _ := procGetWindow.Call(cur, gwHwndPrev)
+		if prev == 0 {
+			return hwndTop
+		}
+		if prev == self {
+			cur = prev
+			continue
+		}
+		if isWindowTopMost(prev) {
+			return hwndTop
+		}
+		return prev
+	}
+	return hwndTop
+}
+
+func windowClassName(hwnd uintptr) string {
+	if hwnd == 0 {
+		return ""
+	}
+	var buf [128]uint16
+	n, _, _ := procGetClassNameW.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+	if n == 0 {
+		return ""
+	}
+	return syscall.UTF16ToString(buf[:n])
+}
+
+func isChildWindow(parent, child uintptr) bool {
+	if parent == 0 || child == 0 {
+		return false
+	}
+	r, _, _ := procIsChildFH.Call(parent, child)
+	return r != 0
+}
+
+// canSafelyActivateFocus returns true only when transferring OS foreground focus to this worker
+// will not steal input from unrelated external apps or our own Settings dialog.
+func canSafelyActivateFocus(self, owner uintptr) bool {
+	fg, _, _ := procGetForegroundWindowFH.Call()
+	if fg == 0 || fg == self || fg == owner {
+		return true
+	}
+	if owner != 0 {
+		fgOwner, _, _ := procGetWindow.Call(fg, gwOwner)
+		if fgOwner == owner && windowClassName(fg) != settingsWindowClassFH {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *Host) flashChildHWNDOnUI() uintptr {
+	var child uintptr
+	if h.inPlace != 0 {
+		comCall(h.inPlace, 3, uintptr(unsafe.Pointer(&child))) // IOleWindow::GetWindow
+	}
+	if child == 0 && h.hwnd != 0 {
+		child, _, _ = procGetWindow.Call(h.hwnd, gwChild)
+	}
+	return child
+}
+
+// uiActivateAndFocusChildOnUI performs OLE UI-activation (OLEIVERB_UIACTIVATE) if not yet UI-active,
+// notifies IOleInPlaceActiveObject::OnFrameWindowActivate(TRUE), and directs Win32 keyboard focus
+// onto the embedded MacromediaFlashPlayerActiveX child HWND so Flash 19 dispatches AS3 Event.ACTIVATE
+// (clearing DDTank's dimmed inactive state) and accepts immediate keyboard input without a mouse click.
+func (h *Host) uiActivateAndFocusChildOnUI() {
+	if h == nil || h.hwnd == 0 || h.hiddenOwned || h.offscreen {
+		return
+	}
+	if h.oleObj != 0 && h.site != nil && h.site.activeObj == 0 {
+		var rc rect
+		if h.hasObjRect {
+			rc = h.lastObjRect
+		} else {
+			procGetClientRect.Call(h.hwnd, uintptr(unsafe.Pointer(&rc)))
+		}
+		comCall(h.oleObj, 11, oleiverbUIActivate, 0, uintptr(unsafe.Pointer(h.site)), 0, h.hwnd, uintptr(unsafe.Pointer(&rc)))
+		if !h.scaleHealing && h.proportionalScale {
+			h.checkScaleGuardOnUI()
+		}
+	}
+	if h.site != nil && h.site.activeObj != 0 {
+		comCall(h.site.activeObj, 6, 1) // IOleInPlaceActiveObject::OnFrameWindowActivate(TRUE)
+	}
+	target := h.hwnd
+	if child := h.flashChildHWNDOnUI(); child != 0 {
+		target = child
+	}
+	if cur, _, _ := procGetFocusFH.Call(); cur != target {
+		procSetFocusFH.Call(target)
+	}
+}
+
+// onWindowDeactivatedOnUI runs when WM_ACTIVATE(WA_INACTIVE) arrives, ensuring this worker cleanly
+// relinquishes thread focus (delivering WM_KILLFOCUS -> AS3 Event.DEACTIVATE) whenever another window
+// (sibling worker, sidebar input, Settings dialog, or external app) becomes active.
+func (h *Host) onWindowDeactivatedOnUI() {
+	if h == nil || h.hwnd == 0 {
+		return
+	}
+	if h.site != nil && h.site.activeObj != 0 {
+		comCall(h.site.activeObj, 6, 0) // IOleInPlaceActiveObject::OnFrameWindowActivate(FALSE)
+	}
+	if cur, _, _ := procGetFocusFH.Call(); cur != 0 && (cur == h.hwnd || isChildWindow(h.hwnd, cur)) {
+		procSetFocusFH.Call(0)
+	}
+}
+
+// deactivateForBackgroundOnUI deterministically clears both Win32 focus and OLE UI-active state when
+// a worker transitions to the hidden background pool, guaranteeing strict single-active-window mutual exclusion.
+func (h *Host) deactivateForBackgroundOnUI() {
+	if h == nil || h.hwnd == 0 {
+		return
+	}
+	if cur, _, _ := procGetFocusFH.Call(); cur != 0 && (cur == h.hwnd || isChildWindow(h.hwnd, cur)) {
+		procSetFocusFH.Call(0)
+	}
+	if h.site != nil && h.site.activeObj != 0 {
+		comCall(h.site.activeObj, 6, 0) // IOleInPlaceActiveObject::OnFrameWindowActivate(FALSE)
+	}
+	if h.inPlace != 0 {
+		comCall(h.inPlace, 6) // IOleInPlaceObject::UIDeactivate
+	}
+}
+
+func (h *Host) activateForegroundAndFocusOnUI() bool {
+	if h == nil || h.hwnd == 0 || h.hiddenOwned || h.offscreen || !isWindowVisible(h.hwnd) {
+		return false
+	}
+	if !canSafelyActivateFocus(h.hwnd, h.ownerHWND) {
+		return false
+	}
+	fg, _, _ := procGetForegroundWindowFH.Call()
+	if fg != h.hwnd {
+		procSetForegroundWindowFH.Call(h.hwnd)
+		fg, _, _ = procGetForegroundWindowFH.Call()
+	}
+	if fg != h.hwnd {
+		return false
+	}
+	h.uiActivateAndFocusChildOnUI()
+	return true
+}
+
+// yieldForegroundOnUI runs on the currently foreground worker's UI thread when switching away
+// via shortcut, directly handing OS foreground to the newly shown targetHWND in 1 kernel hop.
+func (h *Host) yieldForegroundOnUI(targetPID uint32, targetHWND uintptr) {
+	if h == nil || h.hwnd == 0 {
+		return
+	}
+	fg, _, _ := procGetForegroundWindowFH.Call()
+	if fg != h.hwnd {
+		return
+	}
+	if targetPID != 0 {
+		procAllowSetForegroundWindowFH.Call(uintptr(targetPID))
+	} else {
+		procAllowSetForegroundWindowFH.Call(asfwAnyFH)
+	}
+	if targetHWND != 0 && isWindowVisible(targetHWND) {
+		procSetForegroundWindowFH.Call(targetHWND)
+		procPostMessageW.Call(targetHWND, WmHostActivateFocus, 0, 0)
+	}
+}
+
+// FocusedHWND returns the current Win32 focus HWND on this host's UI thread (0 if unfocused).
+func (h *Host) FocusedHWND() uintptr {
+	if h == nil {
+		return 0
+	}
+	var focused uintptr
+	h.runOnUI(func() {
+		focused, _, _ = procGetFocusFH.Call()
+	})
+	return focused
+}
+
+// IsUIActive reports whether the embedded Flash ActiveX object currently holds OLE UI-active state.
+func (h *Host) IsUIActive() bool {
+	if h == nil {
+		return false
+	}
+	var active bool
+	h.runOnUI(func() {
+		active = h.site != nil && h.site.activeObj != 0
+	})
+	return active
+}
+
+// NeedsDirectNativeRepair checks (without COM or UI-thread hops) whether a supposed-visible
+// DirectNative host window lost visibility, owner attachment, or slipped behind ownerHWND.
+func (h *Host) NeedsDirectNativeRepair(ownerHWND uintptr) bool {
+	if h == nil || h.hwnd == 0 {
+		return false
+	}
+	if !isWindowVisible(h.hwnd) {
+		return true
+	}
+	if ownerHWND != 0 {
+		curOwner, _, _ := procGetWindow.Call(h.hwnd, gwOwner)
+		if curOwner != ownerHWND {
+			return true
+		}
+		if isBehindInZOrder(h.hwnd, ownerHWND) {
+			return true
+		}
+	}
+	return false
+}
+
+// ApplyDirectNativeRect presents this Flash host directly on screen as a borderless Owned popup
+// over the main shell's exact 5:3 stage area. Native hardware keyboard/mouse/IME go directly
+// to Flash 19 with 0.0ms forwarding latency and two-phase StageReferance self-healing.
+func (h *Host) ApplyDirectNativeRect(ownerHWND uintptr, screenX, screenY, width, height int, activateFocus bool) {
+	if h == nil || h.hwnd == 0 || width <= 0 || height <= 0 {
+		return
+	}
+	h.runOnUI(func() {
+		if h.hwnd == 0 {
+			return
+		}
+		if ownerHWND != 0 {
+			h.ownerHWND = ownerHWND
+		}
+
+		// Attach OwnerHWND dynamically so Windows keeps this popup cleanly above mainHWND (and below other apps)
+		// without cross-process SetParent AttachThreadInput deadlock.
+		ownerChanged := false
+		if h.ownerHWND != 0 {
+			curOwner, _, _ := procGetWindowLongPtrW.Call(h.hwnd, gwlpHwndParent)
+			if curOwner != h.ownerHWND {
+				procSetWindowLongPtrW.Call(h.hwnd, gwlpHwndParent, h.ownerHWND)
+				ownerChanged = true
+			}
+		}
+
+		// Clear WS_EX_NOACTIVATE so Flash 19 receives genuine OS keyboard focus & 100% responsive input
+		exStyle, _, _ := procGetWindowLongW.Call(h.hwnd, gwlExStyle)
+		wantEx := (exStyle | wsExToolWindow) &^ wsExNoActivate
+		styleChanged := wantEx != exStyle
+		if styleChanged {
+			procSetWindowLongPtrW.Call(h.hwnd, gwlExStyle, wantEx)
+		}
+
+		wasHiddenOwned := h.hiddenOwned
+		wasResizedHidden := h.resizedWhileHidden
+		h.hiddenOwned = false
+		h.resizedWhileHidden = false
+
+		modeChanged := !h.proportionalScale || h.offscreen
+		if modeChanged {
+			h.proportionalScale = true
+			h.offscreen = false
+		}
+		if modeChanged || wasHiddenOwned || !h.scaleGuardActive {
+			h.syncScaleGuardTimerOnUI()
+		}
+
+		wasVisible := isWindowVisible(h.hwnd)
+		behindOwner := h.ownerHWND != 0 && isBehindInZOrder(h.hwnd, h.ownerHWND)
+
+		var prevRC rect
+		procGetClientRect.Call(h.hwnd, uintptr(unsafe.Pointer(&prevRC)))
+		sizeChanged := int(prevRC.Right-prevRC.Left) != width || int(prevRC.Bottom-prevRC.Top) != height
+
+		// Guard ScaleMode BEFORE SetWindowPos triggers WM_SIZE so a session that booted in NoScale
+		// at 1000x600 switches cleanly to ShowAll before its HWND expands to (width x height).
+		if sizeChanged || modeChanged || !wasVisible || wasHiddenOwned {
+			h.checkScaleGuardOnUI()
+		}
+
+		// Pre-size while STILL hidden when transitioning from hidden (1000x600) -> visible (width x height)
+		// so childHWND and ObjectRects reach final dimensions BEFORE SWP_SHOWWINDOW exposes h.hwnd to DWM!
+		if !wasVisible && sizeChanged {
+			procSetWindowPos.Call(
+				h.hwnd,
+				0,
+				uintptr(int32(screenX)),
+				uintptr(int32(screenY)),
+				uintptr(width),
+				uintptr(height),
+				swpNoZOrder|swpNoActivate|swpNoOwnerZOrder,
+			)
+			h.checkScaleGuardOnUI()
+			h.resizeFlashToClient()
+		}
+
+		// Step A: ALWAYS show and place directly above ownerHWND with SWP_NOACTIVATE | SWP_NOOWNERZORDER first.
+		// Calling SetWindowPos(HWND_TOP, SWP_SHOWWINDOW) without SWP_NOACTIVATE from a cross-process worker
+		// triggers Windows' Foreground Lock when mainHWND/WebView2 holds focus, silently dropping h.hwnd
+		// behind mainHWND (producing a #FAFAFA white screen until the user clicks).
+		needZOrder := !wasVisible || ownerChanged || styleChanged || modeChanged || behindOwner
+		flags := uintptr(swpShowWindow | swpNoActivate | swpNoOwnerZOrder)
+		insertAfter := uintptr(hwndTop)
+		if needZOrder {
+			insertAfter = insertAfterAboveOwner(h.hwnd, h.ownerHWND)
+			if ownerChanged || styleChanged || modeChanged || !wasVisible {
+				flags |= swpFrameChanged
+			}
+		} else {
+			flags |= swpNoZOrder
+		}
+
+		procSetWindowPos.Call(
+			h.hwnd,
+			insertAfter,
+			uintptr(int32(screenX)),
+			uintptr(int32(screenY)),
+			uintptr(width),
+			uintptr(height),
+			flags,
+		)
+		// Safety net: verify Z-order immediately in case the sibling above ownerHWND vanished mid-call.
+		if h.ownerHWND != 0 && isBehindInZOrder(h.hwnd, h.ownerHWND) {
+			procSetWindowPos.Call(
+				h.hwnd,
+				hwndTop,
+				0, 0, 0, 0,
+				swpNoMove|swpNoSize|swpNoActivate|swpNoOwnerZOrder,
+			)
+		}
+
+		if sizeChanged || modeChanged || !wasVisible || wasHiddenOwned {
+			h.checkScaleGuardOnUI()
+			h.resizeFlashToClient()
+			// Only bounce ExactFit -> ShowAll when dimensions changed from hidden boot/resize!
+			// Skipping this when !sizeChanged && !wasResizedHidden keeps already-settled WMode="Direct" swapchains rock-steady.
+			if ((sizeChanged && (!wasVisible || wasHiddenOwned)) || wasResizedHidden) && !h.scaleHealing && h.flash != 0 {
+				comCall(h.flash, 14, uintptr(ScaleModeExactFit))
+				comCall(h.flash, 14, uintptr(ScaleModeShowAll))
+				h.putBSTRProp(49, "ShowAll")
+				h.putBSTRProp(43, "")
+				h.resizeFlashToClient()
+			}
+		}
+		// Step B: Claim OS foreground & UI-activate Flash BEFORE synchronous RedrawWindow so:
+		//   1) 1-hop foreground handoff from the previous worker completes in <1ms;
+		//   2) AS3 Event.ACTIVATE removes DDTank's dim mask BEFORE the very first painted frame!
+		focusedNow := false
+		if activateFocus {
+			focusedNow = h.activateForegroundAndFocusOnUI()
+		}
+		if !wasVisible {
+			procRedrawWindow.Call(h.hwnd, 0, 0, rdwInvalidate|rdwAllChildren|rdwUpdatenow)
+		}
+		if activateFocus && !focusedNow {
+			h.activateForegroundAndFocusOnUI()
+		} else if focusedNow {
+			h.uiActivateAndFocusChildOnUI()
+		}
+	})
+}
+
+// HideOwned hides the worker window cleanly on the UI thread, deterministically releases focus & OLE UI-active
+// state so the game immediately enters its non-active background mode, parks its size at exact DesignWidth x DesignHeight
+// (1000x600) so any background SWF/StageReferance transition natively sees 1000x600, and detaches OwnerHWND so
+// hidden background sessions never interfere with foreground Z-order or focus.
+func (h *Host) HideOwned() {
+	if h == nil || h.hwnd == 0 {
+		return
+	}
+	h.runOnUI(func() {
+		if h.hwnd == 0 {
+			return
+		}
+		if h.proportionalScale {
+			h.checkScaleGuardOnUI()
+		}
+		// Never let hiding the active foreground popup drop OS GetForegroundWindow() to NULL (0):
+		// if no sibling worker has claimed foreground yet (e.g. switching to a still-loading session or closing),
+		// hand OS foreground cleanly back to ownerHWND (mainHWND) before hiding!
+		if h.ownerHWND != 0 && isWindowVisible(h.ownerHWND) {
+			if fg, _, _ := procGetForegroundWindowFH.Call(); fg == h.hwnd {
+				procAllowSetForegroundWindowFH.Call(asfwAnyFH)
+				procSetForegroundWindowFH.Call(h.ownerHWND)
+			}
+		}
+		h.hiddenOwned = true
+		// 1. Always hide at current dimensions FIRST (SWP_NOSIZE) before deactivating or changing styles/quality
+		//    so DWM removes the outgoing window cleanly with zero intermediate dimmed or shrinking frames.
+		procSetWindowPos.Call(
+			h.hwnd,
+			0, 0, 0, 0, 0,
+			swpNoMove|swpNoSize|swpNoZOrder|swpNoActivate|swpHideWindow,
+		)
+		h.deactivateForBackgroundOnUI()
+		exStyle, _, _ := procGetWindowLongW.Call(h.hwnd, gwlExStyle)
+		wantEx := exStyle | wsExToolWindow | wsExNoActivate
+		if wantEx != exStyle {
+			procSetWindowLongPtrW.Call(h.hwnd, gwlExStyle, wantEx)
+		}
+		// 2. Only park at 1000x600 while the movie is STILL booting (before StageReferance has initialized
+		//    and entered the game, or after LoadMovie reload). Once settled online, preserve the exact
+		//    stage resolution so switching back never flashes a stale 1000x600 WMode="Direct" surface at top-left!
+		if !h.movieSettled.Load() {
+			procSetWindowPos.Call(
+				h.hwnd,
+				0, 0, 0, uintptr(h.designW), uintptr(h.designH),
+				swpNoMove|swpNoZOrder|swpNoActivate,
+			)
+			h.resizedWhileHidden = true
+			if !h.scaleHealing {
+				h.resizeFlashToClient()
+			}
+		}
+		curOwner, _, _ := procGetWindowLongPtrW.Call(h.hwnd, gwlpHwndParent)
+		if curOwner != 0 {
+			procSetWindowLongPtrW.Call(h.hwnd, gwlpHwndParent, 0)
+		}
+		h.syncScaleGuardTimerOnUI()
+	})
+}
+
+// PrepareHiddenStageSize pre-sizes a settled hidden background session to match the current stage
+// dimensions while keeping it completely hidden, unfocused, and in ShowAll mode. This ensures even
+// the very first switch to a background-launched account (or switching after resizing the main shell)
+// already has its HWND, child HWND, and Direct3D swapchain at exact stage resolution.
+func (h *Host) PrepareHiddenStageSize(screenX, screenY, width, height int) {
+	if h == nil || h.hwnd == 0 || width <= 0 || height <= 0 {
+		return
+	}
+	h.runOnUI(func() {
+		if h.hwnd == 0 || !h.movieSettled.Load() || isWindowVisible(h.hwnd) || h.scaleHealing {
+			return
+		}
+		h.hiddenOwned = true
+		if !h.proportionalScale || h.offscreen {
+			h.proportionalScale = true
+			h.offscreen = false
+		}
+		var prevRC rect
+		procGetClientRect.Call(h.hwnd, uintptr(unsafe.Pointer(&prevRC)))
+		posAndSizeUnchanged := int(prevRC.Right-prevRC.Left) == width && int(prevRC.Bottom-prevRC.Top) == height
+		// Flip to ShowAll BEFORE leaving 1000x600 so StageReferance never observes a non-1000x600 NoScale resize.
+		h.checkScaleGuardOnUI()
+		if h.scaleHealing {
+			return
+		}
+		procSetWindowPos.Call(
+			h.hwnd,
+			0,
+			uintptr(int32(screenX)),
+			uintptr(int32(screenY)),
+			uintptr(width),
+			uintptr(height),
+			swpNoZOrder|swpNoActivate|swpNoOwnerZOrder,
+		)
+		if !posAndSizeUnchanged {
+			h.resizedWhileHidden = true
+			h.checkScaleGuardOnUI()
+			h.resizeFlashToClient()
+		}
+		h.syncScaleGuardTimerOnUI()
+	})
+}
+
+// SetMovieSettled marks whether the loaded game SWF has completed startup StageReferance initialization
+// (e.g. connected to game TCP / loaded PlayerProfile). Once true, HideOwned preserves current stage size
+// so multi-account tab switches never shrink/re-expand the Direct3D swapchain.
+func (h *Host) SetMovieSettled(settled bool) {
+	if h == nil {
+		return
+	}
+	h.movieSettled.Store(settled)
+}
+
+// SetSyncLayoutHandler registers a callback fired on the UI thread when WmHostSyncLayout arrives.
+func (h *Host) SetSyncLayoutHandler(fn func()) {
+	if h == nil {
+		return
+	}
+	h.onSyncLayout = fn
+}
+
+// SetHotkeys updates the packed shortcut bindings forwarded from DirectNative Flash to OwnerHWND.
+func (h *Host) SetHotkeys(guidesPacked uint32) {
+	if h == nil {
+		return
+	}
+	h.hotkeyGuides.Store(guidesPacked)
+}
+
+// SetHotkeyBindings updates all packed app shortcut bindings forwarded from DirectNative Flash to OwnerHWND.
+func (h *Host) SetHotkeyBindings(b HotkeyBindings) {
+	if h == nil {
+		return
+	}
+	h.hotkeyGuides.Store(b.ToggleGuides)
+	h.hotkeySpeed.Store(b.ToggleSpeed)
+	h.hotkeyPrevTab.Store(b.PrevSession)
+	h.hotkeyNextTab.Store(b.NextSession)
+	h.hotkeyPowerTable.Store(b.TogglePowerTable)
+}

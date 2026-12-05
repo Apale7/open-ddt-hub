@@ -1,0 +1,458 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import Icon from './Icon.vue'
+import { api } from '../api'
+import type { AppState, Preferences } from '../types'
+import {
+  DEFAULT_POWER_METHODS,
+  POWER_METHODS,
+  formatPowerCell,
+  resolveSelectedMethods,
+} from '../utils/powerTable'
+
+const props = defineProps<{
+  /** Optional parent-injected state when rendered inline inside App.vue Launchpad */
+  state?: AppState | null
+  /** Override mode ('dock' | 'float'); defaults to URL query ?mode=... */
+  mode?: 'dock' | 'float'
+}>()
+
+const standaloneState = ref<AppState | null>(null)
+let es: EventSource | null = null
+
+const queryMode = new URLSearchParams(window.location.search).get('mode')
+const viewMode = computed<'dock' | 'float'>(() => {
+  if (props.mode) return props.mode
+  return queryMode === 'float' ? 'float' : 'dock'
+})
+
+const effectiveState = computed<AppState | null>(() =>
+  props.state !== undefined ? props.state : standaloneState.value
+)
+const prefs = computed<Preferences | undefined>(() => effectiveState.value?.preferences)
+
+const selectedIds = computed<string[]>(() => prefs.value?.power_table_methods ?? DEFAULT_POWER_METHODS)
+const selectedMethods = computed(() => resolveSelectedMethods(selectedIds.value))
+const showNotes = computed(() => prefs.value?.power_table_show_notes ?? true)
+const floatTopmost = computed(() => prefs.value?.power_table_float_topmost ?? true)
+const floatLayout = computed<'split' | 'wide'>(() =>
+  prefs.value?.power_table_float_layout === 'wide' ? 'wide' : 'split'
+)
+const hotkeyLabel = computed(() => prefs.value?.hotkey_toggle_power_table || '')
+
+const methodsWithNotes = computed(() => selectedMethods.value.filter((m) => m.windNote !== ''))
+const hasVisibleNotes = computed(() => showNotes.value && methodsWithNotes.value.length > 0)
+
+const pickerOpen = ref(false)
+const highlightedDist = ref<number>(0)
+
+const ALL_DISTS = Array.from({ length: 20 }, (_, i) => i + 1)
+const DISTS_1_10 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+const DISTS_11_20 = [11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+
+function connectStandaloneSSE() {
+  es?.close()
+  es = new EventSource('/api/events')
+  es.addEventListener('state', (ev) => {
+    try {
+      standaloneState.value = JSON.parse((ev as MessageEvent).data) as AppState
+    } catch {
+      // ignore malformed event
+    }
+  })
+  es.onerror = () => {
+    window.setTimeout(() => {
+      if (!standaloneState.value) {
+        api.getState().then((s) => (standaloneState.value = s)).catch(() => {})
+      }
+    }, 1000)
+  }
+}
+
+onMounted(async () => {
+  if (props.state === undefined) {
+    try {
+      standaloneState.value = await api.getState()
+    } catch {
+      // wait for SSE
+    }
+    connectStandaloneSSE()
+  }
+})
+
+onBeforeUnmount(() => {
+  es?.close()
+})
+
+async function patchPref(patch: Partial<Preferences>) {
+  try {
+    await api.updatePreferences(patch)
+  } catch {
+    // ignore transient error
+  }
+}
+
+function toggleDistHighlight(d: number) {
+  highlightedDist.value = highlightedDist.value === d ? 0 : d
+}
+
+function toggleMethod(id: string) {
+  const cur = new Set(selectedIds.value)
+  if (cur.has(id)) {
+    cur.delete(id)
+  } else {
+    cur.add(id)
+  }
+  const ordered = POWER_METHODS.filter((m) => cur.has(m.id)).map((m) => m.id)
+  patchPref({ power_table_methods: ordered })
+}
+
+function applyPresetCore() {
+  patchPref({ power_table_methods: [...DEFAULT_POWER_METHODS] })
+}
+
+function applyPresetAll() {
+  patchPref({ power_table_methods: POWER_METHODS.map((m) => m.id) })
+}
+
+function switchToFloat() {
+  patchPref({ power_table_enabled: true, power_table_mode: 'float' })
+}
+
+function switchToDock() {
+  patchPref({ power_table_enabled: true, power_table_mode: 'dock' })
+}
+
+function closeTable() {
+  patchPref({ power_table_enabled: false })
+}
+
+function toggleNotes() {
+  patchPref({ power_table_show_notes: !showNotes.value })
+}
+
+function toggleFloatTopmost() {
+  patchPref({ power_table_float_topmost: !floatTopmost.value })
+}
+
+function toggleFloatLayout() {
+  patchPref({ power_table_float_layout: floatLayout.value === 'split' ? 'wide' : 'split' })
+}
+</script>
+
+<template>
+  <div
+    class="w-full flex flex-col bg-[#f8f9fa] text-[#1f1f1f] select-none overflow-hidden"
+    :class="viewMode === 'dock' ? 'border-t border-[#c6ced8]' : 'h-full'"
+    :style="props.state !== undefined ? undefined : { height: '100%' }"
+  >
+    <!-- Compact Toolbar -->
+    <div
+      class="h-[28px] px-2.5 bg-[#ebebeb] border-b border-[#d4d4d4] flex items-center justify-between gap-2 shrink-0"
+    >
+      <div class="flex items-center gap-2 min-w-0">
+        <Icon name="table" :size="13" class="text-[#0066b8] shrink-0" />
+        <span class="font-semibold text-[12px] text-[#1f1f1f] truncate">
+          力度表（1–20 距 · 无风无高差）
+        </span>
+
+        <button
+          type="button"
+          class="h-[20px] px-1.5 rounded-[2px] border text-[11px] flex items-center gap-1 cursor-pointer transition shrink-0"
+          :class="
+            pickerOpen
+              ? 'bg-[#e6f2ff] border-[#0066b8] text-[#004488] font-medium'
+              : 'bg-white border-[#c8c8c8] text-[#333] hover:bg-[#f8f8f8]'
+          "
+          title="选择需要展示的打法角度"
+          @click="pickerOpen = !pickerOpen"
+        >
+          <span>选打法 ({{ selectedMethods.length }})</span>
+          <Icon :name="pickerOpen ? 'chev-down' : 'chev-right'" :size="11" />
+        </button>
+
+        <button
+          type="button"
+          class="h-[20px] px-1.5 rounded-[2px] border text-[11px] cursor-pointer transition shrink-0"
+          :class="
+            showNotes
+              ? 'bg-[#eef5fc] border-[#9ec5eb] text-[#004c99]'
+              : 'bg-white border-[#c8c8c8] text-[#666] hover:text-[#222]'
+          "
+          title="显示 / 隐藏精简变角公式备注"
+          @click="toggleNotes"
+        >
+          变角备注
+        </button>
+      </div>
+
+      <div class="flex items-center gap-1 shrink-0">
+        <template v-if="viewMode === 'float'">
+          <button
+            type="button"
+            class="h-[20px] px-1.5 rounded-[2px] border border-[#c8c8c8] bg-white hover:bg-[#f8f8f8] text-[11px] text-[#333] cursor-pointer transition"
+            :title="floatLayout === 'split' ? '切换为 1–20 距横向单排通栏' : '切换为 1–10 / 11–20 双排紧凑卡片'"
+            @click="toggleFloatLayout"
+          >
+            {{ floatLayout === 'split' ? '单排通栏' : '双排紧凑' }}
+          </button>
+
+          <button
+            type="button"
+            class="h-[20px] px-1.5 rounded-[2px] border text-[11px] flex items-center gap-1 cursor-pointer transition"
+            :class="
+              floatTopmost
+                ? 'bg-[#e6f2ff] border-[#0066b8] text-[#004488] font-medium'
+                : 'bg-white border-[#c8c8c8] text-[#555] hover:text-[#222]'
+            "
+            :title="floatTopmost ? '窗口置顶：开（点击取消置顶）' : '窗口置顶：关（点击始终置顶）'"
+            @click="toggleFloatTopmost"
+          >
+            <Icon name="pin" :size="11" />
+            <span>置顶</span>
+          </button>
+
+          <button
+            type="button"
+            class="h-[20px] px-1.5 rounded-[2px] border border-[#c8c8c8] bg-white hover:bg-[#f0f7ff] hover:border-[#0066b8] hover:text-[#004488] text-[11px] text-[#333] flex items-center gap-1 cursor-pointer transition"
+            title="收起浮窗并贴靠回游戏舞台底部"
+            @click="switchToDock"
+          >
+            <Icon name="dock-bottom" :size="11" />
+            <span>贴回底部</span>
+          </button>
+        </template>
+
+        <template v-else>
+          <button
+            type="button"
+            class="h-[20px] px-1.5 rounded-[2px] border border-[#c8c8c8] bg-white hover:bg-[#f0f7ff] hover:border-[#0066b8] hover:text-[#004488] text-[11px] text-[#333] flex items-center gap-1 cursor-pointer transition"
+            title="弹出为可自由拖拽的独立置顶小浮窗"
+            @click="switchToFloat"
+          >
+            <Icon name="external" :size="11" />
+            <span>弹出浮窗</span>
+          </button>
+
+          <button
+            type="button"
+            class="h-[20px] px-1.5 rounded-[2px] border border-[#c8c8c8] bg-white hover:bg-red-50 hover:border-red-300 hover:text-red-700 text-[11px] text-[#555] flex items-center gap-0.5 cursor-pointer transition"
+            :title="hotkeyLabel ? `关闭力度表 (${hotkeyLabel})` : '关闭力度表'"
+            @click="closeTable"
+          >
+            <Icon name="close" :size="11" />
+          </button>
+        </template>
+      </div>
+    </div>
+
+    <!-- Collapsible Method Selector Strip -->
+    <div
+      v-if="pickerOpen"
+      class="px-2.5 py-1.5 bg-[#f3f5f8] border-b border-[#d4dae2] flex flex-wrap items-center justify-between gap-1.5 shrink-0"
+    >
+      <div class="flex flex-wrap items-center gap-1">
+        <button
+          v-for="m in POWER_METHODS"
+          :key="m.id"
+          type="button"
+          class="h-[21px] px-1.5 rounded-[2px] border font-mono text-[11px] cursor-pointer transition flex items-center gap-0.5"
+          :class="
+            selectedIds.includes(m.id)
+              ? 'bg-[#0066b8] border-[#0066b8] text-white font-semibold'
+              : 'bg-white border-[#cbd5e1] text-[#475569] hover:border-[#94a3b8] hover:text-[#0f172a]'
+          "
+          @click="toggleMethod(m.id)"
+        >
+          <span>{{ m.label }}</span>
+        </button>
+      </div>
+
+      <div class="flex items-center gap-1 shrink-0">
+        <button
+          type="button"
+          class="h-[21px] px-1.5 rounded-[2px] border border-[#cbd5e1] bg-white hover:bg-[#f8fafc] text-[11px] text-[#334155] cursor-pointer"
+          @click="applyPresetCore"
+        >
+          常用6种
+        </button>
+        <button
+          type="button"
+          class="h-[21px] px-1.5 rounded-[2px] border border-[#cbd5e1] bg-white hover:bg-[#f8fafc] text-[11px] text-[#334155] cursor-pointer"
+          @click="applyPresetAll"
+        >
+          全选
+        </button>
+      </div>
+    </div>
+
+    <!-- Empty State -->
+    <div
+      v-if="selectedMethods.length === 0"
+      class="flex-1 min-h-[34px] px-3 py-2 flex items-center justify-center gap-2 text-[12px] text-[#64748b]"
+    >
+      <span>暂未勾选展示打法</span>
+      <button
+        type="button"
+        class="px-2 py-0.5 rounded-[2px] bg-[#0066b8] text-white text-[11px] cursor-pointer"
+        @click="applyPresetCore"
+      >
+        恢复常用打法
+      </button>
+    </div>
+
+    <!-- Layout 1: 1~20 Full Horizontal Strip (Mode A Dock & Mode C Wide) -->
+    <div
+      v-else-if="viewMode === 'dock' || floatLayout === 'wide'"
+      class="flex-1 min-h-0 overflow-auto thin-scroll bg-white"
+    >
+      <table class="w-full border-collapse text-[12px] tabular-nums">
+        <thead class="sticky top-0 z-10 bg-[#eef2f6] border-b border-[#cbd5e1]">
+          <tr>
+            <th
+              class="h-[23px] px-2 text-left font-semibold text-[#334155] border-r border-[#cbd5e1] whitespace-nowrap w-[52px]"
+            >
+              打法
+            </th>
+            <th
+              v-for="d in ALL_DISTS"
+              :key="d"
+              class="h-[23px] px-1 text-center font-mono cursor-pointer transition min-w-[32px]"
+              :class="
+                highlightedDist === d
+                  ? 'bg-[#0066b8] text-white font-bold'
+                  : d % 5 === 0
+                    ? 'bg-[#e2e8f0] text-[#0f172a] font-bold border-r border-[#cbd5e1]'
+                    : 'text-[#475569] hover:bg-[#e2e8f0]/70'
+              "
+              :title="`点击高亮 ${d} 距列`"
+              @click="toggleDistHighlight(d)"
+            >
+              {{ d }}
+            </th>
+            <th
+              v-if="hasVisibleNotes"
+              class="h-[23px] px-2.5 text-left font-semibold text-[#475569] border-l border-[#cbd5e1] whitespace-nowrap w-[128px]"
+            >
+              风力变角
+            </th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr
+            v-for="(m, idx) in selectedMethods"
+            :key="m.id"
+            class="border-b border-[#e5e9f0] hover:bg-[#f0f7ff]"
+            :class="idx % 2 === 1 ? 'bg-[#f8fafc]' : 'bg-white'"
+          >
+            <td
+              class="h-[22px] px-2 font-mono font-bold text-[#0f172a] border-r border-[#cbd5e1] whitespace-nowrap"
+            >
+              {{ m.label }}
+            </td>
+            <td
+              v-for="d in ALL_DISTS"
+              :key="d"
+              class="h-[22px] px-1 text-center font-mono cursor-pointer transition"
+              :class="
+                highlightedDist === d
+                  ? 'bg-[#dbeafe] text-[#003366] font-bold'
+                  : d % 5 === 0
+                    ? 'bg-[#f1f5f9]/85 font-semibold text-[#0f172a] border-r border-[#cbd5e1]'
+                    : m.powers[d - 1] === null
+                      ? 'text-[#cbd5e1]'
+                      : 'text-[#1e293b]'
+              "
+              @click="toggleDistHighlight(d)"
+            >
+              {{ formatPowerCell(m.powers[d - 1]) }}
+            </td>
+            <td
+              v-if="hasVisibleNotes"
+              class="h-[22px] px-2.5 text-[11px] font-mono text-[#475569] border-l border-[#cbd5e1] whitespace-nowrap"
+            >
+              {{ m.windNote }}
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <!-- Layout 2: 1~10 / 11~20 Compact Split Decks (Mode C Default Sticky-Note) -->
+    <div v-else class="flex-1 min-h-0 overflow-auto thin-scroll p-2 space-y-2 bg-[#f5f7fa]">
+      <div
+        v-for="(slice, sIdx) in [DISTS_1_10, DISTS_11_20]"
+        :key="sIdx"
+        class="border border-[#cbd5e1] rounded-[2px] overflow-hidden bg-white"
+      >
+        <table class="w-full border-collapse text-[12px] tabular-nums">
+          <thead>
+            <tr class="bg-[#eef2f6] border-b border-[#cbd5e1]">
+              <th
+                class="h-[22px] px-2 text-left font-semibold text-[#334155] border-r border-[#cbd5e1] w-[50px]"
+              >
+                {{ sIdx === 0 ? '1–10' : '11–20' }}
+              </th>
+              <th
+                v-for="d in slice"
+                :key="d"
+                class="h-[22px] px-1 text-center font-mono cursor-pointer transition"
+                :class="
+                  highlightedDist === d
+                    ? 'bg-[#0066b8] text-white font-bold'
+                    : d % 5 === 0
+                      ? 'bg-[#e2e8f0] text-[#0f172a] font-bold'
+                      : 'text-[#475569] hover:bg-[#e2e8f0]/70'
+                "
+                @click="toggleDistHighlight(d)"
+              >
+                {{ d }}
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr
+              v-for="(m, idx) in selectedMethods"
+              :key="m.id"
+              class="border-b last:border-b-0 border-[#e5e9f0] hover:bg-[#f0f7ff]"
+              :class="idx % 2 === 1 ? 'bg-[#f8fafc]' : 'bg-white'"
+            >
+              <td
+                class="h-[22px] px-2 font-mono font-bold text-[#0f172a] border-r border-[#cbd5e1] whitespace-nowrap"
+              >
+                {{ m.label }}
+              </td>
+              <td
+                v-for="d in slice"
+                :key="d"
+                class="h-[22px] px-1 text-center font-mono cursor-pointer transition"
+                :class="
+                  highlightedDist === d
+                    ? 'bg-[#dbeafe] text-[#003366] font-bold'
+                    : d % 5 === 0
+                      ? 'bg-[#f1f5f9]/85 font-semibold text-[#0f172a]'
+                      : m.powers[d - 1] === null
+                        ? 'text-[#cbd5e1]'
+                        : 'text-[#1e293b]'
+                "
+                @click="toggleDistHighlight(d)"
+              >
+                {{ formatPowerCell(m.powers[d - 1]) }}
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- Concise <=10-char Wind-Angle Notes Strip (only methods with clean formula) -->
+      <div
+        v-if="hasVisibleNotes"
+        class="px-2 py-1.5 bg-white border border-[#cbd5e1] rounded-[2px] flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono text-[#334155]"
+      >
+        <span v-for="m in methodsWithNotes" :key="m.id" class="whitespace-nowrap">
+          <strong class="text-[#0f172a]">{{ m.label }}</strong> {{ m.windNote }}
+        </span>
+      </div>
+    </div>
+  </div>
+</template>

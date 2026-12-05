@@ -1,0 +1,1430 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import Icon from './Icon.vue'
+import { api } from '../api'
+import { edition } from '../edition'
+import type { AppState, BackgroundSyncMode, FlashQuality } from '../types'
+import { DEFAULT_POWER_METHODS, POWER_METHODS } from '../utils/powerTable'
+
+type SettingsTab = string
+
+type NavItem = { key: SettingsTab; label: string; icon: 'monitor' | 'ruler' | 'keyboard' | 'crown' | 'folder-open' }
+
+const NAV_ITEMS = computed<NavItem[]>(() => {
+  const base: NavItem[] = [
+    { key: 'general', label: '常规与画面', icon: 'monitor' },
+    { key: 'measure', label: '测量辅助', icon: 'ruler' },
+    { key: 'hotkeys', label: '快捷键', icon: 'keyboard' },
+    { key: 'runtime', label: '存储与运维', icon: 'folder-open' },
+  ]
+  for (const extra of edition.extraSettingsTabs) {
+    const idx = extra.insertBefore ? base.findIndex((i) => i.key === extra.insertBefore) : -1
+    const item: NavItem = { key: extra.key, label: extra.label, icon: extra.icon }
+    if (idx >= 0) {
+      base.splice(idx, 0, item)
+    } else {
+      base.push(item)
+    }
+  }
+  return base
+})
+
+const VALID_TABS = computed(() => NAV_ITEMS.value.map((i) => i.key))
+
+const FLASH_QUALITIES: { key: FlashQuality; label: string; desc: string }[] = [
+  { key: 'low', label: '低', desc: '关闭矢量抗锯齿，CPU 占用最低' },
+  { key: 'medium', label: '中', desc: '2×2 矢量抗锯齿' },
+  { key: 'high', label: '高', desc: '4×4 矢量抗锯齿' },
+  { key: 'best', label: '极高', desc: '4×4 抗锯齿 + 全程位图平滑（默认）' },
+]
+
+const BG_SYNC_MODES: { key: BackgroundSyncMode; label: string; sub: string; desc: string }[] = [
+  {
+    key: 'off',
+    label: '关闭',
+    sub: '仅加载期护航',
+    desc: '默认仅在登录、刷新与进主城加载期间保持 25fps 防降帧，进服稳定后自动休眠，挂机零额外占用。',
+  },
+  {
+    key: 'smart',
+    label: '智能同步',
+    sub: '房间与战斗 0 时差',
+    desc: '多开刷本推荐：加载、房间及战斗期间保持 25fps 零时差对齐（真隐藏免绘制+低画质），退回主城站街自动休眠。',
+  },
+  {
+    key: 'always',
+    label: '始终同步',
+    sub: '全程 0 时差',
+    desc: '所有后台账号全程维持 25fps 不降帧（含主城站街与活动动画），适合需要主城动画持续推进的场景。',
+  },
+]
+
+const WINDOW_PRESETS: { key: string; label: string; sub: string }[] = [
+  { key: 'compact', label: '1000 × 600', sub: '1.0× 标准' },
+  { key: 'medium', label: '1250 × 750', sub: '1.25× 适中' },
+  { key: 'large', label: '1500 × 900', sub: '1.5× 大屏' },
+  { key: 'maximized', label: '最大化', sub: '全屏等比居中' },
+]
+
+const GUIDE_COLOR_SWATCHES = [
+  { hex: '#00E5FF', label: '青色' },
+  { hex: '#FFD600', label: '明黄' },
+  { hex: '#FF5252', label: '珊瑚红' },
+  { hex: '#4ADE80', label: '翠绿' },
+  { hex: '#FFFFFF', label: '纯白' },
+]
+
+const HEIGHT_GUIDE_MODES: { divisions: 3 | 4 | 5 | 6; label: string; sub: string }[] = [
+  { divisions: 3, label: '三等分', sub: '2 条水平线' },
+  { divisions: 4, label: '四等分', sub: '3 条水平线' },
+  { divisions: 5, label: '五等分', sub: '4 条水平线' },
+  { divisions: 6, label: '六等分', sub: '5 条水平线' },
+]
+
+const state = ref<AppState | null>(null)
+const activeTab = ref<SettingsTab>('general')
+const toastText = ref('')
+const toastErr = ref(false)
+let toastTimer: number | undefined
+let es: EventSource | null = null
+
+const fontChangedWhileOnline = ref(false)
+const localOpacity = ref(65)
+const showManualOCX = ref(false)
+const manualOCXPath = ref('')
+const busyOCX = ref(false)
+const busyDiag = ref(false)
+const copiedDiag = ref(false)
+const showDiagPreview = ref(false)
+const diagText = ref('')
+let copiedDiagTimer: number | undefined
+
+// Hotkey recorder state
+type HotkeyTarget = 'speed' | 'guides' | 'power_table' | 'prev_session' | 'next_session'
+const recordingTarget = ref<HotkeyTarget | null>(null)
+
+function notify(msg: string, isErr = false) {
+  toastText.value = msg
+  toastErr.value = isErr
+  window.clearTimeout(toastTimer)
+  toastTimer = window.setTimeout(() => {
+    toastText.value = ''
+  }, isErr ? 3200 : 2000)
+}
+
+function selectTab(raw: string) {
+  const t = raw.trim()
+  if (VALID_TABS.value.includes(t)) {
+    activeTab.value = t
+  }
+}
+
+function connectEvents() {
+  es?.close()
+  es = new EventSource('/api/events')
+  es.addEventListener('state', (ev) => {
+    try {
+      const next = JSON.parse((ev as MessageEvent).data) as AppState
+      state.value = next
+      localOpacity.value = next.preferences.guides_opacity || 65
+    } catch {
+      // ignore
+    }
+  })
+}
+
+onMounted(async () => {
+  const initTab = new URLSearchParams(window.location.search).get('tab') || ''
+  if (initTab) selectTab(initTab)
+
+  ;(window as unknown as { __ddtSelectSettingsTab?: (t: string) => void }).__ddtSelectSettingsTab = (t: string) => {
+    selectTab(t)
+  }
+
+  window.addEventListener('keydown', onGlobalKeyDown, true)
+
+  try {
+    const s = await api.getState()
+    state.value = s
+    localOpacity.value = s.preferences.guides_opacity || 65
+  } catch {
+    // wait for SSE
+  }
+  connectEvents()
+  edition.trackPV(`settings_${activeTab.value}`)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onGlobalKeyDown, true)
+  window.clearTimeout(copiedDiagTimer)
+  es?.close()
+})
+
+const prefs = computed(() => state.value?.preferences)
+const activeBgSyncMode = computed<BackgroundSyncMode>(() => prefs.value?.background_sync_mode || 'off')
+const activeBgSyncDesc = computed(() => BG_SYNC_MODES.find((m) => m.key === activeBgSyncMode.value)?.desc || BG_SYNC_MODES[0].desc)
+const activeSessionId = computed(() => state.value?.active_session_id || '')
+const activeSession = computed(() => state.value?.sessions.find((s) => s.id === activeSessionId.value) || null)
+const activeInBattle = computed(() => Boolean(activeSession.value?.stage === 'online' && activeSession.value?.in_battle))
+
+watch(activeTab, (tab) => {
+  edition.trackPV(`settings_${tab}`)
+})
+
+async function patchPref(patch: Parameters<typeof api.updatePreferences>[0], okMsg = '') {
+  try {
+    await api.updatePreferences(patch)
+    if (okMsg) notify(okMsg)
+  } catch (e) {
+    notify((e as Error).message, true)
+  }
+}
+
+async function setFontEnhance(enabled: boolean) {
+  if (prefs.value?.font_enhance === enabled) return
+  try {
+    await api.updatePreferences({ font_enhance: enabled })
+    if ((state.value?.sessions.length || 0) > 0) {
+      fontChangedWhileOnline.value = true
+    }
+    notify(enabled ? '已切换为优化字体（新开或重启生效）' : '已切换为原生宋体（新开或重启生效）')
+  } catch (e) {
+    notify((e as Error).message, true)
+  }
+}
+
+async function onRestartActiveSession() {
+  if (!activeSessionId.value) return
+  try {
+    await api.restartSession(activeSessionId.value)
+    fontChangedWhileOnline.value = false
+    notify('正在重启当前活跃账号...')
+  } catch (e) {
+    notify((e as Error).message, true)
+  }
+}
+
+async function onApplyPreset(preset: string) {
+  try {
+    await api.applyWindowPreset(preset)
+  } catch (e) {
+    notify((e as Error).message, true)
+  }
+}
+
+async function onTestTurnSound() {
+  try {
+    const res = await api.testTurnSound()
+    const vol = typeof res.volume === 'number' ? res.volume : 50
+    const volLabel = res.volume_source === 'game' ? `游戏内音效音量 ${vol}%` : `默认音量 ${vol}%`
+    if (vol <= 0) {
+      notify('当前游戏内音效音量为 0%，请在游戏设置中调高音效音量', true)
+    } else if (res.source === 'fallback') {
+      notify(`原版音效缓存中，已按${volLabel}播放内置提示音`)
+    } else {
+      notify(`已按${volLabel}试听原版提示音`)
+    }
+  } catch (e) {
+    notify((e as Error).message, true)
+  }
+}
+
+function onOpacityCommit() {
+  patchPref({ guides_opacity: Number(localOpacity.value) })
+}
+
+// --- Interactive Hotkey Capture ---
+function extractKeyToken(ev: KeyboardEvent): string {
+  if (/^F([1-9]|1[0-2])$/i.test(ev.key)) return ev.key.toUpperCase()
+  if (/^[a-zA-Z0-9]$/.test(ev.key)) return ev.key.toUpperCase()
+  if (ev.code.startsWith('Key') && ev.code.length === 4) return ev.code.slice(3).toUpperCase()
+  if (ev.code.startsWith('Digit') && ev.code.length === 6) return ev.code.slice(5)
+  switch (ev.key) {
+    case 'Tab':
+      return 'Tab'
+    case 'PageUp':
+      return 'PageUp'
+    case 'PageDown':
+      return 'PageDown'
+    case 'ArrowLeft':
+      return 'Left'
+    case 'ArrowRight':
+      return 'Right'
+    case 'ArrowUp':
+      return 'Up'
+    case 'ArrowDown':
+      return 'Down'
+    case '[':
+    case '{':
+      return '['
+    case ']':
+    case '}':
+      return ']'
+    case '-':
+    case '_':
+      return '-'
+    case '=':
+    case '+':
+      return '='
+    case '`':
+    case '~':
+      return '`'
+    default:
+      return ''
+  }
+}
+
+function onGlobalKeyDown(ev: KeyboardEvent) {
+  if (!recordingTarget.value) return
+  ev.preventDefault()
+  ev.stopPropagation()
+
+  if (ev.key === 'Escape') {
+    recordingTarget.value = null
+    return
+  }
+  if (['Control', 'Alt', 'Shift', 'Meta'].includes(ev.key)) {
+    return
+  }
+
+  const keyToken = extractKeyToken(ev)
+  if (!keyToken) {
+    notify('支持 A-Z、0-9、F1-F12、方向键、PageUp/Down、[ ] 等按键组合', true)
+    return
+  }
+
+  const parts: string[] = []
+  if (ev.ctrlKey) parts.push('Ctrl')
+  if (ev.altKey) parts.push('Alt')
+  if (ev.shiftKey) parts.push('Shift')
+  parts.push(keyToken)
+  const combo = parts.join('+')
+
+  const target = recordingTarget.value
+  recordingTarget.value = null
+
+  if (target === 'speed') {
+    patchPref({ hotkey_toggle_speed: combo }, `已设置变速开关快捷键：${combo}`)
+  } else if (target === 'guides') {
+    patchPref({ hotkey_toggle_guides: combo }, `已设置辅助线开关快捷键：${combo}`)
+  } else if (target === 'power_table') {
+    patchPref({ hotkey_toggle_power_table: combo }, `已设置力度表开关快捷键：${combo}`)
+  } else if (target === 'prev_session') {
+    patchPref({ hotkey_prev_session: combo }, `已设置上一个账号快捷键：${combo}`)
+  } else if (target === 'next_session') {
+    patchPref({ hotkey_next_session: combo }, `已设置下一个账号快捷键：${combo}`)
+  }
+}
+
+function toggleSettingPowerMethod(id: string) {
+  const cur = new Set(prefs.value?.power_table_methods ?? DEFAULT_POWER_METHODS)
+  if (cur.has(id)) {
+    cur.delete(id)
+  } else {
+    cur.add(id)
+  }
+  const ordered = POWER_METHODS.filter((m) => cur.has(m.id)).map((m) => m.id)
+  patchPref({ power_table_methods: ordered })
+}
+
+// --- Runtime & Maintenance ---
+async function onClearCache() {
+  try {
+    const res = await api.clearCache()
+    notify(`已清理 Flash 本地缓存（${res.removed} 项）`)
+  } catch (e) {
+    notify((e as Error).message, true)
+  }
+}
+
+async function onPickOCXDialog() {
+  busyOCX.value = true
+  try {
+    const res = await api.pickOCX()
+    if (!res.cancelled) {
+      notify('Flash OCX 运行时已导入就绪')
+    }
+  } catch (e) {
+    notify((e as Error).message, true)
+  } finally {
+    busyOCX.value = false
+  }
+}
+
+async function onManualImportOCX() {
+  if (!manualOCXPath.value.trim()) return
+  busyOCX.value = true
+  try {
+    await api.importOCX(manualOCXPath.value.trim())
+    manualOCXPath.value = ''
+    showManualOCX.value = false
+    notify('Flash OCX 运行时已导入就绪')
+  } catch (e) {
+    notify((e as Error).message, true)
+  } finally {
+    busyOCX.value = false
+  }
+}
+
+async function onOpenDataDir() {
+  try {
+    await api.openDataDir()
+  } catch (e) {
+    notify((e as Error).message, true)
+  }
+}
+
+async function copyTextWithFallback(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text)
+    return true
+  } catch {
+    try {
+      const ta = document.createElement('textarea')
+      ta.value = text
+      ta.setAttribute('readonly', '')
+      ta.style.position = 'fixed'
+      ta.style.left = '-9999px'
+      document.body.appendChild(ta)
+      ta.select()
+      const ok = document.execCommand('copy')
+      document.body.removeChild(ta)
+      return ok
+    } catch {
+      return false
+    }
+  }
+}
+
+async function onCopyDiagnostics() {
+  busyDiag.value = true
+  try {
+    const res = await api.getDiagnostics()
+    diagText.value = res.text || ''
+    if (!diagText.value) {
+      notify('未获取到诊断信息', true)
+      return
+    }
+    const ok = await copyTextWithFallback(diagText.value)
+    if (ok) {
+      copiedDiag.value = true
+      window.clearTimeout(copiedDiagTimer)
+      copiedDiagTimer = window.setTimeout(() => {
+        copiedDiag.value = false
+      }, 2500)
+      notify('环境与诊断信息已复制，可直接粘贴发送')
+    } else {
+      showDiagPreview.value = true
+      notify('自动写入剪贴板受限，请在下方展开框中全选复制', true)
+    }
+  } catch (e) {
+    notify((e as Error).message, true)
+  } finally {
+    busyDiag.value = false
+  }
+}
+
+async function onToggleDiagPreview() {
+  if (showDiagPreview.value) {
+    showDiagPreview.value = false
+    return
+  }
+  busyDiag.value = true
+  try {
+    const res = await api.getDiagnostics()
+    diagText.value = res.text || ''
+    showDiagPreview.value = true
+  } catch (e) {
+    notify((e as Error).message, true)
+  } finally {
+    busyDiag.value = false
+  }
+}
+</script>
+
+<template>
+  <div class="w-full h-full flex bg-white text-[#1f1f1f] select-none relative overflow-hidden">
+    <!-- Left Category Rail -->
+    <aside class="w-[164px] bg-[#f3f3f3] border-r border-[#dcdcdc] py-2.5 px-2 flex flex-col justify-between shrink-0">
+      <div class="space-y-0.5">
+        <button
+          v-for="item in NAV_ITEMS"
+          :key="item.key"
+          type="button"
+          class="w-full h-[32px] px-2.5 rounded-[3px] flex items-center gap-2 text-left transition cursor-pointer"
+          :class="
+            activeTab === item.key
+              ? 'bg-[#d6ebff] text-[#003366] font-semibold'
+              : 'text-[#444] hover:bg-[#e5e5e5]'
+          "
+          @click="selectTab(item.key)"
+        >
+          <Icon :name="item.icon" :size="14" :class="activeTab === item.key ? 'text-[#0066b8]' : 'text-[#666]'" />
+          <span>{{ item.label }}</span>
+        </button>
+      </div>
+
+      <div class="px-2 pt-2 border-t border-[#e0e0e0] text-[11px] text-[#888]">
+        {{ edition.appName }} 设置中心
+      </div>
+    </aside>
+
+    <!-- Right Configuration Content -->
+    <main class="flex-1 min-w-0 h-full overflow-y-auto thin-scroll p-5">
+      <!-- ==================== 1. 常规与画面 ==================== -->
+      <div v-if="activeTab === 'general'" class="max-w-[480px] space-y-5">
+        <div>
+          <h2 class="text-[14px] font-semibold text-[#1f1f1f]">常规与画面</h2>
+          <p class="text-[11px] text-[#777] mt-0.5">调整游戏渲染画质、字体清晰度与默认窗口布局</p>
+        </div>
+
+        <!-- Flash Quality -->
+        <section class="space-y-2 pb-4 border-b border-[#ebebeb]">
+          <div class="flex items-center justify-between">
+            <span class="font-medium text-[#222]">Flash 矢量画质</span>
+            <span class="text-[11px] text-[#0066b8]">实时热切生效</span>
+          </div>
+          <div class="grid grid-cols-4 gap-1.5">
+            <button
+              v-for="q in FLASH_QUALITIES"
+              :key="q.key"
+              type="button"
+              class="py-1.5 px-2 rounded-[3px] border text-center transition cursor-pointer"
+              :class="
+                (prefs?.flash_quality || 'best') === q.key
+                  ? 'bg-[#f0f7ff] border-[#0066b8] text-[#004488] font-semibold'
+                  : 'bg-[#fafafa] border-[#d4d4d4] text-[#444] hover:bg-white'
+              "
+              :title="q.desc"
+              @click="patchPref({ flash_quality: q.key })"
+            >
+              {{ q.label }}
+            </button>
+          </div>
+          <p class="text-[11px] text-[#777]">
+            多开挂机在后台的非活跃账号会自动降为「低画质」以节省 CPU 资源，切回前台瞬间恢复。
+          </p>
+        </section>
+
+        <!-- Background Sync Mode -->
+        <section class="space-y-2 pb-4 border-b border-[#ebebeb]">
+          <div class="flex items-center justify-between">
+            <span class="font-medium text-[#222]">后台同步（防后台降帧）</span>
+            <span class="text-[11px] text-[#0066b8]">实时热切生效</span>
+          </div>
+          <div class="grid grid-cols-3 gap-1.5">
+            <button
+              v-for="m in BG_SYNC_MODES"
+              :key="m.key"
+              type="button"
+              class="py-1.5 px-2 rounded-[3px] border text-center transition cursor-pointer"
+              :class="
+                activeBgSyncMode === m.key
+                  ? 'bg-[#f0f7ff] border-[#0066b8] text-[#004488] font-semibold'
+                  : 'bg-[#fafafa] border-[#d4d4d4] text-[#444] hover:bg-white'
+              "
+              :title="m.desc"
+              @click="patchPref({ background_sync_mode: m.key })"
+            >
+              <div class="text-[12px] flex items-center justify-center gap-1">
+                <span>{{ m.label }}</span>
+                <span
+                  v-if="m.key === 'smart'"
+                  class="px-1 py-0.2 rounded-[2px] text-[9px] font-normal bg-[#e6f2ff] text-[#0066b8]"
+                >
+                  推荐
+                </span>
+              </div>
+              <div class="text-[10px] text-[#777] font-normal mt-0.5">{{ m.sub }}</div>
+            </button>
+          </div>
+          <p class="text-[11px] text-[#777] leading-relaxed">
+            {{ activeBgSyncDesc }}
+          </p>
+        </section>
+
+        <!-- Font Enhance -->
+        <section class="space-y-2 pb-4 border-b border-[#ebebeb]">
+          <div class="font-medium text-[#222]">游戏字体渲染</div>
+          <div class="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              class="p-2.5 rounded-[3px] border text-left transition cursor-pointer"
+              :class="
+                (prefs?.font_enhance ?? true)
+                  ? 'bg-[#f0f7ff] border-[#0066b8] text-[#003366]'
+                  : 'bg-[#fafafa] border-[#d4d4d4] text-[#444] hover:bg-white'
+              "
+              @click="setFontEnhance(true)"
+            >
+              <div class="font-medium flex items-center justify-between">
+                <span>优化字体（推荐）</span>
+                <Icon v-if="prefs?.font_enhance ?? true" name="check" :size="13" class="text-[#0066b8]" />
+              </div>
+              <div class="text-[11px] text-[#666] mt-0.5">微软雅黑 UI 平滑抗锯齿，文字清晰</div>
+            </button>
+
+            <button
+              type="button"
+              class="p-2.5 rounded-[3px] border text-left transition cursor-pointer"
+              :class="
+                !(prefs?.font_enhance ?? true)
+                  ? 'bg-[#f0f7ff] border-[#0066b8] text-[#003366]'
+                  : 'bg-[#fafafa] border-[#d4d4d4] text-[#444] hover:bg-white'
+              "
+              @click="setFontEnhance(false)"
+            >
+              <div class="font-medium flex items-center justify-between">
+                <span>原生字体</span>
+                <Icon v-if="!(prefs?.font_enhance ?? true)" name="check" :size="13" class="text-[#0066b8]" />
+              </div>
+              <div class="text-[11px] text-[#666] mt-0.5">保持原始点阵宋体，兼容图色脚本</div>
+            </button>
+          </div>
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-[11px] text-[#777]">切换字体后对新登录或重启后的账号生效。</span>
+            <button
+              v-if="fontChangedWhileOnline && activeSessionId"
+              type="button"
+              class="px-2.5 py-1 bg-[#0066b8] hover:bg-[#005499] text-white rounded-[2px] text-[11px] shrink-0 cursor-pointer"
+              @click="onRestartActiveSession"
+            >
+              立即重启当前账号
+            </button>
+          </div>
+        </section>
+
+        <!-- Window Preset & Audio Follow -->
+        <section class="space-y-3">
+          <div class="flex items-center justify-between">
+            <div>
+              <div class="font-medium text-[#222]">窗口尺寸快捷预设</div>
+              <div class="text-[11px] text-[#777]">支持自由拖拽外框缩放；点击预设可一键吸附消除留白</div>
+            </div>
+            <span v-if="prefs?.window_preset === 'custom'" class="px-1.5 py-0.5 bg-[#eef2f6] text-[#555] text-[11px] rounded-[2px]">
+              当前：自由缩放
+            </span>
+          </div>
+          <div class="grid grid-cols-4 gap-1.5">
+            <button
+              v-for="wp in WINDOW_PRESETS"
+              :key="wp.key"
+              type="button"
+              class="py-1.5 px-1.5 rounded-[3px] border text-center transition cursor-pointer"
+              :class="
+                prefs?.window_preset === wp.key
+                  ? 'bg-[#f0f7ff] border-[#0066b8] text-[#004488] font-semibold'
+                  : 'bg-[#fafafa] border-[#d4d4d4] text-[#444] hover:bg-white'
+              "
+              @click="onApplyPreset(wp.key)"
+            >
+              <div class="text-[12px]">{{ wp.label }}</div>
+              <div class="text-[10px] text-[#777] font-normal">{{ wp.sub }}</div>
+            </button>
+          </div>
+
+          <div class="pt-2 border-t border-[#ebebeb] space-y-3">
+            <label class="flex items-center justify-between cursor-pointer">
+              <div>
+                <div class="font-medium text-[#222] flex items-center gap-1.5">
+                  <span>全局静音</span>
+                  <span
+                    v-if="prefs?.global_mute"
+                    class="px-1.5 py-0.5 rounded-[2px] text-[10px] font-normal bg-red-50 text-red-600 border border-red-200"
+                  >
+                    已生效
+                  </span>
+                </div>
+                <div class="text-[11px] text-[#777]">
+                  最高优先级：静音全部前台与后台游戏画面并暂停出手提示音，解除后自动恢复原声音状态
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                class="w-4 h-4 accent-[#0066b8] cursor-pointer shrink-0 ml-3"
+                :checked="prefs?.global_mute ?? false"
+                @change="patchPref({ global_mute: ($event.target as HTMLInputElement).checked })"
+              />
+            </label>
+
+            <label class="flex items-center justify-between cursor-pointer" :class="prefs?.global_mute ? 'opacity-65' : ''">
+              <div>
+                <div class="font-medium text-[#222] flex items-center gap-1.5">
+                  <span>声音自动跟随当前账号</span>
+                  <span
+                    v-if="prefs?.global_mute"
+                    class="px-1.5 py-0.5 rounded-[2px] text-[10px] font-normal bg-[#f0f0f0] text-[#666] border border-[#dcdcdc]"
+                  >
+                    被全局静音覆盖
+                  </span>
+                </div>
+                <div class="text-[11px] text-[#777]">开启后仅前台活跃账号发声，后台多开账号自动静音</div>
+              </div>
+              <input
+                type="checkbox"
+                class="w-4 h-4 accent-[#0066b8] cursor-pointer shrink-0 ml-3"
+                :checked="prefs?.audio_follow ?? true"
+                @change="patchPref({ audio_follow: ($event.target as HTMLInputElement).checked })"
+              />
+            </label>
+          </div>
+        </section>
+
+        <!-- Multi-Account Battle Turn Alert -->
+        <section class="space-y-3 pt-4 border-t border-[#ebebeb]">
+          <div class="font-medium text-[#222]">多开战斗出手提醒</div>
+
+          <label class="flex items-center justify-between cursor-pointer">
+            <div>
+              <div class="font-medium text-[#222]">后台账号轮到出手时高亮脉冲与倒计时</div>
+              <div class="text-[11px] text-[#777]">展开侧栏与 54px 四字栏同步橙色提示并实时倒数，开炮或跳过后立即消退</div>
+            </div>
+            <input
+              type="checkbox"
+              class="w-4 h-4 accent-[#0066b8] cursor-pointer shrink-0 ml-3"
+              :checked="prefs?.turn_alert_enabled ?? true"
+              @change="patchPref({ turn_alert_enabled: ($event.target as HTMLInputElement).checked })"
+            />
+          </label>
+
+          <div class="flex items-center justify-between gap-3">
+            <label
+              class="flex-1 flex items-center justify-between cursor-pointer"
+              :class="(prefs?.turn_alert_enabled ?? true) ? '' : 'opacity-50 pointer-events-none'"
+            >
+              <div>
+                <div class="font-medium text-[#222] flex items-center gap-1.5">
+                  <span>后台轮到出手时播放游戏原版提示音</span>
+                  <span
+                    v-if="prefs?.global_mute"
+                    class="px-1.5 py-0.5 rounded-[2px] text-[10px] font-normal bg-red-50 text-red-600 border border-red-200"
+                  >
+                    全局静音已暂停
+                  </span>
+                  <span
+                    v-else-if="!(prefs?.audio_follow ?? true)"
+                    class="px-1.5 py-0.5 rounded-[2px] text-[10px] font-normal bg-amber-50 text-amber-700 border border-amber-200"
+                  >
+                    需开启声音跟随
+                  </span>
+                </div>
+                <div
+                  class="text-[11px]"
+                  :class="
+                    prefs?.global_mute
+                      ? 'text-red-600/80'
+                      : !(prefs?.audio_follow ?? true)
+                        ? 'text-amber-700/85'
+                        : 'text-[#777]'
+                  "
+                >
+                  {{
+                    prefs?.global_mute
+                      ? '当前全局静音已开启，游戏声音与出手提示音均已暂停'
+                      : !(prefs?.audio_follow ?? true)
+                        ? '当前为独立静音模式，后台账号由游戏自身发声；仅在开启「声音跟随」静音后台时生效，避免声音重复'
+                        : '仅在「声音跟随」静音后台游戏时触发，自动复用经典服原版出手音效并同步游戏内音效音量'
+                  }}
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                class="w-4 h-4 accent-[#0066b8] cursor-pointer shrink-0 ml-3"
+                :checked="prefs?.turn_alert_sound ?? true"
+                @change="patchPref({ turn_alert_sound: ($event.target as HTMLInputElement).checked })"
+              />
+            </label>
+            <button
+              type="button"
+              class="h-[26px] px-2.5 rounded-[2px] border border-[#cccccc] bg-[#fafafa] hover:bg-white text-[11px] text-[#333] shrink-0 cursor-pointer"
+              title="试听经典服原版轮到出手提示音"
+              @click="onTestTurnSound"
+            >
+              试听
+            </button>
+          </div>
+        </section>
+      </div>
+
+      <!-- ==================== 2. 测量辅助 ==================== -->
+      <div v-else-if="activeTab === 'measure'" class="max-w-[480px] space-y-5">
+        <div>
+          <h2 class="text-[14px] font-semibold text-[#1f1f1f]">测量辅助（屏距标尺与辅助线）</h2>
+          <p class="text-[11px] text-[#777] mt-0.5">严格对齐游戏实际 5:3 渲染区域，辅助高抛/半抛/65度精确测距与高差判定</p>
+        </div>
+
+        <section class="space-y-3.5 pb-4 border-b border-[#ebebeb]">
+          <label class="flex items-center justify-between cursor-pointer">
+            <div>
+              <div class="font-medium text-[#222]">底部 0–10 屏距刻度尺</div>
+              <div class="text-[11px] text-[#777]">在游戏正下方渲染 10 等分屏距标尺（含 0.5 / 0.1 细分刻度），不破坏 5:3 画面比例</div>
+            </div>
+            <input
+              type="checkbox"
+              class="w-4 h-4 accent-[#0066b8] cursor-pointer shrink-0 ml-3"
+              :checked="prefs?.ruler_enabled ?? false"
+              @change="patchPref({ ruler_enabled: ($event.target as HTMLInputElement).checked })"
+            />
+          </label>
+
+          <label class="flex items-center justify-between cursor-pointer">
+            <div>
+              <div class="font-medium text-[#222] flex items-center gap-2">
+                <span>横向频距辅助线（9 条竖向虚线）</span>
+                <span
+                  v-if="prefs?.guides_enabled"
+                  class="px-1.5 py-0.5 rounded-[2px] text-[10px] font-normal"
+                  :class="
+                    activeInBattle
+                      ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                      : 'bg-[#f0f7ff] text-[#005499] border border-[#cce3ff]'
+                  "
+                >
+                  {{ activeInBattle ? '对战中 · 正在展示' : '已开启 · 进战自动展示' }}
+                </span>
+              </div>
+              <div class="text-[11px] text-[#777]">
+                仅在进入游戏对战（角度/力度条出现时）自动展示，大厅、房间与结算页自动隐藏；不抢焦点、不污染截图
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              class="w-4 h-4 accent-[#0066b8] cursor-pointer shrink-0 ml-3"
+              :checked="prefs?.guides_enabled ?? false"
+              @change="patchPref({ guides_enabled: ($event.target as HTMLInputElement).checked })"
+            />
+          </label>
+
+          <div class="space-y-2">
+            <label class="flex items-center justify-between cursor-pointer">
+              <div>
+                <div class="font-medium text-[#222] flex items-center gap-2">
+                  <span>纵向高差辅助线（水平等分虚线）</span>
+                  <span
+                    v-if="prefs?.height_guides_enabled"
+                    class="px-1.5 py-0.5 rounded-[2px] text-[10px] font-normal"
+                    :class="
+                      activeInBattle
+                        ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                        : 'bg-[#f0f7ff] text-[#005499] border border-[#cce3ff]'
+                    "
+                  >
+                    {{ activeInBattle ? '对战中 · 正在展示' : '已开启 · 进战自动展示' }}
+                  </span>
+                </div>
+                <div class="text-[11px] text-[#777]">
+                  沿游戏画面纵向等分绘制水平虚线，辅助判断目标高低差；同样仅在对战中自动展示
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                class="w-4 h-4 accent-[#0066b8] cursor-pointer shrink-0 ml-3"
+                :checked="prefs?.height_guides_enabled ?? false"
+                @change="patchPref({ height_guides_enabled: ($event.target as HTMLInputElement).checked })"
+              />
+            </label>
+
+            <div class="pl-2.5 border-l-2 border-[#e5e7eb] space-y-1.5">
+              <div class="flex items-center justify-between text-[11px]">
+                <span class="font-medium text-[#444]">高差分割档位</span>
+                <span class="text-[#777]">支持 3 / 4 / 5 / 6 等分屏幕高度</span>
+              </div>
+              <div class="grid grid-cols-4 gap-1.5">
+                <button
+                  v-for="mode in HEIGHT_GUIDE_MODES"
+                  :key="mode.divisions"
+                  type="button"
+                  class="py-1.5 px-1.5 rounded-[3px] border text-center transition cursor-pointer"
+                  :class="
+                    (prefs?.height_guides_divisions || 3) === mode.divisions
+                      ? 'bg-[#f0f7ff] border-[#0066b8] text-[#004488] font-semibold'
+                      : 'bg-[#fafafa] border-[#d4d4d4] text-[#444] hover:bg-white'
+                  "
+                  @click="patchPref({ height_guides_divisions: mode.divisions })"
+                >
+                  <div class="text-[12px]">{{ mode.label }}</div>
+                  <div class="text-[10px] text-[#777] font-normal">{{ mode.sub }}</div>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <label class="flex items-center justify-between cursor-pointer">
+            <div>
+              <div class="font-medium text-[#222]">显示辅助虚线数字标号</div>
+              <div class="text-[11px] text-[#777]">在横向频距线顶端（1–9）与高差辅助线左侧（1–5）显示半透明角标，快速区分格数</div>
+            </div>
+            <input
+              type="checkbox"
+              class="w-4 h-4 accent-[#0066b8] cursor-pointer shrink-0 ml-3"
+              :checked="prefs?.guides_show_labels ?? true"
+              @change="patchPref({ guides_show_labels: ($event.target as HTMLInputElement).checked })"
+            />
+          </label>
+        </section>
+
+        <section class="space-y-4">
+          <div class="space-y-2">
+            <div class="font-medium text-[#222]">辅助虚线颜色</div>
+            <div class="flex items-center gap-2 flex-wrap">
+              <button
+                v-for="sw in GUIDE_COLOR_SWATCHES"
+                :key="sw.hex"
+                type="button"
+                class="h-[28px] px-2.5 rounded-[3px] border flex items-center gap-1.5 cursor-pointer transition"
+                :class="
+                  (prefs?.guides_color || '#00E5FF').toUpperCase() === sw.hex
+                    ? 'border-[#0066b8] bg-[#f0f7ff] font-medium'
+                    : 'border-[#d4d4d4] bg-[#fafafa] hover:bg-white'
+                "
+                @click="patchPref({ guides_color: sw.hex })"
+              >
+                <span class="w-3 h-3 rounded-full border border-black/20" :style="{ backgroundColor: sw.hex }" />
+                <span>{{ sw.label }}</span>
+              </button>
+
+              <label class="h-[28px] px-2 rounded-[3px] border border-[#d4d4d4] bg-[#fafafa] hover:bg-white flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="color"
+                  class="w-4 h-4 border-0 p-0 bg-transparent cursor-pointer"
+                  :value="prefs?.guides_color || '#00E5FF'"
+                  @change="patchPref({ guides_color: ($event.target as HTMLInputElement).value })"
+                />
+                <span class="text-[11px] text-[#555]">自定义</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="space-y-1.5">
+            <div class="flex items-center justify-between">
+              <span class="font-medium text-[#222]">辅助虚线不透明度</span>
+              <span class="font-mono text-[#0066b8]">{{ localOpacity }}%</span>
+            </div>
+            <input
+              v-model.number="localOpacity"
+              type="range"
+              min="15"
+              max="95"
+              step="5"
+              class="w-full accent-[#0066b8] cursor-pointer"
+              @change="onOpacityCommit"
+            />
+            <div class="flex justify-between text-[10px] text-[#888]">
+              <span>柔和 15%</span>
+              <span>清晰 95%</span>
+            </div>
+          </div>
+        </section>
+
+        <!-- Power Reference Table (Dock + Floating Window) -->
+        <section class="space-y-3.5 pt-4 border-t border-[#ebebeb]">
+          <div class="flex items-center justify-between">
+            <div>
+              <div class="font-medium text-[#222]">平地力度速查表（1–20 距 ·《弹经》数据源）</div>
+              <div class="text-[11px] text-[#777]">支持「舞台底部通栏」与「独立置顶浮窗」双模式一键互切，不挤压 5:3 游戏画面</div>
+            </div>
+            <input
+              type="checkbox"
+              class="w-4 h-4 accent-[#0066b8] cursor-pointer shrink-0 ml-3"
+              :checked="prefs?.power_table_enabled ?? false"
+              @change="patchPref({ power_table_enabled: ($event.target as HTMLInputElement).checked })"
+            />
+          </div>
+
+          <div class="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              class="py-1.5 px-2.5 rounded-[3px] border text-left transition cursor-pointer"
+              :class="
+                (prefs?.power_table_mode || 'dock') === 'dock'
+                  ? 'bg-[#f0f7ff] border-[#0066b8] text-[#004488] font-semibold'
+                  : 'bg-[#fafafa] border-[#d4d4d4] text-[#444] hover:bg-white'
+              "
+              @click="patchPref({ power_table_mode: 'dock' })"
+            >
+              <div class="text-[12px]">舞台底部通栏（方案 A）</div>
+              <div class="text-[10px] text-[#777] font-normal">紧贴距离尺正下方，1–20 距横向一字排开</div>
+            </button>
+
+            <button
+              type="button"
+              class="py-1.5 px-2.5 rounded-[3px] border text-left transition cursor-pointer"
+              :class="
+                prefs?.power_table_mode === 'float'
+                  ? 'bg-[#f0f7ff] border-[#0066b8] text-[#004488] font-semibold'
+                  : 'bg-[#fafafa] border-[#d4d4d4] text-[#444] hover:bg-white'
+              "
+              @click="patchPref({ power_table_mode: 'float' })"
+            >
+              <div class="text-[12px]">独立置顶浮窗（方案 C）</div>
+              <div class="text-[10px] text-[#777] font-normal">可自由拖放至屏幕角落或副屏常驻</div>
+            </button>
+          </div>
+
+          <div class="space-y-1.5">
+            <div class="flex items-center justify-between text-[11px]">
+              <span class="font-medium text-[#333]">自选展示打法</span>
+              <div class="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  class="text-[#0066b8] hover:underline cursor-pointer"
+                  @click="patchPref({ power_table_methods: [...DEFAULT_POWER_METHODS] })"
+                >
+                  常用6种
+                </button>
+                <span class="text-[#ccc]">|</span>
+                <button
+                  type="button"
+                  class="text-[#0066b8] hover:underline cursor-pointer"
+                  @click="patchPref({ power_table_methods: POWER_METHODS.map((m) => m.id) })"
+                >
+                  全选
+                </button>
+              </div>
+            </div>
+            <div class="flex flex-wrap gap-1.5">
+              <button
+                v-for="m in POWER_METHODS"
+                :key="m.id"
+                type="button"
+                class="h-[24px] px-2 rounded-[2px] border font-mono text-[11px] cursor-pointer transition"
+                :class="
+                  (prefs?.power_table_methods ?? DEFAULT_POWER_METHODS).includes(m.id)
+                    ? 'bg-[#0066b8] border-[#0066b8] text-white font-semibold'
+                    : 'bg-[#fafafa] border-[#d4d4d4] text-[#555] hover:bg-white'
+                "
+                @click="toggleSettingPowerMethod(m.id)"
+              >
+                {{ m.label }}
+              </button>
+            </div>
+          </div>
+
+          <label class="flex items-center justify-between cursor-pointer">
+            <div>
+              <div class="font-medium text-[#222]">附带精简风力变角备注</div>
+              <div class="text-[11px] text-[#777]">仅对存在简明对称变角公式的打法展示一行极简口诀，复杂打法自动留白</div>
+            </div>
+            <input
+              type="checkbox"
+              class="w-4 h-4 accent-[#0066b8] cursor-pointer shrink-0 ml-3"
+              :checked="prefs?.power_table_show_notes ?? true"
+              @change="patchPref({ power_table_show_notes: ($event.target as HTMLInputElement).checked })"
+            />
+          </label>
+        </section>
+      </div>
+
+      <!-- ==================== 3. 快捷键 ==================== -->
+      <div v-else-if="activeTab === 'hotkeys'" class="max-w-[490px] space-y-5">
+        <div>
+          <h2 class="text-[14px] font-semibold text-[#1f1f1f]">快捷键与浏览器式多开交互</h2>
+          <p class="text-[11px] text-[#777] mt-0.5">在主窗口侧栏或游戏画面内均可直接响应，不会全局劫持其他桌面软件</p>
+        </div>
+
+        <div class="space-y-2.5">
+          <!-- Toggle Speed Shortcut (Default Alt+S) -->
+          <div class="p-3 rounded-[3px] border border-[#e2e2e2] bg-[#fafafa] flex items-center justify-between gap-3">
+            <div>
+              <div class="font-medium text-[#222]">开启 / 关闭游戏变速</div>
+              <div class="text-[11px] text-[#777]">在 1.0× 原速与当前设定倍率（0.01× ~ 256×）之间瞬时切换（默认 Alt+S）</div>
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                class="min-w-[92px] h-[28px] px-2.5 rounded-[2px] border font-mono text-[12px] cursor-pointer transition"
+                :class="
+                  recordingTarget === 'speed'
+                    ? 'border-[#0066b8] bg-[#e6f2ff] text-[#004488] animate-pulse'
+                    : 'border-[#cccccc] bg-white text-[#222] hover:border-[#0066b8]'
+                "
+                @click="recordingTarget = recordingTarget === 'speed' ? null : 'speed'"
+              >
+                {{ recordingTarget === 'speed' ? '请按键...' : prefs?.hotkey_toggle_speed || '未设置' }}
+              </button>
+              <button
+                v-if="prefs?.hotkey_toggle_speed"
+                type="button"
+                class="h-[28px] px-2 rounded-[2px] border border-[#cccccc] bg-white hover:bg-[#f5f5f5] text-[11px] text-[#666] cursor-pointer"
+                title="清空禁用"
+                @click="patchPref({ hotkey_toggle_speed: '' }, '已禁用变速快捷键')"
+              >
+                清空
+              </button>
+              <button
+                v-else
+                type="button"
+                class="h-[28px] px-2 rounded-[2px] border border-[#cccccc] bg-white hover:bg-[#f5f5f5] text-[11px] text-[#0066b8] cursor-pointer"
+                @click="patchPref({ hotkey_toggle_speed: 'Alt+S' }, '已恢复默认 Alt+S')"
+              >
+                默认
+              </button>
+            </div>
+          </div>
+
+          <!-- Toggle Guides Shortcut -->
+          <div class="p-3 rounded-[3px] border border-[#e2e2e2] bg-[#fafafa] flex items-center justify-between gap-3">
+            <div>
+              <div class="font-medium text-[#222]">开启 / 关闭 辅助线</div>
+              <div class="text-[11px] text-[#777]">战斗中一键开关已在「测量辅助」中启用的横向/纵向辅助线（默认 Alt+G）</div>
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                class="min-w-[92px] h-[28px] px-2.5 rounded-[2px] border font-mono text-[12px] cursor-pointer transition"
+                :class="
+                  recordingTarget === 'guides'
+                    ? 'border-[#0066b8] bg-[#e6f2ff] text-[#004488] animate-pulse'
+                    : 'border-[#cccccc] bg-white text-[#222] hover:border-[#0066b8]'
+                "
+                @click="recordingTarget = recordingTarget === 'guides' ? null : 'guides'"
+              >
+                {{ recordingTarget === 'guides' ? '请按键...' : prefs?.hotkey_toggle_guides || '未设置' }}
+              </button>
+              <button
+                v-if="prefs?.hotkey_toggle_guides"
+                type="button"
+                class="h-[28px] px-2 rounded-[2px] border border-[#cccccc] bg-white hover:bg-[#f5f5f5] text-[11px] text-[#666] cursor-pointer"
+                title="清空禁用"
+                @click="patchPref({ hotkey_toggle_guides: '' }, '已禁用辅助线快捷键')"
+              >
+                清空
+              </button>
+              <button
+                v-else
+                type="button"
+                class="h-[28px] px-2 rounded-[2px] border border-[#cccccc] bg-white hover:bg-[#f5f5f5] text-[11px] text-[#0066b8] cursor-pointer"
+                @click="patchPref({ hotkey_toggle_guides: 'Alt+G' }, '已恢复默认 Alt+G')"
+              >
+                默认
+              </button>
+            </div>
+          </div>
+
+          <!-- Toggle Power Table Shortcut (Default Alt+T) -->
+          <div class="p-3 rounded-[3px] border border-[#e2e2e2] bg-[#fafafa] flex items-center justify-between gap-3">
+            <div>
+              <div class="font-medium text-[#222]">开启 / 关闭 力度速查表</div>
+              <div class="text-[11px] text-[#777]">一键显示或隐藏平地力度表（底部通栏或独立置顶浮窗，默认 Alt+T）</div>
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                class="min-w-[92px] h-[28px] px-2.5 rounded-[2px] border font-mono text-[12px] cursor-pointer transition"
+                :class="
+                  recordingTarget === 'power_table'
+                    ? 'border-[#0066b8] bg-[#e6f2ff] text-[#004488] animate-pulse'
+                    : 'border-[#cccccc] bg-white text-[#222] hover:border-[#0066b8]'
+                "
+                @click="recordingTarget = recordingTarget === 'power_table' ? null : 'power_table'"
+              >
+                {{ recordingTarget === 'power_table' ? '请按键...' : prefs?.hotkey_toggle_power_table || '未设置' }}
+              </button>
+              <button
+                v-if="prefs?.hotkey_toggle_power_table"
+                type="button"
+                class="h-[28px] px-2 rounded-[2px] border border-[#cccccc] bg-white hover:bg-[#f5f5f5] text-[11px] text-[#666] cursor-pointer"
+                title="清空禁用"
+                @click="patchPref({ hotkey_toggle_power_table: '' }, '已禁用力度表快捷键')"
+              >
+                清空
+              </button>
+              <button
+                v-else
+                type="button"
+                class="h-[28px] px-2 rounded-[2px] border border-[#cccccc] bg-white hover:bg-[#f5f5f5] text-[11px] text-[#0066b8] cursor-pointer"
+                @click="patchPref({ hotkey_toggle_power_table: 'Alt+T' }, '已恢复默认 Alt+T')"
+              >
+                默认
+              </button>
+            </div>
+          </div>
+
+          <!-- Optional Custom Prev/Next Session Shortcuts -->
+          <div class="p-3 rounded-[3px] border border-[#e2e2e2] bg-[#fafafa] space-y-2.5">
+            <div class="flex items-center justify-between gap-3">
+              <div>
+                <div class="font-medium text-[#222]">自定义：切换到上一个已登录账号</div>
+                <div class="text-[11px] text-[#777]">除内置 Ctrl+Shift+Tab / Ctrl+PgUp 外，可额外绑定顺手按键（如 Alt+Q）</div>
+              </div>
+              <div class="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  class="min-w-[92px] h-[28px] px-2.5 rounded-[2px] border font-mono text-[12px] cursor-pointer transition"
+                  :class="
+                    recordingTarget === 'prev_session'
+                      ? 'border-[#0066b8] bg-[#e6f2ff] text-[#004488] animate-pulse'
+                      : 'border-[#cccccc] bg-white text-[#222] hover:border-[#0066b8]'
+                  "
+                  @click="recordingTarget = recordingTarget === 'prev_session' ? null : 'prev_session'"
+                >
+                  {{ recordingTarget === 'prev_session' ? '请按键...' : prefs?.hotkey_prev_session || '未设置' }}
+                </button>
+                <button
+                  v-if="prefs?.hotkey_prev_session"
+                  type="button"
+                  class="h-[28px] px-2 rounded-[2px] border border-[#cccccc] bg-white hover:bg-[#f5f5f5] text-[11px] text-[#666] cursor-pointer"
+                  @click="patchPref({ hotkey_prev_session: '' }, '已清空自定义上一个账号快捷键')"
+                >
+                  清空
+                </button>
+              </div>
+            </div>
+
+            <div class="pt-2 border-t border-[#e8e8e8] flex items-center justify-between gap-3">
+              <div>
+                <div class="font-medium text-[#222]">自定义：切换到下一个已登录账号</div>
+                <div class="text-[11px] text-[#777]">除内置 Ctrl+Tab / Ctrl+PgDn 外，可额外绑定顺手按键（如 Alt+E）</div>
+              </div>
+              <div class="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  class="min-w-[92px] h-[28px] px-2.5 rounded-[2px] border font-mono text-[12px] cursor-pointer transition"
+                  :class="
+                    recordingTarget === 'next_session'
+                      ? 'border-[#0066b8] bg-[#e6f2ff] text-[#004488] animate-pulse'
+                      : 'border-[#cccccc] bg-white text-[#222] hover:border-[#0066b8]'
+                  "
+                  @click="recordingTarget = recordingTarget === 'next_session' ? null : 'next_session'"
+                >
+                  {{ recordingTarget === 'next_session' ? '请按键...' : prefs?.hotkey_next_session || '未设置' }}
+                </button>
+                <button
+                  v-if="prefs?.hotkey_next_session"
+                  type="button"
+                  class="h-[28px] px-2 rounded-[2px] border border-[#cccccc] bg-white hover:bg-[#f5f5f5] text-[11px] text-[#666] cursor-pointer"
+                  @click="patchPref({ hotkey_next_session: '' }, '已清空自定义下一个账号快捷键')"
+                >
+                  清空
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Built-in Browser Tab Operations -->
+          <div class="p-3 rounded-[3px] border border-[#ebebeb] bg-white space-y-2">
+            <div class="text-[12px] font-medium text-[#222]">内置浏览器式页签操作（始终生效）</div>
+
+            <div class="flex items-center justify-between gap-3 text-[11px]">
+              <span class="text-[#555]">切换到下一个已登录账号（首尾循环）</span>
+              <span class="px-2 py-0.5 bg-[#f0f2f5] border border-[#dcdcdc] rounded-[2px] font-mono text-[#333] shrink-0">
+                Ctrl+Tab / Ctrl+PgDn
+              </span>
+            </div>
+
+            <div class="flex items-center justify-between gap-3 text-[11px]">
+              <span class="text-[#555]">切换到上一个已登录账号（首尾循环）</span>
+              <span class="px-2 py-0.5 bg-[#f0f2f5] border border-[#dcdcdc] rounded-[2px] font-mono text-[#333] shrink-0">
+                Ctrl+Shift+Tab / Ctrl+PgUp
+              </span>
+            </div>
+
+            <div class="flex items-center justify-between gap-3 text-[11px]">
+              <span class="text-[#555]">按列表顺序直达第 1 ~ 9 个已登录账号</span>
+              <span class="px-2 py-0.5 bg-[#f0f2f5] border border-[#dcdcdc] rounded-[2px] font-mono text-[#333] shrink-0">
+                Ctrl + 1 ~ 9
+              </span>
+            </div>
+
+            <div class="flex items-center justify-between gap-3 text-[11px]">
+              <span class="text-[#555]">直接退出关闭已登录账号（展开列表 / 54px 侧栏均支持）</span>
+              <span class="px-2 py-0.5 bg-[#f0f2f5] border border-[#dcdcdc] rounded-[2px] font-mono text-[#333] shrink-0">
+                鼠标中键点击
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ==================== Extra Settings Tab ==================== -->
+      <component
+        :is="edition.SettingsExtraTab"
+        v-else-if="edition.SettingsExtraTab && edition.extraSettingsTabs.some((t) => t.key === activeTab)"
+        :state="state"
+        :active="true"
+        @notify="notify"
+      />
+
+      <!-- ==================== 存储与运维 ==================== -->
+      <div v-else-if="activeTab === 'runtime'" class="max-w-[480px] space-y-5">
+        <div>
+          <h2 class="text-[14px] font-semibold text-[#1f1f1f]">存储与运维</h2>
+          <p class="text-[11px] text-[#777] mt-0.5">{{ edition.runtimeSubtitle }}</p>
+        </div>
+
+        <!-- Troubleshooting & Environment Diagnostics -->
+        <section class="p-3.5 rounded-[3px] border border-[#e0e0e0] bg-[#fafafa] space-y-2.5">
+          <div class="flex items-start justify-between gap-3">
+            <div>
+              <div class="font-medium text-[#222]">问题排查与环境信息</div>
+              <div class="text-[11px] text-[#777] mt-0.5">
+                反馈问题时可一键复制本机系统、DPI、组件状态及脱敏日志（不含任何账号密码）
+              </div>
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                :disabled="busyDiag"
+                class="px-2.5 py-1.5 rounded-[2px] text-[11px] font-medium flex items-center gap-1 cursor-pointer disabled:opacity-50 transition"
+                :class="
+                  copiedDiag
+                    ? 'bg-emerald-600 text-white'
+                    : 'bg-[#0066b8] hover:bg-[#005499] text-white'
+                "
+                @click="onCopyDiagnostics"
+              >
+                <Icon :name="copiedDiag ? 'check' : 'clipboard'" :size="12" />
+                <span>{{ copiedDiag ? '已复制' : busyDiag ? '采集中...' : '一键复制环境信息' }}</span>
+              </button>
+              <button
+                type="button"
+                :disabled="busyDiag"
+                class="px-2 py-1.5 bg-white hover:bg-[#f5f5f5] border border-[#cccccc] rounded-[2px] text-[11px] text-[#444] cursor-pointer disabled:opacity-50"
+                @click="onToggleDiagPreview"
+              >
+                {{ showDiagPreview ? '收起' : '预览' }}
+              </button>
+            </div>
+          </div>
+
+          <pre
+            v-if="showDiagPreview"
+            class="max-h-[190px] overflow-y-auto thin-scroll p-2.5 bg-white border border-[#dcdcdc] rounded-[2px] font-mono text-[10.5px] leading-[1.45] text-[#333] whitespace-pre-wrap break-all select-all"
+          >{{ diagText }}</pre>
+        </section>
+
+        <!-- Version Card -->
+        <component :is="edition.SettingsVersionCard" v-if="edition.SettingsVersionCard" :state="state" @notify="notify" />
+        <section v-else class="p-3.5 rounded-[3px] border border-[#e0e0e0] bg-[#fafafa] flex items-center justify-between gap-2">
+          <div class="flex items-center gap-2">
+            <span class="font-medium text-[#222]">客户端版本</span>
+            <span class="px-1.5 py-0.5 bg-white border border-[#d5d5d5] rounded-[2px] font-mono text-[11px] text-[#0066b8]">
+              v{{ state?.app_version || '0.7.0' }}
+            </span>
+            <span
+              class="px-1.5 py-0.5 rounded-[2px] text-[10px]"
+              :class="
+                state?.runtime.portable
+                  ? 'bg-purple-50 text-purple-700 border border-purple-200'
+                  : 'bg-gray-100 text-[#555]'
+              "
+            >
+              {{ state?.runtime.portable ? '便携模式' : '标准模式' }}
+            </span>
+          </div>
+          <span class="text-[11px] text-[#777]">开源本地版</span>
+        </section>
+
+        <!-- Active Data Directory -->
+        <section class="p-3.5 rounded-[3px] border border-[#e0e0e0] bg-[#fafafa] space-y-2">
+          <div class="flex items-center justify-between">
+            <span class="font-medium text-[#222]">本地数据存储目录</span>
+            <button
+              type="button"
+              class="px-2.5 py-1 bg-white hover:bg-[#f5f5f5] border border-[#cccccc] rounded-[2px] flex items-center gap-1 cursor-pointer"
+              @click="onOpenDataDir"
+            >
+              <Icon name="folder-open" :size="13" />
+              <span>打开数据目录</span>
+            </button>
+          </div>
+          <div class="font-mono text-[11px] text-[#666] break-all">
+            {{ state?.runtime.data_dir || '-' }}
+          </div>
+          <div class="text-[10px] text-[#888]">
+            提示：在程序同级目录新建 <span class="font-mono">ddthub-data</span> 文件夹或 <span class="font-mono">.portable</span> 文件即可启用便携模式。
+          </div>
+        </section>
+
+        <!-- Flash Cache -->
+        <section class="p-3.5 rounded-[3px] border border-[#e0e0e0] bg-[#fafafa] flex items-center justify-between gap-3">
+          <div>
+            <div class="font-medium text-[#222]">清理 Flash 本地缓存</div>
+            <div class="text-[11px] text-[#777]">安全清理本机 Flash SharedObjects 缓存文件（解决白屏或资源卡加载）</div>
+          </div>
+          <button
+            type="button"
+            class="px-3 py-1.5 bg-white hover:bg-[#f5f5f5] border border-[#cccccc] rounded-[2px] flex items-center gap-1 shrink-0 cursor-pointer"
+            @click="onClearCache"
+          >
+            <Icon name="broom" :size="13" />
+            <span>立即清理</span>
+          </button>
+        </section>
+
+        <!-- Flash OCX Runtime -->
+        <section class="p-3.5 rounded-[3px] border border-[#e0e0e0] bg-[#fafafa] space-y-2.5">
+          <div class="flex items-center justify-between">
+            <span class="font-medium text-[#222]">Flash 19 运行时组件</span>
+            <span
+              class="px-1.5 py-0.5 rounded-[2px] text-[11px]"
+              :class="state?.runtime.ocx_ready ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-800'"
+            >
+              {{ state?.runtime.ocx_ready ? '已就绪' : '未检测到 OCX' }}
+            </span>
+          </div>
+
+          <div v-if="state?.runtime.ocx_path" class="font-mono text-[11px] text-[#666] break-all">
+            {{ state.runtime.ocx_path }}
+          </div>
+          <div v-else class="text-[11px] text-amber-800">
+            请选择本地 64 位 Flash64_19_0_0_162.ocx 文件导入至运行时目录。
+          </div>
+
+          <div class="flex items-center flex-wrap gap-2 pt-1">
+            <component
+              :is="edition.RuntimeSetupAction"
+              v-if="edition.RuntimeSetupAction && !state?.runtime.ocx_ready"
+              v-model:busy="busyOCX"
+              @notify="notify"
+            />
+            <button
+              type="button"
+              :disabled="busyOCX"
+              class="px-3 py-1.5 bg-[#0066b8] hover:bg-[#005499] text-white rounded-[2px] disabled:opacity-50 cursor-pointer"
+              @click="onPickOCXDialog"
+            >
+              浏览选择并导入 OCX...
+            </button>
+            <button
+              type="button"
+              class="px-2.5 py-1.5 bg-white hover:bg-[#f5f5f5] border border-[#cccccc] rounded-[2px] text-[#555] cursor-pointer"
+              @click="showManualOCX = !showManualOCX"
+            >
+              手动输入路径
+            </button>
+          </div>
+
+          <form v-if="showManualOCX" class="flex gap-1.5 pt-1" @submit.prevent="onManualImportOCX">
+            <input
+              v-model="manualOCXPath"
+              type="text"
+              required
+              placeholder="C:\...\Flash64_19_0_0_162.ocx"
+              class="flex-1 px-2 py-1 bg-white border border-[#cccccc] rounded-[2px] focus:outline-none focus:border-[#0066b8]"
+            />
+            <button
+              type="submit"
+              :disabled="busyOCX"
+              class="px-3 py-1 bg-white border border-[#cccccc] hover:bg-[#f5f5f5] rounded-[2px] shrink-0 cursor-pointer"
+            >
+              导入
+            </button>
+          </form>
+        </section>
+
+        <!-- Runtime Footer Extension -->
+        <component :is="edition.RuntimeFooterSection" v-if="edition.RuntimeFooterSection" :state="state" @notify="notify" />
+      </div>
+    </main>
+
+    <!-- Toast -->
+    <div
+      v-if="toastText"
+      class="absolute bottom-3 right-4 z-50 px-3 py-1.5 rounded-[2px] text-white shadow-md pointer-events-none"
+      :class="toastErr ? 'bg-red-700' : 'bg-[#222222]/92'"
+    >
+      {{ toastText }}
+    </div>
+  </div>
+</template>
