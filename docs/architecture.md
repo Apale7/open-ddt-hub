@@ -35,9 +35,9 @@
 
 ## 2. 免注册表 Flash 19 原生宿主与 `DirectNative` 渲染
 
-### 2.1 零注册表 ActiveX 加载（`internal/flashhost`）
-- 传统浏览器或普通 ActiveX 控件容器依赖系统注册表 `HKCR\CLSID\{D27CDB6E-AE6D-11cf-96B8-444553540000}`，未安装系统级 Flash 时无法运行。
-- Open DDT Hub 在工作进程内通过 `LoadLibraryW` 加载本地经过 SHA-256 校验的 `Flash64_19_0_0_162.ocx`，直接调用导出的 `DllGetClassObject` 获取 `IClassFactory` 并创建 `IShockwaveFlash` COM 实例，全程无需管理员权限与注册表写入。
+### 2.1 零注册表 ActiveX 加载与系统级运行时自适应（`internal/runtime` + `internal/flashhost`）
+- **本地与系统级双轨探测**：`internal/runtime` 会按「本地导入目录 `runtime\flash\*.ocx` → 64 位 Windows COM 注册表 `CLSID\{D27CDB6E-AE6D-11cf-96B8-444553540000}\InprocServer32` → `%SystemRoot%\System32\Macromed\Flash\*.ocx`」自动发现可用控件，经纯 Go PE64（`AMD64` + 导出 `DllGetClassObject`）校验过滤掉 32 位与 PPAPI/NPAPI 插件，并支持在设置页随时下拉切换且持久化至 `Preferences.FlashOCXPath`。
+- **隔离加载**：工作进程仍通过 `LoadLibraryW` 直接加载选定的 OCX 路径并调用 `DllGetClassObject` 获取 `IClassFactory` 创建 `IShockwaveFlash` COM 实例，仅对该模块自身 PE64 导入表执行进程内 IAT Hook，不改动系统全局注册表环境。
 
 ### 2.2 严格 `5:3` 等比缩放与两段式 `ScaleGuard` 自愈
 - 经典服 `Loading.swf` 加载初期会强制将舞台设为 `stage.scaleMode = "noScale"` 且 `stage.align = "TL"`；若此时宿主窗口尺寸并非 `1000×600`，游戏内部的 `StageReferance.stageWidth / stageHeight` 会永久锁死在错误宽高，造成居中弹窗（如系统提示框）明显向右下角偏移。

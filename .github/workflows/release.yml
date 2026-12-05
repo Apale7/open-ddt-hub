@@ -226,8 +226,7 @@ jobs:
           [void]$sb.AppendLine("## ⚠️ 运行提示（首次必读）")
           [void]$sb.AppendLine("")
           [void]$sb.AppendLine("1. 开源发布包**不内置**任何 Adobe Flash 运行时文件。")
-          [void]$sb.AppendLine("2. 解压后运行 ``OpenDDTHub.exe``，进入「设置 → 存储与运维」导入本地 64 位 ``Flash64_19_0_0_162.ocx`` 即可使用。")
-          [void]$sb.AppendLine("3. 预期 ``Flash64_19_0_0_162.ocx`` SHA-256：``fe228f6e53ea364a3a225104c4ff8831b23370f1b95cdb9e4023d87ae2d64aab``。")
+          [void]$sb.AppendLine("2. 若本机已安装支持 ActiveX 的 64 位系统级 Flash，解压运行 ``OpenDDTHub.exe`` 即可自动识别就绪；也可在「设置 → 存储与运维」导入或下拉切换本地 ``Flash64_*.ocx``（推荐兼容版本 ``Flash64_19_0_0_162.ocx`` SHA-256：``fe228f6e53ea364a3a225104c4ff8831b23370f1b95cdb9e4023d87ae2d64aab``）。")
 
           $sb.ToString() | Out-File -FilePath "out/release-notes.md" -Encoding utf8
           Get-Content "out/release-notes.md" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
