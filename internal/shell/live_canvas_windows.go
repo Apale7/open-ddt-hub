@@ -22,7 +22,7 @@ import (
 
 const (
 	liveCanvasWindowClass = "DDTHubLiveCanvasWindow"
-	liveCanvasWindowTitle = "DDT Hub 直播画布"
+	liveCanvasWindowTitle = "直播画布"
 
 	liveCanvasHeaderSize = 512
 	liveCanvasMaxW       = 1500
@@ -735,7 +735,7 @@ type liveCanvasApp struct {
 var gLiveCanvasApp *liveCanvasApp
 
 // RunLiveCanvas runs the isolated --live-canvas subprocess hosting the fixed-resolution,
-// tucked-behind-mainHWND capture window ("DDT Hub 直播画布") for Douyin Live Companion & OBS Window Capture.
+// tucked-behind-mainHWND capture window ("直播画布") for Douyin Live Companion & OBS Window Capture.
 func RunLiveCanvas(shmName string, parentPID int) int {
 	if strings.TrimSpace(shmName) == "" {
 		return 1
@@ -1159,7 +1159,7 @@ func (a *liveCanvasApp) paintToDC(hdc uintptr) {
 		titleH := -scaleDIP(16, dpi)
 		subH := -scaleDIP(12, dpi)
 
-		title := "DDT Hub 直播画布"
+		title := "直播画布"
 		sub := a.readStatusText()
 		if sub == "" {
 			sub = "等待游戏画面就绪 · 请在抖音直播伴侣或 OBS 中「窗口采集」此窗口"

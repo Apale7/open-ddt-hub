@@ -6,7 +6,7 @@ import (
 )
 
 // Build-time injectable release variables (-ldflags "-X ddt-hub/internal/version.Version=0.1.0 ...").
-var Version = "0.9.2"
+var Version = "0.9.3"
 
 // Current returns the normalized semantic version without a leading "v" (e.g. "0.1.0").
 func Current() string {

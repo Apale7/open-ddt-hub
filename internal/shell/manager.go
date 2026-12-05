@@ -2203,7 +2203,7 @@ func (m *Manager) LiveCaptureState() LiveCaptureStatus {
 }
 
 // SetLiveCaptureEnabled toggles out-of-band WGC live capture onto the tucked fixed-size canvas
-// ("DDT Hub 直播画布") without restarting or touching any Flash worker process.
+// ("直播画布") without restarting or touching any Flash worker process.
 func (m *Manager) SetLiveCaptureEnabled(enabled bool) (account.Preferences, error) {
 	if enabled && !ProbeWGCCapabilities().Supported {
 		return m.store.Preferences(), errors.New("当前 Windows 版本不支持窗口采集（需要 Windows 10 1903 及以上版本）")
@@ -2235,7 +2235,7 @@ func (m *Manager) SetLiveCaptureEnabled(enabled bool) (account.Preferences, erro
 	return p, nil
 }
 
-// SetLiveCaptureResolution updates the fixed 5:3 output resolution of "DDT Hub 直播画布".
+// SetLiveCaptureResolution updates the fixed 5:3 output resolution of "直播画布".
 func (m *Manager) SetLiveCaptureResolution(preset string) (account.Preferences, error) {
 	norm := strings.ToLower(strings.TrimSpace(preset))
 	switch norm {
@@ -2280,7 +2280,7 @@ func (m *Manager) SetLiveCaptureBackdrop(enabled bool) (account.Preferences, err
 	return p, nil
 }
 
-// SetLiveCaptureCursor toggles live mouse cursor rendering on "DDT Hub 直播画布".
+// SetLiveCaptureCursor toggles live mouse cursor rendering on "直播画布".
 func (m *Manager) SetLiveCaptureCursor(enabled bool) (account.Preferences, error) {
 	p, err := m.store.UpdatePreferences(func(pref *account.Preferences) {
 		pref.LiveCaptureCursor = enabled

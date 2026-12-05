@@ -743,7 +743,7 @@ async function onExportErrorLog() {
                 <span v-else class="text-[11px] text-[var(--ddt-accent)] font-normal">贴背隐身 · 固定画幅 · 带鼠标</span>
               </div>
               <p class="text-[11px] text-[var(--ddt-text-muted)] mt-0.5 leading-relaxed">
-                在后台独立进程维护固定 5:3 纯净窗口「DDT Hub 直播画布」（自动藏在主窗口正后方不打扰），缩放主窗口不影响采集大小，自带鼠标且不介入游戏输入。
+                在后台独立进程维护固定 5:3 纯净窗口「直播画布」（自动藏在主窗口正后方不打扰），缩放主窗口不影响采集大小，自带鼠标且不介入游戏输入。
               </p>
             </div>
             <input
@@ -781,7 +781,7 @@ async function onExportErrorLog() {
                 />
                 <span class="truncate text-[var(--ddt-text-primary)]">
                   <template v-if="liveCapture?.running">
-                    {{ liveCapture.canvas_title || 'DDT Hub 直播画布' }}（{{ liveCapture.canvas_width || 1000 }}×{{ liveCapture.canvas_height || 600 }}{{ liveCapture.cursor_active ? ' · 含鼠标' : '' }}）
+                    {{ liveCapture.canvas_title || '直播画布' }}（{{ liveCapture.canvas_width || 1000 }}×{{ liveCapture.canvas_height || 600 }}{{ liveCapture.cursor_active ? ' · 含鼠标' : '' }}）
                   </template>
                   <template v-else-if="liveCapture?.canvas_ready">
                     画布窗口已就绪 · 等待登录游戏账号...
@@ -819,7 +819,7 @@ async function onExportErrorLog() {
               <ol class="list-decimal pl-4 space-y-1 text-[var(--ddt-text-secondary)] leading-relaxed">
                 <li>
                   打开抖音直播伴侣「添加素材 → 窗口」或 OBS「来源 → 窗口采集」，选择
-                  <span class="font-semibold text-[var(--ddt-text-primary)]">「DDT Hub 直播画布」</span>
+                  <span class="font-semibold text-[var(--ddt-text-primary)]">「直播画布」</span>
                   <span class="text-[var(--ddt-text-muted)]">（若开启本开关前列表已打开，重开一次列表即可看到）</span>；
                 </li>
                 <li>
@@ -947,7 +947,7 @@ async function onExportErrorLog() {
                     同时同步到主窗口底板（备用）
                   </div>
                   <p class="text-[10.5px] text-[var(--ddt-text-muted)] mt-0.5 leading-relaxed">
-                    额外向 DDT Hub 主窗口底板同步画面；使用「DDT Hub 直播画布」时建议保持关闭以省资源。
+                    额外向 DDT Hub 主窗口底板同步画面；使用「直播画布」时建议保持关闭以省资源。
                   </p>
                 </div>
                 <input
