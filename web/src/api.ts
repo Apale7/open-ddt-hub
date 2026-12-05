@@ -143,5 +143,7 @@ export const api = {
   importOCX: (path: string) =>
     req('/api/runtime/import-ocx', { method: 'POST', body: JSON.stringify({ path }) }),
 
+  refreshRuntime: () => req<RuntimeStatus>('/api/runtime/refresh', { method: 'POST' }),
+
   ...editionApi,
 }

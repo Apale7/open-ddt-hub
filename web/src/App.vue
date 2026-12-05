@@ -909,7 +909,7 @@ async function togglePowerTable() {
 
 const powerTableTitle = computed(() => {
   const hk = prefs.value?.hotkey_toggle_power_table ? ` (${prefs.value.hotkey_toggle_power_table})` : ''
-  const modeLbl = prefs.value?.power_table_mode === 'float' ? '独立置顶浮窗' : '舞台底部通栏'
+  const modeLbl = prefs.value?.power_table_mode === 'float' ? '独立置顶浮窗' : '底部贴靠栏'
   return prefs.value?.power_table_enabled
     ? `力度表：已开启 · ${modeLbl}${hk}（点击关闭）`
     : `力度表：已关闭 · 默认${modeLbl}${hk}（点击开启）`
@@ -2087,7 +2087,7 @@ function stageDotClass(s: SessionView): string {
       >
         <div class="flex items-center gap-1 min-w-0">
           <Icon name="alert" :size="13" class="text-amber-600" />
-          <span class="truncate">缺少 Flash OCX</span>
+          <span class="truncate">Flash 未就绪</span>
         </div>
         <button
           class="px-1.5 py-0.5 bg-amber-600 hover:bg-amber-700 text-white rounded-[2px] shrink-0 cursor-pointer"
@@ -2167,7 +2167,7 @@ function stageDotClass(s: SessionView): string {
           </button>
           <button
             class="p-1 rounded-[2px] hover:bg-black/10 text-[#555] cursor-pointer"
-            title="收起为 2×2 四字栏"
+            title="收起侧栏"
             @click="toggleCollapsed"
           >
             <Icon name="sidebar" :size="13" />

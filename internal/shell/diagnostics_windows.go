@@ -280,8 +280,20 @@ func (m *Manager) BuildDiagnosticsText() string {
 		ocxState = "已就绪"
 	}
 	ocxSrc := "外部"
-	if st.Runtime.BundledOCX {
+	switch st.Runtime.OCXSource {
+	case "builtin":
 		ocxSrc = "内置"
+	case "imported":
+		ocxSrc = "本地导入"
+	case "system":
+		ocxSrc = "系统级"
+	default:
+		if st.Runtime.BundledOCX {
+			ocxSrc = "内置"
+		}
+	}
+	if st.Runtime.OCXVersion != "" {
+		ocxSrc += " v" + st.Runtime.OCXVersion
 	}
 	ocxPath := sanitizeDiagText(st.Runtime.OCXPath)
 	if ocxPath == "" {

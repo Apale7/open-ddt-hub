@@ -358,7 +358,7 @@ func showOpenOCXDialogOnUI(owner uintptr) (string, error) {
 		"Flash ActiveX 控件 (*.ocx)", "*.ocx",
 		"所有文件 (*.*)", "*.*",
 	})
-	titlePtr, _ := syscall.UTF16PtrFromString("选择 Flash64_19_0_0_162.ocx 运行时文件")
+	titlePtr, _ := syscall.UTF16PtrFromString("选择本地 Flash 控件文件 (*.ocx)")
 	fileBuf := make([]uint16, 1024)
 
 	ofn := openFileNameW{

@@ -1736,3 +1736,51 @@ func TestBackgroundSyncModePreferencesAndSHMHotSwitch(t *testing.T) {
 		t.Fatalf("expected 400 for invalid background_sync_mode, got %d", badResp.StatusCode)
 	}
 }
+
+func TestRuntimeRefreshAndFlashOCXPreferenceAPI(t *testing.T) {
+	store, err := account.OpenStore(filepath.Join(t.TempDir(), "store.json"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	mgr, err := NewManager(store)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	srv, err := StartServer(mgr, nil)
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+
+	refResp, err := http.Post(srv.URL()+"/api/runtime/refresh", "application/json", nil)
+	if err != nil || refResp.StatusCode != 200 {
+		t.Fatalf("POST /api/runtime/refresh failed: err=%v resp=%v", err, refResp)
+	}
+	_ = refResp.Body.Close()
+
+	setResp, err := http.Post(srv.URL()+"/api/preferences", "application/json",
+		bytes.NewBufferString(`{"flash_ocx_path":"C:\\Windows\\System32\\Macromed\\Flash\\Flash64_34_0_0_323.ocx"}`))
+	if err != nil || setResp.StatusCode != 200 {
+		t.Fatalf("POST /api/preferences flash_ocx_path failed: err=%v resp=%v", err, setResp)
+	}
+	var p account.Preferences
+	_ = json.NewDecoder(setResp.Body).Decode(&p)
+	_ = setResp.Body.Close()
+	if p.FlashOCXPath != `C:\Windows\System32\Macromed\Flash\Flash64_34_0_0_323.ocx` {
+		t.Fatalf("expected saved flash_ocx_path, got %q", p.FlashOCXPath)
+	}
+
+	autoResp, err := http.Post(srv.URL()+"/api/preferences", "application/json",
+		bytes.NewBufferString(`{"flash_ocx_path":"auto"}`))
+	if err != nil || autoResp.StatusCode != 200 {
+		t.Fatalf("POST /api/preferences auto failed: err=%v resp=%v", err, autoResp)
+	}
+	var pAuto account.Preferences
+	_ = json.NewDecoder(autoResp.Body).Decode(&pAuto)
+	_ = autoResp.Body.Close()
+	if pAuto.FlashOCXPath != "" {
+		t.Fatalf("expected 'auto' normalized to empty string, got %q", pAuto.FlashOCXPath)
+	}
+}

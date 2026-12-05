@@ -162,7 +162,7 @@ func NewManager(store *account.Store) (*Manager, error) {
 	var tokBytes [16]byte
 	_, _ = rand.Read(tokBytes[:])
 
-	rt := appruntime.EnsureRuntime()
+	rt := appruntime.EnsureRuntimeWithPreference(store.Preferences().FlashOCXPath)
 	m := &Manager{
 		store:             store,
 		job:               job,
@@ -229,7 +229,7 @@ func (m *Manager) RuntimeStatus() appruntime.Status {
 }
 
 func (m *Manager) RefreshRuntime() appruntime.Status {
-	st := appruntime.Inspect()
+	st := appruntime.InspectWithPreference(m.store.Preferences().FlashOCXPath)
 	m.mu.Lock()
 	m.rtStatus = st
 	m.mu.Unlock()
@@ -398,7 +398,10 @@ func (m *Manager) LaunchAccount(accountID string, focus bool) (*SessionView, err
 		}()
 
 		if !rt.OCXReady || rt.OCXPath == "" {
-			return nil, errors.New("未找到 Flash64_19_0_0_162.ocx，请先放置或导入运行时文件")
+			rt = m.RefreshRuntime()
+		}
+		if !rt.OCXReady || rt.OCXPath == "" {
+			return nil, errors.New("未检测到可用的 64 位 Flash 运行时，请先安装系统级 Flash 或在设置中导入本地 .ocx 文件")
 		}
 		break
 	}
@@ -622,7 +625,10 @@ func (m *Manager) CompleteBrowserLogin(sessionID string, launch *protocol.GameLa
 	m.mu.Unlock()
 
 	if !rt.OCXReady || rt.OCXPath == "" {
-		m.FailBrowserLogin(sessionID, "未找到 Flash64_19_0_0_162.ocx，请先放置或导入运行时文件")
+		rt = m.RefreshRuntime()
+	}
+	if !rt.OCXReady || rt.OCXPath == "" {
+		m.FailBrowserLogin(sessionID, "未检测到可用的 64 位 Flash 运行时，请先安装系统级 Flash 或在设置中导入本地 .ocx 文件")
 		return
 	}
 

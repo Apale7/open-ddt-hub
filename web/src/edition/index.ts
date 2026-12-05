@@ -5,6 +5,7 @@ export interface EditionConfig {
   appName: string
   missingOcxText: string
   runtimeSubtitle: string
+  runtimeAutoOptionLabel: string
   extraDrawerTitle: string
   extraSettingsTabs: Array<{ key: string; label: string; icon: 'monitor' | 'ruler' | 'keyboard' | 'crown' | 'folder-open'; insertBefore?: string }>
   buildFallbackChannels: (servers4399: ClassicServerOption[]) => ChannelOption[]
@@ -25,8 +26,9 @@ export interface EditionConfig {
 
 export const edition: EditionConfig = {
   appName: 'Open DDT Hub',
-  missingOcxText: '尚未检测到 Flash64_19_0_0_162.ocx 运行时组件，启动游戏前请先在设置中导入本地 OCX 文件。',
-  runtimeSubtitle: '运行数据存储模式、Flash 缓存及本地 OCX 运行时组件管理',
+  missingOcxText: '尚未检测到可用的 64 位 Flash 运行时，启动游戏前请先安装系统版 Flash 或在设置中导入本地 .ocx 文件。',
+  runtimeSubtitle: '运行数据保存位置、Flash 缓存及本地 / 系统级 Flash 切换',
+  runtimeAutoOptionLabel: '自动选择（优先本地导入，默认复用系统 Flash）',
   extraDrawerTitle: '',
   extraSettingsTabs: [],
   buildFallbackChannels: (servers4399: ClassicServerOption[]) => [

@@ -72,7 +72,8 @@ type ResolvedCredentials struct {
 
 // Preferences stores persisted desktop shell layout & visual choices.
 type Preferences struct {
-	FlashQuality       string `json:"flash_quality"`        // "low" | "medium" | "high" | "best"
+	FlashQuality       string `json:"flash_quality"`          // "low" | "medium" | "high" | "best"
+	FlashOCXPath       string `json:"flash_ocx_path,omitempty"` // "" / "auto" = automatic priority, or explicit OCX file path
 	BackgroundSyncMode string `json:"background_sync_mode"` // "off" (default, boot loading guard only) | "smart" (room/battle) | "always"
 	FontEnhance        bool   `json:"font_enhance"`         // true = Microsoft YaHei UI + AA (default), false = native SimSun
 	WindowPreset       string `json:"window_preset"`        // "compact" | "medium" | "large" | "maximized" | "custom"
@@ -471,6 +472,10 @@ func normalizePreferences(p Preferences) Preferences {
 		p.FlashQuality = def.FlashQuality
 	}
 	p.BackgroundSyncMode = NormalizeBackgroundSyncMode(p.BackgroundSyncMode)
+	p.FlashOCXPath = strings.TrimSpace(p.FlashOCXPath)
+	if strings.EqualFold(p.FlashOCXPath, "auto") {
+		p.FlashOCXPath = ""
+	}
 	if p.WindowPreset == "" {
 		p.WindowPreset = def.WindowPreset
 	}

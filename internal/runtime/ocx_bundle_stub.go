@@ -4,6 +4,4 @@ func hasBundledOCX() bool {
 	return false
 }
 
-func ensureBundledRuntime(st Status) Status {
-	return st
-}
+func ensureBundledRuntimeToDir(dataDir string) {}

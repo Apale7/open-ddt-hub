@@ -61,6 +61,7 @@ export type PowerTableFloatLayout = 'split' | 'wide'
 
 export interface Preferences extends EditionPreferencesFields {
   flash_quality: FlashQuality
+  flash_ocx_path?: string
   background_sync_mode: BackgroundSyncMode
   font_enhance: boolean
   window_preset: string
@@ -101,9 +102,23 @@ export interface Preferences extends EditionPreferencesFields {
   hotkey_next_session: string
 }
 
+export interface OCXCandidate {
+  id: string
+  source: 'builtin' | 'imported' | 'system'
+  label: string
+  path: string
+  version?: string
+}
+
 export interface RuntimeStatus {
   ocx_ready: boolean
   ocx_path?: string
+  ocx_source?: 'builtin' | 'imported' | 'system'
+  ocx_version?: string
+  selected_ocx: string
+  candidates: OCXCandidate[]
+  has_system_ocx: boolean
+  has_builtin_ocx: boolean
   data_dir: string
   portable: boolean
   bundled_ocx: boolean

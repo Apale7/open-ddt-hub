@@ -42,20 +42,20 @@ const BG_SYNC_MODES: { key: BackgroundSyncMode; label: string; sub: string; desc
   {
     key: 'off',
     label: '关闭',
-    sub: '仅加载期护航',
-    desc: '默认仅在登录、刷新与进主城加载期间保持 25fps 防降帧，进服稳定后自动休眠，挂机零额外占用。',
+    sub: '仅过图期防卡',
+    desc: '仅在登录、刷新与进主城加载期间保持流畅防卡死，进服稳定后自动降耗，挂机最省资源。',
   },
   {
     key: 'smart',
     label: '智能同步',
-    sub: '房间与战斗 0 时差',
-    desc: '多开刷本推荐：加载、房间及战斗期间保持 25fps 零时差对齐（真隐藏免绘制+低画质），退回主城站街自动休眠。',
+    sub: '房间与战斗同步',
+    desc: '多开刷本推荐：过图、房间及战斗期间保持满帧同步（后台自动降画质省电），回主城后自动降耗休眠。',
   },
   {
     key: 'always',
     label: '始终同步',
-    sub: '全程 0 时差',
-    desc: '所有后台账号全程维持 25fps 不降帧（含主城站街与活动动画），适合需要主城动画持续推进的场景。',
+    sub: '全程后台同步',
+    desc: '所有后台账号全程维持满帧不降帧（含主城站街与活动动画），适合需要主城动画持续推进的场景。',
   },
 ]
 
@@ -89,10 +89,12 @@ let toastTimer: number | undefined
 let es: EventSource | null = null
 
 const fontChangedWhileOnline = ref(false)
+const runtimeChangedWhileOnline = ref(false)
 const localOpacity = ref(65)
 const showManualOCX = ref(false)
 const manualOCXPath = ref('')
 const busyOCX = ref(false)
+const busyRefreshRuntime = ref(false)
 const busyDiag = ref(false)
 const copiedDiag = ref(false)
 const showDiagPreview = ref(false)
@@ -198,6 +200,7 @@ async function onRestartActiveSession() {
   try {
     await api.restartSession(activeSessionId.value)
     fontChangedWhileOnline.value = false
+    runtimeChangedWhileOnline.value = false
     notify('正在重启当前活跃账号...')
   } catch (e) {
     notify((e as Error).message, true)
@@ -342,7 +345,10 @@ async function onPickOCXDialog() {
   try {
     const res = await api.pickOCX()
     if (!res.cancelled) {
-      notify('Flash OCX 运行时已导入就绪')
+      if ((state.value?.sessions.length || 0) > 0) {
+        runtimeChangedWhileOnline.value = true
+      }
+      notify('Flash 控件已导入并切换就绪')
     }
   } catch (e) {
     notify((e as Error).message, true)
@@ -358,13 +364,61 @@ async function onManualImportOCX() {
     await api.importOCX(manualOCXPath.value.trim())
     manualOCXPath.value = ''
     showManualOCX.value = false
-    notify('Flash OCX 运行时已导入就绪')
+    if ((state.value?.sessions.length || 0) > 0) {
+      runtimeChangedWhileOnline.value = true
+    }
+    notify('Flash 控件已导入并切换就绪')
   } catch (e) {
     notify((e as Error).message, true)
   } finally {
     busyOCX.value = false
   }
 }
+
+async function onSelectFlashOCX(val: string) {
+  busyOCX.value = true
+  try {
+    await api.updatePreferences({ flash_ocx_path: val || 'auto' })
+    if ((state.value?.sessions.length || 0) > 0) {
+      runtimeChangedWhileOnline.value = true
+    }
+    notify(val ? '已切换 Flash 运行时（新开或重启生效）' : '已切换为自动选择运行时')
+  } catch (e) {
+    notify((e as Error).message, true)
+  } finally {
+    busyOCX.value = false
+  }
+}
+
+async function onRefreshRuntime() {
+  busyRefreshRuntime.value = true
+  try {
+    const rt = await api.refreshRuntime()
+    if (rt.ocx_ready) {
+      notify(`已检测到 ${rt.candidates?.length || 1} 个可用 Flash 运行时`)
+    } else {
+      notify('暂未检测到可用的 64 位 Flash 运行时', true)
+    }
+  } catch (e) {
+    notify((e as Error).message, true)
+  } finally {
+    busyRefreshRuntime.value = false
+  }
+}
+
+const ocxSourceBadge = computed(() => {
+  const rt = state.value?.runtime
+  if (!rt?.ocx_ready) return '未就绪'
+  const verSuffix = rt.ocx_version ? ` · ${rt.ocx_version}` : ''
+  switch (rt.ocx_source) {
+    case 'builtin':
+      return `已就绪 · 内置纯净版${verSuffix}`
+    case 'system':
+      return `已就绪 · 系统级 Flash${verSuffix}`
+    default:
+      return `已就绪 · 本地导入版${verSuffix}`
+  }
+})
 
 async function onOpenDataDir() {
   try {
@@ -677,7 +731,7 @@ async function onToggleDiagPreview() {
           <label class="flex items-center justify-between cursor-pointer">
             <div>
               <div class="font-medium text-[#222]">后台账号轮到出手时高亮脉冲与倒计时</div>
-              <div class="text-[11px] text-[#777]">展开侧栏与 54px 四字栏同步橙色提示并实时倒数，开炮或跳过后立即消退</div>
+              <div class="text-[11px] text-[#777]">侧栏（展开或收起状态）均会同步橙色提示并实时倒数，开炮或跳过后立即消退</div>
             </div>
             <input
               type="checkbox"
@@ -770,7 +824,7 @@ async function onToggleDiagPreview() {
           <label class="flex items-center justify-between cursor-pointer">
             <div>
               <div class="font-medium text-[#222] flex items-center gap-2">
-                <span>横向频距辅助线（9 条竖向虚线）</span>
+                <span>横向屏距辅助线（9 条竖向虚线）</span>
                 <span
                   v-if="prefs?.guides_enabled"
                   class="px-1.5 py-0.5 rounded-[2px] text-[10px] font-normal"
@@ -852,7 +906,7 @@ async function onToggleDiagPreview() {
           <label class="flex items-center justify-between cursor-pointer">
             <div>
               <div class="font-medium text-[#222]">显示辅助虚线数字标号</div>
-              <div class="text-[11px] text-[#777]">在横向频距线顶端（1–9）与高差辅助线左侧（1–5）显示半透明角标，快速区分格数</div>
+              <div class="text-[11px] text-[#777]">在横向屏距线顶端（1–9）与高差辅助线左侧（1–5）显示半透明角标，快速区分格数</div>
             </div>
             <input
               type="checkbox"
@@ -920,8 +974,8 @@ async function onToggleDiagPreview() {
         <section class="space-y-3.5 pt-4 border-t border-[#ebebeb]">
           <div class="flex items-center justify-between">
             <div>
-              <div class="font-medium text-[#222]">平地力度速查表（1–20 距 ·《弹经》数据源）</div>
-              <div class="text-[11px] text-[#777]">支持「舞台底部通栏」与「独立置顶浮窗」双模式一键互切，不挤压 5:3 游戏画面</div>
+              <div class="font-medium text-[#222]">平地力度速查表（1–20 距常用打法）</div>
+              <div class="text-[11px] text-[#777]">支持「底部贴靠栏」与「独立置顶浮窗」双模式随时切换，不挤压 5:3 游戏画面</div>
             </div>
             <input
               type="checkbox"
@@ -942,8 +996,8 @@ async function onToggleDiagPreview() {
               "
               @click="patchPref({ power_table_mode: 'dock' })"
             >
-              <div class="text-[12px]">舞台底部通栏（方案 A）</div>
-              <div class="text-[10px] text-[#777] font-normal">紧贴距离尺正下方，1–20 距横向一字排开</div>
+              <div class="text-[12px]">底部贴靠栏</div>
+              <div class="text-[10px] text-[#777] font-normal">固定在游戏画面正下方，1–20 距横向一字排开</div>
             </button>
 
             <button
@@ -956,7 +1010,7 @@ async function onToggleDiagPreview() {
               "
               @click="patchPref({ power_table_mode: 'float' })"
             >
-              <div class="text-[12px]">独立置顶浮窗（方案 C）</div>
+              <div class="text-[12px]">独立置顶浮窗</div>
               <div class="text-[10px] text-[#777] font-normal">可自由拖放至屏幕角落或副屏常驻</div>
             </button>
           </div>
@@ -1018,7 +1072,7 @@ async function onToggleDiagPreview() {
       <!-- ==================== 3. 快捷键 ==================== -->
       <div v-else-if="activeTab === 'hotkeys'" class="max-w-[490px] space-y-5">
         <div>
-          <h2 class="text-[14px] font-semibold text-[#1f1f1f]">快捷键与浏览器式多开交互</h2>
+          <h2 class="text-[14px] font-semibold text-[#1f1f1f]">快捷键与快捷交互</h2>
           <p class="text-[11px] text-[#777] mt-0.5">在主窗口侧栏或游戏画面内均可直接响应，不会全局劫持其他桌面软件</p>
         </div>
 
@@ -1105,7 +1159,7 @@ async function onToggleDiagPreview() {
           <div class="p-3 rounded-[3px] border border-[#e2e2e2] bg-[#fafafa] flex items-center justify-between gap-3">
             <div>
               <div class="font-medium text-[#222]">开启 / 关闭 力度速查表</div>
-              <div class="text-[11px] text-[#777]">一键显示或隐藏平地力度表（底部通栏或独立置顶浮窗，默认 Alt+T）</div>
+              <div class="text-[11px] text-[#777]">一键显示或隐藏平地力度表（底部贴靠栏或独立置顶浮窗，默认 Alt+T）</div>
             </div>
             <div class="flex items-center gap-1.5 shrink-0">
               <button
@@ -1203,7 +1257,7 @@ async function onToggleDiagPreview() {
 
           <!-- Built-in Browser Tab Operations -->
           <div class="p-3 rounded-[3px] border border-[#ebebeb] bg-white space-y-2">
-            <div class="text-[12px] font-medium text-[#222]">内置浏览器式页签操作（始终生效）</div>
+            <div class="text-[12px] font-medium text-[#222]">常用快捷操作（始终生效）</div>
 
             <div class="flex items-center justify-between gap-3 text-[11px]">
               <span class="text-[#555]">切换到下一个已登录账号（首尾循环）</span>
@@ -1227,7 +1281,7 @@ async function onToggleDiagPreview() {
             </div>
 
             <div class="flex items-center justify-between gap-3 text-[11px]">
-              <span class="text-[#555]">直接退出关闭已登录账号（展开列表 / 54px 侧栏均支持）</span>
+              <span class="text-[#555]">直接退出关闭已登录账号（展开或收起侧栏均支持）</span>
               <span class="px-2 py-0.5 bg-[#f0f2f5] border border-[#dcdcdc] rounded-[2px] font-mono text-[#333] shrink-0">
                 鼠标中键点击
               </span>
@@ -1299,7 +1353,7 @@ async function onToggleDiagPreview() {
           <div class="flex items-center gap-2">
             <span class="font-medium text-[#222]">客户端版本</span>
             <span class="px-1.5 py-0.5 bg-white border border-[#d5d5d5] rounded-[2px] font-mono text-[11px] text-[#0066b8]">
-              v{{ state?.app_version || '0.7.0' }}
+              v{{ state?.app_version || '0.7.1' }}
             </span>
             <span
               class="px-1.5 py-0.5 rounded-[2px] text-[10px]"
@@ -1340,7 +1394,7 @@ async function onToggleDiagPreview() {
         <section class="p-3.5 rounded-[3px] border border-[#e0e0e0] bg-[#fafafa] flex items-center justify-between gap-3">
           <div>
             <div class="font-medium text-[#222]">清理 Flash 本地缓存</div>
-            <div class="text-[11px] text-[#777]">安全清理本机 Flash SharedObjects 缓存文件（解决白屏或资源卡加载）</div>
+            <div class="text-[11px] text-[#777]">安全清理本机 Flash 本地存储缓存（解决白屏或资源卡加载）</div>
           </div>
           <button
             type="button"
@@ -1354,28 +1408,87 @@ async function onToggleDiagPreview() {
 
         <!-- Flash OCX Runtime -->
         <section class="p-3.5 rounded-[3px] border border-[#e0e0e0] bg-[#fafafa] space-y-2.5">
-          <div class="flex items-center justify-between">
-            <span class="font-medium text-[#222]">Flash 19 运行时组件</span>
-            <span
-              class="px-1.5 py-0.5 rounded-[2px] text-[11px]"
-              :class="state?.runtime.ocx_ready ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-800'"
+          <div class="flex items-center justify-between gap-2">
+            <span class="font-medium text-[#222]">Flash 运行时组件</span>
+            <div class="flex items-center gap-1.5">
+              <span
+                class="px-1.5 py-0.5 rounded-[2px] text-[11px]"
+                :class="
+                  state?.runtime.ocx_ready
+                    ? state?.runtime.ocx_source === 'system'
+                      ? 'bg-sky-50 text-[#0066b8]'
+                      : 'bg-emerald-50 text-emerald-700'
+                    : 'bg-amber-50 text-amber-800'
+                "
+              >
+                {{ ocxSourceBadge }}
+              </span>
+              <button
+                type="button"
+                :disabled="busyRefreshRuntime"
+                class="px-2 py-0.5 bg-white hover:bg-[#f5f5f5] border border-[#cccccc] rounded-[2px] text-[11px] flex items-center gap-1 text-[#444] disabled:opacity-50 cursor-pointer"
+                title="重新扫描本地与系统已安装的 64 位 Flash 运行时"
+                @click="onRefreshRuntime"
+              >
+                <Icon name="refresh" :size="10" />
+                <span>{{ busyRefreshRuntime ? '扫描中' : '重新检测' }}</span>
+              </button>
+            </div>
+          </div>
+
+          <div v-if="(state?.runtime.candidates?.length || 0) > 0" class="space-y-1">
+            <div class="text-[11px] text-[#666]">选择使用的运行时（共检测到 {{ state?.runtime.candidates.length }} 项）：</div>
+            <select
+              :disabled="busyOCX"
+              :value="prefs?.flash_ocx_path || ''"
+              class="w-full px-2.5 py-1.5 bg-white border border-[#cccccc] rounded-[2px] text-[12px] text-[#222] focus:outline-none focus:border-[#0066b8] disabled:opacity-50 cursor-pointer"
+              @change="onSelectFlashOCX(($event.target as HTMLSelectElement).value)"
             >
-              {{ state?.runtime.ocx_ready ? '已就绪' : '未检测到 OCX' }}
-            </span>
+              <option value="">{{ edition.runtimeAutoOptionLabel }}</option>
+              <option
+                v-for="cand in state?.runtime.candidates || []"
+                :key="cand.path"
+                :value="cand.path"
+              >
+                {{ cand.label }}
+              </option>
+            </select>
           </div>
 
           <div v-if="state?.runtime.ocx_path" class="font-mono text-[11px] text-[#666] break-all">
-            {{ state.runtime.ocx_path }}
+            当前路径：{{ state.runtime.ocx_path }}
           </div>
-          <div v-else class="text-[11px] text-amber-800">
-            请选择本地 64 位 Flash64_19_0_0_162.ocx 文件导入至运行时目录。
+          <div v-else class="text-[11px] text-amber-800 leading-relaxed">
+            未检测到可用的 64 位 Flash 控件。可先在本机安装系统级 Flash 后点击「重新检测」，或手动导入本地 64 位 *.ocx 文件。
+          </div>
+
+          <div
+            v-if="state?.runtime.ocx_source === 'system'"
+            class="px-2.5 py-1.5 rounded-[2px] bg-sky-50 border border-sky-200 text-[#004488] text-[11px] leading-relaxed"
+          >
+            当前正在使用本机系统级 Flash。若进服画面只显示感叹号图标，说明系统安装的是已停更的海外旧版，请更换国内维护版或导入其他本地 Flash 控件。
+          </div>
+
+          <div
+            v-if="runtimeChangedWhileOnline && activeSessionId"
+            class="px-2.5 py-1.5 rounded-[2px] bg-amber-50 border border-amber-300 text-amber-900 flex items-center justify-between gap-2 text-[11px]"
+          >
+            <span>切换 Flash 运行时后，已在线的账号需要重启后生效。</span>
+            <button
+              type="button"
+              class="px-2 py-0.5 bg-amber-600 hover:bg-amber-700 text-white rounded-[2px] shrink-0 cursor-pointer"
+              @click="onRestartActiveSession"
+            >
+              重启当前账号
+            </button>
           </div>
 
           <div class="flex items-center flex-wrap gap-2 pt-1">
             <component
               :is="edition.RuntimeSetupAction"
-              v-if="edition.RuntimeSetupAction && !state?.runtime.ocx_ready"
+              v-if="edition.RuntimeSetupAction && !state?.runtime.has_builtin_ocx"
               v-model:busy="busyOCX"
+              :has-system="state?.runtime.has_system_ocx"
               @notify="notify"
             />
             <button
@@ -1384,7 +1497,7 @@ async function onToggleDiagPreview() {
               class="px-3 py-1.5 bg-[#0066b8] hover:bg-[#005499] text-white rounded-[2px] disabled:opacity-50 cursor-pointer"
               @click="onPickOCXDialog"
             >
-              浏览选择并导入 OCX...
+              选择本地 Flash 控件 (.ocx)...
             </button>
             <button
               type="button"
@@ -1400,7 +1513,7 @@ async function onToggleDiagPreview() {
               v-model="manualOCXPath"
               type="text"
               required
-              placeholder="C:\...\Flash64_19_0_0_162.ocx"
+              placeholder="C:\...\Flash64_*.ocx"
               class="flex-1 px-2 py-1 bg-white border border-[#cccccc] rounded-[2px] focus:outline-none focus:border-[#0066b8]"
             />
             <button

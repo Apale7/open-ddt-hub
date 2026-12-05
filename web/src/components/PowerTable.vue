@@ -191,10 +191,10 @@ function toggleFloatLayout() {
           <button
             type="button"
             class="h-[20px] px-1.5 rounded-[2px] border border-[#c8c8c8] bg-white hover:bg-[#f8f8f8] text-[11px] text-[#333] cursor-pointer transition"
-            :title="floatLayout === 'split' ? '切换为 1–20 距横向单排通栏' : '切换为 1–10 / 11–20 双排紧凑卡片'"
+            :title="floatLayout === 'split' ? '切换为 1–20 距横向单排展示' : '切换为 1–10 / 11–20 双排紧凑卡片'"
             @click="toggleFloatLayout"
           >
-            {{ floatLayout === 'split' ? '单排通栏' : '双排紧凑' }}
+            {{ floatLayout === 'split' ? '横向单排' : '双排紧凑' }}
           </button>
 
           <button
@@ -215,7 +215,7 @@ function toggleFloatLayout() {
           <button
             type="button"
             class="h-[20px] px-1.5 rounded-[2px] border border-[#c8c8c8] bg-white hover:bg-[#f0f7ff] hover:border-[#0066b8] hover:text-[#004488] text-[11px] text-[#333] flex items-center gap-1 cursor-pointer transition"
-            title="收起浮窗并贴靠回游戏舞台底部"
+            title="收起浮窗并贴靠回游戏底部"
             @click="switchToDock"
           >
             <Icon name="dock-bottom" :size="11" />

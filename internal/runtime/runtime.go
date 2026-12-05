@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 )
 
@@ -16,14 +17,29 @@ const (
 	PortableDirName     = "ddthub-data"
 )
 
-// Status describes discovered local runtime binaries & active storage mode.
+// OCXCandidate describes a discovered 64-bit Flash ActiveX runtime binary (local or system).
+type OCXCandidate struct {
+	ID      string `json:"id"`
+	Source  string `json:"source"` // "builtin" | "imported" | "system"
+	Label   string `json:"label"`
+	Path    string `json:"path"`
+	Version string `json:"version,omitempty"`
+}
+
+// Status describes discovered local & system Flash ActiveX binaries and active selection state.
 type Status struct {
-	OCXReady     bool   `json:"ocx_ready"`
-	OCXPath      string `json:"ocx_path,omitempty"`
-	DataDir      string `json:"data_dir"`
-	Portable     bool   `json:"portable"`
-	BundledOCX   bool   `json:"bundled_ocx"`
-	OCXExpectDir string `json:"ocx_expect_dir"`
+	OCXReady      bool           `json:"ocx_ready"`
+	OCXPath       string         `json:"ocx_path,omitempty"`
+	OCXSource     string         `json:"ocx_source,omitempty"`
+	OCXVersion    string         `json:"ocx_version,omitempty"`
+	SelectedOCX   string         `json:"selected_ocx"`
+	Candidates    []OCXCandidate `json:"candidates"`
+	HasSystemOCX  bool           `json:"has_system_ocx"`
+	HasBuiltinOCX bool           `json:"has_builtin_ocx"`
+	DataDir       string         `json:"data_dir"`
+	Portable      bool           `json:"portable"`
+	BundledOCX    bool           `json:"bundled_ocx"`
+	OCXExpectDir  string         `json:"ocx_expect_dir"`
 }
 
 func executableDir() string {
@@ -122,14 +138,6 @@ func candidateRoots(dataDir string) []string {
 	return out
 }
 
-func isValidOCXFile(path string) bool {
-	info, err := os.Stat(path)
-	if err != nil || info.IsDir() || info.Size() < 10*1024*1024 {
-		return false
-	}
-	return true
-}
-
 func verifyFileSHA256(path, wantHexLower string) error {
 	f, err := os.Open(path)
 	if err != nil {
@@ -147,52 +155,200 @@ func verifyFileSHA256(path, wantHexLower string) error {
 	return nil
 }
 
-// Inspect checks availability of the local 64-bit Flash OCX binary.
+// Inspect checks availability of local and system 64-bit Flash ActiveX runtimes using automatic priority.
 func Inspect() Status {
+	return InspectWithPreference("")
+}
+
+// InspectWithPreference scans local and system 64-bit Flash ActiveX runtimes and resolves selectedOCX
+// ("" or "auto" selects the top candidate: builtin/local first, then system Flash ActiveX).
+func InspectWithPreference(selectedOCX string) Status {
 	dataDir, portable := ResolveDataDir()
 	roots := candidateRoots(dataDir)
+	return inspectWithOptions(dataDir, portable, roots, hasBundledOCX(), discoverSystemOCXCandidates(), selectedOCX)
+}
+
+func inspectWithOptions(
+	dataDir string,
+	portable bool,
+	roots []string,
+	bundled bool,
+	sysCandidates []OCXCandidate,
+	selectedOCX string,
+) Status {
 	st := Status{
+		SelectedOCX:  "auto",
+		Candidates:   make([]OCXCandidate, 0, 4),
 		DataDir:      dataDir,
 		Portable:     portable,
-		BundledOCX:   hasBundledOCX(),
+		BundledOCX:   bundled,
 		OCXExpectDir: filepath.Join(dataDir, "runtime", "flash"),
 	}
 
-	for _, root := range roots {
-		p := filepath.Join(root, "runtime", "flash", ExpectedOCXFileName)
-		if isValidOCXFile(p) {
-			st.OCXReady = true
-			st.OCXPath = p
-			break
+	seen := make(map[string]bool)
+	localCandidates := discoverLocalOCXCandidates(roots, bundled, seen, ValidateOCXFile)
+	for _, c := range localCandidates {
+		if c.Source == "builtin" || strings.EqualFold(filepath.Base(c.Path), ExpectedOCXFileName) {
+			st.HasBuiltinOCX = true
+		}
+		st.Candidates = append(st.Candidates, c)
+	}
+	for _, sc := range sysCandidates {
+		norm := filepath.Clean(sc.Path)
+		key := strings.ToLower(norm)
+		if key == "" || seen[key] {
+			continue
+		}
+		seen[key] = true
+		sc.Path = norm
+		if sc.ID == "" {
+			sc.ID = "system:" + key
+		}
+		sc.Source = "system"
+		st.HasSystemOCX = true
+		st.Candidates = append(st.Candidates, sc)
+	}
+
+	sel := strings.TrimSpace(selectedOCX)
+	if sel != "" && !strings.EqualFold(sel, "auto") {
+		selNorm := strings.ToLower(filepath.Clean(sel))
+		for _, c := range st.Candidates {
+			if strings.ToLower(filepath.Clean(c.Path)) == selNorm {
+				st.OCXReady = true
+				st.OCXPath = c.Path
+				st.OCXSource = c.Source
+				st.OCXVersion = c.Version
+				st.SelectedOCX = c.Path
+				return st
+			}
 		}
 	}
 
+	if len(st.Candidates) > 0 {
+		top := st.Candidates[0]
+		st.OCXReady = true
+		st.OCXPath = top.Path
+		st.OCXSource = top.Source
+		st.OCXVersion = top.Version
+	}
 	return st
 }
 
-// EnsureRuntime inspects local OCX availability and refreshes active runtime status.
-func EnsureRuntime() Status {
-	st := Inspect()
-	if st.OCXReady {
-		return st
+func discoverLocalOCXCandidates(roots []string, bundled bool, seen map[string]bool, validator func(string) error) []OCXCandidate {
+	type localItem struct {
+		path      string
+		ver       string
+		isExpect  bool
+		isDefault bool
 	}
-	return ensureBundledRuntime(st)
+	var items []localItem
+	for _, root := range roots {
+		flashDir := filepath.Join(root, "runtime", "flash")
+		entries, err := os.ReadDir(flashDir)
+		if err != nil {
+			continue
+		}
+		for _, ent := range entries {
+			if ent.IsDir() || !strings.HasSuffix(strings.ToLower(ent.Name()), ".ocx") {
+				continue
+			}
+			p := filepath.Clean(filepath.Join(flashDir, ent.Name()))
+			key := strings.ToLower(p)
+			if seen[key] {
+				continue
+			}
+			if validator != nil && validator(p) != nil {
+				continue
+			}
+			seen[key] = true
+			isExpectName := strings.EqualFold(ent.Name(), ExpectedOCXFileName)
+			isExpectedHash := isExpectName && verifyFileSHA256(p, ExpectedOCXSHA256) == nil
+			ver := readOCXVersion(p)
+			if ver == "" && isExpectedHash {
+				ver = "19.0.0.162"
+			}
+			items = append(items, localItem{
+				path:      p,
+				ver:       ver,
+				isExpect:  isExpectedHash,
+				isDefault: isExpectName,
+			})
+		}
+	}
+
+	sort.SliceStable(items, func(i, j int) bool {
+		if items[i].isExpect != items[j].isExpect {
+			return items[i].isExpect
+		}
+		if items[i].isDefault != items[j].isDefault {
+			return items[i].isDefault
+		}
+		if c := compareVersionQuad(items[i].ver, items[j].ver); c != 0 {
+			return c > 0
+		}
+		return strings.ToLower(items[i].path) < strings.ToLower(items[j].path)
+	})
+
+	out := make([]OCXCandidate, 0, len(items))
+	for _, it := range items {
+		source := "imported"
+		verLabel := it.ver
+		if verLabel == "" {
+			verLabel = filepath.Base(it.path)
+		} else {
+			verLabel = "Flash " + verLabel
+		}
+		var label string
+		switch {
+		case bundled && it.isExpect:
+			source = "builtin"
+			label = fmt.Sprintf("内置纯净版（%s）", verLabel)
+		case it.isExpect:
+			label = fmt.Sprintf("推荐独立版（%s）", verLabel)
+		default:
+			label = fmt.Sprintf("本地导入版（%s · %s）", verLabel, filepath.Base(it.path))
+		}
+		out = append(out, OCXCandidate{
+			ID:      source + ":" + strings.ToLower(it.path),
+			Source:  source,
+			Label:   label,
+			Path:    it.path,
+			Version: it.ver,
+		})
+	}
+	return out
 }
 
-// ImportOCX copies a user-selected Flash64_19_0_0_162.ocx into <DataDir>\runtime\flash.
+// EnsureRuntime inspects local and system OCX availability using automatic priority.
+func EnsureRuntime() Status {
+	return EnsureRuntimeWithPreference("")
+}
+
+// EnsureRuntimeWithPreference ensures any bundled runtime is extracted, then scans and resolves selectedOCX.
+func EnsureRuntimeWithPreference(selectedOCX string) Status {
+	dataDir, _ := ResolveDataDir()
+	ensureBundledRuntimeToDir(dataDir)
+	return InspectWithPreference(selectedOCX)
+}
+
+// ImportOCX validates a user-selected 64-bit Flash ActiveX binary and copies it into <DataDir>\runtime\flash.
 func ImportOCX(srcPath string) (string, error) {
-	info, err := os.Stat(srcPath)
-	if err != nil {
-		return "", fmt.Errorf("无法读取文件: %w", err)
-	}
-	if info.IsDir() || info.Size() < 10*1024*1024 {
-		return "", fmt.Errorf("所选文件不是有效的 64 位 Flash OCX")
+	if err := ValidateOCXFile(srcPath); err != nil {
+		return "", err
 	}
 	dstDir := filepath.Join(DefaultDataDir(), "runtime", "flash")
 	if err := os.MkdirAll(dstDir, 0o755); err != nil {
 		return "", err
 	}
-	dstPath := filepath.Join(dstDir, ExpectedOCXFileName)
+
+	baseName := strings.TrimSpace(filepath.Base(srcPath))
+	if !strings.HasSuffix(strings.ToLower(baseName), ".ocx") {
+		baseName = ExpectedOCXFileName
+	}
+	if fileSHA, err := computeFileSHA256(srcPath); err == nil && strings.EqualFold(fileSHA, ExpectedOCXSHA256) {
+		baseName = ExpectedOCXFileName
+	}
+	dstPath := filepath.Join(dstDir, baseName)
 	if strings.EqualFold(filepath.Clean(srcPath), filepath.Clean(dstPath)) {
 		return dstPath, nil
 	}
@@ -224,4 +380,17 @@ func ImportOCX(srcPath string) (string, error) {
 		}
 	}
 	return dstPath, nil
+}
+
+func computeFileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }

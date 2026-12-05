@@ -68,6 +68,7 @@ func StartServer(mgr *Manager, uiFS fs.FS) (*Server, error) {
 	mux.HandleFunc("/api/actions/test-turn-sound", s.handleTestTurnSound)
 	mux.HandleFunc("/api/diagnostics", s.handleDiagnostics)
 	mux.HandleFunc("/api/runtime/import-ocx", s.handleImportOCX)
+	mux.HandleFunc("/api/runtime/refresh", s.handleRefreshRuntime)
 	s.registerProRoutes(mux)
 	mux.HandleFunc("/internal/worker/report", s.handleWorkerReport)
 
@@ -545,6 +546,7 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		FlashQuality       *string `json:"flash_quality"`
+		FlashOCXPath       *string `json:"flash_ocx_path"`
 		BackgroundSyncMode *string `json:"background_sync_mode"`
 		FontEnhance        *bool   `json:"font_enhance"`
 		SidebarWidth       *int    `json:"sidebar_width"`
@@ -719,7 +721,7 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 		req.PowerTableEnabled != nil || req.PowerTableMode != nil || req.PowerTableMethods != nil ||
 		req.PowerTableShowNotes != nil || req.PowerTableFloatTopmost != nil || req.PowerTableFloatLayout != nil
 	hotkeysChanged := req.HotkeyToggleGuides != nil || req.HotkeyToggleSpeed != nil || req.HotkeyPrevSession != nil || req.HotkeyNextSession != nil || req.HotkeyTogglePowerTable != nil
-	miscChanged := req.ActivePaneHeight != nil || req.SecActiveOpen != nil || req.SecExplorerOpen != nil ||
+	miscChanged := req.FlashOCXPath != nil || req.ActivePaneHeight != nil || req.SecActiveOpen != nil || req.SecExplorerOpen != nil ||
 		req.TurnAlertEnabled != nil || req.TurnAlertSound != nil ||
 		req.SpeedPresets != nil || req.SecSpeedOpen != nil ||
 		visualChanged || hotkeysChanged ||
@@ -727,6 +729,13 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 
 	if miscChanged {
 		_, err := s.mgr.Store().UpdatePreferences(func(p *account.Preferences) {
+			if req.FlashOCXPath != nil {
+				v := strings.TrimSpace(*req.FlashOCXPath)
+				if strings.EqualFold(v, "auto") {
+					v = ""
+				}
+				p.FlashOCXPath = v
+			}
 			if req.ActivePaneHeight != nil {
 				p.ActivePaneHeight = *req.ActivePaneHeight
 			}
@@ -815,7 +824,11 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 			s.mgr.NotifyVisualPrefsChanged()
 		}
 		afterProPreferencesUpdate(s.mgr, cur, req.proPreferencesPatch)
-		s.mgr.BroadcastState()
+		if req.FlashOCXPath != nil {
+			s.mgr.RefreshRuntime()
+		} else {
+			s.mgr.BroadcastState()
+		}
 	}
 	writeJSON(w, http.StatusOK, s.mgr.Store().Preferences())
 }
@@ -869,8 +882,20 @@ func (s *Server) handleImportOCX(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	_, _ = s.mgr.Store().UpdatePreferences(func(p *account.Preferences) {
+		p.FlashOCXPath = dst
+	})
 	st := s.mgr.RefreshRuntime()
 	writeJSON(w, http.StatusOK, map[string]any{"path": dst, "runtime": st})
+}
+
+func (s *Server) handleRefreshRuntime(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost && r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "POST or GET required")
+		return
+	}
+	st := s.mgr.RefreshRuntime()
+	writeJSON(w, http.StatusOK, st)
 }
 
 func (s *Server) handleWorkerReport(w http.ResponseWriter, r *http.Request) {
@@ -923,6 +948,9 @@ func (s *Server) handlePickOCX(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	_, _ = s.mgr.Store().UpdatePreferences(func(p *account.Preferences) {
+		p.FlashOCXPath = dst
+	})
 	st := s.mgr.RefreshRuntime()
 	writeJSON(w, http.StatusOK, map[string]any{"cancelled": false, "path": dst, "runtime": st})
 }
