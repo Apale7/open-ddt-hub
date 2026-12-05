@@ -4,6 +4,7 @@ package shell
 
 import (
 	"fmt"
+	"os"
 	"runtime"
 	"sync/atomic"
 	"syscall"
@@ -13,6 +14,14 @@ import (
 )
 
 func isRunningOnInputDesktop() bool {
+	if os.Getenv("CI") != "" || os.Getenv("GITHUB_ACTIONS") != "" {
+		return false
+	}
+	procFindWindowW := modUser32.NewProc("FindWindowW")
+	trayCls, _ := syscall.UTF16PtrFromString("Shell_TrayWnd")
+	if tray, _, _ := procFindWindowW.Call(uintptr(unsafe.Pointer(trayCls)), 0); tray == 0 {
+		return false
+	}
 	procGetCurrentThreadId := modKernel32.NewProc("GetCurrentThreadId")
 	procGetThreadDesktop := modUser32.NewProc("GetThreadDesktop")
 	procOpenInputDesktop := modUser32.NewProc("OpenInputDesktop")
