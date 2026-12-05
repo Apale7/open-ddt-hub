@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -17,6 +19,7 @@ import (
 
 	"ddt-hub/internal/account"
 	"ddt-hub/internal/flashhost"
+	"ddt-hub/internal/theme"
 	"ddt-hub/internal/worker"
 )
 
@@ -88,6 +91,9 @@ var (
 	procCreateFontW              = modGdi32.NewProc("CreateFontW")
 	procOleInitialize            = modOle32.NewProc("OleInitialize")
 	procOleUninitialize          = modOle32.NewProc("OleUninitialize")
+
+	modDwmapi              = syscall.NewLazyDLL("dwmapi.dll")
+	procDwmSetWindowAttrib = modDwmapi.NewProc("DwmSetWindowAttribute")
 )
 
 const (
@@ -304,6 +310,7 @@ type Window struct {
 	sashDragging bool
 	dragStartX   int32
 	dragStartDIP int
+	nativeTheme  theme.NativeTheme
 	brushIdle    uintptr
 	brushHot     uintptr
 	brushCanvas  uintptr
@@ -332,6 +339,10 @@ func RunAppWindow(mgr *Manager, uiURL string, debugUI bool) error {
 	})
 
 	prefs := mgr.Store().Preferences()
+	initTheme := theme.DefaultLightNative()
+	if mgr.Theme() != nil {
+		initTheme = mgr.Theme().State().Native
+	}
 	w := &Window{
 		mgr:                mgr,
 		uiURL:              uiURL,
@@ -341,15 +352,16 @@ func RunAppWindow(mgr *Manager, uiURL string, debugUI bool) error {
 		collapsed:          prefs.SidebarCollapsed,
 		lastRulerEnabled:   prefs.RulerEnabled,
 		lastBottomExtraDIP: computeBottomExtraDIP(prefs),
+		nativeTheme:        initTheme,
 	}
 	if w.sidebarDIP < minSidebarDIP {
 		w.sidebarDIP = 244
 		w.lastExpandedDIP = 244
 	}
 
-	w.brushIdle, _, _ = procCreateSolidBrush.Call(0x00DCDCDC)   // #DCDCDC crisp 1px-feeling divider
-	w.brushHot, _, _ = procCreateSolidBrush.Call(0x00B86600)    // BGR for #0066B8 VS Code blue hover sash
-	w.brushCanvas, _, _ = procCreateSolidBrush.Call(0x00FAFAFA) // #FAFAFA clean light idle backdrop matching sidebar
+	w.brushIdle, _, _ = procCreateSolidBrush.Call(parseHexColorBGR(initTheme.SashColor, 0x00DCDCDC))
+	w.brushHot, _, _ = procCreateSolidBrush.Call(parseHexColorBGR(initTheme.SashHotColor, 0x00B86600))
+	w.brushCanvas, _, _ = procCreateSolidBrush.Call(parseHexColorBGR(initTheme.StageBgColor, 0x00FAFAFA))
 	defer func() {
 		if w.brushIdle != 0 {
 			procDeleteObject.Call(w.brushIdle)
@@ -452,6 +464,7 @@ func (w *Window) createWindowsOnUI(prefs account.Preferences) error {
 	}
 	w.mainHWND = mainHWND
 	gWindows.Store(mainHWND, w)
+	applyWindowDarkTitlebar(mainHWND, w.nativeTheme.DarkTitlebar)
 
 	initLaunchpad := w.mgr == nil || w.mgr.SessionCount() == 0
 	w.launchpadMode = initLaunchpad
@@ -754,6 +767,12 @@ func (w *Window) handleAppAcceleratorKey(vk uint) bool {
 	ctrlDown := isModKeyDown(vkControl)
 	altDown := isModKeyDown(vkMenu)
 	shiftDown := isModKeyDown(vkShift)
+
+	// Emergency theme recovery hotkey (works even if WebView2 CSS makes UI unreadable)
+	if ctrlDown && altDown && shiftDown && vk == 'R' {
+		go w.mgr.EmergencyResetTheme()
+		return true
+	}
 
 	hasSess := w.mgr.SessionCount() > 0
 	if hasSess && ctrlDown && !altDown && !shiftDown && vk >= '1' && vk <= '9' {
@@ -1120,6 +1139,59 @@ func (w *Window) OnVisualPrefsChanged() {
 	})
 }
 
+func (w *Window) OnThemeChanged(st theme.State) {
+	w.runOnUI(func() {
+		w.applyNativeThemeOnUI(st.Native)
+	})
+}
+
+func (w *Window) applyNativeThemeOnUI(nt theme.NativeTheme) {
+	if w.mainHWND == 0 || w.closingMain {
+		return
+	}
+	w.nativeTheme = nt
+
+	if nb, _, _ := procCreateSolidBrush.Call(parseHexColorBGR(nt.SashColor, 0x00DCDCDC)); nb != 0 {
+		if w.brushIdle != 0 {
+			procDeleteObject.Call(w.brushIdle)
+		}
+		w.brushIdle = nb
+	}
+	if nb, _, _ := procCreateSolidBrush.Call(parseHexColorBGR(nt.SashHotColor, 0x00B86600)); nb != 0 {
+		if w.brushHot != 0 {
+			procDeleteObject.Call(w.brushHot)
+		}
+		w.brushHot = nb
+	}
+	if nb, _, _ := procCreateSolidBrush.Call(parseHexColorBGR(nt.StageBgColor, 0x00FAFAFA)); nb != 0 {
+		if w.brushCanvas != 0 {
+			procDeleteObject.Call(w.brushCanvas)
+		}
+		w.brushCanvas = nb
+	}
+
+	applyWindowDarkTitlebar(w.mainHWND, nt.DarkTitlebar)
+	if w.settingsHWND != 0 {
+		applyWindowDarkTitlebar(w.settingsHWND, nt.DarkTitlebar)
+	}
+	if w.powerFloatHWND != 0 {
+		applyWindowDarkTitlebar(w.powerFloatHWND, nt.DarkTitlebar)
+	}
+
+	if w.sashHWND != 0 {
+		procInvalidateRect.Call(w.sashHWND, 0, 0)
+	}
+	if !w.launchpadMode {
+		var cr rect
+		procGetClientRect.Call(w.mainHWND, uintptr(unsafe.Pointer(&cr)))
+		w.layoutMu.RLock()
+		sx := w.stageX
+		w.layoutMu.RUnlock()
+		stageRC := rect{Left: int32(sx), Top: 0, Right: cr.Right, Bottom: cr.Bottom}
+		procInvalidateRect.Call(w.mainHWND, uintptr(unsafe.Pointer(&stageRC)), 0)
+	}
+}
+
 func (w *Window) StageScreenLayout() StageLayoutInfo {
 	return w.computeStageLayoutOnUI()
 }
@@ -1377,7 +1449,7 @@ func (w *Window) paintLightBackdropOnUI() {
 
 	// Determine concise status text for idle vs connecting/loading/error
 	var titleText, subText string
-	var subColor uintptr = 0x00A69E96 // Soft muted cool gray (BGR)
+	subColor := parseHexColorBGR(w.nativeTheme.StageSubColor, 0x00A69E96)
 	st := w.mgr.State()
 	var activeSess *SessionView
 	for i := range st.Sessions {
@@ -1430,11 +1502,15 @@ func (w *Window) paintLightBackdropOnUI() {
 	fontFace, _ := syscall.UTF16PtrFromString("Microsoft YaHei UI")
 	titleH := -scaleDIP(22, dpi)
 	titleWeight := uintptr(300) // Light watermark weight when idle
-	titleColor := uintptr(0x00D0C9C2) // Subtle watermark gray #C2C9D0 (BGR)
+	titleColor := parseHexColorBGR(w.nativeTheme.StageTitleColor, 0x00D0C9C2)
 	if activeSess != nil {
 		titleH = -scaleDIP(16, dpi)
 		titleWeight = 600
-		titleColor = 0x003B3B3B
+		if w.nativeTheme.DarkTitlebar {
+			titleColor = 0x00F3EDE6 // Crisp light #E6EDF3 in BGR
+		} else {
+			titleColor = 0x003B3B3B
+		}
 	}
 
 	if titleText != "" {
@@ -1475,7 +1551,7 @@ func (w *Window) paintLightBackdropOnUI() {
 	}
 
 	if hasRuler {
-		paintBottomRulerGDI(memDC, rulerRC, dpi)
+		paintBottomRulerGDI(memDC, rulerRC, dpi, w.nativeTheme)
 	}
 
 	procBitBlt.Call(hdc, uintptr(rx), 0, uintptr(rw), uintptr(ch), memDC, 0, 0, srcCopy)
@@ -1740,4 +1816,35 @@ func maxClientArea(hwnd, style, exStyle uintptr, dpi uint32) (int, int) {
 	adjustRectForDPI(&nc, style, exStyle, dpi)
 	return int(mi.RcWork.Right-mi.RcWork.Left) - int(nc.Right-nc.Left),
 		int(mi.RcWork.Bottom-mi.RcWork.Top) - int(nc.Bottom-nc.Top)
+}
+
+func parseHexColorBGR(hex string, fallback uintptr) uintptr {
+	s := strings.TrimPrefix(strings.TrimSpace(hex), "#")
+	if len(s) != 6 {
+		return fallback
+	}
+	v, err := strconv.ParseUint(s, 16, 32)
+	if err != nil {
+		return fallback
+	}
+	r := (v >> 16) & 0xFF
+	g := (v >> 8) & 0xFF
+	b := v & 0xFF
+	return uintptr((b << 16) | (g << 8) | r)
+}
+
+func applyWindowDarkTitlebar(hwnd uintptr, dark bool) {
+	if hwnd == 0 || procDwmSetWindowAttrib.Find() != nil {
+		return
+	}
+	var val int32
+	if dark {
+		val = 1
+	}
+	const dwmwaUseImmersiveDarkMode = 20
+	const dwmwaUseImmersiveDarkModePre20H1 = 19
+	hr, _, _ := procDwmSetWindowAttrib.Call(hwnd, dwmwaUseImmersiveDarkMode, uintptr(unsafe.Pointer(&val)), unsafe.Sizeof(val))
+	if hr != 0 {
+		_, _, _ = procDwmSetWindowAttrib.Call(hwnd, dwmwaUseImmersiveDarkModePre20H1, uintptr(unsafe.Pointer(&val)), unsafe.Sizeof(val))
+	}
 }

@@ -23,6 +23,7 @@ import (
 	"ddt-hub/internal/flashhost"
 	"ddt-hub/internal/protocol"
 	appruntime "ddt-hub/internal/runtime"
+	"ddt-hub/internal/theme"
 	"ddt-hub/internal/version"
 	"ddt-hub/internal/worker"
 )
@@ -88,6 +89,7 @@ type AppState struct {
 	Sessions               []SessionView                  `json:"sessions"`
 	ActiveSessionID        string                         `json:"active_session_id"`
 	SessionOrderCustomized bool                           `json:"session_order_customized"`
+	Theme                  theme.State                    `json:"theme"`
 	ProAppState
 }
 
@@ -107,9 +109,12 @@ type ShellHooks interface {
 	OnSessionStateUpdated()
 	OnSidebarLayoutChanged(widthDIP int, collapsed bool)
 	OnVisualPrefsChanged()
+	OnThemeChanged(st theme.State)
 	ApplyWindowPreset(preset string)
 	OpenSettingsWindow(tab string)
 	PickOCXFile() (string, error)
+	PickWallpaperFile() (string, error)
+	PickThemeCSSFile() (string, error)
 	StageScreenLayout() StageLayoutInfo
 	RequestCloseWindow()
 	OpenChannelBrowser(req ChannelBrowserRequest)
@@ -134,6 +139,7 @@ type Manager struct {
 	authToken string
 	exePath   string
 	turnSound *turnSoundPlayer
+	themeMgr  *theme.Manager
 	proManagerFields
 
 	mu                  sync.RWMutex
@@ -174,6 +180,20 @@ func NewManager(store *account.Store) (*Manager, error) {
 		subscribers:       make(map[chan AppState]struct{}),
 	}
 	m.turnSound = newTurnSoundPlayer(filepath.Join(filepath.Dir(store.Path()), "cache"))
+	themesDir := filepath.Join(filepath.Dir(store.Path()), "themes")
+	m.themeMgr = theme.NewManager(themesDir, store.Preferences().ThemeID, nil, nil)
+	if activeID := m.themeMgr.State().ActiveID; activeID != store.Preferences().ThemeID {
+		_, _ = store.UpdatePreferences(func(p *account.Preferences) {
+			p.ThemeID = activeID
+		})
+	}
+	m.themeMgr.SetCallbacks(func(themeID string) {
+		_, _ = m.store.UpdatePreferences(func(p *account.Preferences) {
+			p.ThemeID = themeID
+		})
+	}, func() {
+		m.notifyThemeChanged()
+	})
 	m.initPro(rt)
 	return m, nil
 }
@@ -251,6 +271,9 @@ func (m *Manager) Close() {
 	if m.turnSound != nil {
 		m.turnSound.Close()
 	}
+	if m.themeMgr != nil {
+		m.themeMgr.Close()
+	}
 	m.closeProBeforeWorkers()
 	if hooks != nil {
 		hooks.OnActiveChannelChanged(nil, nil, false)
@@ -322,6 +345,7 @@ func (m *Manager) State() AppState {
 		Sessions:               sessViews,
 		ActiveSessionID:        activeID,
 		SessionOrderCustomized: orderCustomized,
+		Theme:                  m.themeMgr.State(),
 	}
 	m.fillProAppState(&st)
 	return st
@@ -1980,6 +2004,56 @@ func (m *Manager) PickOCXFile() (string, error) {
 		return "", errors.New("主窗口尚未初始化")
 	}
 	return hooks.PickOCXFile()
+}
+
+func (m *Manager) Theme() *theme.Manager {
+	return m.themeMgr
+}
+
+func (m *Manager) notifyThemeChanged() {
+	if m.themeMgr == nil {
+		return
+	}
+	st := m.themeMgr.State()
+	m.mu.RLock()
+	hooks := m.hooks
+	m.mu.RUnlock()
+	if hooks != nil {
+		hooks.OnThemeChanged(st)
+	}
+	m.BroadcastState()
+}
+
+func (m *Manager) PickWallpaperFile() (string, error) {
+	m.mu.RLock()
+	hooks := m.hooks
+	m.mu.RUnlock()
+	if hooks == nil {
+		return "", errors.New("主窗口尚未初始化")
+	}
+	return hooks.PickWallpaperFile()
+}
+
+func (m *Manager) PickThemeCSSFile() (string, error) {
+	m.mu.RLock()
+	hooks := m.hooks
+	m.mu.RUnlock()
+	if hooks == nil {
+		return "", errors.New("主窗口尚未初始化")
+	}
+	return hooks.PickThemeCSSFile()
+}
+
+func (m *Manager) OpenThemesDir() error {
+	dir := filepath.Join(filepath.Dir(m.store.Path()), "themes")
+	_ = os.MkdirAll(dir, 0o755)
+	return exec.Command("explorer.exe", dir).Start()
+}
+
+func (m *Manager) EmergencyResetTheme() {
+	if m.themeMgr != nil {
+		m.themeMgr.ResetToLight()
+	}
 }
 
 func (m *Manager) OpenExternalURL(rawURL string) error {

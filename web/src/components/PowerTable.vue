@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import Icon from './Icon.vue'
 import { api } from '../api'
+import { syncAppTheme } from '../theme/engine'
 import type { AppState, Preferences } from '../types'
 import {
   DEFAULT_POWER_METHODS,
@@ -80,6 +81,16 @@ onMounted(async () => {
   }
 })
 
+watch(
+  () => standaloneState.value,
+  (next) => {
+    if (props.state === undefined && next) {
+      void syncAppTheme(next, { allowCustomCSS: true, allowWallpaper: false })
+    }
+  },
+  { immediate: true }
+)
+
 onBeforeUnmount(() => {
   es?.close()
 })
@@ -142,27 +153,29 @@ function toggleFloatLayout() {
 
 <template>
   <div
-    class="w-full flex flex-col bg-[#f8f9fa] text-[#1f1f1f] select-none overflow-hidden"
-    :class="viewMode === 'dock' ? 'border-t border-[#c6ced8]' : 'h-full'"
+    data-ddt-part="powertable"
+    class="w-full flex flex-col bg-[var(--ddt-bg-panel)] text-[var(--ddt-text-primary)] select-none overflow-hidden"
+    :class="viewMode === 'dock' ? 'border-t border-[var(--ddt-border)]' : 'h-full'"
     :style="props.state !== undefined ? undefined : { height: '100%' }"
   >
     <!-- Compact Toolbar -->
     <div
-      class="h-[28px] px-2.5 bg-[#ebebeb] border-b border-[#d4d4d4] flex items-center justify-between gap-2 shrink-0"
+      data-ddt-part="powertable-toolbar"
+      class="h-[28px] px-2.5 bg-[var(--ddt-bg-toolbar)] border-b border-[var(--ddt-border)] flex items-center justify-between gap-2 shrink-0"
     >
       <div class="flex items-center gap-2 min-w-0">
-        <Icon name="table" :size="13" class="text-[#0066b8] shrink-0" />
-        <span class="font-semibold text-[12px] text-[#1f1f1f] truncate">
+        <Icon name="table" :size="13" class="text-[var(--ddt-accent)] shrink-0" />
+        <span class="font-semibold text-[12px] text-[var(--ddt-text-primary)] truncate">
           力度表（1–20 距 · 无风无高差）
         </span>
 
         <button
           type="button"
-          class="h-[20px] px-1.5 rounded-[2px] border text-[11px] flex items-center gap-1 cursor-pointer transition shrink-0"
+          class="h-[20px] px-1.5 rounded-[var(--ddt-radius-sm)] border text-[11px] flex items-center gap-1 cursor-pointer transition shrink-0"
           :class="
             pickerOpen
-              ? 'bg-[#e6f2ff] border-[#0066b8] text-[#004488] font-medium'
-              : 'bg-white border-[#c8c8c8] text-[#333] hover:bg-[#f8f8f8]'
+              ? 'bg-[var(--ddt-accent-soft)] border-[var(--ddt-accent)] text-[var(--ddt-text-on-active)] font-medium'
+              : 'bg-[var(--ddt-bg-card)] border-[var(--ddt-border-strong)] text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card-hover)]'
           "
           title="选择需要展示的打法角度"
           @click="pickerOpen = !pickerOpen"
@@ -173,11 +186,11 @@ function toggleFloatLayout() {
 
         <button
           type="button"
-          class="h-[20px] px-1.5 rounded-[2px] border text-[11px] cursor-pointer transition shrink-0"
+          class="h-[20px] px-1.5 rounded-[var(--ddt-radius-sm)] border text-[11px] cursor-pointer transition shrink-0"
           :class="
             showNotes
-              ? 'bg-[#eef5fc] border-[#9ec5eb] text-[#004c99]'
-              : 'bg-white border-[#c8c8c8] text-[#666] hover:text-[#222]'
+              ? 'bg-[var(--ddt-accent-soft)] border-[var(--ddt-accent-border)] text-[var(--ddt-text-on-active)]'
+              : 'bg-[var(--ddt-bg-card)] border-[var(--ddt-border-strong)] text-[var(--ddt-text-muted)] hover:text-[var(--ddt-text-primary)]'
           "
           title="显示 / 隐藏精简变角公式备注"
           @click="toggleNotes"
@@ -190,7 +203,7 @@ function toggleFloatLayout() {
         <template v-if="viewMode === 'float'">
           <button
             type="button"
-            class="h-[20px] px-1.5 rounded-[2px] border border-[#c8c8c8] bg-white hover:bg-[#f8f8f8] text-[11px] text-[#333] cursor-pointer transition"
+            class="h-[20px] px-1.5 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] text-[11px] text-[var(--ddt-text-secondary)] cursor-pointer transition"
             :title="floatLayout === 'split' ? '切换为 1–20 距横向单排展示' : '切换为 1–10 / 11–20 双排紧凑卡片'"
             @click="toggleFloatLayout"
           >
@@ -199,11 +212,11 @@ function toggleFloatLayout() {
 
           <button
             type="button"
-            class="h-[20px] px-1.5 rounded-[2px] border text-[11px] flex items-center gap-1 cursor-pointer transition"
+            class="h-[20px] px-1.5 rounded-[var(--ddt-radius-sm)] border text-[11px] flex items-center gap-1 cursor-pointer transition"
             :class="
               floatTopmost
-                ? 'bg-[#e6f2ff] border-[#0066b8] text-[#004488] font-medium'
-                : 'bg-white border-[#c8c8c8] text-[#555] hover:text-[#222]'
+                ? 'bg-[var(--ddt-accent-soft)] border-[var(--ddt-accent)] text-[var(--ddt-text-on-active)] font-medium'
+                : 'bg-[var(--ddt-bg-card)] border-[var(--ddt-border-strong)] text-[var(--ddt-text-secondary)] hover:text-[var(--ddt-text-primary)]'
             "
             :title="floatTopmost ? '窗口置顶：开（点击取消置顶）' : '窗口置顶：关（点击始终置顶）'"
             @click="toggleFloatTopmost"
@@ -214,7 +227,7 @@ function toggleFloatLayout() {
 
           <button
             type="button"
-            class="h-[20px] px-1.5 rounded-[2px] border border-[#c8c8c8] bg-white hover:bg-[#f0f7ff] hover:border-[#0066b8] hover:text-[#004488] text-[11px] text-[#333] flex items-center gap-1 cursor-pointer transition"
+            class="h-[20px] px-1.5 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-accent-soft)] hover:border-[var(--ddt-accent)] hover:text-[var(--ddt-text-on-active)] text-[11px] text-[var(--ddt-text-secondary)] flex items-center gap-1 cursor-pointer transition"
             title="收起浮窗并贴靠回游戏底部"
             @click="switchToDock"
           >
@@ -226,7 +239,7 @@ function toggleFloatLayout() {
         <template v-else>
           <button
             type="button"
-            class="h-[20px] px-1.5 rounded-[2px] border border-[#c8c8c8] bg-white hover:bg-[#f0f7ff] hover:border-[#0066b8] hover:text-[#004488] text-[11px] text-[#333] flex items-center gap-1 cursor-pointer transition"
+            class="h-[20px] px-1.5 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-accent-soft)] hover:border-[var(--ddt-accent)] hover:text-[var(--ddt-text-on-active)] text-[11px] text-[var(--ddt-text-secondary)] flex items-center gap-1 cursor-pointer transition"
             title="弹出为可自由拖拽的独立置顶小浮窗"
             @click="switchToFloat"
           >
@@ -236,7 +249,7 @@ function toggleFloatLayout() {
 
           <button
             type="button"
-            class="h-[20px] px-1.5 rounded-[2px] border border-[#c8c8c8] bg-white hover:bg-red-50 hover:border-red-300 hover:text-red-700 text-[11px] text-[#555] flex items-center gap-0.5 cursor-pointer transition"
+            class="h-[20px] px-1.5 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-danger-bg)] hover:border-[var(--ddt-danger-border)] hover:text-[var(--ddt-danger-text)] text-[11px] text-[var(--ddt-text-secondary)] flex items-center gap-0.5 cursor-pointer transition"
             :title="hotkeyLabel ? `关闭力度表 (${hotkeyLabel})` : '关闭力度表'"
             @click="closeTable"
           >
@@ -249,18 +262,18 @@ function toggleFloatLayout() {
     <!-- Collapsible Method Selector Strip -->
     <div
       v-if="pickerOpen"
-      class="px-2.5 py-1.5 bg-[#f3f5f8] border-b border-[#d4dae2] flex flex-wrap items-center justify-between gap-1.5 shrink-0"
+      class="px-2.5 py-1.5 bg-[var(--ddt-bg-subtle)] border-b border-[var(--ddt-border)] flex flex-wrap items-center justify-between gap-1.5 shrink-0"
     >
       <div class="flex flex-wrap items-center gap-1">
         <button
           v-for="m in POWER_METHODS"
           :key="m.id"
           type="button"
-          class="h-[21px] px-1.5 rounded-[2px] border font-mono text-[11px] cursor-pointer transition flex items-center gap-0.5"
+          class="h-[21px] px-1.5 rounded-[var(--ddt-radius-sm)] border font-mono text-[11px] cursor-pointer transition flex items-center gap-0.5"
           :class="
             selectedIds.includes(m.id)
-              ? 'bg-[#0066b8] border-[#0066b8] text-white font-semibold'
-              : 'bg-white border-[#cbd5e1] text-[#475569] hover:border-[#94a3b8] hover:text-[#0f172a]'
+              ? 'bg-[var(--ddt-accent)] border-[var(--ddt-accent)] text-[var(--ddt-text-on-accent)] font-semibold'
+              : 'bg-[var(--ddt-bg-card)] border-[var(--ddt-border)] text-[var(--ddt-text-secondary)] hover:border-[var(--ddt-border-strong)] hover:text-[var(--ddt-text-primary)]'
           "
           @click="toggleMethod(m.id)"
         >
@@ -271,14 +284,14 @@ function toggleFloatLayout() {
       <div class="flex items-center gap-1 shrink-0">
         <button
           type="button"
-          class="h-[21px] px-1.5 rounded-[2px] border border-[#cbd5e1] bg-white hover:bg-[#f8fafc] text-[11px] text-[#334155] cursor-pointer"
+          class="h-[21px] px-1.5 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-border)] bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] text-[11px] text-[var(--ddt-text-secondary)] cursor-pointer"
           @click="applyPresetCore"
         >
           常用6种
         </button>
         <button
           type="button"
-          class="h-[21px] px-1.5 rounded-[2px] border border-[#cbd5e1] bg-white hover:bg-[#f8fafc] text-[11px] text-[#334155] cursor-pointer"
+          class="h-[21px] px-1.5 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-border)] bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] text-[11px] text-[var(--ddt-text-secondary)] cursor-pointer"
           @click="applyPresetAll"
         >
           全选
@@ -289,12 +302,12 @@ function toggleFloatLayout() {
     <!-- Empty State -->
     <div
       v-if="selectedMethods.length === 0"
-      class="flex-1 min-h-[34px] px-3 py-2 flex items-center justify-center gap-2 text-[12px] text-[#64748b]"
+      class="flex-1 min-h-[34px] px-3 py-2 flex items-center justify-center gap-2 text-[12px] text-[var(--ddt-text-muted)]"
     >
       <span>暂未勾选展示打法</span>
       <button
         type="button"
-        class="px-2 py-0.5 rounded-[2px] bg-[#0066b8] text-white text-[11px] cursor-pointer"
+        class="px-2 py-0.5 rounded-[var(--ddt-radius-sm)] bg-[var(--ddt-accent)] text-[var(--ddt-text-on-accent)] text-[11px] cursor-pointer"
         @click="applyPresetCore"
       >
         恢复常用打法
@@ -304,13 +317,13 @@ function toggleFloatLayout() {
     <!-- Layout 1: 1~20 Full Horizontal Strip (Mode A Dock & Mode C Wide) -->
     <div
       v-else-if="viewMode === 'dock' || floatLayout === 'wide'"
-      class="flex-1 min-h-0 overflow-auto thin-scroll bg-white"
+      class="flex-1 min-h-0 overflow-auto thin-scroll bg-[var(--ddt-bg-card)]"
     >
       <table class="w-full border-collapse text-[12px] tabular-nums">
-        <thead class="sticky top-0 z-10 bg-[#eef2f6] border-b border-[#cbd5e1]">
+        <thead class="sticky top-0 z-10 bg-[var(--ddt-bg-toolbar)] border-b border-[var(--ddt-border)]">
           <tr>
             <th
-              class="h-[23px] px-2 text-left font-semibold text-[#334155] border-r border-[#cbd5e1] whitespace-nowrap w-[52px]"
+              class="h-[23px] px-2 text-left font-semibold text-[var(--ddt-text-secondary)] border-r border-[var(--ddt-border)] whitespace-nowrap w-[52px]"
             >
               打法
             </th>
@@ -320,10 +333,10 @@ function toggleFloatLayout() {
               class="h-[23px] px-1 text-center font-mono cursor-pointer transition min-w-[32px]"
               :class="
                 highlightedDist === d
-                  ? 'bg-[#0066b8] text-white font-bold'
+                  ? 'bg-[var(--ddt-accent)] text-[var(--ddt-text-on-accent)] font-bold'
                   : d % 5 === 0
-                    ? 'bg-[#e2e8f0] text-[#0f172a] font-bold border-r border-[#cbd5e1]'
-                    : 'text-[#475569] hover:bg-[#e2e8f0]/70'
+                    ? 'bg-[var(--ddt-bg-section-header)] text-[var(--ddt-text-primary)] font-bold border-r border-[var(--ddt-border)]'
+                    : 'text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card-hover)]'
               "
               :title="`点击高亮 ${d} 距列`"
               @click="toggleDistHighlight(d)"
@@ -332,7 +345,7 @@ function toggleFloatLayout() {
             </th>
             <th
               v-if="hasVisibleNotes"
-              class="h-[23px] px-2.5 text-left font-semibold text-[#475569] border-l border-[#cbd5e1] whitespace-nowrap w-[128px]"
+              class="h-[23px] px-2.5 text-left font-semibold text-[var(--ddt-text-secondary)] border-l border-[var(--ddt-border)] whitespace-nowrap w-[128px]"
             >
               风力变角
             </th>
@@ -342,11 +355,11 @@ function toggleFloatLayout() {
           <tr
             v-for="(m, idx) in selectedMethods"
             :key="m.id"
-            class="border-b border-[#e5e9f0] hover:bg-[#f0f7ff]"
-            :class="idx % 2 === 1 ? 'bg-[#f8fafc]' : 'bg-white'"
+            class="border-b border-[var(--ddt-border-subtle)] hover:bg-[var(--ddt-bg-active-soft)]"
+            :class="idx % 2 === 1 ? 'bg-[var(--ddt-bg-subtle)]' : 'bg-[var(--ddt-bg-card)]'"
           >
             <td
-              class="h-[22px] px-2 font-mono font-bold text-[#0f172a] border-r border-[#cbd5e1] whitespace-nowrap"
+              class="h-[22px] px-2 font-mono font-bold text-[var(--ddt-text-primary)] border-r border-[var(--ddt-border)] whitespace-nowrap"
             >
               {{ m.label }}
             </td>
@@ -356,12 +369,12 @@ function toggleFloatLayout() {
               class="h-[22px] px-1 text-center font-mono cursor-pointer transition"
               :class="
                 highlightedDist === d
-                  ? 'bg-[#dbeafe] text-[#003366] font-bold'
+                  ? 'bg-[var(--ddt-bg-active)] text-[var(--ddt-text-on-active)] font-bold'
                   : d % 5 === 0
-                    ? 'bg-[#f1f5f9]/85 font-semibold text-[#0f172a] border-r border-[#cbd5e1]'
+                    ? 'bg-[var(--ddt-bg-subtle)] font-semibold text-[var(--ddt-text-primary)] border-r border-[var(--ddt-border)]'
                     : m.powers[d - 1] === null
-                      ? 'text-[#cbd5e1]'
-                      : 'text-[#1e293b]'
+                      ? 'text-[var(--ddt-text-muted)] opacity-45'
+                      : 'text-[var(--ddt-text-primary)]'
               "
               @click="toggleDistHighlight(d)"
             >
@@ -369,7 +382,7 @@ function toggleFloatLayout() {
             </td>
             <td
               v-if="hasVisibleNotes"
-              class="h-[22px] px-2.5 text-[11px] font-mono text-[#475569] border-l border-[#cbd5e1] whitespace-nowrap"
+              class="h-[22px] px-2.5 text-[11px] font-mono text-[var(--ddt-text-secondary)] border-l border-[var(--ddt-border)] whitespace-nowrap"
             >
               {{ m.windNote }}
             </td>
@@ -379,17 +392,17 @@ function toggleFloatLayout() {
     </div>
 
     <!-- Layout 2: 1~10 / 11~20 Compact Split Decks (Mode C Default Sticky-Note) -->
-    <div v-else class="flex-1 min-h-0 overflow-auto thin-scroll p-2 space-y-2 bg-[#f5f7fa]">
+    <div v-else class="flex-1 min-h-0 overflow-auto thin-scroll p-2 space-y-2 bg-[var(--ddt-bg-panel)]">
       <div
         v-for="(slice, sIdx) in [DISTS_1_10, DISTS_11_20]"
         :key="sIdx"
-        class="border border-[#cbd5e1] rounded-[2px] overflow-hidden bg-white"
+        class="border border-[var(--ddt-border)] rounded-[var(--ddt-radius-sm)] overflow-hidden bg-[var(--ddt-bg-card)]"
       >
         <table class="w-full border-collapse text-[12px] tabular-nums">
           <thead>
-            <tr class="bg-[#eef2f6] border-b border-[#cbd5e1]">
+            <tr class="bg-[var(--ddt-bg-toolbar)] border-b border-[var(--ddt-border)]">
               <th
-                class="h-[22px] px-2 text-left font-semibold text-[#334155] border-r border-[#cbd5e1] w-[50px]"
+                class="h-[22px] px-2 text-left font-semibold text-[var(--ddt-text-secondary)] border-r border-[var(--ddt-border)] w-[50px]"
               >
                 {{ sIdx === 0 ? '1–10' : '11–20' }}
               </th>
@@ -399,10 +412,10 @@ function toggleFloatLayout() {
                 class="h-[22px] px-1 text-center font-mono cursor-pointer transition"
                 :class="
                   highlightedDist === d
-                    ? 'bg-[#0066b8] text-white font-bold'
+                    ? 'bg-[var(--ddt-accent)] text-[var(--ddt-text-on-accent)] font-bold'
                     : d % 5 === 0
-                      ? 'bg-[#e2e8f0] text-[#0f172a] font-bold'
-                      : 'text-[#475569] hover:bg-[#e2e8f0]/70'
+                      ? 'bg-[var(--ddt-bg-section-header)] text-[var(--ddt-text-primary)] font-bold'
+                      : 'text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card-hover)]'
                 "
                 @click="toggleDistHighlight(d)"
               >
@@ -414,11 +427,11 @@ function toggleFloatLayout() {
             <tr
               v-for="(m, idx) in selectedMethods"
               :key="m.id"
-              class="border-b last:border-b-0 border-[#e5e9f0] hover:bg-[#f0f7ff]"
-              :class="idx % 2 === 1 ? 'bg-[#f8fafc]' : 'bg-white'"
+              class="border-b last:border-b-0 border-[var(--ddt-border-subtle)] hover:bg-[var(--ddt-bg-active-soft)]"
+              :class="idx % 2 === 1 ? 'bg-[var(--ddt-bg-subtle)]' : 'bg-[var(--ddt-bg-card)]'"
             >
               <td
-                class="h-[22px] px-2 font-mono font-bold text-[#0f172a] border-r border-[#cbd5e1] whitespace-nowrap"
+                class="h-[22px] px-2 font-mono font-bold text-[var(--ddt-text-primary)] border-r border-[var(--ddt-border)] whitespace-nowrap"
               >
                 {{ m.label }}
               </td>
@@ -428,12 +441,12 @@ function toggleFloatLayout() {
                 class="h-[22px] px-1 text-center font-mono cursor-pointer transition"
                 :class="
                   highlightedDist === d
-                    ? 'bg-[#dbeafe] text-[#003366] font-bold'
+                    ? 'bg-[var(--ddt-bg-active)] text-[var(--ddt-text-on-active)] font-bold'
                     : d % 5 === 0
-                      ? 'bg-[#f1f5f9]/85 font-semibold text-[#0f172a]'
+                      ? 'bg-[var(--ddt-bg-subtle)] font-semibold text-[var(--ddt-text-primary)]'
                       : m.powers[d - 1] === null
-                        ? 'text-[#cbd5e1]'
-                        : 'text-[#1e293b]'
+                        ? 'text-[var(--ddt-text-muted)] opacity-45'
+                        : 'text-[var(--ddt-text-primary)]'
                 "
                 @click="toggleDistHighlight(d)"
               >
@@ -447,10 +460,10 @@ function toggleFloatLayout() {
       <!-- Concise <=10-char Wind-Angle Notes Strip (only methods with clean formula) -->
       <div
         v-if="hasVisibleNotes"
-        class="px-2 py-1.5 bg-white border border-[#cbd5e1] rounded-[2px] flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono text-[#334155]"
+        class="px-2 py-1.5 bg-[var(--ddt-bg-card)] border border-[var(--ddt-border)] rounded-[var(--ddt-radius-sm)] flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono text-[var(--ddt-text-secondary)]"
       >
         <span v-for="m in methodsWithNotes" :key="m.id" class="whitespace-nowrap">
-          <strong class="text-[#0f172a]">{{ m.label }}</strong> {{ m.windNote }}
+          <strong class="text-[var(--ddt-text-primary)]">{{ m.label }}</strong> {{ m.windNote }}
         </span>
       </div>
     </div>

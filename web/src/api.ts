@@ -1,4 +1,4 @@
-import type { AccountView, AppState, Preferences, RuntimeStatus, SpeedScope } from './types'
+import type { AccountView, AppState, Preferences, RuntimeStatus, SpeedScope, ThemeInfo, ThemeState, WallpaperInfo } from './types'
 import { editionApi } from './edition/api'
 
 async function req<T = unknown>(url: string, init?: RequestInit): Promise<T> {
@@ -144,6 +144,54 @@ export const api = {
     req('/api/runtime/import-ocx', { method: 'POST', body: JSON.stringify({ path }) }),
 
   refreshRuntime: () => req<RuntimeStatus>('/api/runtime/refresh', { method: 'POST' }),
+
+  getThemeState: () => req<ThemeState>('/api/theme'),
+
+  getThemeSource: (id: string) =>
+    req<{ id: string; filename: string; css: string }>(`/api/theme/source/${encodeURIComponent(id)}`),
+
+  selectTheme: (id: string, preview = false) =>
+    req<ThemeState>('/api/theme/select', { method: 'POST', body: JSON.stringify({ id, preview }) }),
+
+  confirmThemePreview: () => req<ThemeState>('/api/theme/confirm', { method: 'POST' }),
+
+  cancelThemePreview: () => req<ThemeState>('/api/theme/cancel', { method: 'POST' }),
+
+  resetTheme: () => req<ThemeState>('/api/theme/reset', { method: 'POST' }),
+
+  importTheme: (payload: { name?: string; text: string; target_id?: string; apply?: boolean; preview?: boolean }) =>
+    req<{ theme: ThemeInfo; state: ThemeState }>('/api/theme/import', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteTheme: (id: string) =>
+    req<ThemeState>('/api/theme/delete', { method: 'POST', body: JSON.stringify({ id }) }),
+
+  reloadThemes: () => req<ThemeState>('/api/theme/reload', { method: 'POST' }),
+
+  openThemesDir: () => req<{ ok: boolean }>('/api/theme/open-dir', { method: 'POST' }),
+
+  pickThemeCSS: () =>
+    req<{ cancelled: boolean; theme?: ThemeInfo; state?: ThemeState }>('/api/theme/pick-css', { method: 'POST' }),
+
+  pickWallpaper: () =>
+    req<{ cancelled: boolean; wallpaper?: WallpaperInfo; state?: ThemeState }>('/api/theme/wallpaper/pick', {
+      method: 'POST',
+    }),
+
+  uploadWallpaper: async (file: File) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    const res = await fetch('/api/theme/wallpaper/upload', { method: 'POST', body: fd })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) {
+      throw new Error((data as { error?: string }).error || `HTTP ${res.status}`)
+    }
+    return data as { wallpaper: WallpaperInfo; state: ThemeState }
+  },
+
+  clearWallpaper: () => req<ThemeState>('/api/theme/wallpaper', { method: 'DELETE' }),
 
   ...editionApi,
 }

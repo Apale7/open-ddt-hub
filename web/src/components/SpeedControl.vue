@@ -309,13 +309,15 @@ async function onResetDefaultPresets() {
   <template v-if="collapsed">
     <button
       type="button"
-      class="w-[40px] h-[28px] rounded-[2px] border flex items-center justify-center cursor-pointer transition px-0.5 overflow-hidden"
+      data-ddt-part="rail-speed"
+      data-ddt-guard="keep"
+      class="w-[40px] h-[28px] rounded-[var(--ddt-radius-sm)] border flex items-center justify-center cursor-pointer transition px-0.5 overflow-hidden"
       :class="
         serverEnabled
           ? isSlowdown
-            ? 'border-amber-400 bg-amber-50 hover:bg-amber-100 text-amber-800 font-mono font-semibold text-[10px]'
-            : 'border-[#0066b8] bg-[#e6f2ff] hover:bg-[#d6ebff] text-[#004488] font-mono font-semibold text-[10px]'
-          : 'border-[#cccccc] bg-white hover:bg-[#f8f8f8] text-[#555]'
+            ? 'border-[var(--ddt-warn-border)] bg-[var(--ddt-warn-bg)] text-[var(--ddt-warn-text)] font-mono font-semibold text-[10px]'
+            : 'border-[var(--ddt-accent)] bg-[var(--ddt-accent-soft)] text-[var(--ddt-text-on-active)] font-mono font-semibold text-[10px]'
+          : 'border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] text-[var(--ddt-text-secondary)]'
       "
       :title="
         (serverEnabled
@@ -336,16 +338,20 @@ async function onResetDefaultPresets() {
 
   <!-- ==================== EXPANDED SIDEBAR DOCKED SPEED PANEL ==================== -->
   <template v-else>
-    <div class="border-t border-[#dcdcdc] bg-[#f3f3f3] shrink-0 select-none">
+    <div
+      data-ddt-part="speed-panel"
+      class="border-t border-[var(--ddt-border)] bg-[var(--ddt-bg-panel)] shrink-0 select-none"
+    >
       <!-- Header Row: Collapse + Scope + Stepper/Input + Power Switch -->
       <div
-        class="h-[28px] px-1.5 flex items-center justify-between gap-1 bg-[#e7e7e7] border-b border-[#dcdcdc]"
+        data-ddt-part="section-header"
+        class="h-[28px] px-1.5 flex items-center justify-between gap-1 bg-[var(--ddt-bg-section-header)] border-b border-[var(--ddt-border)]"
         @wheel="onWheelAdjust"
       >
         <div class="flex items-center gap-1 min-w-0">
           <button
             type="button"
-            class="flex items-center gap-0.5 font-semibold text-[#3b3b3b] hover:text-[#000] cursor-pointer shrink-0"
+            class="flex items-center gap-0.5 font-semibold text-[var(--ddt-text-primary)] hover:opacity-85 cursor-pointer shrink-0"
             :title="secSpeedOpen ? '收起变速滑条' : '展开变速滑条与档位'"
             @click="togglePanelOpen"
           >
@@ -356,9 +362,9 @@ async function onResetDefaultPresets() {
               :class="
                 serverEnabled
                   ? isSlowdown
-                    ? 'text-amber-600'
-                    : 'text-[#0066b8]'
-                  : 'text-[#666]'
+                    ? 'text-[var(--ddt-warn-text)]'
+                    : 'text-[var(--ddt-accent)]'
+                  : 'text-[var(--ddt-text-muted)]'
               "
             />
             <span>变速</span>
@@ -366,11 +372,11 @@ async function onResetDefaultPresets() {
 
           <button
             type="button"
-            class="px-1 py-0.5 rounded-[2px] text-[10px] leading-none border cursor-pointer transition shrink-0"
+            class="px-1 py-0.5 rounded-[var(--ddt-radius-sm)] text-[10px] leading-none border cursor-pointer transition shrink-0"
             :class="
               scope === 'active'
-                ? 'bg-[#e8f3fc] border-[#9bc7ed] text-[#004c99]'
-                : 'bg-[#f5f5f5] border-[#cccccc] text-[#555] hover:bg-white'
+                ? 'bg-[var(--ddt-accent-soft)] border-[var(--ddt-accent-border)] text-[var(--ddt-text-on-active)]'
+                : 'bg-[var(--ddt-bg-card)] border-[var(--ddt-border-strong)] text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card-hover)]'
             "
             :title="
               scope === 'all'
@@ -385,10 +391,10 @@ async function onResetDefaultPresets() {
 
         <!-- Stepper + Exact Input + Power Toggle -->
         <div class="flex items-center gap-1 shrink-0">
-          <div class="flex items-center h-[20px] bg-white border border-[#c8c8c8] rounded-[2px] overflow-hidden">
+          <div class="flex items-center h-[20px] bg-[var(--ddt-bg-card)] border border-[var(--ddt-border-strong)] rounded-[var(--ddt-radius-sm)] overflow-hidden">
             <button
               type="button"
-              class="w-[16px] h-full flex items-center justify-center text-[#555] hover:bg-[#eaeaea] font-mono text-[12px] leading-none cursor-pointer"
+              class="w-[16px] h-full flex items-center justify-center text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card-hover)] font-mono text-[12px] leading-none cursor-pointer"
               title="减小倍率（<1 步进 0.01，≥1 步进 0.1；按住 Shift 粗调）"
               @click="onStepClick(-1, $event)"
             >
@@ -401,7 +407,7 @@ async function onResetDefaultPresets() {
               v-model="valueInputText"
               type="text"
               inputmode="decimal"
-              class="w-[46px] h-full px-1 text-center font-mono text-[11px] text-[#003366] bg-[#f0f7ff] focus:outline-none"
+              class="w-[46px] h-full px-1 text-center font-mono text-[11px] text-[var(--ddt-text-on-active)] bg-[var(--ddt-bg-active-soft)] focus:outline-none"
               @keydown.enter.prevent="commitEditValue"
               @keydown.esc.prevent="cancelEditValue"
               @blur="commitEditValue"
@@ -409,13 +415,13 @@ async function onResetDefaultPresets() {
             <button
               v-else
               type="button"
-              class="min-w-[44px] px-1 h-full flex items-center justify-center font-mono text-[11px] cursor-pointer hover:bg-[#f5f8fc]"
+              class="min-w-[44px] px-1 h-full flex items-center justify-center font-mono text-[11px] cursor-pointer hover:bg-[var(--ddt-bg-card-hover)]"
               :class="
                 serverEnabled
                   ? isSlowdown
-                    ? 'text-amber-800 font-semibold'
-                    : 'text-[#004488] font-semibold'
-                  : 'text-[#333]'
+                    ? 'text-[var(--ddt-warn-text)] font-semibold'
+                    : 'text-[var(--ddt-accent)] font-semibold'
+                  : 'text-[var(--ddt-text-primary)]'
               "
               title="点击直接输入精确倍率（0.01~0.99 支持两位小数，1.0~256.0 支持一位小数；支持鼠标滚轮）"
               @click="startEditValue"
@@ -425,7 +431,7 @@ async function onResetDefaultPresets() {
 
             <button
               type="button"
-              class="w-[16px] h-full flex items-center justify-center text-[#555] hover:bg-[#eaeaea] font-mono text-[12px] leading-none cursor-pointer"
+              class="w-[16px] h-full flex items-center justify-center text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card-hover)] font-mono text-[12px] leading-none cursor-pointer"
               title="增大倍率（<1 步进 0.01，≥1 步进 0.1；按住 Shift 粗调）"
               @click="onStepClick(1, $event)"
             >
@@ -435,13 +441,14 @@ async function onResetDefaultPresets() {
 
           <button
             type="button"
-            class="h-[20px] px-1.5 rounded-[2px] text-[11px] font-medium leading-none border cursor-pointer transition flex items-center gap-0.5"
+            data-ddt-guard="keep"
+            class="h-[20px] px-1.5 rounded-[var(--ddt-radius-sm)] text-[11px] font-medium leading-none border cursor-pointer transition flex items-center gap-0.5"
             :class="
               serverEnabled
                 ? isSlowdown
                   ? 'bg-amber-600 hover:bg-amber-700 border-amber-700 text-white'
-                  : 'bg-[#0066b8] hover:bg-[#005499] border-[#005499] text-white'
-                : 'bg-white hover:bg-[#f8f8f8] border-[#bcbcbc] text-[#333]'
+                  : 'bg-[var(--ddt-accent)] hover:bg-[var(--ddt-accent-hover)] border-[var(--ddt-accent-hover)] text-[var(--ddt-text-on-accent)]'
+                : 'bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] border-[var(--ddt-border-strong)] text-[var(--ddt-text-primary)]'
             "
             :title="
               (serverEnabled ? '点击关闭变速恢复 1.0× 原速' : `点击按 ${formatSpeedReadout(displaySpeed)}× 开启变速`) +
@@ -455,7 +462,7 @@ async function onResetDefaultPresets() {
       </div>
 
       <!-- Slider & Custom Presets Body -->
-      <div v-show="secSpeedOpen" class="px-2 pt-1.5 pb-1.5 space-y-1.5 bg-[#f7f7f7]">
+      <div v-show="secSpeedOpen" class="px-2 pt-1.5 pb-1.5 space-y-1.5 bg-[var(--ddt-bg-panel)]">
         <!-- Piecewise Magnetic Slider -->
         <div
           ref="trackRef"
@@ -465,7 +472,7 @@ async function onResetDefaultPresets() {
           @wheel="onWheelAdjust"
         >
           <!-- Base Track -->
-          <div class="w-full h-[4px] bg-[#dcdcdc] rounded-full relative overflow-visible">
+          <div class="w-full h-[4px] bg-[var(--ddt-border)] rounded-full relative overflow-visible">
             <!-- Bidirectional Active Fill from 1.0x Baseline -->
             <div
               class="absolute top-0 h-full rounded-full transition-[background-color]"
@@ -473,15 +480,15 @@ async function onResetDefaultPresets() {
                 serverEnabled
                   ? isSlowdown
                     ? 'bg-amber-500'
-                    : 'bg-[#0066b8]'
-                  : 'bg-[#9ca3af]'
+                    : 'bg-[var(--ddt-accent)]'
+                  : 'bg-[var(--ddt-text-muted)]'
               "
               :style="fillStyle"
             />
 
             <!-- 1.0x Baseline Anchor Tick -->
             <span
-              class="absolute -top-[3px] w-[1.5px] h-[10px] bg-[#777] -translate-x-1/2 pointer-events-none"
+              class="absolute -top-[3px] w-[1.5px] h-[10px] bg-[var(--ddt-text-muted)] -translate-x-1/2 pointer-events-none"
               :style="{ left: `${SLIDER_ONE_X_POS * 100}%` }"
             />
 
@@ -489,20 +496,20 @@ async function onResetDefaultPresets() {
             <span
               v-for="tk in presetTicks"
               :key="tk.value"
-              class="absolute -top-[2px] w-[1px] h-[8px] bg-[#a3a3a3] -translate-x-1/2 pointer-events-none"
+              class="absolute -top-[2px] w-[1px] h-[8px] bg-[var(--ddt-border-strong)] -translate-x-1/2 pointer-events-none"
               :style="{ left: `${tk.pct}%` }"
             />
           </div>
 
           <!-- Draggable Thumb -->
           <div
-            class="absolute w-[12px] h-[12px] rounded-full bg-white border-[2px] shadow-xs -translate-x-1/2 pointer-events-none transition-transform"
+            class="absolute w-[12px] h-[12px] rounded-full bg-[var(--ddt-bg-card)] border-[2px] shadow-xs -translate-x-1/2 pointer-events-none transition-transform"
             :class="[
               serverEnabled
                 ? isSlowdown
                   ? 'border-amber-600'
-                  : 'border-[#0066b8]'
-                : 'border-[#666]',
+                  : 'border-[var(--ddt-accent)]'
+                : 'border-[var(--ddt-text-muted)]',
               snappedNow ? 'scale-125' : dragging ? 'scale-110' : '',
             ]"
             :style="{ left: `${sliderT * 100}%` }"
@@ -510,9 +517,9 @@ async function onResetDefaultPresets() {
         </div>
 
         <!-- Scale Reference Caption -->
-        <div class="relative h-[11px] text-[10px] leading-none text-[#888] font-mono pointer-events-none -mt-1">
+        <div class="relative h-[11px] text-[10px] leading-none text-[var(--ddt-text-muted)] font-mono pointer-events-none -mt-1">
           <span class="absolute left-0">0.01</span>
-          <span class="absolute -translate-x-1/2 text-[#666]" :style="{ left: `${SLIDER_ONE_X_POS * 100}%` }">1×</span>
+          <span class="absolute -translate-x-1/2 text-[var(--ddt-text-secondary)]" :style="{ left: `${SLIDER_ONE_X_POS * 100}%` }">1×</span>
           <span class="absolute right-0">256</span>
         </div>
 
@@ -522,13 +529,13 @@ async function onResetDefaultPresets() {
             v-for="p in presets"
             :key="p"
             type="button"
-            class="h-[20px] px-1.5 rounded-[2px] border font-mono text-[11px] leading-none cursor-pointer transition"
+            class="h-[20px] px-1.5 rounded-[var(--ddt-radius-sm)] border font-mono text-[11px] leading-none cursor-pointer transition"
             :class="
               serverEnabled && Math.round(displaySpeed * 100) === Math.round(p * 100)
                 ? p < 1.0
-                  ? 'bg-amber-50 border-amber-500 text-amber-800 font-semibold'
-                  : 'bg-[#e6f2ff] border-[#0066b8] text-[#004488] font-semibold'
-                : 'bg-white hover:bg-[#f0f4f8] border-[#d0d0d0] text-[#444]'
+                  ? 'bg-[var(--ddt-warn-bg)] border-[var(--ddt-warn-border)] text-[var(--ddt-warn-text)] font-semibold'
+                  : 'bg-[var(--ddt-accent-soft)] border-[var(--ddt-accent)] text-[var(--ddt-text-on-active)] font-semibold'
+                : 'bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] border-[var(--ddt-border)] text-[var(--ddt-text-secondary)]'
             "
             :title="`切换至 ${formatSpeedReadout(p)}×`"
             @click="applySpeedImmediate(p, true)"
@@ -538,7 +545,7 @@ async function onResetDefaultPresets() {
 
           <button
             type="button"
-            class="h-[20px] px-1 rounded-[2px] border border-dashed border-[#c4c4c4] hover:border-[#0066b8] hover:text-[#0066b8] bg-white text-[#777] flex items-center justify-center cursor-pointer ml-auto"
+            class="h-[20px] px-1 rounded-[var(--ddt-radius-sm)] border border-dashed border-[var(--ddt-border-strong)] hover:border-[var(--ddt-accent)] hover:text-[var(--ddt-accent)] bg-[var(--ddt-bg-card)] text-[var(--ddt-text-muted)] flex items-center justify-center cursor-pointer ml-auto"
             title="自定义常用档位（磁吸点位同步更新）"
             @click="editingPresets = true"
           >
@@ -547,20 +554,20 @@ async function onResetDefaultPresets() {
         </div>
 
         <!-- Inline Custom Preset Editor -->
-        <div v-else class="p-1.5 rounded-[2px] border border-[#cfcfcf] bg-white space-y-1.5">
+        <div v-else class="p-1.5 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-card)] space-y-1.5">
           <div class="flex items-center justify-between text-[11px]">
-            <span class="font-medium text-[#333]">自定义常用档位（最多 9 个）</span>
+            <span class="font-medium text-[var(--ddt-text-primary)]">自定义常用档位（最多 9 个）</span>
             <div class="flex items-center gap-1.5">
               <button
                 type="button"
-                class="text-[10px] text-[#666] hover:text-[#0066b8] cursor-pointer"
+                class="text-[10px] text-[var(--ddt-text-muted)] hover:text-[var(--ddt-accent)] cursor-pointer"
                 @click="onResetDefaultPresets"
               >
                 默认
               </button>
               <button
                 type="button"
-                class="px-1.5 py-0.5 rounded-[2px] bg-[#0066b8] text-white text-[10px] cursor-pointer"
+                class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] bg-[var(--ddt-accent)] text-[var(--ddt-text-on-accent)] text-[10px] cursor-pointer"
                 @click="editingPresets = false"
               >
                 完成
@@ -572,12 +579,12 @@ async function onResetDefaultPresets() {
             <span
               v-for="p in presets"
               :key="p"
-              class="inline-flex items-center gap-0.5 h-[20px] pl-1.5 pr-1 rounded-[2px] bg-[#f3f6fa] border border-[#cbd5e1] font-mono text-[11px] text-[#334155]"
+              class="inline-flex items-center gap-0.5 h-[20px] pl-1.5 pr-1 rounded-[var(--ddt-radius-sm)] bg-[var(--ddt-bg-subtle)] border border-[var(--ddt-border)] font-mono text-[11px] text-[var(--ddt-text-primary)]"
             >
               <span>{{ formatSpeedChip(p) }}</span>
               <button
                 type="button"
-                class="text-[#888] hover:text-red-600 cursor-pointer leading-none"
+                class="text-[var(--ddt-text-muted)] hover:text-[var(--ddt-danger-text)] cursor-pointer leading-none"
                 title="移除此档位"
                 @click="onRemovePreset(p)"
               >
@@ -592,11 +599,11 @@ async function onResetDefaultPresets() {
               type="text"
               inputmode="decimal"
               :placeholder="`留空存当前 (${formatSpeedReadout(displaySpeed)}×)`"
-              class="flex-1 min-w-0 h-[22px] px-1.5 bg-[#fafafa] border border-[#cccccc] rounded-[2px] text-[11px] font-mono focus:bg-white focus:border-[#0066b8] focus:outline-none"
+              class="flex-1 min-w-0 h-[22px] px-1.5 bg-[var(--ddt-bg-subtle)] border border-[var(--ddt-border-strong)] rounded-[var(--ddt-radius-sm)] text-[11px] text-[var(--ddt-text-primary)] font-mono focus:bg-[var(--ddt-bg-card)] focus:border-[var(--ddt-accent)] focus:outline-none"
             />
             <button
               type="submit"
-              class="h-[22px] px-2 bg-[#f0f7ff] hover:bg-[#e0effe] border border-[#9bc7ed] text-[#004c99] rounded-[2px] text-[11px] shrink-0 cursor-pointer"
+              class="h-[22px] px-2 bg-[var(--ddt-accent-soft)] hover:bg-[var(--ddt-bg-active)] border border-[var(--ddt-accent-border)] text-[var(--ddt-text-on-active)] rounded-[var(--ddt-radius-sm)] text-[11px] shrink-0 cursor-pointer"
             >
               +添加
             </button>

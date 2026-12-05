@@ -296,6 +296,7 @@ func (w *Window) syncPowerFloatOnUI() {
 		}
 		w.lastFloatLayout = prefs.PowerTableFloatLayout
 		gPowerFloatWindows.Store(hwnd, w)
+		applyWindowDarkTitlebar(hwnd, w.nativeTheme.DarkTitlebar)
 
 		// MUST show hwnd BEFORE cr.Embed(hwnd) so WebView2 initializes Controller.IsVisible = TRUE!
 		procShowWindow.Call(hwnd, swShowNoActivate)
@@ -596,10 +597,8 @@ func powerFloatWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 	case wmClose:
 		if w != nil && !w.closingMain {
 			w.persistPowerFloatBoundsOnUI()
-			if w.powerFloatCr != nil {
-				_ = w.powerFloatCr.Hide()
-			}
-			procShowWindow.Call(hwnd, swHide)
+			fg, _, _ := procGetForegroundWindow.Call()
+			w.hideOwnedWindowOnUI(hwnd, w.powerFloatCr, fg)
 			if w.mgr != nil {
 				go func() {
 					_, err := w.mgr.Store().UpdatePreferences(func(p *account.Preferences) {

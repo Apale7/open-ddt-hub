@@ -100,6 +100,57 @@ export interface Preferences extends EditionPreferencesFields {
   hotkey_toggle_speed: string
   hotkey_prev_session: string
   hotkey_next_session: string
+  theme_id: string
+  theme_wallpaper_scope: 'global' | 'sidebar'
+  theme_wallpaper_blur: number
+  theme_wallpaper_dim: number
+  theme_surface_opacity: number
+}
+
+export interface NativeTheme {
+  sash_color: string
+  sash_hot_color: string
+  stage_bg_color: string
+  stage_title_color: string
+  stage_sub_color: string
+  ruler_bg_color: string
+  ruler_border_color: string
+  ruler_tick_color: string
+  ruler_text_color: string
+  ruler_center_color: string
+  dark_titlebar: boolean
+}
+
+export interface ThemeInfo {
+  id: string
+  name: string
+  author?: string
+  description?: string
+  builtin: boolean
+  mode: 'light' | 'dark'
+  filename?: string
+  updated_at?: number
+}
+
+export interface WallpaperInfo {
+  exists: boolean
+  filename?: string
+  size?: number
+  version?: number
+}
+
+export interface ThemeState {
+  active_id: string
+  active_name: string
+  active_mode: 'light' | 'dark'
+  revision: number
+  themes_dir: string
+  native: NativeTheme
+  wallpaper: WallpaperInfo
+  themes: ThemeInfo[]
+  previewing: boolean
+  previous_id?: string
+  preview_expire_ms?: number
 }
 
 export interface OCXCandidate {
@@ -169,4 +220,5 @@ export interface AppState extends EditionAppStateFields {
   sessions: SessionView[]
   active_session_id: string
   session_order_customized?: boolean
+  theme?: ThemeState
 }

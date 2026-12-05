@@ -1,65 +1,358 @@
+@layer theme, base, ddt-tokens, components, utilities, user-theme;
 @import "tailwindcss";
 
-* {
-  box-sizing: border-box;
+@layer ddt-tokens {
+  :root {
+    --ddt-color-scheme: light;
+
+    /* Native Win32 defaults */
+    --ddt-native-sash: #dcdcdc;
+    --ddt-native-sash-hot: #0066b8;
+    --ddt-native-stage-bg: #fafafa;
+    --ddt-native-stage-title: #c2c9d0;
+    --ddt-native-stage-sub: #969ea6;
+    --ddt-native-ruler-bg: #f1f4f8;
+    --ddt-native-ruler-border: #cfd6de;
+    --ddt-native-ruler-tick: #8f9ba8;
+    --ddt-native-ruler-text: #353f4b;
+    --ddt-native-ruler-center: #0066b8;
+    --ddt-native-dark-titlebar: 0;
+
+    /* Surfaces */
+    --ddt-bg-app: #f3f3f3;
+    --ddt-bg-workbench: #f5f6f8;
+    --ddt-bg-toolbar: #ebebeb;
+    --ddt-bg-section-header: #e7e7e7;
+    --ddt-bg-section-header-hover: #dfdfdf;
+    --ddt-bg-panel: #f7f7f7;
+    --ddt-bg-card: #ffffff;
+    --ddt-bg-card-hover: #f8f8f8;
+    --ddt-bg-subtle: #f3f5f8;
+    --ddt-bg-active: #d6ebff;
+    --ddt-bg-active-soft: #edf5fc;
+    --ddt-bg-menu: #ffffff;
+    --ddt-bg-overlay: rgba(0, 0, 0, 0.25);
+    --ddt-bg-toast: rgba(34, 34, 34, 0.92);
+
+    /* Text */
+    --ddt-text-primary: #1f1f1f;
+    --ddt-text-secondary: #555555;
+    --ddt-text-muted: #777777;
+    --ddt-text-on-active: #003366;
+    --ddt-text-on-accent: #ffffff;
+
+    /* Borders & Accent */
+    --ddt-border: #dcdcdc;
+    --ddt-border-strong: #c8c8c8;
+    --ddt-border-subtle: #eef1f5;
+    --ddt-accent: #0066b8;
+    --ddt-accent-hover: #005499;
+    --ddt-accent-soft: #e6f2ff;
+    --ddt-accent-border: #9bc7ed;
+
+    /* Scrollbar */
+    --ddt-scrollbar-thumb: rgba(100, 116, 139, 0.28);
+    --ddt-scrollbar-thumb-hover: rgba(100, 116, 139, 0.48);
+
+    /* Semantic Status & Channel Badges */
+    --ddt-turn-bg-from: #fff7ed;
+    --ddt-turn-bg-to: #ffedd5;
+    --ddt-turn-border: #ea580c;
+    --ddt-turn-text: #9a3412;
+
+    --ddt-danger-bg: #fef2f2;
+    --ddt-danger-border: #fca5a5;
+    --ddt-danger-text: #b91c1c;
+
+    --ddt-warn-bg: #fffbeb;
+    --ddt-warn-border: #fcd34d;
+    --ddt-warn-text: #92400e;
+
+    --ddt-success-bg: #ecfdf5;
+    --ddt-success-border: #a7f3d0;
+    --ddt-success-text: #047857;
+
+    --ddt-info-bg: #eff6ff;
+    --ddt-info-border: #bfdbfe;
+    --ddt-info-text: #1d4ed8;
+
+    --ddt-badge-7road-bg: #eef1f5;
+    --ddt-badge-7road-text: #4b5563;
+    --ddt-badge-7road-border: #d5dce6;
+
+    --ddt-badge-qq-bg: #f0f9ff;
+    --ddt-badge-qq-text: #0369a1;
+    --ddt-badge-qq-border: rgba(186, 230, 253, 0.8);
+
+    --ddt-badge-4399-bg: #fff7ed;
+    --ddt-badge-4399-text: #c2410c;
+    --ddt-badge-4399-border: rgba(254, 215, 170, 0.8);
+
+    /* Shape & Effects */
+    --ddt-radius-sm: 2px;
+    --ddt-radius-md: 3px;
+    --ddt-card-blur: 0px;
+    --ddt-shadow-card: 0 1px 4px rgba(0, 0, 0, 0.05);
+    --ddt-shadow-menu: 0 10px 25px rgba(0, 0, 0, 0.14);
+
+    /* Runtime Wallpaper Controls */
+    --ddt-wallpaper: none;
+    --ddt-wallpaper-blur: 0px;
+    --ddt-wallpaper-dim: 0;
+  }
+
+  :root[data-ddt-mode="dark"] {
+    --ddt-color-scheme: dark;
+    --ddt-native-sash: #272d3a;
+    --ddt-native-sash-hot: #3b82f6;
+    --ddt-native-stage-bg: #0d1017;
+    --ddt-native-stage-title: #2a3344;
+    --ddt-native-stage-sub: #748196;
+    --ddt-native-ruler-bg: #131823;
+    --ddt-native-ruler-border: #273042;
+    --ddt-native-ruler-tick: #8a97ad;
+    --ddt-native-ruler-text: #cbd5e1;
+    --ddt-native-ruler-center: #60a5fa;
+    --ddt-native-dark-titlebar: 1;
+
+    --ddt-bg-app: #0d1017;
+    --ddt-bg-workbench: #10141d;
+    --ddt-bg-toolbar: #151a25;
+    --ddt-bg-section-header: #181f2c;
+    --ddt-bg-section-header-hover: #212a3b;
+    --ddt-bg-panel: #121722;
+    --ddt-bg-card: #19202d;
+    --ddt-bg-card-hover: #222b3c;
+    --ddt-bg-subtle: #141a25;
+    --ddt-bg-active: rgba(59, 130, 246, 0.24);
+    --ddt-bg-active-soft: rgba(59, 130, 246, 0.14);
+    --ddt-bg-menu: #1b2230;
+    --ddt-bg-overlay: rgba(4, 7, 12, 0.65);
+    --ddt-bg-toast: rgba(15, 23, 42, 0.94);
+
+    --ddt-text-primary: #e6edf3;
+    --ddt-text-secondary: #a7b4c8;
+    --ddt-text-muted: #768396;
+    --ddt-text-on-active: #bfdbfe;
+    --ddt-text-on-accent: #ffffff;
+
+    --ddt-border: #263042;
+    --ddt-border-strong: #344158;
+    --ddt-border-subtle: #1d2534;
+    --ddt-accent: #3b82f6;
+    --ddt-accent-hover: #2563eb;
+    --ddt-accent-soft: rgba(59, 130, 246, 0.16);
+    --ddt-accent-border: rgba(96, 165, 250, 0.45);
+
+    --ddt-scrollbar-thumb: rgba(148, 163, 184, 0.28);
+    --ddt-scrollbar-thumb-hover: rgba(148, 163, 184, 0.48);
+
+    --ddt-turn-bg-from: rgba(234, 88, 12, 0.22);
+    --ddt-turn-bg-to: rgba(249, 115, 22, 0.36);
+    --ddt-turn-border: #f97316;
+    --ddt-turn-text: #fed7aa;
+
+    --ddt-danger-bg: rgba(239, 68, 68, 0.14);
+    --ddt-danger-border: rgba(248, 113, 113, 0.38);
+    --ddt-danger-text: #fca5a5;
+
+    --ddt-warn-bg: rgba(245, 158, 11, 0.15);
+    --ddt-warn-border: rgba(251, 191, 36, 0.38);
+    --ddt-warn-text: #fcd34d;
+
+    --ddt-success-bg: rgba(16, 185, 129, 0.14);
+    --ddt-success-border: rgba(52, 211, 153, 0.36);
+    --ddt-success-text: #6ee7b7;
+
+    --ddt-info-bg: rgba(59, 130, 246, 0.14);
+    --ddt-info-border: rgba(96, 165, 250, 0.38);
+    --ddt-info-text: #93c5fd;
+
+    --ddt-badge-7road-bg: rgba(148, 163, 184, 0.14);
+    --ddt-badge-7road-text: #cbd5e1;
+    --ddt-badge-7road-border: rgba(148, 163, 184, 0.26);
+
+    --ddt-badge-qq-bg: rgba(14, 165, 233, 0.16);
+    --ddt-badge-qq-text: #7dd3fc;
+    --ddt-badge-qq-border: rgba(56, 189, 248, 0.35);
+
+    --ddt-badge-4399-bg: rgba(249, 115, 22, 0.16);
+    --ddt-badge-4399-text: #fdba74;
+    --ddt-badge-4399-border: rgba(251, 146, 60, 0.35);
+
+    --ddt-shadow-card: 0 2px 8px rgba(0, 0, 0, 0.35);
+    --ddt-shadow-menu: 0 10px 28px rgba(0, 0, 0, 0.55);
+  }
 }
 
+@layer base {
+  * {
+    box-sizing: border-box;
+  }
+
+  html,
+  body,
+  #app {
+    font-family: "Segoe UI", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, sans-serif;
+    font-size: 12px;
+    background: var(--ddt-bg-app);
+    color: var(--ddt-text-primary);
+  }
+}
+
+@layer components {
+  .thin-scroll::-webkit-scrollbar {
+    width: 5px;
+    height: 5px;
+  }
+
+  .thin-scroll::-webkit-scrollbar-thumb {
+    background: var(--ddt-scrollbar-thumb);
+  }
+
+  .thin-scroll::-webkit-scrollbar-thumb:hover {
+    background: var(--ddt-scrollbar-thumb-hover);
+  }
+
+  .thin-scroll::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  .h-sash {
+    height: 5px;
+    cursor: row-resize;
+    position: relative;
+    z-index: 20;
+    margin-top: -2px;
+    margin-bottom: -3px;
+    background: transparent;
+    transition: background-color 0.1s ease;
+  }
+
+  .h-sash:hover,
+  .h-sash.dragging {
+    background: var(--ddt-accent);
+  }
+
+  @keyframes turnPulse {
+    0%, 100% {
+      background-color: var(--ddt-turn-bg-from);
+      border-color: var(--ddt-turn-border);
+    }
+    50% {
+      background-color: var(--ddt-turn-bg-to);
+      border-color: var(--ddt-turn-border);
+    }
+  }
+
+  .turn-alert {
+    animation: turnPulse 1.2s ease-in-out infinite;
+  }
+
+  .ddt-wallpaper-layer {
+    background-image: var(--ddt-wallpaper, none);
+    background-size: cover;
+    background-position: center center;
+    background-repeat: no-repeat;
+    filter: blur(var(--ddt-wallpaper-blur, 0px));
+  }
+
+  .ddt-wallpaper-scrim {
+    background: rgba(0, 0, 0, var(--ddt-wallpaper-dim, 0));
+  }
+
+  /* Apply crisp glass backdrop blur on leaf surfaces whenever user enables translucent surfaces + wallpaper */
+  .has-ddt-wallpaper [data-ddt-part="topbar"],
+  .has-ddt-wallpaper [data-ddt-part="account-card"],
+  .has-ddt-wallpaper [data-ddt-part="section-header"],
+  .has-ddt-wallpaper [data-ddt-part="sidebar-footer"],
+  .has-ddt-wallpaper [data-ddt-part="speed-panel"],
+  .has-ddt-wallpaper [data-ddt-part="powertable-toolbar"],
+  .has-ddt-wallpaper [data-ddt-part="context-menu"],
+  .has-ddt-wallpaper [data-ddt-part="drawer-panel"] {
+    backdrop-filter: blur(var(--ddt-card-blur, 0px));
+    -webkit-backdrop-filter: blur(var(--ddt-card-blur, 0px));
+  }
+}
+
+/* ===== Unlayered Core Functional Guardrails (cannot be broken by @layer user-theme !important) ===== */
 html,
 body,
 #app {
-  width: 100%;
-  height: 100%;
-  margin: 0;
-  padding: 0;
-  overflow: hidden;
-  font-family: "Segoe UI", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, sans-serif;
-  font-size: 12px;
+  width: 100% !important;
+  height: 100% !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  overflow: hidden !important;
+  color-scheme: var(--ddt-color-scheme, light);
 }
 
-.thin-scroll::-webkit-scrollbar {
-  width: 5px;
-  height: 5px;
+[data-ddt-part="shell"] {
+  position: relative !important;
+  width: 100% !important;
+  height: 100% !important;
+  overflow: hidden !important;
 }
 
-.thin-scroll::-webkit-scrollbar-thumb {
-  background: rgba(100, 116, 139, 0.28);
+[data-ddt-layer="wallpaper"] {
+  position: absolute !important;
+  inset: calc(var(--ddt-wallpaper-blur, 0px) * -2) !important;
+  pointer-events: none !important;
+  z-index: 0 !important;
 }
 
-.thin-scroll::-webkit-scrollbar-thumb:hover {
-  background: rgba(100, 116, 139, 0.48);
+[data-ddt-layer="wallpaper-scrim"] {
+  position: absolute !important;
+  inset: 0 !important;
+  pointer-events: none !important;
+  z-index: 0 !important;
 }
 
-.thin-scroll::-webkit-scrollbar-track {
-  background: transparent;
+.has-ddt-wallpaper [data-ddt-layer="wallpaper"] {
+  background-size: cover !important;
+  background-position: center center !important;
+  background-repeat: no-repeat !important;
 }
 
-.h-sash {
-  height: 5px;
-  cursor: row-resize;
-  position: relative;
-  z-index: 20;
-  margin-top: -2px;
-  margin-bottom: -3px;
-  background: transparent;
-  transition: background-color 0.1s ease;
+[data-ddt-layout="launchpad"][data-ddt-wallpaper-scope="sidebar"] [data-ddt-layer="wallpaper"],
+[data-ddt-layout="launchpad"][data-ddt-wallpaper-scope="sidebar"] [data-ddt-layer="wallpaper-scrim"] {
+  display: none !important;
 }
 
-.h-sash:hover,
-.h-sash.dragging {
-  background: #0066b8;
+[data-ddt-guard="keep"] {
+  display: flex !important;
+  visibility: visible !important;
+  pointer-events: auto !important;
+  opacity: 1 !important;
 }
 
-@keyframes turnPulse {
-  0%, 100% {
-    background-color: #fff7ed;
-    border-color: #ea580c;
-  }
-  50% {
-    background-color: #ffedd5;
-    border-color: #fdba74;
-  }
+[data-ddt-guard="keep-inline"] {
+  display: inline-flex !important;
+  visibility: visible !important;
+  pointer-events: auto !important;
+  opacity: 1 !important;
 }
 
-.turn-alert {
-  animation: turnPulse 1.2s ease-in-out infinite;
+[data-ddt-guard="scroll"] {
+  min-height: 0 !important;
+  overflow-y: auto !important;
+}
+
+[data-ddt-part="turn-alert"],
+[data-ddt-state="turn-alert"] {
+  visibility: visible !important;
+  opacity: 1 !important;
+  pointer-events: auto !important;
+}
+
+[data-ddt-part="drawer-backdrop"],
+[data-ddt-part="context-menu"],
+[data-ddt-part="theme-preview-banner"] {
+  z-index: 9000 !important;
+  pointer-events: auto !important;
+}
+
+[data-ddt-part="toast"] {
+  z-index: 9500 !important;
+  pointer-events: none !important;
 }

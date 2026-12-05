@@ -117,6 +117,11 @@ type Preferences struct {
 	HotkeyToggleSpeed  string    `json:"hotkey_toggle_speed"`  // e.g. "Alt+S" or ""
 	HotkeyPrevSession  string    `json:"hotkey_prev_session"`  // Optional extra shortcut for previous logged-in account
 	HotkeyNextSession  string    `json:"hotkey_next_session"`  // Optional extra shortcut for next logged-in account
+	ThemeID             string `json:"theme_id"`              // "light" (default) | "dark" | "custom:<slug>"
+	ThemeWallpaperScope string `json:"theme_wallpaper_scope"` // "global" | "sidebar"
+	ThemeWallpaperBlur  int    `json:"theme_wallpaper_blur"`  // 0..24 px
+	ThemeWallpaperDim   int    `json:"theme_wallpaper_dim"`   // 0..85 %
+	ThemeSurfaceOpacity int    `json:"theme_surface_opacity"` // 35..100 % (when wallpaper is active)
 	ProPreferences
 }
 
@@ -195,6 +200,11 @@ func DefaultPreferences() Preferences {
 		HotkeyToggleSpeed:  "Alt+S",
 		HotkeyPrevSession:  "",
 		HotkeyNextSession:  "",
+		ThemeID:             "light",
+		ThemeWallpaperScope: "global",
+		ThemeWallpaperBlur:  0,
+		ThemeWallpaperDim:   25,
+		ThemeSurfaceOpacity: 86,
 		ProPreferences:     defaultProPreferences(),
 	}
 }
@@ -525,6 +535,33 @@ func normalizePreferences(p Preferences) Preferences {
 		p.SpeedScope = "all"
 	}
 	p.SpeedPresets = NormalizeSpeedPresets(p.SpeedPresets)
+	p.ThemeID = strings.TrimSpace(p.ThemeID)
+	if p.ThemeID == "" {
+		p.ThemeID = def.ThemeID
+	}
+	switch strings.ToLower(strings.TrimSpace(p.ThemeWallpaperScope)) {
+	case "sidebar":
+		p.ThemeWallpaperScope = "sidebar"
+	default:
+		p.ThemeWallpaperScope = "global"
+	}
+	if p.ThemeWallpaperBlur < 0 {
+		p.ThemeWallpaperBlur = 0
+	} else if p.ThemeWallpaperBlur > 24 {
+		p.ThemeWallpaperBlur = 24
+	}
+	if p.ThemeWallpaperDim < 0 {
+		p.ThemeWallpaperDim = 0
+	} else if p.ThemeWallpaperDim > 85 {
+		p.ThemeWallpaperDim = 85
+	}
+	if p.ThemeSurfaceOpacity <= 0 {
+		p.ThemeSurfaceOpacity = def.ThemeSurfaceOpacity
+	} else if p.ThemeSurfaceOpacity < 35 {
+		p.ThemeSurfaceOpacity = 35
+	} else if p.ThemeSurfaceOpacity > 100 {
+		p.ThemeSurfaceOpacity = 100
+	}
 	return normalizeProPreferences(p)
 }
 

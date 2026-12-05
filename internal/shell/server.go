@@ -69,6 +69,21 @@ func StartServer(mgr *Manager, uiFS fs.FS) (*Server, error) {
 	mux.HandleFunc("/api/diagnostics", s.handleDiagnostics)
 	mux.HandleFunc("/api/runtime/import-ocx", s.handleImportOCX)
 	mux.HandleFunc("/api/runtime/refresh", s.handleRefreshRuntime)
+	mux.HandleFunc("/api/theme", s.handleThemeState)
+	mux.HandleFunc("/api/theme/css", s.handleThemeActiveCSS)
+	mux.HandleFunc("/api/theme/source/", s.handleThemeSourceCSS)
+	mux.HandleFunc("/api/theme/select", s.handleThemeSelect)
+	mux.HandleFunc("/api/theme/confirm", s.handleThemeConfirm)
+	mux.HandleFunc("/api/theme/cancel", s.handleThemeCancel)
+	mux.HandleFunc("/api/theme/reset", s.handleThemeReset)
+	mux.HandleFunc("/api/theme/import", s.handleThemeImport)
+	mux.HandleFunc("/api/theme/delete", s.handleThemeDelete)
+	mux.HandleFunc("/api/theme/reload", s.handleThemeReload)
+	mux.HandleFunc("/api/theme/open-dir", s.handleThemeOpenDir)
+	mux.HandleFunc("/api/theme/pick-css", s.handleThemePickCSS)
+	mux.HandleFunc("/api/theme/wallpaper", s.handleThemeWallpaper)
+	mux.HandleFunc("/api/theme/wallpaper/pick", s.handleThemePickWallpaper)
+	mux.HandleFunc("/api/theme/wallpaper/upload", s.handleThemeUploadWallpaper)
 	s.registerProRoutes(mux)
 	mux.HandleFunc("/internal/worker/report", s.handleWorkerReport)
 
@@ -581,6 +596,10 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 		HotkeyToggleSpeed  *string    `json:"hotkey_toggle_speed"`
 		HotkeyPrevSession  *string    `json:"hotkey_prev_session"`
 		HotkeyNextSession  *string    `json:"hotkey_next_session"`
+		ThemeWallpaperScope *string `json:"theme_wallpaper_scope"`
+		ThemeWallpaperBlur  *int    `json:"theme_wallpaper_blur"`
+		ThemeWallpaperDim   *int    `json:"theme_wallpaper_dim"`
+		ThemeSurfaceOpacity *int    `json:"theme_surface_opacity"`
 		proPreferencesPatch
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -724,6 +743,7 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 	miscChanged := req.FlashOCXPath != nil || req.ActivePaneHeight != nil || req.SecActiveOpen != nil || req.SecExplorerOpen != nil ||
 		req.TurnAlertEnabled != nil || req.TurnAlertSound != nil ||
 		req.SpeedPresets != nil || req.SecSpeedOpen != nil ||
+		req.ThemeWallpaperScope != nil || req.ThemeWallpaperBlur != nil || req.ThemeWallpaperDim != nil || req.ThemeSurfaceOpacity != nil ||
 		visualChanged || hotkeysChanged ||
 		hasProPreferencesPatch(req.proPreferencesPatch)
 
@@ -810,6 +830,18 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 			}
 			if req.HotkeyNextSession != nil {
 				p.HotkeyNextSession = nextHKNext
+			}
+			if req.ThemeWallpaperScope != nil {
+				p.ThemeWallpaperScope = *req.ThemeWallpaperScope
+			}
+			if req.ThemeWallpaperBlur != nil {
+				p.ThemeWallpaperBlur = *req.ThemeWallpaperBlur
+			}
+			if req.ThemeWallpaperDim != nil {
+				p.ThemeWallpaperDim = *req.ThemeWallpaperDim
+			}
+			if req.ThemeSurfaceOpacity != nil {
+				p.ThemeSurfaceOpacity = *req.ThemeSurfaceOpacity
 			}
 			applyProPreferencesPatch(p, req.proPreferencesPatch)
 		})

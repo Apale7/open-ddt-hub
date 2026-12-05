@@ -8,6 +8,8 @@ import (
 	"sync"
 	"syscall"
 	"unsafe"
+
+	"ddt-hub/internal/theme"
 )
 
 var (
@@ -189,25 +191,30 @@ func fitExact5x3(availW, availH int) (int, int) {
 }
 
 // paintBottomRulerGDI draws the 0..10 artillery screen-distance ruler into memDC (whose origin 0,0 is at stageX,0).
-func paintBottomRulerGDI(memDC uintptr, rulerRC rect, dpi uint32) {
+func paintBottomRulerGDI(memDC uintptr, rulerRC rect, dpi uint32, nt theme.NativeTheme) {
 	rw := int(rulerRC.Right - rulerRC.Left)
 	rh := int(rulerRC.Bottom - rulerRC.Top)
 	if rw < 50 || rh < 12 {
 		return
 	}
 
-	// Crisp ruler strip background (#F1F4F8 -> BGR 0x00F8F4F1) + top/side hairline border (#C8D0DA -> BGR 0x00DAD0C8)
-	bgBrush, _, _ := procCreateSolidBrush.Call(0x00F8F4F1)
+	bgCol := parseHexColorBGR(nt.RulerBgColor, 0x00F8F4F1)
+	borderCol := parseHexColorBGR(nt.RulerBorderColor, 0x00CFD6DE)
+	tickCol := parseHexColorBGR(nt.RulerTickColor, 0x008F9BA8)
+	textCol := parseHexColorBGR(nt.RulerTextColor, 0x004B3F35)
+	centerCol := parseHexColorBGR(nt.RulerCenterColor, 0x00B86600)
+
+	bgBrush, _, _ := procCreateSolidBrush.Call(bgCol)
 	if bgBrush != 0 {
 		procFillRect.Call(memDC, uintptr(unsafe.Pointer(&rulerRC)), bgBrush)
 		procDeleteObject.Call(bgBrush)
 	}
 
-	penBorder, _, _ := procCreatePen.Call(psSolid, 1, 0x00CFD6DE)
-	penMinor, _, _ := procCreatePen.Call(psSolid, 1, 0x00C2CAD4)  // 0.1 unit fine tick
-	penMedium, _, _ := procCreatePen.Call(psSolid, 1, 0x008F9BA8) // 0.5 unit half tick
-	penMajor, _, _ := procCreatePen.Call(psSolid, 1, 0x004B5563)  // 1.0 unit major tick
-	penCenter, _, _ := procCreatePen.Call(psSolid, max(1, uintptr(scaleDIP(1, dpi))), 0x00B86600) // #0066B8 center 5-mark
+	penBorder, _, _ := procCreatePen.Call(psSolid, 1, borderCol)
+	penMinor, _, _ := procCreatePen.Call(psSolid, 1, borderCol)
+	penMedium, _, _ := procCreatePen.Call(psSolid, 1, tickCol)
+	penMajor, _, _ := procCreatePen.Call(psSolid, 1, textCol)
+	penCenter, _, _ := procCreatePen.Call(psSolid, max(1, uintptr(scaleDIP(1, dpi))), centerCol)
 	defer func() {
 		for _, p := range []uintptr{penBorder, penMinor, penMedium, penMajor, penCenter} {
 			if p != 0 {
@@ -283,10 +290,10 @@ func paintBottomRulerGDI(memDC uintptr, rulerRC rect, dpi uint32) {
 	for i := 0; i <= 10; i++ {
 		tx := x0 + StageTickX(rw, i)
 		pen := penMajor
-		txtColor := uintptr(0x004B3F35) // Crisp dark slate
+		txtColor := textCol
 		if i == 5 {
 			pen = penCenter
-			txtColor = 0x00B86600 // #0066B8 accent
+			txtColor = centerCol
 		}
 		if pen != 0 {
 			oldP, _, _ := procSelectObject.Call(memDC, pen)

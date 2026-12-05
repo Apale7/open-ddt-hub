@@ -1,18 +1,21 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import Icon from './Icon.vue'
+import ThemeSettingsTab from './ThemeSettingsTab.vue'
 import { api } from '../api'
 import { edition } from '../edition'
+import { syncAppTheme } from '../theme/engine'
 import type { AppState, BackgroundSyncMode, FlashQuality } from '../types'
 import { DEFAULT_POWER_METHODS, POWER_METHODS } from '../utils/powerTable'
 
 type SettingsTab = string
 
-type NavItem = { key: SettingsTab; label: string; icon: 'monitor' | 'ruler' | 'keyboard' | 'crown' | 'folder-open' }
+type NavItem = { key: SettingsTab; label: string; icon: 'monitor' | 'palette' | 'ruler' | 'keyboard' | 'crown' | 'folder-open' }
 
 const NAV_ITEMS = computed<NavItem[]>(() => {
   const base: NavItem[] = [
     { key: 'general', label: '常规与画面', icon: 'monitor' },
+    { key: 'appearance', label: '外观与主题', icon: 'palette' },
     { key: 'measure', label: '测量辅助', icon: 'ruler' },
     { key: 'hotkeys', label: '快捷键', icon: 'keyboard' },
     { key: 'runtime', label: '存储与运维', icon: 'folder-open' },
@@ -172,6 +175,15 @@ const activeInBattle = computed(() => Boolean(activeSession.value?.stage === 'on
 watch(activeTab, (tab) => {
   edition.trackPV(`settings_${tab}`)
 })
+
+// SettingsWindow stays immune to arbitrary user layout CSS; it only follows light/dark polarity.
+watch(
+  () => state.value,
+  (next) => {
+    void syncAppTheme(next, { allowCustomCSS: false, allowWallpaper: false })
+  },
+  { immediate: true }
+)
 
 async function patchPref(patch: Parameters<typeof api.updatePreferences>[0], okMsg = '') {
   try {
@@ -497,28 +509,28 @@ async function onToggleDiagPreview() {
 </script>
 
 <template>
-  <div class="w-full h-full flex bg-white text-[#1f1f1f] select-none relative overflow-hidden">
+  <div class="w-full h-full flex bg-[var(--ddt-bg-card)] text-[var(--ddt-text-primary)] select-none relative overflow-hidden">
     <!-- Left Category Rail -->
-    <aside class="w-[164px] bg-[#f3f3f3] border-r border-[#dcdcdc] py-2.5 px-2 flex flex-col justify-between shrink-0">
+    <aside class="w-[164px] bg-[var(--ddt-bg-app)] border-r border-[var(--ddt-border)] py-2.5 px-2 flex flex-col justify-between shrink-0">
       <div class="space-y-0.5">
         <button
           v-for="item in NAV_ITEMS"
           :key="item.key"
           type="button"
-          class="w-full h-[32px] px-2.5 rounded-[3px] flex items-center gap-2 text-left transition cursor-pointer"
+          class="w-full h-[32px] px-2.5 rounded-[var(--ddt-radius-md)] flex items-center gap-2 text-left transition cursor-pointer"
           :class="
             activeTab === item.key
-              ? 'bg-[#d6ebff] text-[#003366] font-semibold'
-              : 'text-[#444] hover:bg-[#e5e5e5]'
+              ? 'bg-[var(--ddt-bg-active)] text-[var(--ddt-text-on-active)] font-semibold'
+              : 'text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card-hover)]'
           "
           @click="selectTab(item.key)"
         >
-          <Icon :name="item.icon" :size="14" :class="activeTab === item.key ? 'text-[#0066b8]' : 'text-[#666]'" />
+          <Icon :name="item.icon" :size="14" :class="activeTab === item.key ? 'text-[var(--ddt-accent)]' : 'text-[var(--ddt-text-muted)]'" />
           <span>{{ item.label }}</span>
         </button>
       </div>
 
-      <div class="px-2 pt-2 border-t border-[#e0e0e0] text-[11px] text-[#888]">
+      <div class="px-2 pt-2 border-t border-[var(--ddt-border)] text-[11px] text-[var(--ddt-text-muted)]">
         {{ edition.appName }} 设置中心
       </div>
     </aside>
@@ -528,26 +540,26 @@ async function onToggleDiagPreview() {
       <!-- ==================== 1. 常规与画面 ==================== -->
       <div v-if="activeTab === 'general'" class="max-w-[480px] space-y-5">
         <div>
-          <h2 class="text-[14px] font-semibold text-[#1f1f1f]">常规与画面</h2>
-          <p class="text-[11px] text-[#777] mt-0.5">调整游戏渲染画质、字体清晰度与默认窗口布局</p>
+          <h2 class="text-[14px] font-semibold text-[var(--ddt-text-primary)]">常规与画面</h2>
+          <p class="text-[11px] text-[var(--ddt-text-muted)] mt-0.5">调整游戏渲染画质、字体清晰度与默认窗口布局</p>
         </div>
 
         <!-- Flash Quality -->
-        <section class="space-y-2 pb-4 border-b border-[#ebebeb]">
+        <section class="space-y-2 pb-4 border-b border-[var(--ddt-border)]">
           <div class="flex items-center justify-between">
-            <span class="font-medium text-[#222]">Flash 矢量画质</span>
-            <span class="text-[11px] text-[#0066b8]">实时热切生效</span>
+            <span class="font-medium text-[var(--ddt-text-primary)]">Flash 矢量画质</span>
+            <span class="text-[11px] text-[var(--ddt-accent)]">实时热切生效</span>
           </div>
           <div class="grid grid-cols-4 gap-1.5">
             <button
               v-for="q in FLASH_QUALITIES"
               :key="q.key"
               type="button"
-              class="py-1.5 px-2 rounded-[3px] border text-center transition cursor-pointer"
+              class="py-1.5 px-2 rounded-[var(--ddt-radius-md)] border text-center transition cursor-pointer"
               :class="
                 (prefs?.flash_quality || 'best') === q.key
-                  ? 'bg-[#f0f7ff] border-[#0066b8] text-[#004488] font-semibold'
-                  : 'bg-[#fafafa] border-[#d4d4d4] text-[#444] hover:bg-white'
+                  ? 'bg-[var(--ddt-accent-soft)] border-[var(--ddt-accent)] text-[var(--ddt-text-on-active)] font-semibold'
+                  : 'bg-[var(--ddt-bg-subtle)] border-[var(--ddt-border)] text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card)]'
               "
               :title="q.desc"
               @click="patchPref({ flash_quality: q.key })"
@@ -555,27 +567,27 @@ async function onToggleDiagPreview() {
               {{ q.label }}
             </button>
           </div>
-          <p class="text-[11px] text-[#777]">
+          <p class="text-[11px] text-[var(--ddt-text-muted)]">
             多开挂机在后台的非活跃账号会自动降为「低画质」以节省 CPU 资源，切回前台瞬间恢复。
           </p>
         </section>
 
         <!-- Background Sync Mode -->
-        <section class="space-y-2 pb-4 border-b border-[#ebebeb]">
+        <section class="space-y-2 pb-4 border-b border-[var(--ddt-border)]">
           <div class="flex items-center justify-between">
-            <span class="font-medium text-[#222]">后台同步（防后台降帧）</span>
-            <span class="text-[11px] text-[#0066b8]">实时热切生效</span>
+            <span class="font-medium text-[var(--ddt-text-primary)]">后台同步（防后台降帧）</span>
+            <span class="text-[11px] text-[var(--ddt-accent)]">实时热切生效</span>
           </div>
           <div class="grid grid-cols-3 gap-1.5">
             <button
               v-for="m in BG_SYNC_MODES"
               :key="m.key"
               type="button"
-              class="py-1.5 px-2 rounded-[3px] border text-center transition cursor-pointer"
+              class="py-1.5 px-2 rounded-[var(--ddt-radius-md)] border text-center transition cursor-pointer"
               :class="
                 activeBgSyncMode === m.key
-                  ? 'bg-[#f0f7ff] border-[#0066b8] text-[#004488] font-semibold'
-                  : 'bg-[#fafafa] border-[#d4d4d4] text-[#444] hover:bg-white'
+                  ? 'bg-[var(--ddt-accent-soft)] border-[var(--ddt-accent)] text-[var(--ddt-text-on-active)] font-semibold'
+                  : 'bg-[var(--ddt-bg-subtle)] border-[var(--ddt-border)] text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card)]'
               "
               :title="m.desc"
               @click="patchPref({ background_sync_mode: m.key })"
@@ -584,63 +596,63 @@ async function onToggleDiagPreview() {
                 <span>{{ m.label }}</span>
                 <span
                   v-if="m.key === 'smart'"
-                  class="px-1 py-0.2 rounded-[2px] text-[9px] font-normal bg-[#e6f2ff] text-[#0066b8]"
+                  class="px-1 py-0.2 rounded-[2px] text-[9px] font-normal bg-[var(--ddt-accent-soft)] text-[var(--ddt-accent)]"
                 >
                   推荐
                 </span>
               </div>
-              <div class="text-[10px] text-[#777] font-normal mt-0.5">{{ m.sub }}</div>
+              <div class="text-[10px] text-[var(--ddt-text-muted)] font-normal mt-0.5">{{ m.sub }}</div>
             </button>
           </div>
-          <p class="text-[11px] text-[#777] leading-relaxed">
+          <p class="text-[11px] text-[var(--ddt-text-muted)] leading-relaxed">
             {{ activeBgSyncDesc }}
           </p>
         </section>
 
         <!-- Font Enhance -->
-        <section class="space-y-2 pb-4 border-b border-[#ebebeb]">
-          <div class="font-medium text-[#222]">游戏字体渲染</div>
+        <section class="space-y-2 pb-4 border-b border-[var(--ddt-border)]">
+          <div class="font-medium text-[var(--ddt-text-primary)]">游戏字体渲染</div>
           <div class="grid grid-cols-2 gap-2">
             <button
               type="button"
-              class="p-2.5 rounded-[3px] border text-left transition cursor-pointer"
+              class="p-2.5 rounded-[var(--ddt-radius-md)] border text-left transition cursor-pointer"
               :class="
                 (prefs?.font_enhance ?? true)
-                  ? 'bg-[#f0f7ff] border-[#0066b8] text-[#003366]'
-                  : 'bg-[#fafafa] border-[#d4d4d4] text-[#444] hover:bg-white'
+                  ? 'bg-[var(--ddt-accent-soft)] border-[var(--ddt-accent)] text-[var(--ddt-text-on-active)]'
+                  : 'bg-[var(--ddt-bg-subtle)] border-[var(--ddt-border)] text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card)]'
               "
               @click="setFontEnhance(true)"
             >
               <div class="font-medium flex items-center justify-between">
                 <span>优化字体（推荐）</span>
-                <Icon v-if="prefs?.font_enhance ?? true" name="check" :size="13" class="text-[#0066b8]" />
+                <Icon v-if="prefs?.font_enhance ?? true" name="check" :size="13" class="text-[var(--ddt-accent)]" />
               </div>
-              <div class="text-[11px] text-[#666] mt-0.5">微软雅黑 UI 平滑抗锯齿，文字清晰</div>
+              <div class="text-[11px] text-[var(--ddt-text-muted)] mt-0.5">微软雅黑 UI 平滑抗锯齿，文字清晰</div>
             </button>
 
             <button
               type="button"
-              class="p-2.5 rounded-[3px] border text-left transition cursor-pointer"
+              class="p-2.5 rounded-[var(--ddt-radius-md)] border text-left transition cursor-pointer"
               :class="
                 !(prefs?.font_enhance ?? true)
-                  ? 'bg-[#f0f7ff] border-[#0066b8] text-[#003366]'
-                  : 'bg-[#fafafa] border-[#d4d4d4] text-[#444] hover:bg-white'
+                  ? 'bg-[var(--ddt-accent-soft)] border-[var(--ddt-accent)] text-[var(--ddt-text-on-active)]'
+                  : 'bg-[var(--ddt-bg-subtle)] border-[var(--ddt-border)] text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card)]'
               "
               @click="setFontEnhance(false)"
             >
               <div class="font-medium flex items-center justify-between">
                 <span>原生字体</span>
-                <Icon v-if="!(prefs?.font_enhance ?? true)" name="check" :size="13" class="text-[#0066b8]" />
+                <Icon v-if="!(prefs?.font_enhance ?? true)" name="check" :size="13" class="text-[var(--ddt-accent)]" />
               </div>
-              <div class="text-[11px] text-[#666] mt-0.5">保持原始点阵宋体，兼容图色脚本</div>
+              <div class="text-[11px] text-[var(--ddt-text-muted)] mt-0.5">保持原始点阵宋体，兼容图色脚本</div>
             </button>
           </div>
           <div class="flex items-center justify-between gap-2">
-            <span class="text-[11px] text-[#777]">切换字体后对新登录或重启后的账号生效。</span>
+            <span class="text-[11px] text-[var(--ddt-text-muted)]">切换字体后对新登录或重启后的账号生效。</span>
             <button
               v-if="fontChangedWhileOnline && activeSessionId"
               type="button"
-              class="px-2.5 py-1 bg-[#0066b8] hover:bg-[#005499] text-white rounded-[2px] text-[11px] shrink-0 cursor-pointer"
+              class="px-2.5 py-1 bg-[var(--ddt-accent)] hover:bg-[var(--ddt-accent-hover)] text-[var(--ddt-text-on-accent)] rounded-[var(--ddt-radius-sm)] text-[11px] shrink-0 cursor-pointer"
               @click="onRestartActiveSession"
             >
               立即重启当前账号
@@ -652,10 +664,10 @@ async function onToggleDiagPreview() {
         <section class="space-y-3">
           <div class="flex items-center justify-between">
             <div>
-              <div class="font-medium text-[#222]">窗口尺寸快捷预设</div>
-              <div class="text-[11px] text-[#777]">支持自由拖拽外框缩放；点击预设可一键吸附消除留白</div>
+              <div class="font-medium text-[var(--ddt-text-primary)]">窗口尺寸快捷预设</div>
+              <div class="text-[11px] text-[var(--ddt-text-muted)]">支持自由拖拽外框缩放；点击预设可一键吸附消除留白</div>
             </div>
-            <span v-if="prefs?.window_preset === 'custom'" class="px-1.5 py-0.5 bg-[#eef2f6] text-[#555] text-[11px] rounded-[2px]">
+            <span v-if="prefs?.window_preset === 'custom'" class="px-1.5 py-0.5 bg-[var(--ddt-bg-subtle)] text-[var(--ddt-text-secondary)] text-[11px] rounded-[var(--ddt-radius-sm)]">
               当前：自由缩放
             </span>
           </div>
@@ -664,38 +676,38 @@ async function onToggleDiagPreview() {
               v-for="wp in WINDOW_PRESETS"
               :key="wp.key"
               type="button"
-              class="py-1.5 px-1.5 rounded-[3px] border text-center transition cursor-pointer"
+              class="py-1.5 px-1.5 rounded-[var(--ddt-radius-md)] border text-center transition cursor-pointer"
               :class="
                 prefs?.window_preset === wp.key
-                  ? 'bg-[#f0f7ff] border-[#0066b8] text-[#004488] font-semibold'
-                  : 'bg-[#fafafa] border-[#d4d4d4] text-[#444] hover:bg-white'
+                  ? 'bg-[var(--ddt-accent-soft)] border-[var(--ddt-accent)] text-[var(--ddt-text-on-active)] font-semibold'
+                  : 'bg-[var(--ddt-bg-subtle)] border-[var(--ddt-border)] text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card)]'
               "
               @click="onApplyPreset(wp.key)"
             >
               <div class="text-[12px]">{{ wp.label }}</div>
-              <div class="text-[10px] text-[#777] font-normal">{{ wp.sub }}</div>
+              <div class="text-[10px] text-[var(--ddt-text-muted)] font-normal">{{ wp.sub }}</div>
             </button>
           </div>
 
-          <div class="pt-2 border-t border-[#ebebeb] space-y-3">
+          <div class="pt-2 border-t border-[var(--ddt-border)] space-y-3">
             <label class="flex items-center justify-between cursor-pointer">
               <div>
-                <div class="font-medium text-[#222] flex items-center gap-1.5">
+                <div class="font-medium text-[var(--ddt-text-primary)] flex items-center gap-1.5">
                   <span>全局静音</span>
                   <span
                     v-if="prefs?.global_mute"
-                    class="px-1.5 py-0.5 rounded-[2px] text-[10px] font-normal bg-red-50 text-red-600 border border-red-200"
+                    class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] text-[10px] font-normal bg-[var(--ddt-danger-bg)] text-[var(--ddt-danger-text)] border border-[var(--ddt-danger-border)]"
                   >
                     已生效
                   </span>
                 </div>
-                <div class="text-[11px] text-[#777]">
+                <div class="text-[11px] text-[var(--ddt-text-muted)]">
                   最高优先级：静音全部前台与后台游戏画面并暂停出手提示音，解除后自动恢复原声音状态
                 </div>
               </div>
               <input
                 type="checkbox"
-                class="w-4 h-4 accent-[#0066b8] cursor-pointer shrink-0 ml-3"
+                class="w-4 h-4 accent-[var(--ddt-accent)] cursor-pointer shrink-0 ml-3"
                 :checked="prefs?.global_mute ?? false"
                 @change="patchPref({ global_mute: ($event.target as HTMLInputElement).checked })"
               />
@@ -703,20 +715,20 @@ async function onToggleDiagPreview() {
 
             <label class="flex items-center justify-between cursor-pointer" :class="prefs?.global_mute ? 'opacity-65' : ''">
               <div>
-                <div class="font-medium text-[#222] flex items-center gap-1.5">
+                <div class="font-medium text-[var(--ddt-text-primary)] flex items-center gap-1.5">
                   <span>声音自动跟随当前账号</span>
                   <span
                     v-if="prefs?.global_mute"
-                    class="px-1.5 py-0.5 rounded-[2px] text-[10px] font-normal bg-[#f0f0f0] text-[#666] border border-[#dcdcdc]"
+                    class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] text-[10px] font-normal bg-[var(--ddt-bg-subtle)] text-[var(--ddt-text-secondary)] border border-[var(--ddt-border)]"
                   >
                     被全局静音覆盖
                   </span>
                 </div>
-                <div class="text-[11px] text-[#777]">开启后仅前台活跃账号发声，后台多开账号自动静音</div>
+                <div class="text-[11px] text-[var(--ddt-text-muted)]">开启后仅前台活跃账号发声，后台多开账号自动静音</div>
               </div>
               <input
                 type="checkbox"
-                class="w-4 h-4 accent-[#0066b8] cursor-pointer shrink-0 ml-3"
+                class="w-4 h-4 accent-[var(--ddt-accent)] cursor-pointer shrink-0 ml-3"
                 :checked="prefs?.audio_follow ?? true"
                 @change="patchPref({ audio_follow: ($event.target as HTMLInputElement).checked })"
               />
@@ -725,17 +737,17 @@ async function onToggleDiagPreview() {
         </section>
 
         <!-- Multi-Account Battle Turn Alert -->
-        <section class="space-y-3 pt-4 border-t border-[#ebebeb]">
-          <div class="font-medium text-[#222]">多开战斗出手提醒</div>
+        <section class="space-y-3 pt-4 border-t border-[var(--ddt-border)]">
+          <div class="font-medium text-[var(--ddt-text-primary)]">多开战斗出手提醒</div>
 
           <label class="flex items-center justify-between cursor-pointer">
             <div>
-              <div class="font-medium text-[#222]">后台账号轮到出手时高亮脉冲与倒计时</div>
-              <div class="text-[11px] text-[#777]">侧栏（展开或收起状态）均会同步橙色提示并实时倒数，开炮或跳过后立即消退</div>
+              <div class="font-medium text-[var(--ddt-text-primary)]">后台账号轮到出手时高亮脉冲与倒计时</div>
+              <div class="text-[11px] text-[var(--ddt-text-muted)]">侧栏（展开或收起状态）均会同步橙色提示并实时倒数，开炮或跳过后立即消退</div>
             </div>
             <input
               type="checkbox"
-              class="w-4 h-4 accent-[#0066b8] cursor-pointer shrink-0 ml-3"
+              class="w-4 h-4 accent-[var(--ddt-accent)] cursor-pointer shrink-0 ml-3"
               :checked="prefs?.turn_alert_enabled ?? true"
               @change="patchPref({ turn_alert_enabled: ($event.target as HTMLInputElement).checked })"
             />
@@ -747,17 +759,17 @@ async function onToggleDiagPreview() {
               :class="(prefs?.turn_alert_enabled ?? true) ? '' : 'opacity-50 pointer-events-none'"
             >
               <div>
-                <div class="font-medium text-[#222] flex items-center gap-1.5">
+                <div class="font-medium text-[var(--ddt-text-primary)] flex items-center gap-1.5">
                   <span>后台轮到出手时播放游戏原版提示音</span>
                   <span
                     v-if="prefs?.global_mute"
-                    class="px-1.5 py-0.5 rounded-[2px] text-[10px] font-normal bg-red-50 text-red-600 border border-red-200"
+                    class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] text-[10px] font-normal bg-[var(--ddt-danger-bg)] text-[var(--ddt-danger-text)] border border-[var(--ddt-danger-border)]"
                   >
                     全局静音已暂停
                   </span>
                   <span
                     v-else-if="!(prefs?.audio_follow ?? true)"
-                    class="px-1.5 py-0.5 rounded-[2px] text-[10px] font-normal bg-amber-50 text-amber-700 border border-amber-200"
+                    class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] text-[10px] font-normal bg-[var(--ddt-warn-bg)] text-[var(--ddt-warn-text)] border border-[var(--ddt-warn-border)]"
                   >
                     需开启声音跟随
                   </span>
@@ -766,10 +778,10 @@ async function onToggleDiagPreview() {
                   class="text-[11px]"
                   :class="
                     prefs?.global_mute
-                      ? 'text-red-600/80'
+                      ? 'text-[var(--ddt-danger-text)]'
                       : !(prefs?.audio_follow ?? true)
-                        ? 'text-amber-700/85'
-                        : 'text-[#777]'
+                        ? 'text-[var(--ddt-warn-text)]'
+                        : 'text-[var(--ddt-text-muted)]'
                   "
                 >
                   {{
@@ -783,14 +795,14 @@ async function onToggleDiagPreview() {
               </div>
               <input
                 type="checkbox"
-                class="w-4 h-4 accent-[#0066b8] cursor-pointer shrink-0 ml-3"
+                class="w-4 h-4 accent-[var(--ddt-accent)] cursor-pointer shrink-0 ml-3"
                 :checked="prefs?.turn_alert_sound ?? true"
                 @change="patchPref({ turn_alert_sound: ($event.target as HTMLInputElement).checked })"
               />
             </label>
             <button
               type="button"
-              class="h-[26px] px-2.5 rounded-[2px] border border-[#cccccc] bg-[#fafafa] hover:bg-white text-[11px] text-[#333] shrink-0 cursor-pointer"
+              class="h-[26px] px-2.5 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-subtle)] hover:bg-[var(--ddt-bg-card)] text-[11px] text-[var(--ddt-text-primary)] shrink-0 cursor-pointer"
               title="试听经典服原版轮到出手提示音"
               @click="onTestTurnSound"
             >
@@ -800,22 +812,25 @@ async function onToggleDiagPreview() {
         </section>
       </div>
 
+      <!-- ==================== 1b. 外观与主题 ==================== -->
+      <ThemeSettingsTab v-else-if="activeTab === 'appearance'" :state="state" @notify="notify" />
+
       <!-- ==================== 2. 测量辅助 ==================== -->
       <div v-else-if="activeTab === 'measure'" class="max-w-[480px] space-y-5">
         <div>
-          <h2 class="text-[14px] font-semibold text-[#1f1f1f]">测量辅助（屏距标尺与辅助线）</h2>
-          <p class="text-[11px] text-[#777] mt-0.5">严格对齐游戏实际 5:3 渲染区域，辅助高抛/半抛/65度精确测距与高差判定</p>
+          <h2 class="text-[14px] font-semibold text-[var(--ddt-text-primary)]">测量辅助（屏距标尺与辅助线）</h2>
+          <p class="text-[11px] text-[var(--ddt-text-muted)] mt-0.5">严格对齐游戏实际 5:3 渲染区域，辅助高抛/半抛/65度精确测距与高差判定</p>
         </div>
 
-        <section class="space-y-3.5 pb-4 border-b border-[#ebebeb]">
+        <section class="space-y-3.5 pb-4 border-b border-[var(--ddt-border)]">
           <label class="flex items-center justify-between cursor-pointer">
             <div>
-              <div class="font-medium text-[#222]">底部 0–10 屏距刻度尺</div>
-              <div class="text-[11px] text-[#777]">在游戏正下方渲染 10 等分屏距标尺（含 0.5 / 0.1 细分刻度），不破坏 5:3 画面比例</div>
+              <div class="font-medium text-[var(--ddt-text-primary)]">底部 0–10 屏距刻度尺</div>
+              <div class="text-[11px] text-[var(--ddt-text-muted)]">在游戏正下方渲染 10 等分屏距标尺（含 0.5 / 0.1 细分刻度），不破坏 5:3 画面比例</div>
             </div>
             <input
               type="checkbox"
-              class="w-4 h-4 accent-[#0066b8] cursor-pointer shrink-0 ml-3"
+              class="w-4 h-4 accent-[var(--ddt-accent)] cursor-pointer shrink-0 ml-3"
               :checked="prefs?.ruler_enabled ?? false"
               @change="patchPref({ ruler_enabled: ($event.target as HTMLInputElement).checked })"
             />
@@ -823,27 +838,27 @@ async function onToggleDiagPreview() {
 
           <label class="flex items-center justify-between cursor-pointer">
             <div>
-              <div class="font-medium text-[#222] flex items-center gap-2">
+              <div class="font-medium text-[var(--ddt-text-primary)] flex items-center gap-2">
                 <span>横向屏距辅助线（9 条竖向虚线）</span>
                 <span
                   v-if="prefs?.guides_enabled"
-                  class="px-1.5 py-0.5 rounded-[2px] text-[10px] font-normal"
+                  class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] text-[10px] font-normal border"
                   :class="
                     activeInBattle
-                      ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                      : 'bg-[#f0f7ff] text-[#005499] border border-[#cce3ff]'
+                      ? 'bg-[var(--ddt-success-bg)] text-[var(--ddt-success-text)] border-[var(--ddt-success-border)]'
+                      : 'bg-[var(--ddt-accent-soft)] text-[var(--ddt-text-on-active)] border-[var(--ddt-accent-border)]'
                   "
                 >
                   {{ activeInBattle ? '对战中 · 正在展示' : '已开启 · 进战自动展示' }}
                 </span>
               </div>
-              <div class="text-[11px] text-[#777]">
+              <div class="text-[11px] text-[var(--ddt-text-muted)]">
                 仅在进入游戏对战（角度/力度条出现时）自动展示，大厅、房间与结算页自动隐藏；不抢焦点、不污染截图
               </div>
             </div>
             <input
               type="checkbox"
-              class="w-4 h-4 accent-[#0066b8] cursor-pointer shrink-0 ml-3"
+              class="w-4 h-4 accent-[var(--ddt-accent)] cursor-pointer shrink-0 ml-3"
               :checked="prefs?.guides_enabled ?? false"
               @change="patchPref({ guides_enabled: ($event.target as HTMLInputElement).checked })"
             />
@@ -852,52 +867,52 @@ async function onToggleDiagPreview() {
           <div class="space-y-2">
             <label class="flex items-center justify-between cursor-pointer">
               <div>
-                <div class="font-medium text-[#222] flex items-center gap-2">
+                <div class="font-medium text-[var(--ddt-text-primary)] flex items-center gap-2">
                   <span>纵向高差辅助线（水平等分虚线）</span>
                   <span
                     v-if="prefs?.height_guides_enabled"
-                    class="px-1.5 py-0.5 rounded-[2px] text-[10px] font-normal"
+                    class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] text-[10px] font-normal border"
                     :class="
                       activeInBattle
-                        ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                        : 'bg-[#f0f7ff] text-[#005499] border border-[#cce3ff]'
+                        ? 'bg-[var(--ddt-success-bg)] text-[var(--ddt-success-text)] border-[var(--ddt-success-border)]'
+                        : 'bg-[var(--ddt-accent-soft)] text-[var(--ddt-text-on-active)] border-[var(--ddt-accent-border)]'
                     "
                   >
                     {{ activeInBattle ? '对战中 · 正在展示' : '已开启 · 进战自动展示' }}
                   </span>
                 </div>
-                <div class="text-[11px] text-[#777]">
+                <div class="text-[11px] text-[var(--ddt-text-muted)]">
                   沿游戏画面纵向等分绘制水平虚线，辅助判断目标高低差；同样仅在对战中自动展示
                 </div>
               </div>
               <input
                 type="checkbox"
-                class="w-4 h-4 accent-[#0066b8] cursor-pointer shrink-0 ml-3"
+                class="w-4 h-4 accent-[var(--ddt-accent)] cursor-pointer shrink-0 ml-3"
                 :checked="prefs?.height_guides_enabled ?? false"
                 @change="patchPref({ height_guides_enabled: ($event.target as HTMLInputElement).checked })"
               />
             </label>
 
-            <div class="pl-2.5 border-l-2 border-[#e5e7eb] space-y-1.5">
+            <div class="pl-2.5 border-l-2 border-[var(--ddt-border)] space-y-1.5">
               <div class="flex items-center justify-between text-[11px]">
-                <span class="font-medium text-[#444]">高差分割档位</span>
-                <span class="text-[#777]">支持 3 / 4 / 5 / 6 等分屏幕高度</span>
+                <span class="font-medium text-[var(--ddt-text-secondary)]">高差分割档位</span>
+                <span class="text-[var(--ddt-text-muted)]">支持 3 / 4 / 5 / 6 等分屏幕高度</span>
               </div>
               <div class="grid grid-cols-4 gap-1.5">
                 <button
                   v-for="mode in HEIGHT_GUIDE_MODES"
                   :key="mode.divisions"
                   type="button"
-                  class="py-1.5 px-1.5 rounded-[3px] border text-center transition cursor-pointer"
+                  class="py-1.5 px-1.5 rounded-[var(--ddt-radius-md)] border text-center transition cursor-pointer"
                   :class="
                     (prefs?.height_guides_divisions || 3) === mode.divisions
-                      ? 'bg-[#f0f7ff] border-[#0066b8] text-[#004488] font-semibold'
-                      : 'bg-[#fafafa] border-[#d4d4d4] text-[#444] hover:bg-white'
+                      ? 'bg-[var(--ddt-accent-soft)] border-[var(--ddt-accent)] text-[var(--ddt-text-on-active)] font-semibold'
+                      : 'bg-[var(--ddt-bg-subtle)] border-[var(--ddt-border)] text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card)]'
                   "
                   @click="patchPref({ height_guides_divisions: mode.divisions })"
                 >
                   <div class="text-[12px]">{{ mode.label }}</div>
-                  <div class="text-[10px] text-[#777] font-normal">{{ mode.sub }}</div>
+                  <div class="text-[10px] text-[var(--ddt-text-muted)] font-normal">{{ mode.sub }}</div>
                 </button>
               </div>
             </div>
@@ -905,12 +920,12 @@ async function onToggleDiagPreview() {
 
           <label class="flex items-center justify-between cursor-pointer">
             <div>
-              <div class="font-medium text-[#222]">显示辅助虚线数字标号</div>
-              <div class="text-[11px] text-[#777]">在横向屏距线顶端（1–9）与高差辅助线左侧（1–5）显示半透明角标，快速区分格数</div>
+              <div class="font-medium text-[var(--ddt-text-primary)]">显示辅助虚线数字标号</div>
+              <div class="text-[11px] text-[var(--ddt-text-muted)]">在横向屏距线顶端（1–9）与高差辅助线左侧（1–5）显示半透明角标，快速区分格数</div>
             </div>
             <input
               type="checkbox"
-              class="w-4 h-4 accent-[#0066b8] cursor-pointer shrink-0 ml-3"
+              class="w-4 h-4 accent-[var(--ddt-accent)] cursor-pointer shrink-0 ml-3"
               :checked="prefs?.guides_show_labels ?? true"
               @change="patchPref({ guides_show_labels: ($event.target as HTMLInputElement).checked })"
             />
@@ -919,17 +934,17 @@ async function onToggleDiagPreview() {
 
         <section class="space-y-4">
           <div class="space-y-2">
-            <div class="font-medium text-[#222]">辅助虚线颜色</div>
+            <div class="font-medium text-[var(--ddt-text-primary)]">辅助虚线颜色</div>
             <div class="flex items-center gap-2 flex-wrap">
               <button
                 v-for="sw in GUIDE_COLOR_SWATCHES"
                 :key="sw.hex"
                 type="button"
-                class="h-[28px] px-2.5 rounded-[3px] border flex items-center gap-1.5 cursor-pointer transition"
+                class="h-[28px] px-2.5 rounded-[var(--ddt-radius-md)] border flex items-center gap-1.5 cursor-pointer transition"
                 :class="
                   (prefs?.guides_color || '#00E5FF').toUpperCase() === sw.hex
-                    ? 'border-[#0066b8] bg-[#f0f7ff] font-medium'
-                    : 'border-[#d4d4d4] bg-[#fafafa] hover:bg-white'
+                    ? 'border-[var(--ddt-accent)] bg-[var(--ddt-accent-soft)] text-[var(--ddt-text-on-active)] font-medium'
+                    : 'border-[var(--ddt-border)] bg-[var(--ddt-bg-subtle)] text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card)]'
                 "
                 @click="patchPref({ guides_color: sw.hex })"
               >
@@ -937,22 +952,22 @@ async function onToggleDiagPreview() {
                 <span>{{ sw.label }}</span>
               </button>
 
-              <label class="h-[28px] px-2 rounded-[3px] border border-[#d4d4d4] bg-[#fafafa] hover:bg-white flex items-center gap-1.5 cursor-pointer">
+              <label class="h-[28px] px-2 rounded-[var(--ddt-radius-md)] border border-[var(--ddt-border)] bg-[var(--ddt-bg-subtle)] hover:bg-[var(--ddt-bg-card)] flex items-center gap-1.5 cursor-pointer">
                 <input
                   type="color"
                   class="w-4 h-4 border-0 p-0 bg-transparent cursor-pointer"
                   :value="prefs?.guides_color || '#00E5FF'"
                   @change="patchPref({ guides_color: ($event.target as HTMLInputElement).value })"
                 />
-                <span class="text-[11px] text-[#555]">自定义</span>
+                <span class="text-[11px] text-[var(--ddt-text-secondary)]">自定义</span>
               </label>
             </div>
           </div>
 
           <div class="space-y-1.5">
             <div class="flex items-center justify-between">
-              <span class="font-medium text-[#222]">辅助虚线不透明度</span>
-              <span class="font-mono text-[#0066b8]">{{ localOpacity }}%</span>
+              <span class="font-medium text-[var(--ddt-text-primary)]">辅助虚线不透明度</span>
+              <span class="font-mono text-[var(--ddt-accent)]">{{ localOpacity }}%</span>
             </div>
             <input
               v-model.number="localOpacity"
@@ -960,10 +975,10 @@ async function onToggleDiagPreview() {
               min="15"
               max="95"
               step="5"
-              class="w-full accent-[#0066b8] cursor-pointer"
+              class="w-full accent-[var(--ddt-accent)] cursor-pointer"
               @change="onOpacityCommit"
             />
-            <div class="flex justify-between text-[10px] text-[#888]">
+            <div class="flex justify-between text-[10px] text-[var(--ddt-text-muted)]">
               <span>柔和 15%</span>
               <span>清晰 95%</span>
             </div>
@@ -971,15 +986,15 @@ async function onToggleDiagPreview() {
         </section>
 
         <!-- Power Reference Table (Dock + Floating Window) -->
-        <section class="space-y-3.5 pt-4 border-t border-[#ebebeb]">
+        <section class="space-y-3.5 pt-4 border-t border-[var(--ddt-border)]">
           <div class="flex items-center justify-between">
             <div>
-              <div class="font-medium text-[#222]">平地力度速查表（1–20 距常用打法）</div>
-              <div class="text-[11px] text-[#777]">支持「底部贴靠栏」与「独立置顶浮窗」双模式随时切换，不挤压 5:3 游戏画面</div>
+              <div class="font-medium text-[var(--ddt-text-primary)]">平地力度速查表（1–20 距常用打法）</div>
+              <div class="text-[11px] text-[var(--ddt-text-muted)]">支持「底部贴靠栏」与「独立置顶浮窗」双模式随时切换，不挤压 5:3 游戏画面</div>
             </div>
             <input
               type="checkbox"
-              class="w-4 h-4 accent-[#0066b8] cursor-pointer shrink-0 ml-3"
+              class="w-4 h-4 accent-[var(--ddt-accent)] cursor-pointer shrink-0 ml-3"
               :checked="prefs?.power_table_enabled ?? false"
               @change="patchPref({ power_table_enabled: ($event.target as HTMLInputElement).checked })"
             />
@@ -988,48 +1003,48 @@ async function onToggleDiagPreview() {
           <div class="grid grid-cols-2 gap-2">
             <button
               type="button"
-              class="py-1.5 px-2.5 rounded-[3px] border text-left transition cursor-pointer"
+              class="py-1.5 px-2.5 rounded-[var(--ddt-radius-md)] border text-left transition cursor-pointer"
               :class="
                 (prefs?.power_table_mode || 'dock') === 'dock'
-                  ? 'bg-[#f0f7ff] border-[#0066b8] text-[#004488] font-semibold'
-                  : 'bg-[#fafafa] border-[#d4d4d4] text-[#444] hover:bg-white'
+                  ? 'bg-[var(--ddt-accent-soft)] border-[var(--ddt-accent)] text-[var(--ddt-text-on-active)] font-semibold'
+                  : 'bg-[var(--ddt-bg-subtle)] border-[var(--ddt-border)] text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card)]'
               "
               @click="patchPref({ power_table_mode: 'dock' })"
             >
               <div class="text-[12px]">底部贴靠栏</div>
-              <div class="text-[10px] text-[#777] font-normal">固定在游戏画面正下方，1–20 距横向一字排开</div>
+              <div class="text-[10px] text-[var(--ddt-text-muted)] font-normal">固定在游戏画面正下方，1–20 距横向一字排开</div>
             </button>
 
             <button
               type="button"
-              class="py-1.5 px-2.5 rounded-[3px] border text-left transition cursor-pointer"
+              class="py-1.5 px-2.5 rounded-[var(--ddt-radius-md)] border text-left transition cursor-pointer"
               :class="
                 prefs?.power_table_mode === 'float'
-                  ? 'bg-[#f0f7ff] border-[#0066b8] text-[#004488] font-semibold'
-                  : 'bg-[#fafafa] border-[#d4d4d4] text-[#444] hover:bg-white'
+                  ? 'bg-[var(--ddt-accent-soft)] border-[var(--ddt-accent)] text-[var(--ddt-text-on-active)] font-semibold'
+                  : 'bg-[var(--ddt-bg-subtle)] border-[var(--ddt-border)] text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card)]'
               "
               @click="patchPref({ power_table_mode: 'float' })"
             >
               <div class="text-[12px]">独立置顶浮窗</div>
-              <div class="text-[10px] text-[#777] font-normal">可自由拖放至屏幕角落或副屏常驻</div>
+              <div class="text-[10px] text-[var(--ddt-text-muted)] font-normal">可自由拖放至屏幕角落或副屏常驻</div>
             </button>
           </div>
 
           <div class="space-y-1.5">
             <div class="flex items-center justify-between text-[11px]">
-              <span class="font-medium text-[#333]">自选展示打法</span>
+              <span class="font-medium text-[var(--ddt-text-secondary)]">自选展示打法</span>
               <div class="flex items-center gap-1.5">
                 <button
                   type="button"
-                  class="text-[#0066b8] hover:underline cursor-pointer"
+                  class="text-[var(--ddt-accent)] hover:underline cursor-pointer"
                   @click="patchPref({ power_table_methods: [...DEFAULT_POWER_METHODS] })"
                 >
                   常用6种
                 </button>
-                <span class="text-[#ccc]">|</span>
+                <span class="text-[var(--ddt-border-strong)]">|</span>
                 <button
                   type="button"
-                  class="text-[#0066b8] hover:underline cursor-pointer"
+                  class="text-[var(--ddt-accent)] hover:underline cursor-pointer"
                   @click="patchPref({ power_table_methods: POWER_METHODS.map((m) => m.id) })"
                 >
                   全选
@@ -1041,11 +1056,11 @@ async function onToggleDiagPreview() {
                 v-for="m in POWER_METHODS"
                 :key="m.id"
                 type="button"
-                class="h-[24px] px-2 rounded-[2px] border font-mono text-[11px] cursor-pointer transition"
+                class="h-[24px] px-2 rounded-[var(--ddt-radius-sm)] border font-mono text-[11px] cursor-pointer transition"
                 :class="
                   (prefs?.power_table_methods ?? DEFAULT_POWER_METHODS).includes(m.id)
-                    ? 'bg-[#0066b8] border-[#0066b8] text-white font-semibold'
-                    : 'bg-[#fafafa] border-[#d4d4d4] text-[#555] hover:bg-white'
+                    ? 'bg-[var(--ddt-accent)] border-[var(--ddt-accent)] text-[var(--ddt-text-on-accent)] font-semibold'
+                    : 'bg-[var(--ddt-bg-subtle)] border-[var(--ddt-border)] text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card)]'
                 "
                 @click="toggleSettingPowerMethod(m.id)"
               >
@@ -1056,12 +1071,12 @@ async function onToggleDiagPreview() {
 
           <label class="flex items-center justify-between cursor-pointer">
             <div>
-              <div class="font-medium text-[#222]">附带精简风力变角备注</div>
-              <div class="text-[11px] text-[#777]">仅对存在简明对称变角公式的打法展示一行极简口诀，复杂打法自动留白</div>
+              <div class="font-medium text-[var(--ddt-text-primary)]">附带精简风力变角备注</div>
+              <div class="text-[11px] text-[var(--ddt-text-muted)]">仅对存在简明对称变角公式的打法展示一行极简口诀，复杂打法自动留白</div>
             </div>
             <input
               type="checkbox"
-              class="w-4 h-4 accent-[#0066b8] cursor-pointer shrink-0 ml-3"
+              class="w-4 h-4 accent-[var(--ddt-accent)] cursor-pointer shrink-0 ml-3"
               :checked="prefs?.power_table_show_notes ?? true"
               @change="patchPref({ power_table_show_notes: ($event.target as HTMLInputElement).checked })"
             />
@@ -1072,25 +1087,25 @@ async function onToggleDiagPreview() {
       <!-- ==================== 3. 快捷键 ==================== -->
       <div v-else-if="activeTab === 'hotkeys'" class="max-w-[490px] space-y-5">
         <div>
-          <h2 class="text-[14px] font-semibold text-[#1f1f1f]">快捷键与快捷交互</h2>
-          <p class="text-[11px] text-[#777] mt-0.5">在主窗口侧栏或游戏画面内均可直接响应，不会全局劫持其他桌面软件</p>
+          <h2 class="text-[14px] font-semibold text-[var(--ddt-text-primary)]">快捷键与快捷交互</h2>
+          <p class="text-[11px] text-[var(--ddt-text-muted)] mt-0.5">在主窗口侧栏或游戏画面内均可直接响应，不会全局劫持其他桌面软件</p>
         </div>
 
         <div class="space-y-2.5">
           <!-- Toggle Speed Shortcut (Default Alt+S) -->
-          <div class="p-3 rounded-[3px] border border-[#e2e2e2] bg-[#fafafa] flex items-center justify-between gap-3">
+          <div class="p-3 rounded-[var(--ddt-radius-md)] border border-[var(--ddt-border)] bg-[var(--ddt-bg-subtle)] flex items-center justify-between gap-3">
             <div>
-              <div class="font-medium text-[#222]">开启 / 关闭游戏变速</div>
-              <div class="text-[11px] text-[#777]">在 1.0× 原速与当前设定倍率（0.01× ~ 256×）之间瞬时切换（默认 Alt+S）</div>
+              <div class="font-medium text-[var(--ddt-text-primary)]">开启 / 关闭游戏变速</div>
+              <div class="text-[11px] text-[var(--ddt-text-muted)]">在 1.0× 原速与当前设定倍率（0.01× ~ 256×）之间瞬时切换（默认 Alt+S）</div>
             </div>
             <div class="flex items-center gap-1.5 shrink-0">
               <button
                 type="button"
-                class="min-w-[92px] h-[28px] px-2.5 rounded-[2px] border font-mono text-[12px] cursor-pointer transition"
+                class="min-w-[92px] h-[28px] px-2.5 rounded-[var(--ddt-radius-sm)] border font-mono text-[12px] cursor-pointer transition"
                 :class="
                   recordingTarget === 'speed'
-                    ? 'border-[#0066b8] bg-[#e6f2ff] text-[#004488] animate-pulse'
-                    : 'border-[#cccccc] bg-white text-[#222] hover:border-[#0066b8]'
+                    ? 'border-[var(--ddt-accent)] bg-[var(--ddt-accent-soft)] text-[var(--ddt-text-on-active)] animate-pulse'
+                    : 'border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-card)] text-[var(--ddt-text-primary)] hover:border-[var(--ddt-accent)]'
                 "
                 @click="recordingTarget = recordingTarget === 'speed' ? null : 'speed'"
               >
@@ -1099,7 +1114,7 @@ async function onToggleDiagPreview() {
               <button
                 v-if="prefs?.hotkey_toggle_speed"
                 type="button"
-                class="h-[28px] px-2 rounded-[2px] border border-[#cccccc] bg-white hover:bg-[#f5f5f5] text-[11px] text-[#666] cursor-pointer"
+                class="h-[28px] px-2 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] text-[11px] text-[var(--ddt-text-secondary)] cursor-pointer"
                 title="清空禁用"
                 @click="patchPref({ hotkey_toggle_speed: '' }, '已禁用变速快捷键')"
               >
@@ -1108,7 +1123,7 @@ async function onToggleDiagPreview() {
               <button
                 v-else
                 type="button"
-                class="h-[28px] px-2 rounded-[2px] border border-[#cccccc] bg-white hover:bg-[#f5f5f5] text-[11px] text-[#0066b8] cursor-pointer"
+                class="h-[28px] px-2 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] text-[11px] text-[var(--ddt-accent)] cursor-pointer"
                 @click="patchPref({ hotkey_toggle_speed: 'Alt+S' }, '已恢复默认 Alt+S')"
               >
                 默认
@@ -1117,19 +1132,19 @@ async function onToggleDiagPreview() {
           </div>
 
           <!-- Toggle Guides Shortcut -->
-          <div class="p-3 rounded-[3px] border border-[#e2e2e2] bg-[#fafafa] flex items-center justify-between gap-3">
+          <div class="p-3 rounded-[var(--ddt-radius-md)] border border-[var(--ddt-border)] bg-[var(--ddt-bg-subtle)] flex items-center justify-between gap-3">
             <div>
-              <div class="font-medium text-[#222]">开启 / 关闭 辅助线</div>
-              <div class="text-[11px] text-[#777]">战斗中一键开关已在「测量辅助」中启用的横向/纵向辅助线（默认 Alt+G）</div>
+              <div class="font-medium text-[var(--ddt-text-primary)]">开启 / 关闭 辅助线</div>
+              <div class="text-[11px] text-[var(--ddt-text-muted)]">战斗中一键开关已在「测量辅助」中启用的横向/纵向辅助线（默认 Alt+G）</div>
             </div>
             <div class="flex items-center gap-1.5 shrink-0">
               <button
                 type="button"
-                class="min-w-[92px] h-[28px] px-2.5 rounded-[2px] border font-mono text-[12px] cursor-pointer transition"
+                class="min-w-[92px] h-[28px] px-2.5 rounded-[var(--ddt-radius-sm)] border font-mono text-[12px] cursor-pointer transition"
                 :class="
                   recordingTarget === 'guides'
-                    ? 'border-[#0066b8] bg-[#e6f2ff] text-[#004488] animate-pulse'
-                    : 'border-[#cccccc] bg-white text-[#222] hover:border-[#0066b8]'
+                    ? 'border-[var(--ddt-accent)] bg-[var(--ddt-accent-soft)] text-[var(--ddt-text-on-active)] animate-pulse'
+                    : 'border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-card)] text-[var(--ddt-text-primary)] hover:border-[var(--ddt-accent)]'
                 "
                 @click="recordingTarget = recordingTarget === 'guides' ? null : 'guides'"
               >
@@ -1138,7 +1153,7 @@ async function onToggleDiagPreview() {
               <button
                 v-if="prefs?.hotkey_toggle_guides"
                 type="button"
-                class="h-[28px] px-2 rounded-[2px] border border-[#cccccc] bg-white hover:bg-[#f5f5f5] text-[11px] text-[#666] cursor-pointer"
+                class="h-[28px] px-2 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] text-[11px] text-[var(--ddt-text-secondary)] cursor-pointer"
                 title="清空禁用"
                 @click="patchPref({ hotkey_toggle_guides: '' }, '已禁用辅助线快捷键')"
               >
@@ -1147,7 +1162,7 @@ async function onToggleDiagPreview() {
               <button
                 v-else
                 type="button"
-                class="h-[28px] px-2 rounded-[2px] border border-[#cccccc] bg-white hover:bg-[#f5f5f5] text-[11px] text-[#0066b8] cursor-pointer"
+                class="h-[28px] px-2 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] text-[11px] text-[var(--ddt-accent)] cursor-pointer"
                 @click="patchPref({ hotkey_toggle_guides: 'Alt+G' }, '已恢复默认 Alt+G')"
               >
                 默认
@@ -1156,19 +1171,19 @@ async function onToggleDiagPreview() {
           </div>
 
           <!-- Toggle Power Table Shortcut (Default Alt+T) -->
-          <div class="p-3 rounded-[3px] border border-[#e2e2e2] bg-[#fafafa] flex items-center justify-between gap-3">
+          <div class="p-3 rounded-[var(--ddt-radius-md)] border border-[var(--ddt-border)] bg-[var(--ddt-bg-subtle)] flex items-center justify-between gap-3">
             <div>
-              <div class="font-medium text-[#222]">开启 / 关闭 力度速查表</div>
-              <div class="text-[11px] text-[#777]">一键显示或隐藏平地力度表（底部贴靠栏或独立置顶浮窗，默认 Alt+T）</div>
+              <div class="font-medium text-[var(--ddt-text-primary)]">开启 / 关闭 力度速查表</div>
+              <div class="text-[11px] text-[var(--ddt-text-muted)]">一键显示或隐藏平地力度表（底部贴靠栏或独立置顶浮窗，默认 Alt+T）</div>
             </div>
             <div class="flex items-center gap-1.5 shrink-0">
               <button
                 type="button"
-                class="min-w-[92px] h-[28px] px-2.5 rounded-[2px] border font-mono text-[12px] cursor-pointer transition"
+                class="min-w-[92px] h-[28px] px-2.5 rounded-[var(--ddt-radius-sm)] border font-mono text-[12px] cursor-pointer transition"
                 :class="
                   recordingTarget === 'power_table'
-                    ? 'border-[#0066b8] bg-[#e6f2ff] text-[#004488] animate-pulse'
-                    : 'border-[#cccccc] bg-white text-[#222] hover:border-[#0066b8]'
+                    ? 'border-[var(--ddt-accent)] bg-[var(--ddt-accent-soft)] text-[var(--ddt-text-on-active)] animate-pulse'
+                    : 'border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-card)] text-[var(--ddt-text-primary)] hover:border-[var(--ddt-accent)]'
                 "
                 @click="recordingTarget = recordingTarget === 'power_table' ? null : 'power_table'"
               >
@@ -1177,7 +1192,7 @@ async function onToggleDiagPreview() {
               <button
                 v-if="prefs?.hotkey_toggle_power_table"
                 type="button"
-                class="h-[28px] px-2 rounded-[2px] border border-[#cccccc] bg-white hover:bg-[#f5f5f5] text-[11px] text-[#666] cursor-pointer"
+                class="h-[28px] px-2 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] text-[11px] text-[var(--ddt-text-secondary)] cursor-pointer"
                 title="清空禁用"
                 @click="patchPref({ hotkey_toggle_power_table: '' }, '已禁用力度表快捷键')"
               >
@@ -1186,7 +1201,7 @@ async function onToggleDiagPreview() {
               <button
                 v-else
                 type="button"
-                class="h-[28px] px-2 rounded-[2px] border border-[#cccccc] bg-white hover:bg-[#f5f5f5] text-[11px] text-[#0066b8] cursor-pointer"
+                class="h-[28px] px-2 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] text-[11px] text-[var(--ddt-accent)] cursor-pointer"
                 @click="patchPref({ hotkey_toggle_power_table: 'Alt+T' }, '已恢复默认 Alt+T')"
               >
                 默认
@@ -1195,20 +1210,20 @@ async function onToggleDiagPreview() {
           </div>
 
           <!-- Optional Custom Prev/Next Session Shortcuts -->
-          <div class="p-3 rounded-[3px] border border-[#e2e2e2] bg-[#fafafa] space-y-2.5">
+          <div class="p-3 rounded-[var(--ddt-radius-md)] border border-[var(--ddt-border)] bg-[var(--ddt-bg-subtle)] space-y-2.5">
             <div class="flex items-center justify-between gap-3">
               <div>
-                <div class="font-medium text-[#222]">自定义：切换到上一个已登录账号</div>
-                <div class="text-[11px] text-[#777]">除内置 Ctrl+Shift+Tab / Ctrl+PgUp 外，可额外绑定顺手按键（如 Alt+Q）</div>
+                <div class="font-medium text-[var(--ddt-text-primary)]">自定义：切换到上一个已登录账号</div>
+                <div class="text-[11px] text-[var(--ddt-text-muted)]">除内置 Ctrl+Shift+Tab / Ctrl+PgUp 外，可额外绑定顺手按键（如 Alt+Q）</div>
               </div>
               <div class="flex items-center gap-1.5 shrink-0">
                 <button
                   type="button"
-                  class="min-w-[92px] h-[28px] px-2.5 rounded-[2px] border font-mono text-[12px] cursor-pointer transition"
+                  class="min-w-[92px] h-[28px] px-2.5 rounded-[var(--ddt-radius-sm)] border font-mono text-[12px] cursor-pointer transition"
                   :class="
                     recordingTarget === 'prev_session'
-                      ? 'border-[#0066b8] bg-[#e6f2ff] text-[#004488] animate-pulse'
-                      : 'border-[#cccccc] bg-white text-[#222] hover:border-[#0066b8]'
+                      ? 'border-[var(--ddt-accent)] bg-[var(--ddt-accent-soft)] text-[var(--ddt-text-on-active)] animate-pulse'
+                      : 'border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-card)] text-[var(--ddt-text-primary)] hover:border-[var(--ddt-accent)]'
                   "
                   @click="recordingTarget = recordingTarget === 'prev_session' ? null : 'prev_session'"
                 >
@@ -1217,7 +1232,7 @@ async function onToggleDiagPreview() {
                 <button
                   v-if="prefs?.hotkey_prev_session"
                   type="button"
-                  class="h-[28px] px-2 rounded-[2px] border border-[#cccccc] bg-white hover:bg-[#f5f5f5] text-[11px] text-[#666] cursor-pointer"
+                  class="h-[28px] px-2 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] text-[11px] text-[var(--ddt-text-secondary)] cursor-pointer"
                   @click="patchPref({ hotkey_prev_session: '' }, '已清空自定义上一个账号快捷键')"
                 >
                   清空
@@ -1225,19 +1240,19 @@ async function onToggleDiagPreview() {
               </div>
             </div>
 
-            <div class="pt-2 border-t border-[#e8e8e8] flex items-center justify-between gap-3">
+            <div class="pt-2 border-t border-[var(--ddt-border)] flex items-center justify-between gap-3">
               <div>
-                <div class="font-medium text-[#222]">自定义：切换到下一个已登录账号</div>
-                <div class="text-[11px] text-[#777]">除内置 Ctrl+Tab / Ctrl+PgDn 外，可额外绑定顺手按键（如 Alt+E）</div>
+                <div class="font-medium text-[var(--ddt-text-primary)]">自定义：切换到下一个已登录账号</div>
+                <div class="text-[11px] text-[var(--ddt-text-muted)]">除内置 Ctrl+Tab / Ctrl+PgDn 外，可额外绑定顺手按键（如 Alt+E）</div>
               </div>
               <div class="flex items-center gap-1.5 shrink-0">
                 <button
                   type="button"
-                  class="min-w-[92px] h-[28px] px-2.5 rounded-[2px] border font-mono text-[12px] cursor-pointer transition"
+                  class="min-w-[92px] h-[28px] px-2.5 rounded-[var(--ddt-radius-sm)] border font-mono text-[12px] cursor-pointer transition"
                   :class="
                     recordingTarget === 'next_session'
-                      ? 'border-[#0066b8] bg-[#e6f2ff] text-[#004488] animate-pulse'
-                      : 'border-[#cccccc] bg-white text-[#222] hover:border-[#0066b8]'
+                      ? 'border-[var(--ddt-accent)] bg-[var(--ddt-accent-soft)] text-[var(--ddt-text-on-active)] animate-pulse'
+                      : 'border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-card)] text-[var(--ddt-text-primary)] hover:border-[var(--ddt-accent)]'
                   "
                   @click="recordingTarget = recordingTarget === 'next_session' ? null : 'next_session'"
                 >
@@ -1246,7 +1261,7 @@ async function onToggleDiagPreview() {
                 <button
                   v-if="prefs?.hotkey_next_session"
                   type="button"
-                  class="h-[28px] px-2 rounded-[2px] border border-[#cccccc] bg-white hover:bg-[#f5f5f5] text-[11px] text-[#666] cursor-pointer"
+                  class="h-[28px] px-2 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] text-[11px] text-[var(--ddt-text-secondary)] cursor-pointer"
                   @click="patchPref({ hotkey_next_session: '' }, '已清空自定义下一个账号快捷键')"
                 >
                   清空
@@ -1256,34 +1271,41 @@ async function onToggleDiagPreview() {
           </div>
 
           <!-- Built-in Browser Tab Operations -->
-          <div class="p-3 rounded-[3px] border border-[#ebebeb] bg-white space-y-2">
-            <div class="text-[12px] font-medium text-[#222]">常用快捷操作（始终生效）</div>
+          <div class="p-3 rounded-[var(--ddt-radius-md)] border border-[var(--ddt-border)] bg-[var(--ddt-bg-card)] space-y-2">
+            <div class="text-[12px] font-medium text-[var(--ddt-text-primary)]">常用快捷操作（始终生效）</div>
 
             <div class="flex items-center justify-between gap-3 text-[11px]">
-              <span class="text-[#555]">切换到下一个已登录账号（首尾循环）</span>
-              <span class="px-2 py-0.5 bg-[#f0f2f5] border border-[#dcdcdc] rounded-[2px] font-mono text-[#333] shrink-0">
+              <span class="text-[var(--ddt-text-secondary)]">切换到下一个已登录账号（首尾循环）</span>
+              <span class="px-2 py-0.5 bg-[var(--ddt-bg-subtle)] border border-[var(--ddt-border)] rounded-[var(--ddt-radius-sm)] font-mono text-[var(--ddt-text-primary)] shrink-0">
                 Ctrl+Tab / Ctrl+PgDn
               </span>
             </div>
 
             <div class="flex items-center justify-between gap-3 text-[11px]">
-              <span class="text-[#555]">切换到上一个已登录账号（首尾循环）</span>
-              <span class="px-2 py-0.5 bg-[#f0f2f5] border border-[#dcdcdc] rounded-[2px] font-mono text-[#333] shrink-0">
+              <span class="text-[var(--ddt-text-secondary)]">切换到上一个已登录账号（首尾循环）</span>
+              <span class="px-2 py-0.5 bg-[var(--ddt-bg-subtle)] border border-[var(--ddt-border)] rounded-[var(--ddt-radius-sm)] font-mono text-[var(--ddt-text-primary)] shrink-0">
                 Ctrl+Shift+Tab / Ctrl+PgUp
               </span>
             </div>
 
             <div class="flex items-center justify-between gap-3 text-[11px]">
-              <span class="text-[#555]">按列表顺序直达第 1 ~ 9 个已登录账号</span>
-              <span class="px-2 py-0.5 bg-[#f0f2f5] border border-[#dcdcdc] rounded-[2px] font-mono text-[#333] shrink-0">
+              <span class="text-[var(--ddt-text-secondary)]">按列表顺序直达第 1 ~ 9 个已登录账号</span>
+              <span class="px-2 py-0.5 bg-[var(--ddt-bg-subtle)] border border-[var(--ddt-border)] rounded-[var(--ddt-radius-sm)] font-mono text-[var(--ddt-text-primary)] shrink-0">
                 Ctrl + 1 ~ 9
               </span>
             </div>
 
             <div class="flex items-center justify-between gap-3 text-[11px]">
-              <span class="text-[#555]">直接退出关闭已登录账号（展开或收起侧栏均支持）</span>
-              <span class="px-2 py-0.5 bg-[#f0f2f5] border border-[#dcdcdc] rounded-[2px] font-mono text-[#333] shrink-0">
+              <span class="text-[var(--ddt-text-secondary)]">直接退出关闭已登录账号（展开或收起侧栏均支持）</span>
+              <span class="px-2 py-0.5 bg-[var(--ddt-bg-subtle)] border border-[var(--ddt-border)] rounded-[var(--ddt-radius-sm)] font-mono text-[var(--ddt-text-primary)] shrink-0">
                 鼠标中键点击
+              </span>
+            </div>
+
+            <div class="flex items-center justify-between gap-3 text-[11px]">
+              <span class="text-[var(--ddt-text-secondary)]">一键重置外观为默认浅色（自定义样式急救）</span>
+              <span class="px-2 py-0.5 bg-[var(--ddt-bg-subtle)] border border-[var(--ddt-border)] rounded-[var(--ddt-radius-sm)] font-mono text-[var(--ddt-text-primary)] shrink-0">
+                Ctrl+Alt+Shift+R
               </span>
             </div>
           </div>
@@ -1302,16 +1324,16 @@ async function onToggleDiagPreview() {
       <!-- ==================== 存储与运维 ==================== -->
       <div v-else-if="activeTab === 'runtime'" class="max-w-[480px] space-y-5">
         <div>
-          <h2 class="text-[14px] font-semibold text-[#1f1f1f]">存储与运维</h2>
-          <p class="text-[11px] text-[#777] mt-0.5">{{ edition.runtimeSubtitle }}</p>
+          <h2 class="text-[14px] font-semibold text-[var(--ddt-text-primary)]">存储与运维</h2>
+          <p class="text-[11px] text-[var(--ddt-text-muted)] mt-0.5">{{ edition.runtimeSubtitle }}</p>
         </div>
 
         <!-- Troubleshooting & Environment Diagnostics -->
-        <section class="p-3.5 rounded-[3px] border border-[#e0e0e0] bg-[#fafafa] space-y-2.5">
+        <section class="p-3.5 rounded-[var(--ddt-radius-md)] border border-[var(--ddt-border)] bg-[var(--ddt-bg-subtle)] space-y-2.5">
           <div class="flex items-start justify-between gap-3">
             <div>
-              <div class="font-medium text-[#222]">问题排查与环境信息</div>
-              <div class="text-[11px] text-[#777] mt-0.5">
+              <div class="font-medium text-[var(--ddt-text-primary)]">问题排查与环境信息</div>
+              <div class="text-[11px] text-[var(--ddt-text-muted)] mt-0.5">
                 反馈问题时可一键复制本机系统、DPI、组件状态及脱敏日志（不含任何账号密码）
               </div>
             </div>
@@ -1319,11 +1341,11 @@ async function onToggleDiagPreview() {
               <button
                 type="button"
                 :disabled="busyDiag"
-                class="px-2.5 py-1.5 rounded-[2px] text-[11px] font-medium flex items-center gap-1 cursor-pointer disabled:opacity-50 transition"
+                class="px-2.5 py-1.5 rounded-[var(--ddt-radius-sm)] text-[11px] font-medium flex items-center gap-1 cursor-pointer disabled:opacity-50 transition"
                 :class="
                   copiedDiag
                     ? 'bg-emerald-600 text-white'
-                    : 'bg-[#0066b8] hover:bg-[#005499] text-white'
+                    : 'bg-[var(--ddt-accent)] hover:bg-[var(--ddt-accent-hover)] text-[var(--ddt-text-on-accent)]'
                 "
                 @click="onCopyDiagnostics"
               >
@@ -1333,7 +1355,7 @@ async function onToggleDiagPreview() {
               <button
                 type="button"
                 :disabled="busyDiag"
-                class="px-2 py-1.5 bg-white hover:bg-[#f5f5f5] border border-[#cccccc] rounded-[2px] text-[11px] text-[#444] cursor-pointer disabled:opacity-50"
+                class="px-2 py-1.5 bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] border border-[var(--ddt-border-strong)] rounded-[var(--ddt-radius-sm)] text-[11px] text-[var(--ddt-text-secondary)] cursor-pointer disabled:opacity-50"
                 @click="onToggleDiagPreview"
               >
                 {{ showDiagPreview ? '收起' : '预览' }}
@@ -1343,62 +1365,62 @@ async function onToggleDiagPreview() {
 
           <pre
             v-if="showDiagPreview"
-            class="max-h-[190px] overflow-y-auto thin-scroll p-2.5 bg-white border border-[#dcdcdc] rounded-[2px] font-mono text-[10.5px] leading-[1.45] text-[#333] whitespace-pre-wrap break-all select-all"
+            class="max-h-[190px] overflow-y-auto thin-scroll p-2.5 bg-[var(--ddt-bg-card)] border border-[var(--ddt-border)] rounded-[var(--ddt-radius-sm)] font-mono text-[10.5px] leading-[1.45] text-[var(--ddt-text-primary)] whitespace-pre-wrap break-all select-all"
           >{{ diagText }}</pre>
         </section>
 
         <!-- Version Card -->
         <component :is="edition.SettingsVersionCard" v-if="edition.SettingsVersionCard" :state="state" @notify="notify" />
-        <section v-else class="p-3.5 rounded-[3px] border border-[#e0e0e0] bg-[#fafafa] flex items-center justify-between gap-2">
+        <section v-else class="p-3.5 rounded-[var(--ddt-radius-md)] border border-[var(--ddt-border)] bg-[var(--ddt-bg-subtle)] flex items-center justify-between gap-2">
           <div class="flex items-center gap-2">
-            <span class="font-medium text-[#222]">客户端版本</span>
-            <span class="px-1.5 py-0.5 bg-white border border-[#d5d5d5] rounded-[2px] font-mono text-[11px] text-[#0066b8]">
-              v{{ state?.app_version || '0.7.1' }}
+            <span class="font-medium text-[var(--ddt-text-primary)]">客户端版本</span>
+            <span class="px-1.5 py-0.5 bg-[var(--ddt-bg-card)] border border-[var(--ddt-border)] rounded-[var(--ddt-radius-sm)] font-mono text-[11px] text-[var(--ddt-accent)]">
+              v{{ state?.app_version || '0.7.2' }}
             </span>
             <span
-              class="px-1.5 py-0.5 rounded-[2px] text-[10px]"
+              class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] text-[10px] border"
               :class="
                 state?.runtime.portable
-                  ? 'bg-purple-50 text-purple-700 border border-purple-200'
-                  : 'bg-gray-100 text-[#555]'
+                  ? 'bg-purple-500/15 text-purple-400 border-purple-400/35'
+                  : 'bg-[var(--ddt-bg-card)] text-[var(--ddt-text-secondary)] border-[var(--ddt-border)]'
               "
             >
               {{ state?.runtime.portable ? '便携模式' : '标准模式' }}
             </span>
           </div>
-          <span class="text-[11px] text-[#777]">开源本地版</span>
+          <span class="text-[11px] text-[var(--ddt-text-muted)]">开源本地版</span>
         </section>
 
         <!-- Active Data Directory -->
-        <section class="p-3.5 rounded-[3px] border border-[#e0e0e0] bg-[#fafafa] space-y-2">
+        <section class="p-3.5 rounded-[var(--ddt-radius-md)] border border-[var(--ddt-border)] bg-[var(--ddt-bg-subtle)] space-y-2">
           <div class="flex items-center justify-between">
-            <span class="font-medium text-[#222]">本地数据存储目录</span>
+            <span class="font-medium text-[var(--ddt-text-primary)]">本地数据存储目录</span>
             <button
               type="button"
-              class="px-2.5 py-1 bg-white hover:bg-[#f5f5f5] border border-[#cccccc] rounded-[2px] flex items-center gap-1 cursor-pointer"
+              class="px-2.5 py-1 bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] border border-[var(--ddt-border-strong)] rounded-[var(--ddt-radius-sm)] text-[var(--ddt-text-primary)] flex items-center gap-1 cursor-pointer"
               @click="onOpenDataDir"
             >
               <Icon name="folder-open" :size="13" />
               <span>打开数据目录</span>
             </button>
           </div>
-          <div class="font-mono text-[11px] text-[#666] break-all">
+          <div class="font-mono text-[11px] text-[var(--ddt-text-secondary)] break-all">
             {{ state?.runtime.data_dir || '-' }}
           </div>
-          <div class="text-[10px] text-[#888]">
+          <div class="text-[10px] text-[var(--ddt-text-muted)]">
             提示：在程序同级目录新建 <span class="font-mono">ddthub-data</span> 文件夹或 <span class="font-mono">.portable</span> 文件即可启用便携模式。
           </div>
         </section>
 
         <!-- Flash Cache -->
-        <section class="p-3.5 rounded-[3px] border border-[#e0e0e0] bg-[#fafafa] flex items-center justify-between gap-3">
+        <section class="p-3.5 rounded-[var(--ddt-radius-md)] border border-[var(--ddt-border)] bg-[var(--ddt-bg-subtle)] flex items-center justify-between gap-3">
           <div>
-            <div class="font-medium text-[#222]">清理 Flash 本地缓存</div>
-            <div class="text-[11px] text-[#777]">安全清理本机 Flash 本地存储缓存（解决白屏或资源卡加载）</div>
+            <div class="font-medium text-[var(--ddt-text-primary)]">清理 Flash 本地缓存</div>
+            <div class="text-[11px] text-[var(--ddt-text-muted)]">安全清理本机 Flash 本地存储缓存（解决白屏或资源卡加载）</div>
           </div>
           <button
             type="button"
-            class="px-3 py-1.5 bg-white hover:bg-[#f5f5f5] border border-[#cccccc] rounded-[2px] flex items-center gap-1 shrink-0 cursor-pointer"
+            class="px-3 py-1.5 bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] border border-[var(--ddt-border-strong)] rounded-[var(--ddt-radius-sm)] text-[var(--ddt-text-primary)] flex items-center gap-1 shrink-0 cursor-pointer"
             @click="onClearCache"
           >
             <Icon name="broom" :size="13" />
@@ -1407,18 +1429,18 @@ async function onToggleDiagPreview() {
         </section>
 
         <!-- Flash OCX Runtime -->
-        <section class="p-3.5 rounded-[3px] border border-[#e0e0e0] bg-[#fafafa] space-y-2.5">
+        <section class="p-3.5 rounded-[var(--ddt-radius-md)] border border-[var(--ddt-border)] bg-[var(--ddt-bg-subtle)] space-y-2.5">
           <div class="flex items-center justify-between gap-2">
-            <span class="font-medium text-[#222]">Flash 运行时组件</span>
+            <span class="font-medium text-[var(--ddt-text-primary)]">Flash 运行时组件</span>
             <div class="flex items-center gap-1.5">
               <span
-                class="px-1.5 py-0.5 rounded-[2px] text-[11px]"
+                class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] text-[11px] border"
                 :class="
                   state?.runtime.ocx_ready
                     ? state?.runtime.ocx_source === 'system'
-                      ? 'bg-sky-50 text-[#0066b8]'
-                      : 'bg-emerald-50 text-emerald-700'
-                    : 'bg-amber-50 text-amber-800'
+                      ? 'bg-[var(--ddt-info-bg)] text-[var(--ddt-info-text)] border-[var(--ddt-info-border)]'
+                      : 'bg-[var(--ddt-success-bg)] text-[var(--ddt-success-text)] border-[var(--ddt-success-border)]'
+                    : 'bg-[var(--ddt-warn-bg)] text-[var(--ddt-warn-text)] border-[var(--ddt-warn-border)]'
                 "
               >
                 {{ ocxSourceBadge }}
@@ -1426,7 +1448,7 @@ async function onToggleDiagPreview() {
               <button
                 type="button"
                 :disabled="busyRefreshRuntime"
-                class="px-2 py-0.5 bg-white hover:bg-[#f5f5f5] border border-[#cccccc] rounded-[2px] text-[11px] flex items-center gap-1 text-[#444] disabled:opacity-50 cursor-pointer"
+                class="px-2 py-0.5 bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] border border-[var(--ddt-border-strong)] rounded-[var(--ddt-radius-sm)] text-[11px] flex items-center gap-1 text-[var(--ddt-text-secondary)] disabled:opacity-50 cursor-pointer"
                 title="重新扫描本地与系统已安装的 64 位 Flash 运行时"
                 @click="onRefreshRuntime"
               >
@@ -1437,11 +1459,11 @@ async function onToggleDiagPreview() {
           </div>
 
           <div v-if="(state?.runtime.candidates?.length || 0) > 0" class="space-y-1">
-            <div class="text-[11px] text-[#666]">选择使用的运行时（共检测到 {{ state?.runtime.candidates.length }} 项）：</div>
+            <div class="text-[11px] text-[var(--ddt-text-secondary)]">选择使用的运行时（共检测到 {{ state?.runtime.candidates.length }} 项）：</div>
             <select
               :disabled="busyOCX"
               :value="prefs?.flash_ocx_path || ''"
-              class="w-full px-2.5 py-1.5 bg-white border border-[#cccccc] rounded-[2px] text-[12px] text-[#222] focus:outline-none focus:border-[#0066b8] disabled:opacity-50 cursor-pointer"
+              class="w-full px-2.5 py-1.5 bg-[var(--ddt-bg-card)] border border-[var(--ddt-border-strong)] rounded-[var(--ddt-radius-sm)] text-[12px] text-[var(--ddt-text-primary)] focus:outline-none focus:border-[var(--ddt-accent)] disabled:opacity-50 cursor-pointer"
               @change="onSelectFlashOCX(($event.target as HTMLSelectElement).value)"
             >
               <option value="">{{ edition.runtimeAutoOptionLabel }}</option>
@@ -1455,28 +1477,28 @@ async function onToggleDiagPreview() {
             </select>
           </div>
 
-          <div v-if="state?.runtime.ocx_path" class="font-mono text-[11px] text-[#666] break-all">
+          <div v-if="state?.runtime.ocx_path" class="font-mono text-[11px] text-[var(--ddt-text-secondary)] break-all">
             当前路径：{{ state.runtime.ocx_path }}
           </div>
-          <div v-else class="text-[11px] text-amber-800 leading-relaxed">
+          <div v-else class="text-[11px] text-[var(--ddt-warn-text)] leading-relaxed">
             未检测到可用的 64 位 Flash 控件。可先在本机安装系统级 Flash 后点击「重新检测」，或手动导入本地 64 位 *.ocx 文件。
           </div>
 
           <div
             v-if="state?.runtime.ocx_source === 'system'"
-            class="px-2.5 py-1.5 rounded-[2px] bg-sky-50 border border-sky-200 text-[#004488] text-[11px] leading-relaxed"
+            class="px-2.5 py-1.5 rounded-[var(--ddt-radius-sm)] bg-[var(--ddt-info-bg)] border border-[var(--ddt-info-border)] text-[var(--ddt-info-text)] text-[11px] leading-relaxed"
           >
             当前正在使用本机系统级 Flash。若进服画面只显示感叹号图标，说明系统安装的是已停更的海外旧版，请更换国内维护版或导入其他本地 Flash 控件。
           </div>
 
           <div
             v-if="runtimeChangedWhileOnline && activeSessionId"
-            class="px-2.5 py-1.5 rounded-[2px] bg-amber-50 border border-amber-300 text-amber-900 flex items-center justify-between gap-2 text-[11px]"
+            class="px-2.5 py-1.5 rounded-[var(--ddt-radius-sm)] bg-[var(--ddt-warn-bg)] border border-[var(--ddt-warn-border)] text-[var(--ddt-warn-text)] flex items-center justify-between gap-2 text-[11px]"
           >
             <span>切换 Flash 运行时后，已在线的账号需要重启后生效。</span>
             <button
               type="button"
-              class="px-2 py-0.5 bg-amber-600 hover:bg-amber-700 text-white rounded-[2px] shrink-0 cursor-pointer"
+              class="px-2 py-0.5 bg-amber-600 hover:bg-amber-700 text-white rounded-[var(--ddt-radius-sm)] shrink-0 cursor-pointer"
               @click="onRestartActiveSession"
             >
               重启当前账号
@@ -1494,14 +1516,14 @@ async function onToggleDiagPreview() {
             <button
               type="button"
               :disabled="busyOCX"
-              class="px-3 py-1.5 bg-[#0066b8] hover:bg-[#005499] text-white rounded-[2px] disabled:opacity-50 cursor-pointer"
+              class="px-3 py-1.5 bg-[var(--ddt-accent)] hover:bg-[var(--ddt-accent-hover)] text-[var(--ddt-text-on-accent)] rounded-[var(--ddt-radius-sm)] disabled:opacity-50 cursor-pointer"
               @click="onPickOCXDialog"
             >
               选择本地 Flash 控件 (.ocx)...
             </button>
             <button
               type="button"
-              class="px-2.5 py-1.5 bg-white hover:bg-[#f5f5f5] border border-[#cccccc] rounded-[2px] text-[#555] cursor-pointer"
+              class="px-2.5 py-1.5 bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] border border-[var(--ddt-border-strong)] rounded-[var(--ddt-radius-sm)] text-[var(--ddt-text-secondary)] cursor-pointer"
               @click="showManualOCX = !showManualOCX"
             >
               手动输入路径
@@ -1514,12 +1536,12 @@ async function onToggleDiagPreview() {
               type="text"
               required
               placeholder="C:\...\Flash64_*.ocx"
-              class="flex-1 px-2 py-1 bg-white border border-[#cccccc] rounded-[2px] focus:outline-none focus:border-[#0066b8]"
+              class="flex-1 px-2 py-1 bg-[var(--ddt-bg-card)] border border-[var(--ddt-border-strong)] rounded-[var(--ddt-radius-sm)] text-[var(--ddt-text-primary)] focus:outline-none focus:border-[var(--ddt-accent)]"
             />
             <button
               type="submit"
               :disabled="busyOCX"
-              class="px-3 py-1 bg-white border border-[#cccccc] hover:bg-[#f5f5f5] rounded-[2px] shrink-0 cursor-pointer"
+              class="px-3 py-1 bg-[var(--ddt-bg-card)] border border-[var(--ddt-border-strong)] hover:bg-[var(--ddt-bg-card-hover)] rounded-[var(--ddt-radius-sm)] text-[var(--ddt-text-primary)] shrink-0 cursor-pointer"
             >
               导入
             </button>
@@ -1534,8 +1556,8 @@ async function onToggleDiagPreview() {
     <!-- Toast -->
     <div
       v-if="toastText"
-      class="absolute bottom-3 right-4 z-50 px-3 py-1.5 rounded-[2px] text-white shadow-md pointer-events-none"
-      :class="toastErr ? 'bg-red-700' : 'bg-[#222222]/92'"
+      class="absolute bottom-3 right-4 z-50 px-3 py-1.5 rounded-[var(--ddt-radius-sm)] text-white shadow-md pointer-events-none"
+      :class="toastErr ? 'bg-red-700' : 'bg-[var(--ddt-bg-toast)]'"
     >
       {{ toastText }}
     </div>

@@ -19,6 +19,7 @@ var (
 	modComdlg32          = syscall.NewLazyDLL("comdlg32.dll")
 	procGetOpenFileNameW = modComdlg32.NewProc("GetOpenFileNameW")
 	procIsWindowVisible  = modUser32.NewProc("IsWindowVisible")
+	procGetAncestor      = modUser32.NewProc("GetAncestor")
 	procBringWindowToTop = modUser32.NewProc("BringWindowToTop")
 	procSetForegroundWin = modUser32.NewProc("SetForegroundWindow")
 
@@ -129,16 +130,26 @@ func (w *Window) openSettingsOnUI(tab string) {
 	}
 	ensureSettingsClassRegistered()
 
+	// Ensure owner mainHWND is non-iconic and directly behind Settings (never wedged below external apps).
+	if iconic, _, _ := procIsIconic.Call(w.mainHWND); iconic != 0 {
+		procShowWindow.Call(w.mainHWND, swRestore)
+	}
+	procSetWindowPos.Call(w.mainHWND, 0, 0, 0, 0, 0, swpNoMove|swpNoSizeShell|swpNoActivate)
+
 	if w.settingsHWND != 0 {
 		vis, _, _ := procIsWindowVisible.Call(w.settingsHWND)
 		if vis == 0 {
 			w.centerSettingsOverMainOnUI()
 			procShowWindow.Call(w.settingsHWND, swShow)
 		}
+		if w.settingsCr != nil {
+			_ = w.settingsCr.Show()
+		}
 		procBringWindowToTop.Call(w.settingsHWND)
 		procSetForegroundWin.Call(w.settingsHWND)
 		if w.settingsCr != nil {
 			w.settingsCr.Resize()
+			w.settingsCr.Focus()
 			if tab != "" {
 				w.settingsCr.Eval(fmt.Sprintf("window.__ddtSelectSettingsTab && window.__ddtSelectSettingsTab(%q)", tab))
 			}
@@ -180,6 +191,7 @@ func (w *Window) openSettingsOnUI(tab string) {
 	}
 	w.settingsHWND = hwnd
 	gSettingsWindows.Store(hwnd, w)
+	applyWindowDarkTitlebar(hwnd, w.nativeTheme.DarkTitlebar)
 
 	procShowWindow.Call(hwnd, swShow)
 	procUpdateWindow.Call(hwnd)
@@ -269,6 +281,85 @@ func (w *Window) keepSettingsAboveStageOnUI() {
 	procSetWindowPos.Call(w.settingsHWND, 0, 0, 0, 0, 0, swpNoMove|0x0001|swpNoActivate) // HWND_TOP, SWP_NOSIZE
 }
 
+func isRelatedShellWindow(ownedHWND, mainHWND, target uintptr) bool {
+	if target == 0 {
+		return false
+	}
+	const gaRootOwner = 3
+	if rootOwner, _, _ := procGetAncestor.Call(target, gaRootOwner); rootOwner != 0 {
+		if (mainHWND != 0 && rootOwner == mainHWND) || (ownedHWND != 0 && rootOwner == ownedHWND) {
+			return true
+		}
+	}
+	owner, _, _ := procGetWindowShell.Call(target, gwOwnerShell)
+	return (ownedHWND != 0 && owner == ownedHWND) || (mainHWND != 0 && owner == mainHWND)
+}
+
+// restoreMainBeforeHidingOwnedOnUI ensures mainHWND is restored, raised above any external
+// windows that slipped between it and ownedHWND, and given OS foreground BEFORE hiding ownedHWND.
+func (w *Window) restoreMainBeforeHidingOwnedOnUI(ownedHWND, fg uintptr) bool {
+	if w == nil || w.mainHWND == 0 || w.closingMain {
+		return false
+	}
+	if fg != 0 && fg != ownedHWND && fg != w.mainHWND && !isRelatedShellWindow(ownedHWND, w.mainHWND, fg) {
+		return false
+	}
+	if iconic, _, _ := procIsIconic.Call(w.mainHWND); iconic != 0 {
+		procShowWindow.Call(w.mainHWND, swRestore)
+	}
+	w.transferringFocus = true
+	procSetWindowPos.Call(w.mainHWND, 0, 0, 0, 0, 0, swpNoMove|swpNoSizeShell|swpNoActivate)
+	procAllowSetForegroundWindow.Call(^uintptr(0))
+	procSetForegroundWin.Call(w.mainHWND)
+	return true
+}
+
+func (w *Window) finishReclaimMainFocusAfterOwnedHideOnUI() {
+	if w == nil || w.mainHWND == 0 || w.closingMain {
+		return
+	}
+	w.syncAnchorOnUI()
+	if w.mgr != nil && !w.launchpadMode {
+		if ch := w.mgr.ActiveFrameChannel(); ch != nil {
+			_, activeStage := w.mgr.ActiveSessionSummary()
+			if activeStage != "browser_login" {
+				w.transferFocusToWorkerOnUI(ch)
+				return
+			}
+		}
+	}
+	if w.chromium != nil {
+		w.chromium.Focus()
+	}
+}
+
+func (w *Window) hideOwnedWindowOnUI(ownedHWND uintptr, cr *edge.Chromium, fg uintptr) {
+	if w == nil || ownedHWND == 0 {
+		return
+	}
+	reclaimed := w.restoreMainBeforeHidingOwnedOnUI(ownedHWND, fg)
+	if cr != nil {
+		_ = cr.Hide()
+	}
+	procSetWindowPos.Call(
+		ownedHWND,
+		0, 0, 0, 0, 0,
+		swpNoMove|swpNoSizeShell|swpNoZOrder|swpNoActivate|swpHideWindowShell,
+	)
+	w.transferringFocus = false
+	if reclaimed {
+		w.finishReclaimMainFocusAfterOwnedHideOnUI()
+	}
+}
+
+func (w *Window) hideSettingsOnUI() {
+	if w == nil || w.settingsHWND == 0 {
+		return
+	}
+	fg, _, _ := procGetForegroundWindow.Call()
+	w.hideOwnedWindowOnUI(w.settingsHWND, w.settingsCr, fg)
+}
+
 func settingsWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 	var w *Window
 	if raw, ok := gSettingsWindows.Load(hwnd); ok {
@@ -312,8 +403,9 @@ func settingsWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 
 	case wmClose:
 		if w != nil && !w.closingMain {
-			// Keep warm WebView2 instance hidden so subsequent ⚙ opens in <2ms
-			procShowWindow.Call(hwnd, swHide)
+			// Keep warm WebView2 instance hidden so subsequent ⚙ opens in <2ms,
+			// while safely handing Z-order & OS foreground back to mainHWND first.
+			w.hideSettingsOnUI()
 			return 0
 		}
 		procDestroyWindow.Call(hwnd)
@@ -334,6 +426,29 @@ func settingsWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 
 // PickOCXFile opens a native Windows Open File Dialog on the UI thread for selecting Flash64_19_0_0_162.ocx.
 func (w *Window) PickOCXFile() (string, error) {
+	return w.pickFileDialog(
+		"选择本地 Flash 控件文件 (*.ocx)",
+		[]string{"Flash ActiveX 控件 (*.ocx)", "*.ocx", "所有文件 (*.*)", "*.*"},
+	)
+}
+
+// PickWallpaperFile opens a native Windows Open File Dialog for selecting a custom background image.
+func (w *Window) PickWallpaperFile() (string, error) {
+	return w.pickFileDialog(
+		"选择自定义背景图片",
+		[]string{"图片文件 (*.png;*.jpg;*.jpeg;*.webp;*.gif)", "*.png;*.jpg;*.jpeg;*.webp;*.gif", "所有文件 (*.*)", "*.*"},
+	)
+}
+
+// PickThemeCSSFile opens a native Windows Open File Dialog for importing a single-file CSS theme.
+func (w *Window) PickThemeCSSFile() (string, error) {
+	return w.pickFileDialog(
+		"选择主题样式文件 (*.css)",
+		[]string{"CSS 样式文件 (*.css)", "*.css", "所有文件 (*.*)", "*.*"},
+	)
+}
+
+func (w *Window) pickFileDialog(title string, filters []string) (string, error) {
 	type res struct {
 		path string
 		err  error
@@ -346,19 +461,21 @@ func (w *Window) PickOCXFile() (string, error) {
 				owner = w.settingsHWND
 			}
 		}
-		p, err := showOpenOCXDialogOnUI(owner)
+		p, err := showOpenFileDialogOnUI(owner, title, filters)
+		if owner != 0 {
+			if vis, _, _ := procIsWindowVisible.Call(owner); vis != 0 {
+				procSetForegroundWin.Call(owner)
+			}
+		}
 		ch <- res{path: p, err: err}
 	})
 	out := <-ch
 	return out.path, out.err
 }
 
-func showOpenOCXDialogOnUI(owner uintptr) (string, error) {
-	filterUTF16 := encodeDoubleNullUTF16([]string{
-		"Flash ActiveX 控件 (*.ocx)", "*.ocx",
-		"所有文件 (*.*)", "*.*",
-	})
-	titlePtr, _ := syscall.UTF16PtrFromString("选择本地 Flash 控件文件 (*.ocx)")
+func showOpenFileDialogOnUI(owner uintptr, title string, filters []string) (string, error) {
+	filterUTF16 := encodeDoubleNullUTF16(filters)
+	titlePtr, _ := syscall.UTF16PtrFromString(title)
 	fileBuf := make([]uint16, 1024)
 
 	ofn := openFileNameW{

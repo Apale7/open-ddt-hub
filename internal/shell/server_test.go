@@ -20,6 +20,7 @@ import (
 
 	"ddt-hub/internal/account"
 	"ddt-hub/internal/protocol"
+	"ddt-hub/internal/theme"
 	"ddt-hub/internal/worker"
 	"ddt-hub/web"
 )
@@ -207,9 +208,12 @@ func (h *countingHooks) OnActiveChannelChanged(_ *worker.FrameChannel, _ *Sessio
 func (h *countingHooks) OnSessionStateUpdated()                                    { h.sessionUpdatedCount++ }
 func (h *countingHooks) OnSidebarLayoutChanged(int, bool)                          {}
 func (h *countingHooks) OnVisualPrefsChanged()                                     {}
+func (h *countingHooks) OnThemeChanged(theme.State)                                {}
 func (h *countingHooks) ApplyWindowPreset(string)                                  {}
 func (h *countingHooks) OpenSettingsWindow(string)                                 {}
 func (h *countingHooks) PickOCXFile() (string, error)                              { return "", nil }
+func (h *countingHooks) PickWallpaperFile() (string, error)                        { return "", nil }
+func (h *countingHooks) PickThemeCSSFile() (string, error)                         { return "", nil }
 func (h *countingHooks) StageScreenLayout() StageLayoutInfo                        { return StageLayoutInfo{} }
 func (h *countingHooks) RequestCloseWindow()                                       {}
 func (h *countingHooks) OpenChannelBrowser(req ChannelBrowserRequest) {
