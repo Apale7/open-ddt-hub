@@ -994,6 +994,7 @@ type Host struct {
 	proportionalScale    bool
 	offscreen            bool
 	hiddenOwned          bool
+	parkedBackground     bool
 	resizedWhileHidden   bool
 	scaleGuardActive     bool
 	scaleGuardIntervalMs uint32
@@ -1363,7 +1364,7 @@ func flashHostWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		r, _, _ := procDefWindowProcW.Call(hwnd, msg, wParam, lParam)
 		if h != nil {
 			if (wParam & 0xFFFF) != 0 {
-				if !h.hiddenOwned && !h.offscreen {
+				if !h.hiddenOwned && !h.parkedBackground && !h.offscreen {
 					h.uiActivateAndFocusChildOnUI()
 				}
 			} else {
@@ -1373,7 +1374,7 @@ func flashHostWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		return r
 
 	case wmSetFocus:
-		if h != nil && !h.hiddenOwned && !h.offscreen {
+		if h != nil && !h.hiddenOwned && !h.parkedBackground && !h.offscreen {
 			h.uiActivateAndFocusChildOnUI()
 			return 0
 		}
@@ -2174,7 +2175,7 @@ func (h *Host) LoadMovie(movie, flashVars, baseURL string) error {
 			h.scaleHealing = false
 			h.scaleHealTicks = 0
 		}
-		if h.hiddenOwned && h.hwnd != 0 {
+		if (h.hiddenOwned || h.parkedBackground) && h.hwnd != 0 {
 			procSetWindowPos.Call(
 				h.hwnd,
 				0, 0, 0, uintptr(h.designW), uintptr(h.designH),
@@ -2189,7 +2190,7 @@ func (h *Host) LoadMovie(movie, flashVars, baseURL string) error {
 			h.putBSTRProp(43, "")
 			h.resizeFlashToClient()
 			h.syncScaleGuardTimerOnUI()
-		} else if h.hiddenOwned {
+		} else if h.hiddenOwned || h.parkedBackground {
 			h.resizeFlashToClient()
 		}
 		if baseURL != "" {

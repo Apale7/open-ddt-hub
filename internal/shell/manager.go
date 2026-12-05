@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"ddt-hub/internal/account"
+	"ddt-hub/internal/diaglog"
 	"ddt-hub/internal/flashhost"
 	"ddt-hub/internal/protocol"
 	appruntime "ddt-hub/internal/runtime"
@@ -43,6 +44,7 @@ type SessionView struct {
 	ServerShort     string  `json:"server_short"`
 	Stage           string  `json:"stage"` // "browser_login" | "logging_in" | "resolving" | "loading" | "online" | "error"
 	Error           string  `json:"error,omitempty"`
+	ErrorCode       string  `json:"error_code,omitempty"`
 	Muted           bool    `json:"muted"`
 	Active          bool    `json:"active"`
 	RoleNick        string  `json:"role_nick,omitempty"`
@@ -92,7 +94,24 @@ type AppState struct {
 	ActiveSessionID        string                         `json:"active_session_id"`
 	SessionOrderCustomized bool                           `json:"session_order_customized"`
 	Theme                  theme.State                    `json:"theme"`
+	LiveCapture            LiveCaptureStatus              `json:"live_capture"`
 	ProAppState
+}
+
+// LiveCaptureStatus reports WGC out-of-band live capture capability, fixed-size canvas status, and target state.
+type LiveCaptureStatus struct {
+	Supported       bool   `json:"supported"`
+	Borderless      bool   `json:"borderless"`
+	Running         bool   `json:"running"`
+	CanvasReady     bool   `json:"canvas_ready"`
+	CanvasTitle     string `json:"canvas_title,omitempty"`
+	CanvasWidth     int    `json:"canvas_width,omitempty"`
+	CanvasHeight    int    `json:"canvas_height,omitempty"`
+	CursorActive    bool   `json:"cursor_active"`
+	TargetSessionID string `json:"target_session_id,omitempty"`
+	TargetLabel     string `json:"target_label,omitempty"`
+	LockedSessionID string `json:"locked_session_id,omitempty"`
+	LastError       string `json:"last_error,omitempty"`
 }
 
 // AppStateLite is the compact SSE delta/lite projection that omits large groups/accounts slices
@@ -109,6 +128,7 @@ type AppStateLite struct {
 	ActiveSessionID        string                         `json:"active_session_id"`
 	SessionOrderCustomized bool                           `json:"session_order_customized"`
 	Theme                  theme.State                    `json:"theme"`
+	LiveCapture            LiveCaptureStatus              `json:"live_capture"`
 	ProAppState
 }
 
@@ -126,14 +146,19 @@ func (st AppState) Lite() AppStateLite {
 		ActiveSessionID:        st.ActiveSessionID,
 		SessionOrderCustomized: st.SessionOrderCustomized,
 		Theme:                  st.Theme,
+		LiveCapture:            st.LiveCapture,
 		ProAppState:            st.ProAppState,
 	}
 }
 
-// StageLayoutInfo holds physical screen geometry of the centered 5:3 game stage for DirectNative workers.
+// StageLayoutInfo holds physical screen geometry of mainHWND and the centered 5:3 game stage.
 type StageLayoutInfo struct {
 	MainHWND    uintptr
 	HostVisible bool
+	MainLeft    int32
+	MainTop     int32
+	MainRight   int32
+	MainBottom  int32
 	StageX      int32
 	StageY      int32
 	StageW      int32
@@ -147,6 +172,8 @@ type ShellHooks interface {
 	OnSidebarLayoutChanged(widthDIP int, collapsed bool)
 	OnVisualPrefsChanged()
 	OnThemeChanged(st theme.State)
+	OnLiveCaptureFrame()
+	OnLiveCaptureConfigChanged()
 	ApplyWindowPreset(preset string)
 	OpenSettingsWindow(tab string)
 	PickOCXFile() (string, error)
@@ -187,9 +214,14 @@ type Manager struct {
 	sessions            []*managedSession
 	sessionsManualOrder bool
 	manualAccountOrder  []string
-	launchingAccounts   map[string]chan struct{}
-	activeSessionID     string
-	hooks               ShellHooks
+	launchingAccounts          map[string]chan struct{}
+	activeSessionID            string
+	liveCaptureLockedSessionID string
+	lastStageLayout            StageLayoutInfo
+	liveFrames                 *liveFrameStore
+	liveCanvas                 *liveCanvasHost
+	liveMirror                 *liveMirrorController
+	hooks                      ShellHooks
 
 	subMu       sync.RWMutex
 	subscribers map[chan AppState]struct{}
@@ -216,8 +248,17 @@ func NewManager(store *account.Store) (*Manager, error) {
 		rtStatus:          rt,
 		sessions:          make([]*managedSession, 0),
 		launchingAccounts: make(map[string]chan struct{}),
+		liveFrames:        &liveFrameStore{},
 		subscribers:       make(map[chan AppState]struct{}),
 	}
+	m.liveCanvas = newLiveCanvasHost(m.BroadcastState)
+	m.liveMirror = newLiveMirrorController(
+		m.liveFrames,
+		m.resolveLiveMirrorTarget,
+		m.notifyLiveCaptureFrame,
+		m.BroadcastState,
+	)
+	m.liveMirror.Start()
 	m.turnSound = newTurnSoundPlayer(filepath.Join(filepath.Dir(store.Path()), "cache"))
 	themesDir := filepath.Join(filepath.Dir(store.Path()), "themes")
 	m.themeMgr = theme.NewManager(themesDir, store.Preferences().ThemeID, nil, nil)
@@ -304,8 +345,16 @@ func (m *Manager) Close() {
 	m.sessionsManualOrder = false
 	m.manualAccountOrder = nil
 	m.activeSessionID = ""
+	m.liveCaptureLockedSessionID = ""
 	hooks := m.hooks
 	m.mu.Unlock()
+
+	if m.liveMirror != nil {
+		m.liveMirror.Stop()
+	}
+	if m.liveCanvas != nil {
+		m.liveCanvas.Stop()
+	}
 
 	if m.turnSound != nil {
 		m.turnSound.Close()
@@ -386,6 +435,7 @@ func (m *Manager) State() AppState {
 		ActiveSessionID:        activeID,
 		SessionOrderCustomized: orderCustomized,
 		Theme:                  m.themeMgr.State(),
+		LiveCapture:            m.LiveCaptureState(),
 	}
 	m.fillProAppState(&st)
 	return st
@@ -423,6 +473,7 @@ func (m *Manager) BroadcastState() {
 		}
 	}
 	m.subMu.RUnlock()
+	m.notifyExtPro()
 }
 
 // LaunchAccount starts a new isolated worker process or browser-login view for accountID, or activates it if already running.
@@ -608,6 +659,10 @@ func (m *Manager) startWorkerSubprocess(
 	fc.SetActive(active)
 	fc.SetFlashQuality(worker.FlashQualityCode(prefs.FlashQuality))
 	fc.SetBackgroundSyncMode(worker.BackgroundSyncCode(prefs.BackgroundSyncMode))
+	m.mu.RLock()
+	effBgCap := m.effectiveSessionBgCaptureLocked(sessID, prefs)
+	m.mu.RUnlock()
+	fc.SetBackgroundCapture(effBgCap)
 	fc.SetMuted(initialMuted)
 	fc.SetSpeedCenti(flashhost.SpeedToCenti(effSpeed))
 	fc.SetHotkeyBindings(packHotkeyBindings(prefs))
@@ -698,6 +753,7 @@ func (m *Manager) CompleteBrowserLogin(sessionID string, launch *protocol.GameLa
 	}
 	target.view.Stage = "loading"
 	target.view.Error = ""
+	target.view.ErrorCode = ""
 	target.markLaunchedNowPro()
 	m.mu.Unlock()
 
@@ -724,6 +780,7 @@ func (m *Manager) CompleteBrowserLogin(sessionID string, launch *protocol.GameLa
 		InitialMuted:       muted,
 		FlashQuality:       prefs.FlashQuality,
 		BackgroundSyncMode: prefs.BackgroundSyncMode,
+		BackgroundCapture:  prefs.BackgroundCapture,
 		FontEnhance:        prefs.FontEnhance,
 		InitialSpeed:       effSpeed,
 	}
@@ -759,18 +816,24 @@ func (m *Manager) CompleteBrowserLogin(sessionID string, launch *protocol.GameLa
 	go m.watchWorkerExit(sessionID, cmd, outCap)
 	m.syncEditionSessionContext()
 	m.notifyActiveHooks(stillActive)
+	m.nudgeLiveCapture()
 	m.BroadcastState()
 }
 
 // FailBrowserLogin marks a browser_login session as errored and refreshes UI state.
 func (m *Manager) FailBrowserLogin(sessionID, msg string) {
+	cleanMsg := diaglog.SanitizeLine(msg, 0)
+	if cleanMsg == "" {
+		cleanMsg = "连接异常，请稍后重试"
+	}
 	m.mu.Lock()
 	var hooks ShellHooks
 	updated := false
 	for _, ms := range m.sessions {
 		if ms.view.ID == sessionID {
 			ms.view.Stage = "error"
-			ms.view.Error = msg
+			ms.view.Error = cleanMsg
+			ms.view.ErrorCode = "browser_login_failed"
 			updated = true
 			hooks = m.hooks
 			break
@@ -778,7 +841,7 @@ func (m *Manager) FailBrowserLogin(sessionID, msg string) {
 	}
 	m.mu.Unlock()
 	if updated {
-		recordDiagEvent("[browser_login] error: %s", msg)
+		recordDiagEvent("[browser_login] error: %s", cleanMsg)
 		if hooks != nil {
 			hooks.OnSessionStateUpdated()
 		}
@@ -826,6 +889,7 @@ func (m *Manager) watchWorkerExit(sessID string, cmd *exec.Cmd, outCap *workerOu
 		exitElapsedMs, reportMissingFunnel = target.recordSessionExitPro()
 		if err != nil {
 			target.view.Error = "进程已意外退出"
+			target.view.ErrorCode = "worker_crashed"
 			exitDesc := formatWorkerExitError(err)
 			if tailSummary != "" {
 				recordDiagEvent("[worker] unexpected exit (%s, %dms): %s | last=%s", exitSrvKey, exitElapsedMs, exitDesc, tailSummary)
@@ -834,6 +898,7 @@ func (m *Manager) watchWorkerExit(sessID string, cmd *exec.Cmd, outCap *workerOu
 			}
 		} else {
 			target.view.Error = "游戏连接已关闭"
+			target.view.ErrorCode = "worker_closed"
 			recordDiagEvent("[worker] closed (%s, %dms)", exitSrvKey, exitElapsedMs)
 		}
 	}
@@ -1082,10 +1147,13 @@ func (m *Manager) ActivateSession(sessionID string) error {
 	}
 	m.activeSessionID = sessionID
 	m.syncActiveAndAudioLocked(prefs.GlobalMute, prefs.AudioFollow, true)
+	m.syncWorkersBackgroundCaptureLocked(prefs)
 	m.mu.Unlock()
 
 	m.syncEditionSessionContext()
 	m.notifyActiveHooks(true)
+	m.pushLiveCanvasMetadata()
+	m.nudgeLiveCapture()
 	m.BroadcastState()
 	return nil
 }
@@ -1242,21 +1310,41 @@ func (m *Manager) notifyActiveHooks(focusStage bool) {
 	}
 }
 
+// SyncLiveCanvasLayout updates mainHWND outer bounds for the tucked --live-canvas subprocess
+// (also invoked in 0-session Launchpad mode so the capture canvas stays hidden behind mainHWND).
+func (m *Manager) SyncLiveCanvasLayout(info StageLayoutInfo) {
+	m.mu.Lock()
+	m.lastStageLayout = info
+	m.mu.Unlock()
+	prefs := m.store.Preferences()
+	if prefs.LiveCaptureEnabled {
+		_ = m.syncLiveCanvasHost(prefs)
+	}
+}
+
 // SyncStageLayout broadcasts main window visibility and exact 5:3 stage rect to all workers,
 // waking the active foreground worker immediately via WmHostSyncLayout for lag-free drag/resize tracking
 // (or waking all workers when host visibility drops, e.g. minimize).
 func (m *Manager) SyncStageLayout(info StageLayoutInfo) {
-	m.mu.RLock()
+	prefs := m.store.Preferences()
+	m.mu.Lock()
+	m.lastStageLayout = info
 	activeID := m.activeSessionID
+	lockedID := m.liveCaptureLockedSessionID
 	for _, ms := range m.sessions {
 		if ms.shm != nil {
 			ms.shm.SetStageLayout(info.MainHWND, info.HostVisible, info.StageX, info.StageY, info.StageW, info.StageH)
-			if !info.HostVisible || ms.view.ID == activeID {
+			if !info.HostVisible || prefs.BackgroundCapture || ms.view.ID == activeID || (prefs.LiveCaptureEnabled && lockedID != "" && ms.view.ID == lockedID) {
 				wakeWorkerHost(ms.shm)
 			}
 		}
 	}
-	m.mu.RUnlock()
+	m.mu.Unlock()
+	if prefs.LiveCaptureEnabled {
+		_ = m.syncLiveCanvasHost(prefs)
+	}
+	m.nudgeLiveCapture()
+	m.notifyExtPro()
 }
 
 func (m *Manager) SetSessionMuted(sessionID string, muted bool) error {
@@ -1441,6 +1529,10 @@ func (m *Manager) CloseSession(sessionID string) error {
 	hooks := m.hooks
 	m.sessions = append(m.sessions[:idx], m.sessions[idx+1:]...)
 
+	if m.liveCaptureLockedSessionID == sessionID {
+		m.liveCaptureLockedSessionID = ""
+		m.syncWorkersBackgroundCaptureLocked(prefs)
+	}
 	if len(m.sessions) == 0 {
 		m.activeSessionID = ""
 		m.sessionsManualOrder = false
@@ -1452,6 +1544,7 @@ func (m *Manager) CloseSession(sessionID string) error {
 		}
 		m.activeSessionID = m.sessions[nextIdx].view.ID
 		m.syncActiveAndAudioLocked(prefs.GlobalMute, prefs.AudioFollow, true)
+		m.syncWorkersBackgroundCaptureLocked(prefs)
 	}
 	m.mu.Unlock()
 
@@ -1462,6 +1555,8 @@ func (m *Manager) CloseSession(sessionID string) error {
 	// Detach foreground renderer from closing shared memory BEFORE unmapping it!
 	m.syncEditionSessionContext()
 	m.notifyActiveHooks(len(m.sessions) > 0)
+	m.pushLiveCanvasMetadata()
+	m.nudgeLiveCapture()
 	go terminateSession(closing)
 	m.BroadcastState()
 	return nil
@@ -1589,9 +1684,11 @@ func (m *Manager) HandleWorkerReport(rep worker.WorkerReport) {
 			found.movieHost = normalizeMovieHost(rep.MovieHost)
 		}
 		if rep.Error != "" {
-			found.view.Error = rep.Error
-		} else if rep.Stage == "online" {
+			found.view.Error = diaglog.SanitizeLine(rep.Error, 0)
+			found.view.ErrorCode = rep.ErrorCode
+		} else if rep.Stage != "" && rep.Stage != "error" {
 			found.view.Error = ""
+			found.view.ErrorCode = ""
 		}
 		if rep.Stage == "error" && (prevStage != "error" || prevErr != found.view.Error) {
 			recordDiagEvent("[worker] error [%s/%s] code=%s err=%s", found.view.Channel, found.view.ServerKey, rep.ErrorCode, found.view.Error)
@@ -1608,6 +1705,7 @@ func (m *Manager) HandleWorkerReport(rep worker.WorkerReport) {
 		if rep.TCPKeyReady {
 			found.view.TCPKeyReady = true
 		}
+		extChanged := found.applyExtReportPro(rep)
 		if rep.Room != nil {
 			found.room = *rep.Room
 			found.view.ChannelNo = rep.Room.ChannelNo
@@ -1647,6 +1745,11 @@ func (m *Manager) HandleWorkerReport(rep worker.WorkerReport) {
 			bgMutedNewTurn = true
 			bgMovieHost = found.movieHost
 		}
+		if extChanged && !stageOrBattleChanged && rep.Stage == "" && rep.Room == nil {
+			m.mu.Unlock()
+			m.notifyExtPro()
+			return
+		}
 	}
 	m.mu.Unlock()
 
@@ -1681,6 +1784,7 @@ func (m *Manager) HandleWorkerReport(rep worker.WorkerReport) {
 		if hooks != nil {
 			hooks.OnSessionStateUpdated()
 		}
+		m.nudgeLiveCapture()
 	}
 	m.flushFunnelEventPro(funnelEvent)
 	m.BroadcastState()
@@ -1724,6 +1828,7 @@ func (m *Manager) RestartSession(sessionID string) error {
 			break
 		}
 	}
+	wasLocked := target != nil && m.liveCaptureLockedSessionID != "" && m.liveCaptureLockedSessionID == target.view.ID
 	m.mu.RUnlock()
 	if target == nil {
 		return errors.New("暂无可重启的运行中账号")
@@ -1733,7 +1838,10 @@ func (m *Manager) RestartSession(sessionID string) error {
 	if err := m.CloseSession(sid); err != nil {
 		return err
 	}
-	_, err := m.LaunchAccount(accID, true)
+	sv, err := m.LaunchAccount(accID, true)
+	if err == nil && wasLocked && sv != nil && sv.ID != "" {
+		_ = m.SetLiveCaptureLock(sv.ID)
+	}
 	return err
 }
 
@@ -1798,6 +1906,438 @@ func (m *Manager) SetBackgroundSyncMode(mode string) (account.Preferences, error
 
 	m.BroadcastState()
 	return p, nil
+}
+
+// SetBackgroundCapture toggles live capturable background / pseudo-minimize mode across all running
+// Flash workers without restarting or re-logging in accounts.
+func (m *Manager) SetBackgroundCapture(enabled bool) (account.Preferences, error) {
+	p, err := m.store.UpdatePreferences(func(pref *account.Preferences) {
+		pref.BackgroundCapture = enabled
+	})
+	if err != nil {
+		return p, err
+	}
+
+	m.mu.RLock()
+	m.syncWorkersBackgroundCaptureLocked(p)
+	m.mu.RUnlock()
+
+	m.BroadcastState()
+	return p, nil
+}
+
+func (m *Manager) effectiveSessionBgCaptureLocked(sessID string, prefs account.Preferences) bool {
+	if prefs.BackgroundCapture {
+		return true
+	}
+	if !prefs.LiveCaptureEnabled {
+		return false
+	}
+	if m.liveCaptureLockedSessionID != "" {
+		return m.liveCaptureLockedSessionID == sessID
+	}
+	return m.activeSessionID != "" && m.activeSessionID == sessID
+}
+
+func (m *Manager) syncWorkersBackgroundCaptureLocked(prefs account.Preferences) {
+	for _, ms := range m.sessions {
+		if ms.shm == nil {
+			continue
+		}
+		want := m.effectiveSessionBgCaptureLocked(ms.view.ID, prefs)
+		if ms.shm.BackgroundCapture() != want {
+			ms.shm.SetBackgroundCapture(want)
+			wakeWorkerHost(ms.shm)
+		}
+	}
+}
+
+// HasAnyCapturableBackgroundSession reports whether global background capture or active live capture
+// requires workers to park off-screen rather than hide when mainHWND minimizes.
+func (m *Manager) HasAnyCapturableBackgroundSession() bool {
+	prefs := m.store.Preferences()
+	return prefs.BackgroundCapture || prefs.LiveCaptureEnabled
+}
+
+func (m *Manager) LiveFrames() *liveFrameStore {
+	return m.liveFrames
+}
+
+func (m *Manager) buildLiveCanvasSnapshot(prefs account.Preferences) (
+	lay StageLayoutInfo,
+	canvasW, canvasH int,
+	darkTitlebar bool,
+	cursorEnabled bool,
+	hasTarget bool,
+	isLocked bool,
+	statusText string,
+) {
+	canvasW, canvasH = ParseLiveCaptureResolution(prefs.LiveCaptureResolution)
+	if m.themeMgr != nil {
+		darkTitlebar = m.themeMgr.State().Native.DarkTitlebar
+	}
+	m.mu.RLock()
+	lay = m.lastStageLayout
+	lockedID := m.liveCaptureLockedSessionID
+	activeID := m.activeSessionID
+	targetID := lockedID
+	if targetID == "" {
+		targetID = activeID
+	}
+	var targetLabel string
+	for _, ms := range m.sessions {
+		if ms.view.ID == targetID {
+			targetLabel = ms.view.Remark
+			if targetLabel == "" {
+				targetLabel = ms.view.Username
+			}
+			break
+		}
+	}
+	m.mu.RUnlock()
+
+	hasTarget = targetID != ""
+	isLocked = lockedID != ""
+	targetIsActive := targetID != "" && targetID == activeID
+	cursorEnabled = prefs.LiveCaptureCursor && targetIsActive
+
+	if isLocked && targetLabel != "" {
+		statusText = fmt.Sprintf("等待已锁定账号画面：%s", targetLabel)
+	} else if targetLabel != "" {
+		statusText = fmt.Sprintf("正在连接账号画面：%s", targetLabel)
+	} else {
+		statusText = "等待登录游戏账号 · 请在抖音直播伴侣或 OBS 中「窗口采集」此窗口"
+	}
+	return
+}
+
+func (m *Manager) syncLiveCanvasHost(prefs account.Preferences) error {
+	if m.liveCanvas == nil {
+		return nil
+	}
+	if !prefs.LiveCaptureEnabled || !ProbeWGCCapabilities().Supported {
+		m.liveCanvas.Stop()
+		return nil
+	}
+	exePath, err := m.resolveWorkerExePath()
+	if err != nil {
+		exePath = m.exePath
+	}
+	lay, cw, ch, dark, curOn, hasTgt, locked, status := m.buildLiveCanvasSnapshot(prefs)
+	return m.liveCanvas.EnsureRunning(exePath, m.job, func(c *liveCanvasChannel) {
+		c.SetLayoutAndOptions(
+			lay.MainHWND,
+			lay.HostVisible,
+			lay.MainLeft, lay.MainTop, lay.MainRight, lay.MainBottom,
+			lay.StageX, lay.StageY, lay.StageX+lay.StageW, lay.StageY+lay.StageH,
+			cw, ch,
+			dark,
+			curOn,
+			hasTgt,
+			locked,
+			status,
+		)
+	})
+}
+
+func (m *Manager) pushLiveCanvasMetadata() {
+	if m.liveCanvas == nil {
+		return
+	}
+	ch := m.liveCanvas.Channel()
+	if ch == nil {
+		return
+	}
+	prefs := m.store.Preferences()
+	lay, cw, chPx, dark, curOn, hasTgt, locked, status := m.buildLiveCanvasSnapshot(prefs)
+	ch.SetLayoutAndOptions(
+		lay.MainHWND,
+		lay.HostVisible,
+		lay.MainLeft, lay.MainTop, lay.MainRight, lay.MainBottom,
+		lay.StageX, lay.StageY, lay.StageX+lay.StageW, lay.StageY+lay.StageH,
+		cw, chPx,
+		dark,
+		curOn,
+		hasTgt,
+		locked,
+		status,
+	)
+}
+
+func (m *Manager) nudgeLiveCapture() {
+	if m.liveMirror != nil {
+		m.liveMirror.Nudge()
+	}
+}
+
+func (m *Manager) notifyLiveCaptureFrame() {
+	if ch := m.liveCanvas.Channel(); ch != nil && m.liveFrames != nil {
+		wrote := m.liveFrames.ReadFrame(func(pix []byte, fw, fh int, _ uint64, _ string) {
+			ch.PublishBGRA(pix, fw, fh)
+		})
+		if !wrote {
+			ch.PublishBGRA(nil, 0, 0)
+		}
+	}
+	if !m.store.Preferences().LiveCaptureBackdrop {
+		return
+	}
+	m.mu.RLock()
+	hooks := m.hooks
+	m.mu.RUnlock()
+	if hooks != nil {
+		hooks.OnLiveCaptureFrame()
+	}
+}
+
+func (m *Manager) notifyLiveCaptureConfigChanged() {
+	m.mu.RLock()
+	hooks := m.hooks
+	m.mu.RUnlock()
+	if hooks != nil {
+		hooks.OnLiveCaptureConfigChanged()
+	}
+}
+
+func (m *Manager) resolveLiveMirrorTarget() liveMirrorTarget {
+	prefs := m.store.Preferences()
+	if !prefs.LiveCaptureEnabled {
+		return liveMirrorTarget{Enabled: false}
+	}
+
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	targetID := m.liveCaptureLockedSessionID
+	if targetID == "" {
+		targetID = m.activeSessionID
+	}
+	if targetID == "" {
+		return liveMirrorTarget{Enabled: true}
+	}
+	for _, ms := range m.sessions {
+		if ms.view.ID != targetID {
+			continue
+		}
+		lbl := ms.view.Remark
+		if lbl == "" {
+			lbl = ms.view.Username
+		}
+		if ms.shm == nil || ms.view.Stage == "browser_login" || ms.view.Stage == "error" {
+			return liveMirrorTarget{
+				Enabled:   true,
+				SessionID: ms.view.ID,
+				Label:     lbl,
+			}
+		}
+		return liveMirrorTarget{
+			Enabled:   true,
+			SessionID: ms.view.ID,
+			Label:     lbl,
+			HWND:      ms.shm.FlashHostHWND(),
+		}
+	}
+	return liveMirrorTarget{Enabled: true}
+}
+
+func (m *Manager) LiveCaptureState() LiveCaptureStatus {
+	caps := ProbeWGCCapabilities()
+	var rt liveMirrorRuntimeState
+	if m.liveMirror != nil {
+		rt = m.liveMirror.RuntimeState()
+	}
+	var canvasActive, canvasReady bool
+	var canvasErr string
+	if m.liveCanvas != nil {
+		canvasActive, canvasReady, canvasErr = m.liveCanvas.Info()
+	}
+	prefs := m.store.Preferences()
+	cw, ch := ParseLiveCaptureResolution(prefs.LiveCaptureResolution)
+
+	m.mu.RLock()
+	lockedID := m.liveCaptureLockedSessionID
+	activeID := m.activeSessionID
+	targetID := rt.TargetSessionID
+	targetLabel := rt.TargetLabel
+	if prefs.LiveCaptureEnabled && targetID == "" {
+		wantID := lockedID
+		if wantID == "" {
+			wantID = activeID
+		}
+		for _, ms := range m.sessions {
+			if ms.view.ID == wantID {
+				targetID = ms.view.ID
+				targetLabel = ms.view.Remark
+				if targetLabel == "" {
+					targetLabel = ms.view.Username
+				}
+				break
+			}
+		}
+	}
+	m.mu.RUnlock()
+
+	borderless := caps.Borderless
+	if rt.Running {
+		borderless = rt.Borderless
+	}
+	lastErr := rt.LastError
+	if lastErr == "" {
+		lastErr = canvasErr
+	}
+	targetIsActive := targetID != "" && targetID == activeID
+	return LiveCaptureStatus{
+		Supported:       caps.Supported,
+		Borderless:      borderless,
+		Running:         rt.Running,
+		CanvasReady:     canvasActive && canvasReady,
+		CanvasTitle:     liveCanvasWindowTitle,
+		CanvasWidth:     cw,
+		CanvasHeight:    ch,
+		CursorActive:    prefs.LiveCaptureEnabled && prefs.LiveCaptureCursor && targetIsActive,
+		TargetSessionID: targetID,
+		TargetLabel:     targetLabel,
+		LockedSessionID: lockedID,
+		LastError:       lastErr,
+	}
+}
+
+// SetLiveCaptureEnabled toggles out-of-band WGC live capture onto the tucked fixed-size canvas
+// ("DDT Hub 直播画布") without restarting or touching any Flash worker process.
+func (m *Manager) SetLiveCaptureEnabled(enabled bool) (account.Preferences, error) {
+	if enabled && !ProbeWGCCapabilities().Supported {
+		return m.store.Preferences(), errors.New("当前 Windows 版本不支持窗口采集（需要 Windows 10 1903 及以上版本）")
+	}
+	p, err := m.store.UpdatePreferences(func(pref *account.Preferences) {
+		pref.LiveCaptureEnabled = enabled
+		if !enabled {
+			pref.LiveCaptureBackdrop = false
+		}
+	})
+	if err != nil {
+		return p, err
+	}
+
+	m.mu.Lock()
+	if !enabled {
+		m.liveCaptureLockedSessionID = ""
+	}
+	m.syncWorkersBackgroundCaptureLocked(p)
+	m.mu.Unlock()
+
+	if err := m.syncLiveCanvasHost(p); err != nil && enabled {
+		log.Printf("[live-capture] live canvas launch error: %v", err)
+	}
+
+	m.nudgeLiveCapture()
+	m.notifyLiveCaptureConfigChanged()
+	m.BroadcastState()
+	return p, nil
+}
+
+// SetLiveCaptureResolution updates the fixed 5:3 output resolution of "DDT Hub 直播画布".
+func (m *Manager) SetLiveCaptureResolution(preset string) (account.Preferences, error) {
+	norm := strings.ToLower(strings.TrimSpace(preset))
+	switch norm {
+	case "1000x600", "1250x750", "1500x900":
+	default:
+		return m.store.Preferences(), errors.New("不支持的直播画布分辨率预设")
+	}
+	p, err := m.store.UpdatePreferences(func(pref *account.Preferences) {
+		pref.LiveCaptureResolution = norm
+	})
+	if err != nil {
+		return p, err
+	}
+	m.pushLiveCanvasMetadata()
+	m.BroadcastState()
+	return p, nil
+}
+
+// SetLiveCaptureBackdrop toggles mirroring captured frames onto mainHWND's right-side backdrop as a fallback.
+func (m *Manager) SetLiveCaptureBackdrop(enabled bool) (account.Preferences, error) {
+	if enabled && !ProbeWGCCapabilities().Supported {
+		return m.store.Preferences(), errors.New("当前 Windows 版本不支持窗口采集（需要 Windows 10 1903 及以上版本）")
+	}
+	p, err := m.store.UpdatePreferences(func(pref *account.Preferences) {
+		pref.LiveCaptureBackdrop = enabled
+		if enabled {
+			pref.LiveCaptureEnabled = true
+		}
+	})
+	if err != nil {
+		return p, err
+	}
+
+	m.mu.RLock()
+	m.syncWorkersBackgroundCaptureLocked(p)
+	m.mu.RUnlock()
+
+	_ = m.syncLiveCanvasHost(p)
+	m.nudgeLiveCapture()
+	m.notifyLiveCaptureConfigChanged()
+	m.BroadcastState()
+	return p, nil
+}
+
+// SetLiveCaptureCursor toggles live mouse cursor rendering on "DDT Hub 直播画布".
+func (m *Manager) SetLiveCaptureCursor(enabled bool) (account.Preferences, error) {
+	p, err := m.store.UpdatePreferences(func(pref *account.Preferences) {
+		pref.LiveCaptureCursor = enabled
+	})
+	if err != nil {
+		return p, err
+	}
+	m.pushLiveCanvasMetadata()
+	m.BroadcastState()
+	return p, nil
+}
+
+// SetLiveCaptureLock locks live capture output to a specific running session (or clears lock when sessionID=="").
+// Locking a session automatically enables LiveCaptureEnabled and keeps only that session parked/capturable when in background.
+func (m *Manager) SetLiveCaptureLock(sessionID string) error {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID != "" && !ProbeWGCCapabilities().Supported {
+		return errors.New("当前 Windows 版本不支持窗口采集（需要 Windows 10 1903 及以上版本）")
+	}
+	m.mu.RLock()
+	if sessionID != "" {
+		found := false
+		for _, ms := range m.sessions {
+			if ms.view.ID == sessionID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			m.mu.RUnlock()
+			return errors.New("目标账号会话不存在或已退出")
+		}
+	}
+	m.mu.RUnlock()
+
+	prefs := m.store.Preferences()
+	if sessionID != "" && !prefs.LiveCaptureEnabled {
+		updated, err := m.store.UpdatePreferences(func(p *account.Preferences) {
+			p.LiveCaptureEnabled = true
+		})
+		if err != nil {
+			return err
+		}
+		prefs = updated
+	}
+
+	m.mu.Lock()
+	m.liveCaptureLockedSessionID = sessionID
+	m.syncWorkersBackgroundCaptureLocked(prefs)
+	m.mu.Unlock()
+
+	_ = m.syncLiveCanvasHost(prefs)
+	m.pushLiveCanvasMetadata()
+	m.nudgeLiveCapture()
+	m.notifyLiveCaptureConfigChanged()
+	m.BroadcastState()
+	return nil
 }
 
 // SetFontEnhance persists whether newly launched Flash worker processes upgrade legacy SimSun to Microsoft YaHei UI.
@@ -2195,6 +2735,7 @@ func (m *Manager) notifyThemeChanged() {
 	if hooks != nil {
 		hooks.OnThemeChanged(st)
 	}
+	m.pushLiveCanvasMetadata()
 	m.BroadcastState()
 }
 

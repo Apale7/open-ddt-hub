@@ -39,6 +39,8 @@ func (h *themeTestHooks) OnThemeChanged(st theme.State) {
 	h.themeChanges.Add(1)
 	h.lastActiveID.Store(st.ActiveID)
 }
+func (h *themeTestHooks) OnLiveCaptureFrame()                        {}
+func (h *themeTestHooks) OnLiveCaptureConfigChanged()                {}
 func (h *themeTestHooks) ApplyWindowPreset(string)                   {}
 func (h *themeTestHooks) OpenSettingsWindow(string)                  {}
 func (h *themeTestHooks) PickOCXFile() (string, error)               { return "", nil }

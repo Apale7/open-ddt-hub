@@ -535,6 +535,31 @@ function browserStageLabel(ch?: string): string {
   return id === '4399_classic' || id === '7road_classic' ? '等待登录' : '登录/选服'
 }
 
+const EXTERNAL_SESSION_ERROR_CODES = new Set([
+  'resolve_timeout',
+  'login_timeout',
+  'dns_failed',
+  'connection_refused',
+  'network_reset',
+  'server_http_error',
+  'resolve_http_error',
+  'login_network_error',
+  'resolve_failed',
+  'edgeone_challenge',
+  'password_rejected',
+  'user_not_found',
+  'login_rejected',
+  'not_logged_in',
+  'empty_credentials',
+  'canceled',
+  'worker_closed',
+])
+
+function shouldShowExportLogForSession(s: SessionView): boolean {
+  if (!s.error_code) return true
+  return !EXTERNAL_SESSION_ERROR_CODES.has(s.error_code)
+}
+
 function browserReloadLabel(ch?: string, stage?: string): string {
   const id = normalizeChannel(ch)
   if (id === '4399_classic' || (id === '7road_classic' && stage === 'browser_login')) return '刷新 / 重新进服'
@@ -1391,10 +1416,37 @@ function onSessionAuxClick(ev: MouseEvent, sid: string) {
   }
 }
 
+function isLiveLockedSession(sid: string): boolean {
+  return Boolean(
+    prefs.value?.live_capture_enabled &&
+      state.value?.live_capture?.locked_session_id &&
+      state.value.live_capture.locked_session_id === sid
+  )
+}
+
+async function onToggleLiveCaptureLock(s: SessionView) {
+  closeContextMenu()
+  try {
+    if (isLiveLockedSession(s.id)) {
+      await api.setLiveCaptureLock('')
+      notify('已取消直播画面锁定（切回跟随当前账号）')
+    } else {
+      await api.setLiveCaptureLock(s.id)
+      notify(`已锁定直播画面：${accountLabel(s.remark, s.username)}`)
+    }
+  } catch (e) {
+    notify((e as Error).message, true)
+  }
+}
+
 function openSessionContextMenu(ev: MouseEvent, s: SessionView) {
   ctxMenu.value.visible = false
-  const menuW = 152
-  const menuH = (state.value?.session_order_customized ? 160 : 128) + (s.has_secondary_password ? 30 : 0)
+  const menuW = 160
+  const hasLiveAction = s.stage !== 'browser_login' && (state.value?.live_capture?.supported ?? true)
+  const menuH =
+    (state.value?.session_order_customized ? 160 : 128) +
+    (s.has_secondary_password ? 30 : 0) +
+    (hasLiveAction ? 30 : 0)
   const x = Math.max(4, Math.min(window.innerWidth - menuW - 4, ev.clientX))
   const y = Math.max(4, Math.min(window.innerHeight - menuH - 4, ev.clientY))
   sessCtxMenu.value = {
@@ -2733,7 +2785,7 @@ function stageDotClass(s: SessionView): string {
             :key="s.id"
             :data-ddt-part="isTurnAlert(s) ? 'turn-alert' : 'rail-session'"
             :data-ddt-state="isTurnAlert(s) ? 'turn-alert' : s.active ? 'active' : s.stage === 'error' ? 'error' : undefined"
-            :title="`${accountLabel(s.remark, s.username)} · ${s.server_name} (Ctrl+${idx + 1} · 中键退出)${s.stage === 'browser_login' ? ` · ${browserStageLabel(s.channel)}` : ''}${s.speed_enabled && s.effective_speed !== 1 ? ` · 变速 ${formatSpeedChip(s.effective_speed)}` : ''}${isTurnAlert(s) ? ` · 轮到出手 (${sessionTurnRemaining(s)}s)` : ''}`"
+            :title="`${accountLabel(s.remark, s.username)} · ${s.server_name} (Ctrl+${idx + 1} · 中键退出)${s.stage === 'browser_login' ? ` · ${browserStageLabel(s.channel)}` : ''}${s.speed_enabled && s.effective_speed !== 1 ? ` · 变速 ${formatSpeedChip(s.effective_speed)}` : ''}${isLiveLockedSession(s.id) ? ' · 已锁定直播画面' : ''}${isTurnAlert(s) ? ` · 轮到出手 (${sessionTurnRemaining(s)}s)` : ''}`"
             class="relative w-[40px] h-[38px] rounded-[var(--ddt-radius-sm)] flex flex-col items-center justify-center transition shrink-0 cursor-pointer"
             :class="[
               isTurnAlert(s)
@@ -2779,6 +2831,11 @@ function stageDotClass(s: SessionView): string {
             <span
               v-else-if="s.stage !== 'online'"
               class="absolute -top-0.5 -right-0.5 w-2 h-2 bg-amber-500 animate-pulse"
+            />
+            <span
+              v-if="isLiveLockedSession(s.id)"
+              class="absolute -bottom-0.5 -right-0.5 w-2 h-2 rounded-full bg-rose-500 ring-1 ring-[var(--ddt-bg-card)]"
+              title="已锁定为直播输出画面"
             />
           </button>
 
@@ -3023,6 +3080,14 @@ function stageDotClass(s: SessionView): string {
 
             <div class="flex items-center gap-0.5 shrink-0" @mousedown.stop @auxclick.stop>
               <span
+                v-if="isLiveLockedSession(s.id)"
+                class="px-1 rounded-[var(--ddt-radius-sm)] bg-rose-500/15 text-rose-500 text-[10px] leading-[15px] font-medium flex items-center gap-0.5"
+                title="已锁定为直播输出画面（切到其他账号不会改变直播画面，右键可取消）"
+              >
+                <span class="w-1.5 h-1.5 rounded-full bg-rose-500" />
+                <span>直播</span>
+              </span>
+              <span
                 v-if="s.speed_enabled && s.effective_speed && s.effective_speed !== 1"
                 class="px-1 rounded-[var(--ddt-radius-sm)] font-mono text-[10px] leading-[15px]"
                 :class="
@@ -3095,18 +3160,29 @@ function stageDotClass(s: SessionView): string {
 
           <div
             v-if="s.stage === 'error' && s.error"
-            class="pl-6 pr-1.5 py-0.5 text-[11px] text-[var(--ddt-danger-text)] bg-[var(--ddt-danger-bg)] border-b border-[var(--ddt-danger-border)] flex items-center justify-between gap-1.5"
+            class="pl-6 pr-1.5 py-1 text-[11px] text-[var(--ddt-danger-text)] bg-[var(--ddt-danger-bg)] border-b border-[var(--ddt-danger-border)] flex flex-col gap-1"
             :title="s.error"
           >
-            <span class="truncate min-w-0">{{ s.error }}</span>
-            <button
-              type="button"
-              class="shrink-0 px-1.5 py-[1px] rounded-[2px] text-[10px] border border-[var(--ddt-danger-border)] bg-[var(--ddt-bg-card)]/80 hover:bg-[var(--ddt-bg-card)] text-[var(--ddt-danger-text)] cursor-pointer"
-              title="导出完整脱敏错误日志 (.txt) 用于排查"
-              @click.stop="onExportErrorLog"
-            >
-              导出日志
-            </button>
+            <span class="truncate leading-tight">{{ s.error }}</span>
+            <div class="flex items-center justify-end gap-1">
+              <button
+                type="button"
+                class="shrink-0 px-1.5 py-[1px] rounded-[2px] text-[10px] border border-[var(--ddt-danger-border)] bg-[var(--ddt-bg-card)]/85 hover:bg-[var(--ddt-bg-card)] text-[var(--ddt-danger-text)] cursor-pointer"
+                title="重新连接该账号"
+                @click.stop="onReloadSession(s.id)"
+              >
+                重试
+              </button>
+              <button
+                v-if="shouldShowExportLogForSession(s)"
+                type="button"
+                class="shrink-0 px-1.5 py-[1px] rounded-[2px] text-[10px] border border-[var(--ddt-danger-border)] bg-[var(--ddt-bg-card)]/85 hover:bg-[var(--ddt-bg-card)] text-[var(--ddt-danger-text)] cursor-pointer"
+                title="导出完整脱敏错误日志 (.txt) 用于排查"
+                @click.stop="onExportErrorLog"
+              >
+                导出日志
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -3514,10 +3590,24 @@ function stageDotClass(s: SessionView): string {
     <div
       v-if="sessCtxMenu.visible && sessCtxMenu.session"
       data-ddt-part="context-menu"
-      class="fixed z-50 w-[152px] py-1 bg-[var(--ddt-bg-menu)] border border-[var(--ddt-border-strong)] text-[var(--ddt-text-primary)] rounded-[var(--ddt-radius-md)] shadow-[var(--ddt-shadow-menu)] text-[12px]"
+      class="fixed z-50 w-[160px] py-1 bg-[var(--ddt-bg-menu)] border border-[var(--ddt-border-strong)] text-[var(--ddt-text-primary)] rounded-[var(--ddt-radius-md)] shadow-[var(--ddt-shadow-menu)] text-[12px]"
       :style="{ left: `${sessCtxMenu.x}px`, top: `${sessCtxMenu.y}px` }"
       @click.stop
     >
+      <button
+        v-if="sessCtxMenu.session.stage !== 'browser_login' && (state?.live_capture?.supported ?? true)"
+        type="button"
+        class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-2 cursor-pointer"
+        @click="onToggleLiveCaptureLock(sessCtxMenu.session)"
+      >
+        <Icon
+          name="video"
+          :size="12"
+          :class="isLiveLockedSession(sessCtxMenu.session.id) ? 'text-rose-500' : 'text-[var(--ddt-accent)]'"
+        />
+        <span>{{ isLiveLockedSession(sessCtxMenu.session.id) ? '取消直播锁定' : '锁定为直播画面' }}</span>
+      </button>
+
       <button
         v-if="sessCtxMenu.session.has_secondary_password"
         type="button"

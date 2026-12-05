@@ -106,6 +106,12 @@ const showDiagPreview = ref(false)
 const diagText = ref('')
 let copiedDiagTimer: number | undefined
 
+const LIVE_RESOLUTION_PRESETS: { key: '1000x600' | '1250x750' | '1500x900'; label: string; sub: string }[] = [
+  { key: '1000x600', label: '1000 × 600', sub: '标准 · 推荐' },
+  { key: '1250x750', label: '1250 × 750', sub: '高清 1.25×' },
+  { key: '1500x900', label: '1500 × 900', sub: '超清 1.5×' },
+]
+
 // Hotkey recorder state
 type HotkeyTarget = 'speed' | 'guides' | 'power_table' | 'prev_session' | 'next_session'
 const recordingTarget = ref<HotkeyTarget | null>(null)
@@ -189,6 +195,29 @@ const activeBgSyncDesc = computed(() => BG_SYNC_MODES.find((m) => m.key === acti
 const activeSessionId = computed(() => state.value?.active_session_id || '')
 const activeSession = computed(() => state.value?.sessions.find((s) => s.id === activeSessionId.value) || null)
 const activeInBattle = computed(() => Boolean(activeSession.value?.stage === 'online' && activeSession.value?.in_battle))
+const liveCapture = computed(() => state.value?.live_capture)
+const lockableSessions = computed(() =>
+  (state.value?.sessions || []).filter((s) => s.stage !== 'browser_login' && s.stage !== 'error')
+)
+
+function sessionDisplayLabel(s: { remark?: string; username: string; server_short?: string }) {
+  const name = (s.remark || '').trim() || s.username
+  return s.server_short ? `${name} [${s.server_short}]` : name
+}
+
+async function onSetLiveCaptureLock(sessionID: string) {
+  try {
+    await api.setLiveCaptureLock(sessionID)
+    if (sessionID) {
+      const found = lockableSessions.value.find((s) => s.id === sessionID)
+      notify(`已锁定直播画面：${found ? sessionDisplayLabel(found) : '指定账号'}`)
+    } else {
+      notify('已切回「跟随当前账号」直播视角')
+    }
+  } catch (e) {
+    notify((e as Error).message, true)
+  }
+}
 
 watch(activeTab, (tab) => {
   edition.trackPV(`settings_${tab}`)
@@ -601,7 +630,12 @@ async function onExportErrorLog() {
             </button>
           </div>
           <p class="text-[11px] text-[var(--ddt-text-muted)]">
-            多开挂机在后台的非活跃账号会自动降为「低画质」以节省 CPU 资源，切回前台瞬间恢复。
+            <template v-if="prefs?.background_capture">
+              当前已开启「后台画面保活」，后台账号将保持当前画质并持续渲染。
+            </template>
+            <template v-else>
+              多开挂机在后台的非活跃账号会自动降为「低画质」以节省 CPU 资源，切回前台瞬间恢复。
+            </template>
           </p>
         </section>
 
@@ -609,9 +643,11 @@ async function onExportErrorLog() {
         <section class="space-y-2 pb-4 border-b border-[var(--ddt-border)]">
           <div class="flex items-center justify-between">
             <span class="font-medium text-[var(--ddt-text-primary)]">后台同步（防后台降帧）</span>
-            <span class="text-[11px] text-[var(--ddt-accent)]">实时热切生效</span>
+            <span class="text-[11px] text-[var(--ddt-accent)]">
+              {{ prefs?.background_capture ? '已由后台画面保活接管' : '实时热切生效' }}
+            </span>
           </div>
-          <div class="grid grid-cols-3 gap-1.5">
+          <div class="grid grid-cols-3 gap-1.5" :class="prefs?.background_capture ? 'opacity-65' : ''">
             <button
               v-for="m in BG_SYNC_MODES"
               :key="m.key"
@@ -640,6 +676,294 @@ async function onExportErrorLog() {
           <p class="text-[11px] text-[var(--ddt-text-muted)] leading-relaxed">
             {{ activeBgSyncDesc }}
           </p>
+        </section>
+
+        <!-- Background Capture / Keep-Alive (Live Hot-Switch) -->
+        <section class="space-y-2 pb-4 border-b border-[var(--ddt-border)]">
+          <label
+            class="flex items-center justify-between gap-3 cursor-pointer"
+            title="开启后后台与最小化账号会持续渲染画面，将增加 CPU/GPU 性能损耗与功耗，如无必要请勿开启。"
+          >
+            <div>
+              <div class="flex items-center gap-1.5">
+                <span class="font-medium text-[var(--ddt-text-primary)]">后台画面保活</span>
+                <span
+                  v-if="prefs?.background_capture"
+                  class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] text-[10px] font-normal bg-[var(--ddt-accent-soft)] text-[var(--ddt-accent)]"
+                >
+                  已开启
+                </span>
+                <span v-else class="text-[11px] text-[var(--ddt-accent)] font-normal">实时热切</span>
+              </div>
+              <p class="text-[11px] text-[var(--ddt-text-muted)] mt-0.5">
+                开启后会增加性能损耗与功耗，如无必要请勿开启
+              </p>
+            </div>
+            <input
+              type="checkbox"
+              class="w-4 h-4 accent-[var(--ddt-accent)] cursor-pointer shrink-0"
+              :checked="prefs?.background_capture ?? false"
+              @change="
+                patchPref(
+                  { background_capture: ($event.target as HTMLInputElement).checked },
+                  ($event.target as HTMLInputElement).checked ? '已开启后台画面保活' : '已关闭后台画面保活'
+                )
+              "
+            />
+          </label>
+        </section>
+
+        <!-- Live Stream Window Capture (Douyin Live Companion / OBS) -->
+        <section class="space-y-2.5 pb-4 border-b border-[var(--ddt-border)]">
+          <label
+            class="flex items-center justify-between gap-3"
+            :class="liveCapture && !liveCapture.supported ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'"
+          >
+            <div>
+              <div class="flex items-center gap-1.5 flex-wrap">
+                <span class="font-medium text-[var(--ddt-text-primary)]">直播 / 录屏窗口采集（抖音伴侣 / OBS）</span>
+                <span
+                  v-if="liveCapture && !liveCapture.supported"
+                  class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] text-[10px] font-normal bg-[var(--ddt-bg-subtle)] text-[var(--ddt-text-muted)]"
+                >
+                  系统不支持
+                </span>
+                <span
+                  v-else-if="prefs?.live_capture_enabled && liveCapture?.running"
+                  class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] text-[10px] font-normal bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                >
+                  实时输出中
+                </span>
+                <span
+                  v-else-if="prefs?.live_capture_enabled"
+                  class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] text-[10px] font-normal bg-[var(--ddt-accent-soft)] text-[var(--ddt-accent)]"
+                >
+                  画布就绪
+                </span>
+                <span v-else class="text-[11px] text-[var(--ddt-accent)] font-normal">贴背隐身 · 固定画幅 · 带鼠标</span>
+              </div>
+              <p class="text-[11px] text-[var(--ddt-text-muted)] mt-0.5 leading-relaxed">
+                在后台独立进程维护固定 5:3 纯净窗口「DDT Hub 直播画布」（自动藏在主窗口正后方不打扰），缩放主窗口不影响采集大小，自带鼠标且不介入游戏输入。
+              </p>
+            </div>
+            <input
+              type="checkbox"
+              class="w-4 h-4 accent-[var(--ddt-accent)] shrink-0"
+              :class="liveCapture && !liveCapture.supported ? 'cursor-not-allowed' : 'cursor-pointer'"
+              :disabled="Boolean(liveCapture && !liveCapture.supported)"
+              :checked="prefs?.live_capture_enabled ?? false"
+              @change="
+                patchPref(
+                  { live_capture_enabled: ($event.target as HTMLInputElement).checked },
+                  ($event.target as HTMLInputElement).checked ? '已开启直播窗口采集画布' : '已关闭直播窗口采集'
+                )
+              "
+            />
+          </label>
+
+          <p
+            v-if="liveCapture && !liveCapture.supported"
+            class="text-[11px] text-[var(--ddt-warn-text)] bg-[var(--ddt-warn-bg)] border border-[var(--ddt-warn-border)] rounded-[var(--ddt-radius-md)] px-2.5 py-1.5"
+          >
+            当前 Windows 版本不支持 Windows Graphics Capture，需升级至 Windows 10 1903 及以上版本。
+          </p>
+
+          <div
+            v-else-if="prefs?.live_capture_enabled"
+            class="p-3 rounded-[var(--ddt-radius-md)] bg-[var(--ddt-bg-subtle)] border border-[var(--ddt-border)] space-y-3"
+          >
+            <!-- Runtime Status Pill -->
+            <div class="flex items-center justify-between gap-2 text-[11px]">
+              <div class="flex items-center gap-1.5 min-w-0">
+                <span
+                  class="w-2 h-2 rounded-full shrink-0"
+                  :class="liveCapture?.running ? 'bg-emerald-500' : liveCapture?.canvas_ready ? 'bg-sky-500' : 'bg-amber-500'"
+                />
+                <span class="truncate text-[var(--ddt-text-primary)]">
+                  <template v-if="liveCapture?.running">
+                    {{ liveCapture.canvas_title || 'DDT Hub 直播画布' }}（{{ liveCapture.canvas_width || 1000 }}×{{ liveCapture.canvas_height || 600 }}{{ liveCapture.cursor_active ? ' · 含鼠标' : '' }}）
+                  </template>
+                  <template v-else-if="liveCapture?.canvas_ready">
+                    画布窗口已就绪 · 等待登录游戏账号...
+                  </template>
+                  <template v-else>正在初始化直播画布窗口...</template>
+                </span>
+              </div>
+              <span class="shrink-0 text-[10px] text-[var(--ddt-text-muted)] max-w-[150px] truncate">
+                <template v-if="liveCapture?.locked_session_id">
+                  锁定：{{ liveCapture.target_label || '指定账号' }}
+                </template>
+                <template v-else-if="liveCapture?.target_label">
+                  跟随：{{ liveCapture.target_label }}
+                </template>
+                <template v-else>待命中</template>
+              </span>
+            </div>
+
+            <p
+              v-if="liveCapture && !liveCapture.borderless"
+              class="text-[11px] text-[var(--ddt-warn-text)] bg-[var(--ddt-warn-bg)] border border-[var(--ddt-warn-border)] rounded-[var(--ddt-radius-sm)] px-2 py-1"
+            >
+              当前 Win10 版本低于 21H1，采集时系统可能在游戏窗周围显示黄色边框（Win10 21H1+ / Win11 自动隐藏）。
+            </p>
+            <p
+              v-if="liveCapture?.last_error"
+              class="text-[11px] text-[var(--ddt-danger-text)] bg-[var(--ddt-danger-bg)] border border-[var(--ddt-danger-border)] rounded-[var(--ddt-radius-sm)] px-2 py-1 break-all"
+            >
+              {{ liveCapture.last_error }}
+            </p>
+
+            <!-- Usage Guide for Douyin Live Companion & OBS -->
+            <div class="rounded-[var(--ddt-radius-sm)] bg-[var(--ddt-bg-card)] border border-[var(--ddt-border)] p-2.5 space-y-1 text-[11px]">
+              <div class="font-medium text-[var(--ddt-text-primary)]">抖音直播伴侣 / OBS 窗口采集说明</div>
+              <ol class="list-decimal pl-4 space-y-1 text-[var(--ddt-text-secondary)] leading-relaxed">
+                <li>
+                  打开抖音直播伴侣「添加素材 → 窗口」或 OBS「来源 → 窗口采集」，选择
+                  <span class="font-semibold text-[var(--ddt-text-primary)]">「DDT Hub 直播画布」</span>
+                  <span class="text-[var(--ddt-text-muted)]">（若开启本开关前列表已打开，重开一次列表即可看到）</span>；
+                </li>
+                <li>
+                  该画布窗口会自动藏在 DDT Hub 主窗口正后方且不在任务栏占位，<span class="font-medium text-[var(--ddt-text-primary)]">不会遮挡或打扰游玩</span>；
+                </li>
+                <li>
+                  之后无论怎么拉伸/最大化主窗口、收起侧栏或开辅助线，采集到的画面尺寸始终锁死不变，且不暴露账号列表。
+                </li>
+              </ol>
+            </div>
+
+            <!-- Fixed Canvas Output Resolution -->
+            <div class="space-y-1.5">
+              <div class="flex items-center justify-between text-[11px]">
+                <span class="text-[var(--ddt-text-secondary)]">固定画布分辨率（独立于主窗口缩放）</span>
+                <span class="text-[10px] text-[var(--ddt-text-muted)]">固定 5:3 比例</span>
+              </div>
+              <div class="grid grid-cols-3 gap-1.5">
+                <button
+                  v-for="res in LIVE_RESOLUTION_PRESETS"
+                  :key="res.key"
+                  type="button"
+                  class="py-1.5 px-2 rounded-[var(--ddt-radius-sm)] border text-center transition cursor-pointer"
+                  :class="
+                    (prefs?.live_capture_resolution || '1000x600') === res.key
+                      ? 'bg-[var(--ddt-accent-soft)] border-[var(--ddt-accent)] text-[var(--ddt-text-on-active)]'
+                      : 'bg-[var(--ddt-bg-card)] border-[var(--ddt-border)] text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card-hover)]'
+                  "
+                  @click="patchPref({ live_capture_resolution: res.key }, `已将直播画布设为 ${res.label}`)"
+                >
+                  <div class="text-[11.5px] font-medium">{{ res.label }}</div>
+                  <div class="text-[10px] text-[var(--ddt-text-muted)] mt-0.5">{{ res.sub }}</div>
+                </button>
+              </div>
+              <p v-if="(prefs?.live_capture_resolution || '1000x600') !== '1000x600'" class="text-[10px] text-[var(--ddt-text-muted)]">
+                提示：当主窗口小于所选画布尺寸时，画布仍保持在主窗口后方不遮挡游戏，边缘可能轻微露出。
+              </p>
+            </div>
+
+            <!-- Target Policy: Follow Active vs Lock Single Session -->
+            <div class="space-y-1.5 pt-1 border-t border-[var(--ddt-border)]">
+              <div class="text-[11px] text-[var(--ddt-text-secondary)]">输出视角策略</div>
+              <div class="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  class="py-1.5 px-2 rounded-[var(--ddt-radius-sm)] border text-left transition cursor-pointer"
+                  :class="
+                    !liveCapture?.locked_session_id
+                      ? 'bg-[var(--ddt-accent-soft)] border-[var(--ddt-accent)] text-[var(--ddt-text-on-active)]'
+                      : 'bg-[var(--ddt-bg-card)] border-[var(--ddt-border)] text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card-hover)]'
+                  "
+                  @click="onSetLiveCaptureLock('')"
+                >
+                  <div class="text-[12px] font-medium">跟随当前账号</div>
+                  <div class="text-[10px] text-[var(--ddt-text-muted)] mt-0.5">切号自动切换，永不断流</div>
+                </button>
+                <button
+                  type="button"
+                  class="py-1.5 px-2 rounded-[var(--ddt-radius-sm)] border text-left transition"
+                  :class="
+                    liveCapture?.locked_session_id
+                      ? 'bg-[var(--ddt-accent-soft)] border-[var(--ddt-accent)] text-[var(--ddt-text-on-active)] cursor-pointer'
+                      : lockableSessions.length === 0
+                        ? 'bg-[var(--ddt-bg-card)] border-[var(--ddt-border)] text-[var(--ddt-text-muted)] opacity-60 cursor-not-allowed'
+                        : 'bg-[var(--ddt-bg-card)] border-[var(--ddt-border)] text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card-hover)] cursor-pointer'
+                  "
+                  :disabled="lockableSessions.length === 0 && !liveCapture?.locked_session_id"
+                  @click="
+                    !liveCapture?.locked_session_id &&
+                      lockableSessions.length > 0 &&
+                      onSetLiveCaptureLock(
+                        lockableSessions.find((s) => s.id === activeSessionId)?.id || lockableSessions[0].id
+                      )
+                  "
+                >
+                  <div class="text-[12px] font-medium">锁定单个账号</div>
+                  <div class="text-[10px] text-[var(--ddt-text-muted)] mt-0.5">切其他小号不改变直播画面</div>
+                </button>
+              </div>
+
+              <div v-if="liveCapture?.locked_session_id && lockableSessions.length > 0" class="flex items-center gap-2 pt-0.5">
+                <span class="text-[11px] text-[var(--ddt-text-muted)] shrink-0">锁定目标</span>
+                <select
+                  class="flex-1 min-w-0 h-7 px-2 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-input)] text-[12px] text-[var(--ddt-text-primary)] outline-none focus:border-[var(--ddt-accent)]"
+                  :value="liveCapture.locked_session_id"
+                  @change="onSetLiveCaptureLock(($event.target as HTMLSelectElement).value)"
+                >
+                  <option v-for="s in lockableSessions" :key="s.id" :value="s.id">
+                    {{ sessionDisplayLabel(s) }}
+                  </option>
+                </select>
+              </div>
+              <p v-if="liveCapture?.locked_session_id" class="text-[10px] text-[var(--ddt-text-muted)] leading-relaxed">
+                已自动仅对锁定账号开启后台保活，其他未锁定小号照常后台降耗；也可直接在侧栏已登录账号右键切换锁定。
+              </p>
+            </div>
+
+            <!-- Cursor & Main-Window Fallback Options -->
+            <div class="pt-2 border-t border-[var(--ddt-border)] space-y-2.5">
+              <label class="flex items-center justify-between gap-3 cursor-pointer">
+                <div>
+                  <div class="text-[12px] font-medium text-[var(--ddt-text-primary)]">
+                    在直播画布中绘制鼠标指针
+                  </div>
+                  <p class="text-[10.5px] text-[var(--ddt-text-muted)] mt-0.5 leading-relaxed">
+                    以 60Hz 同步绘制游戏内鼠标指针（自动跟随缩放坐标，锁定大号切去玩小号时自动隐藏防止串光）。
+                  </p>
+                </div>
+                <input
+                  type="checkbox"
+                  class="w-4 h-4 accent-[var(--ddt-accent)] cursor-pointer shrink-0"
+                  :checked="prefs?.live_capture_cursor ?? true"
+                  @change="
+                    patchPref(
+                      { live_capture_cursor: ($event.target as HTMLInputElement).checked },
+                      ($event.target as HTMLInputElement).checked ? '已开启直播画布鼠标绘制' : '已隐藏直播画布鼠标'
+                    )
+                  "
+                />
+              </label>
+
+              <label class="flex items-center justify-between gap-3 cursor-pointer">
+                <div>
+                  <div class="text-[12px] font-medium text-[var(--ddt-text-primary)]">
+                    同时同步到主窗口底板（备用）
+                  </div>
+                  <p class="text-[10.5px] text-[var(--ddt-text-muted)] mt-0.5 leading-relaxed">
+                    额外向 DDT Hub 主窗口底板同步画面；使用「DDT Hub 直播画布」时建议保持关闭以省资源。
+                  </p>
+                </div>
+                <input
+                  type="checkbox"
+                  class="w-4 h-4 accent-[var(--ddt-accent)] cursor-pointer shrink-0"
+                  :checked="prefs?.live_capture_backdrop ?? false"
+                  @change="
+                    patchPref(
+                      { live_capture_backdrop: ($event.target as HTMLInputElement).checked },
+                      ($event.target as HTMLInputElement).checked ? '已开启主窗口底板备用同步' : '已关闭主窗口底板备用同步'
+                    )
+                  "
+                />
+              </label>
+            </div>
+          </div>
         </section>
 
         <!-- Font Enhance -->

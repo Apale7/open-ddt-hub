@@ -39,6 +39,7 @@ type LaunchPayload struct {
 	InitialMuted       bool                       `json:"initial_muted"`
 	FlashQuality       string                     `json:"flash_quality"`                  // "low" | "medium" | "high" | "best"
 	BackgroundSyncMode string                     `json:"background_sync_mode,omitempty"` // "off" | "smart" | "always"
+	BackgroundCapture  bool                       `json:"background_capture,omitempty"`   // Keep background/minimized workers WS_VISIBLE for external capture
 	FontEnhance        bool                       `json:"font_enhance"`                   // true = Microsoft YaHei UI + AA, false = native SimSun
 	InitialSpeed      float64                    `json:"initial_speed,omitempty"`
 	OwnerHWND         uint64                     `json:"owner_hwnd,omitempty"`
@@ -64,6 +65,7 @@ type WorkerReport struct {
 	AttentionExplicit bool   `json:"attention_explicit,omitempty"` // true when fallback explicitly sets or clears Attention without Room
 	TurnCountdown     int    `json:"turn_countdown,omitempty"`     // initial seconds for this turn
 	TurnDeadlineMs    int64  `json:"turn_deadline_ms,omitempty"`   // unix ms deadline for local UI countdown
+	ProWorkerReport
 }
 
 func fillReportTurnFields(rep *WorkerReport, r protocol.RoomState) {
@@ -96,9 +98,9 @@ func RunWorker(shmName, reportURL, authToken string) int {
 		log.Printf("[worker] invalid launch payload: %v", err)
 		return 2
 	}
-	log.Printf("[worker] payload ok ch=%s srv=%s ocx=%s quality=%s bgsync=%s fontEnhance=%v speed=%.2f preResolved=%v",
+	log.Printf("[worker] payload ok ch=%s srv=%s ocx=%s quality=%s bgsync=%s bgcap=%v fontEnhance=%v speed=%.2f preResolved=%v",
 		payload.Channel, payload.ServerKey, filepath.Base(payload.OCXPath),
-		payload.FlashQuality, payload.BackgroundSyncMode, payload.FontEnhance,
+		payload.FlashQuality, payload.BackgroundSyncMode, payload.BackgroundCapture, payload.FontEnhance,
 		payload.InitialSpeed, payload.PreResolvedLaunch != nil)
 
 	// Explicitly bypass any system/env HTTP proxy when talking to our local 127.0.0.1 shell server.
@@ -220,6 +222,8 @@ func RunWorker(shmName, reportURL, authToken string) int {
 	var tcpKeyReady atomic.Bool
 	var movieSettled atomic.Bool
 	roomTracker := protocol.NewRoomTracker()
+	extObs := startWorkerExtObserver(bridge, authToken, sendReport)
+	defer extObs.Close()
 	turnFallback := newFlashCallTurnFallback()
 	bgPolicy := newBgSyncPolicy(time.Now())
 	syncCh := make(chan struct{}, 1)
@@ -235,6 +239,7 @@ func RunWorker(shmName, reportURL, authToken string) int {
 	go func() {
 		for ev := range evCh {
 			now := time.Now()
+			extObs.Observe(ev)
 			roomSt, roomChanged := roomTracker.HandleEvent(ev)
 			switch ev.Type {
 			case protocol.EventTCPConnected:
@@ -403,9 +408,15 @@ func RunWorker(shmName, reportURL, authToken string) int {
 	lastFocusSeq := uint32(0)
 	var lastHK flashhost.HotkeyBindings
 	lastSpeedCenti := flashhost.SpeedToCenti(initSpeed)
+	const (
+		presentHidden int = iota
+		presentForeground
+		presentParkedBehind
+		presentParkedOffscreen
+	)
 	lastSettled := false
 	lastBgSync := true
-	isVisible := false
+	presentMode := presentHidden
 	highResTimer := false
 	powerThrottleDisabled := false
 	defer func() {
@@ -465,17 +476,18 @@ func RunWorker(shmName, reportURL, authToken string) int {
 		active := fc.IsActive()
 		focusSeq := fc.FocusSeq()
 		foreground := active && hostVisible
+		bgCapture := fc.BackgroundCapture()
 
-		// Toggle in-process Flash 19 invisible-window anti-throttle BEFORE HideOwned() so transitioning
-		// from foreground -> background under active sync has zero dropped/throttled frames.
-		wantBgSync := !foreground && bgPolicy.ShouldSync(time.Now(), fc.BackgroundSyncMode())
+		// Toggle in-process Flash 19 invisible-window anti-throttle BEFORE HideOwned() / ParkCapturableBackground()
+		// so transitioning from foreground -> background under active sync or capture has zero dropped/throttled frames.
+		wantBgSync := !foreground && (bgCapture || bgPolicy.ShouldSync(time.Now(), fc.BackgroundSyncMode()))
 		if wantBgSync != lastBgSync {
 			host.SetBackgroundSyncActive(wantBgSync)
 			lastBgSync = wantBgSync
 		}
 
 		// Enable 1ms Windows multimedia timer & opt out of Win10/11 EcoQoS while foreground,
-		// actively background-syncing (boot loading guard / smart room-battle / always), or non-1.0x speed.
+		// actively background-syncing (boot loading guard / smart room-battle / always / background capture), or non-1.0x speed.
 		wantPerfBoost := foreground || wantBgSync || wantSpeedCenti != flashhost.DefaultSpeedCenti
 		if wantPerfBoost != highResTimer {
 			if wantPerfBoost {
@@ -493,10 +505,45 @@ func RunWorker(shmName, reportURL, authToken string) int {
 		}
 
 		if !foreground {
+			if bgCapture {
+				// Preserve configured Flash quality while background-capturable so switching tabs never alters pixels mid-script.
+				wantQuality := fc.FlashQuality()
+				if wantQuality != lastQuality {
+					if err := host.SetQuality2(FlashQualityName(wantQuality)); err == nil {
+						lastQuality = wantQuality
+					}
+				}
+				dockBehind := hostVisible && mainHWND != 0 && sw > 0 && sh > 0
+				wantMode := presentParkedOffscreen
+				if dockBehind {
+					wantMode = presentParkedBehind
+				}
+				parkW, parkH := sw, sh
+				if parkW <= 0 || parkH <= 0 {
+					parkW, parkH = lastSW, lastSH
+				}
+				if parkW <= 0 || parkH <= 0 {
+					parkW, parkH = FrameWidth, FrameHeight
+				}
+				needPark := presentMode != wantMode || mainHWND != lastMainHWND ||
+					(dockBehind && (sx != lastSX || sy != lastSY || parkW != lastSW || parkH != lastSH)) ||
+					(!dockBehind && (parkW != lastSW || parkH != lastSH)) ||
+					host.NeedsParkedBackgroundRepair(mainHWND, dockBehind, int(sx), int(sy), int(parkW), int(parkH))
+				if needPark {
+					host.ParkCapturableBackground(mainHWND, dockBehind, int(sx), int(sy), int(parkW), int(parkH))
+					presentMode = wantMode
+					lastMainHWND = mainHWND
+					if dockBehind {
+						lastSX, lastSY = sx, sy
+					}
+					lastSW, lastSH = parkW, parkH
+				}
+				return
+			}
 			// Hide FIRST before lowering quality so outgoing frames never visibly drop quality on screen.
-			if isVisible {
+			if presentMode != presentHidden {
 				host.HideOwned()
-				isVisible = false
+				presentMode = presentHidden
 			}
 			if lastQuality != FlashQualityLow {
 				if err := host.SetQuality2(FlashQualityName(FlashQualityLow)); err == nil {
@@ -521,10 +568,10 @@ func RunWorker(shmName, reportURL, authToken string) int {
 		}
 
 		wantFocus := focusSeq != lastFocusSeq
-		needRepair := isVisible && host.NeedsDirectNativeRepair(mainHWND)
-		if sw > 0 && sh > 0 && (!isVisible || needRepair || sx != lastSX || sy != lastSY || sw != lastSW || sh != lastSH || mainHWND != lastMainHWND || wantFocus) {
+		needRepair := presentMode == presentForeground && host.NeedsDirectNativeRepair(mainHWND)
+		if sw > 0 && sh > 0 && (presentMode != presentForeground || needRepair || sx != lastSX || sy != lastSY || sw != lastSW || sh != lastSH || mainHWND != lastMainHWND || wantFocus) {
 			host.ApplyDirectNativeRect(mainHWND, int(sx), int(sy), int(sw), int(sh), wantFocus)
-			isVisible = true
+			presentMode = presentForeground
 			lastSX, lastSY, lastSW, lastSH = sx, sy, sw, sh
 			lastMainHWND = mainHWND
 			lastFocusSeq = focusSeq
@@ -533,7 +580,10 @@ func RunWorker(shmName, reportURL, authToken string) int {
 
 	// Present DirectNative Flash window cleanly above mainHWND BEFORE clearing the shell's loading placeholder.
 	syncState()
-	sendReport(WorkerReport{Stage: "online"})
+	sendReport(WorkerReport{
+		Stage:           "online",
+		ProWorkerReport: extObs.OnlineReport(),
+	})
 
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()

@@ -213,6 +213,8 @@ func (h *countingHooks) OnSessionStateUpdated()                                 
 func (h *countingHooks) OnSidebarLayoutChanged(int, bool)                          {}
 func (h *countingHooks) OnVisualPrefsChanged()                                     {}
 func (h *countingHooks) OnThemeChanged(theme.State)                                {}
+func (h *countingHooks) OnLiveCaptureFrame()                                       {}
+func (h *countingHooks) OnLiveCaptureConfigChanged()                               {}
 func (h *countingHooks) ApplyWindowPreset(string)                                  {}
 func (h *countingHooks) OpenSettingsWindow(string)                                 {}
 func (h *countingHooks) PickOCXFile() (string, error)                              { return "", nil }
@@ -1877,6 +1879,245 @@ func TestBackgroundSyncModePreferencesAndSHMHotSwitch(t *testing.T) {
 	}
 }
 
+func TestBackgroundCapturePreferencesAndSHMHotSwitch(t *testing.T) {
+	store, err := account.OpenStore(filepath.Join(t.TempDir(), "store.json"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	mgr, err := NewManager(store)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	uiFS, err := web.DistFS()
+	if err != nil {
+		t.Fatalf("DistFS: %v", err)
+	}
+	srv, err := StartServer(mgr, uiFS)
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+
+	if got := store.Preferences().BackgroundCapture; got {
+		t.Fatalf("expected default background_capture=false, got true")
+	}
+
+	fc1, err := worker.CreateFrameChannel(fmt.Sprintf("Local\\DDTHubTestBgCap1_%d", time.Now().UnixNano()))
+	if err != nil {
+		t.Fatalf("CreateFrameChannel 1: %v", err)
+	}
+	defer fc1.Close()
+	fc2, err := worker.CreateFrameChannel(fmt.Sprintf("Local\\DDTHubTestBgCap2_%d", time.Now().UnixNano()))
+	if err != nil {
+		t.Fatalf("CreateFrameChannel 2: %v", err)
+	}
+	defer fc2.Close()
+
+	mgr.mu.Lock()
+	mgr.activeSessionID = "sess_bgcap_1"
+	mgr.sessions = []*managedSession{
+		{view: SessionView{ID: "sess_bgcap_1", AccountID: "acc_bgcap_1", Stage: "online", Active: true}, shm: fc1},
+		{view: SessionView{ID: "sess_bgcap_2", AccountID: "acc_bgcap_2", Stage: "online", Active: false}, shm: fc2},
+	}
+	mgr.mu.Unlock()
+
+	for _, want := range []bool{true, false, true} {
+		body := `{"background_capture":false}`
+		if want {
+			body = `{"background_capture":true}`
+		}
+		resp, err := http.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(body))
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("POST /api/preferences (background_capture=%v) failed: err=%v resp=%v", want, err, resp)
+		}
+		var pref account.Preferences
+		_ = json.NewDecoder(resp.Body).Decode(&pref)
+		_ = resp.Body.Close()
+		if pref.BackgroundCapture != want {
+			t.Fatalf("expected persisted background_capture=%v, got %v", want, pref.BackgroundCapture)
+		}
+		if fc1.BackgroundCapture() != want || fc2.BackgroundCapture() != want {
+			t.Fatalf("expected live SHM background_capture=%v on all workers, got fc1=%v fc2=%v",
+				want, fc1.BackgroundCapture(), fc2.BackgroundCapture())
+		}
+	}
+}
+
+func TestLiveCaptureAPIAndSelectiveBackgroundKeepAlive(t *testing.T) {
+	if !ProbeWGCCapabilities().Supported {
+		t.Skip("WGC not supported on this host")
+	}
+
+	store, err := account.OpenStore(filepath.Join(t.TempDir(), "store.json"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	mgr, err := NewManager(store)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	hooks := &countingHooks{}
+	mgr.SetHooks(hooks)
+
+	srv, err := StartServer(mgr, nil)
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+
+	if p := store.Preferences(); p.LiveCaptureEnabled || p.LiveCaptureBackdrop || !p.LiveCaptureCursor || p.LiveCaptureResolution != "1000x600" {
+		t.Fatalf("unexpected live_capture defaults: enabled=%v backdrop=%v cursor=%v res=%q",
+			p.LiveCaptureEnabled, p.LiveCaptureBackdrop, p.LiveCaptureCursor, p.LiveCaptureResolution)
+	}
+
+	fc1, err := worker.CreateFrameChannel(fmt.Sprintf("Local\\DDTHubTestLive1_%d", time.Now().UnixNano()))
+	if err != nil {
+		t.Fatalf("CreateFrameChannel 1: %v", err)
+	}
+	defer fc1.Close()
+	fc2, err := worker.CreateFrameChannel(fmt.Sprintf("Local\\DDTHubTestLive2_%d", time.Now().UnixNano()))
+	if err != nil {
+		t.Fatalf("CreateFrameChannel 2: %v", err)
+	}
+	defer fc2.Close()
+
+	mgr.mu.Lock()
+	mgr.activeSessionID = "sess_live_1"
+	mgr.sessions = []*managedSession{
+		{view: SessionView{ID: "sess_live_1", AccountID: "acc_live_1", Username: "main_acc", Remark: "大号", Stage: "online", Active: true}, shm: fc1},
+		{view: SessionView{ID: "sess_live_2", AccountID: "acc_live_2", Username: "alt_acc", Remark: "小号", Stage: "online", Active: false}, shm: fc2},
+	}
+	mgr.mu.Unlock()
+
+	// 1. Locking a session automatically enables live_capture_enabled, creates the shared-memory canvas channel,
+	//    sets CursorEnabled=1 while locked session is active, and keeps ONLY locked sess_live_1 capturable.
+	lockResp, err := http.Post(srv.URL()+"/api/live-capture/lock", "application/json", bytes.NewBufferString(`{"session_id":"sess_live_1"}`))
+	if err != nil || lockResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/live-capture/lock failed: err=%v resp=%v", err, lockResp)
+	}
+	var lockRes struct {
+		OK          bool              `json:"ok"`
+		LiveCapture LiveCaptureStatus `json:"live_capture"`
+	}
+	_ = json.NewDecoder(lockResp.Body).Decode(&lockRes)
+	_ = lockResp.Body.Close()
+	if !lockRes.OK || lockRes.LiveCapture.LockedSessionID != "sess_live_1" || !lockRes.LiveCapture.CursorActive || lockRes.LiveCapture.CanvasWidth != 1000 {
+		t.Fatalf("unexpected lock result: %+v", lockRes)
+	}
+	if !store.Preferences().LiveCaptureEnabled {
+		t.Fatalf("expected locking a session to auto-enable live_capture_enabled")
+	}
+	if !fc1.BackgroundCapture() || fc2.BackgroundCapture() {
+		t.Fatalf("expected selective background keep-alive only on locked sess_live_1, got fc1=%v fc2=%v",
+			fc1.BackgroundCapture(), fc2.BackgroundCapture())
+	}
+	if ch := mgr.liveCanvas.Channel(); ch == nil || atomic.LoadInt32(&ch.hdr.CursorEnabled) != 1 {
+		t.Fatalf("expected shared memory canvas active with CursorEnabled=1")
+	}
+
+	// 2. Switching active session to sess_live_2 keeps sess_live_1 locked AND flips CursorEnabled=0 so alt mouse never bleeds!
+	if err := mgr.ActivateSession("sess_live_2"); err != nil {
+		t.Fatalf("ActivateSession: %v", err)
+	}
+	tgt := mgr.resolveLiveMirrorTarget()
+	if !tgt.Enabled || tgt.SessionID != "sess_live_1" || tgt.Label != "大号" {
+		t.Fatalf("expected locked mirror target sess_live_1 (大号), got %+v", tgt)
+	}
+	if ch := mgr.liveCanvas.Channel(); ch == nil || atomic.LoadInt32(&ch.hdr.CursorEnabled) != 0 {
+		t.Fatalf("expected CursorEnabled=0 while locked sess_live_1 is in background")
+	}
+	if mgr.LiveCaptureState().CursorActive {
+		t.Fatalf("expected LiveCaptureState.CursorActive=false while locked session is in background")
+	}
+
+	// 3. Changing fixed resolution preset updates shared memory CanvasW/CanvasH cleanly without resizing mainHWND.
+	resResp, err := http.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"live_capture_resolution":"1250x750"}`))
+	if err != nil || resResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/preferences (live_capture_resolution) failed: err=%v resp=%v", err, resResp)
+	}
+	_ = resResp.Body.Close()
+	if ch := mgr.liveCanvas.Channel(); ch == nil || atomic.LoadInt32(&ch.hdr.CanvasW) != 1250 || atomic.LoadInt32(&ch.hdr.CanvasH) != 750 {
+		t.Fatalf("expected shared memory canvas updated to 1250x750")
+	}
+
+	// 4. Clearing lock reverts to follow-active (sess_live_2) and restores CursorEnabled=1!
+	unlockResp, err := http.Post(srv.URL()+"/api/live-capture/lock", "application/json", bytes.NewBufferString(`{"session_id":""}`))
+	if err != nil || unlockResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/live-capture/lock clear failed: err=%v resp=%v", err, unlockResp)
+	}
+	_ = unlockResp.Body.Close()
+	tgt = mgr.resolveLiveMirrorTarget()
+	if !tgt.Enabled || tgt.SessionID != "sess_live_2" || tgt.Label != "小号" {
+		t.Fatalf("expected follow-active target sess_live_2 (小号), got %+v", tgt)
+	}
+	if ch := mgr.liveCanvas.Channel(); ch == nil || atomic.LoadInt32(&ch.hdr.CursorEnabled) != 1 {
+		t.Fatalf("expected CursorEnabled=1 after unlocking onto active sess_live_2")
+	}
+	if fc1.BackgroundCapture() || !fc2.BackgroundCapture() {
+		t.Fatalf("expected only active sess_live_2 kept capturable while unlocked, got fc1=%v fc2=%v",
+			fc1.BackgroundCapture(), fc2.BackgroundCapture())
+	}
+
+	// 5. Disabling live_capture_cursor turns CursorEnabled=0 in shared memory even while active.
+	curResp, err := http.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"live_capture_cursor":false}`))
+	if err != nil || curResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/preferences (live_capture_cursor=false) failed: err=%v resp=%v", err, curResp)
+	}
+	_ = curResp.Body.Close()
+	if ch := mgr.liveCanvas.Channel(); ch == nil || atomic.LoadInt32(&ch.hdr.CursorEnabled) != 0 {
+		t.Fatalf("expected CursorEnabled=0 when live_capture_cursor=false")
+	}
+
+	// 6. Optional main-window backdrop fallback persists cleanly.
+	bdResp, err := http.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"live_capture_backdrop":true}`))
+	if err != nil || bdResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/preferences (live_capture_backdrop=true) failed: err=%v resp=%v", err, bdResp)
+	}
+	_ = bdResp.Body.Close()
+	if !store.Preferences().LiveCaptureBackdrop {
+		t.Fatalf("expected live_capture_backdrop=true")
+	}
+
+	// 7. Disabling live_capture_enabled tears down canvas channel, clears lock, backdrop, and keep-alive flags.
+	offResp, err := http.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"live_capture_enabled":false}`))
+	if err != nil || offResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/preferences (live_capture_enabled=false) failed: err=%v resp=%v", err, offResp)
+	}
+	_ = offResp.Body.Close()
+	p := store.Preferences()
+	if p.LiveCaptureEnabled || p.LiveCaptureBackdrop {
+		t.Fatalf("expected disabling live_capture_enabled to also disable live_capture_backdrop, got %+v", p)
+	}
+	if mgr.liveCanvas.Channel() != nil {
+		t.Fatalf("expected live canvas shared memory torn down when disabled")
+	}
+	if fc1.BackgroundCapture() || fc2.BackgroundCapture() {
+		t.Fatalf("expected all selective keep-alive flags cleared, got fc1=%v fc2=%v", fc1.BackgroundCapture(), fc2.BackgroundCapture())
+	}
+
+	// 8. Invalid session ID and invalid resolution return 400.
+	badResp, err := http.Post(srv.URL()+"/api/live-capture/lock", "application/json", bytes.NewBufferString(`{"session_id":"sess_nonexistent"}`))
+	if err != nil {
+		t.Fatalf("POST invalid lock: %v", err)
+	}
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid lock session_id, got %d", badResp.StatusCode)
+	}
+	badResResp, err := http.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"live_capture_resolution":"999x999"}`))
+	if err != nil {
+		t.Fatalf("POST invalid resolution: %v", err)
+	}
+	_ = badResResp.Body.Close()
+	if badResResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid live_capture_resolution, got %d", badResResp.StatusCode)
+	}
+}
+
 func TestRuntimeRefreshAndFlashOCXPreferenceAPI(t *testing.T) {
 	store, err := account.OpenStore(filepath.Join(t.TempDir(), "store.json"))
 	if err != nil {
@@ -2237,5 +2478,55 @@ func TestSecondaryPasswordHTTPAndClipboardAPI(t *testing.T) {
 	_ = failResp.Body.Close()
 	if failResp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 when copying cleared secondary password, got %d", failResp.StatusCode)
+	}
+}
+
+func TestSessionErrorSanitizesSensitiveQueryParams(t *testing.T) {
+	store, err := account.OpenStore(filepath.Join(t.TempDir(), "store.json"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	mgr, err := NewManager(store)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	mgr.mu.Lock()
+	mgr.sessions = append(mgr.sessions, &managedSession{
+		view: SessionView{
+			ID:        "sess_err_redact",
+			AccountID: "acc_err_redact",
+			Channel:   protocol.Channel7RoadClassic,
+			ServerKey: "classic_5",
+			Stage:     "resolving",
+		},
+	})
+	mgr.mu.Unlock()
+
+	mgr.HandleWorkerReport(worker.WorkerReport{
+		SessionID: "sess_err_redact",
+		Stage:     "error",
+		ErrorCode: "resolve_timeout",
+		Error:     `Get "http://s3000.ddt.7road.net/Default.aspx?user=10023423133&key={5EDC90DA-D3FE-4200-7D8B-3594EE70B9B6}&site=7road_1004": timeout`,
+	})
+
+	snap := mgr.State()
+	if len(snap.Sessions) != 1 || snap.Sessions[0].Stage != "error" || snap.Sessions[0].ErrorCode != "resolve_timeout" {
+		t.Fatalf("unexpected session state: %+v", snap.Sessions)
+	}
+	gotErr := snap.Sessions[0].Error
+	if strings.Contains(gotErr, "5EDC90DA") {
+		t.Fatalf("SessionView.Error leaked sensitive key: %s", gotErr)
+	}
+	if !strings.Contains(gotErr, "key=***") {
+		t.Fatalf("expected redacted key=*** in SessionView.Error, got: %s", gotErr)
+	}
+
+	mgr.FailBrowserLogin("sess_err_redact", "failed token=super_secret_tok_777 C:\\Users\\Bob\\file.txt")
+	snap = mgr.State()
+	gotBrowserErr := snap.Sessions[0].Error
+	if strings.Contains(gotBrowserErr, "super_secret_tok_777") || strings.Contains(gotBrowserErr, "Bob") {
+		t.Fatalf("FailBrowserLogin leaked sensitive info: %s", gotBrowserErr)
 	}
 }

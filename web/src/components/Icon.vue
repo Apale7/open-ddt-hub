@@ -45,6 +45,7 @@ defineProps<{
     | 'list'
     | 'layers'
     | 'key'
+    | 'video'
   size?: number
 }>()
 </script>
@@ -270,6 +271,10 @@ defineProps<{
       <path d="m21 3-9.3 9.3" />
       <path d="m16 8 2.5 2.5" />
       <path d="m18.5 5.5 2.5 2.5" />
+    </template>
+    <template v-else-if="name === 'video'">
+      <polygon points="23 7 16 12 23 17 23 7" />
+      <rect x="1" y="5" width="15" height="14" rx="2" ry="2" />
     </template>
   </svg>
 </template>

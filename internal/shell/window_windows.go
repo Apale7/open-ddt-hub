@@ -19,6 +19,7 @@ import (
 
 	"ddt-hub/internal/account"
 	"ddt-hub/internal/flashhost"
+	"ddt-hub/internal/protocol"
 	"ddt-hub/internal/theme"
 	"ddt-hub/internal/worker"
 )
@@ -116,8 +117,12 @@ const (
 	cleartypeQuality   = 5
 	dtCenter           = 0x00000001
 	dtVCenter          = 0x00000004
+	dtWordBreak        = 0x00000010
 	dtSingleLine       = 0x00000020
+	dtCalcRect         = 0x00000400
 	dtNoPrefix         = 0x00000800
+	dtEditControl      = 0x00002000
+	dtEndEllipsis      = 0x00008000
 	swpNoZOrder        = 0x0004
 	swpNoActivate      = 0x0010
 	swpNoMove          = 0x0002
@@ -157,6 +162,7 @@ const (
 	wmSysKeyUp      = 0x0105
 	wmUniChar       = 0x0109
 	wmSysCommand    = 0x0112
+	scMinimize      = 0xF020
 	scKeyMenu       = 0xF100
 	wmMouseMove     = 0x0200
 	wmLButtonDown   = 0x0201
@@ -173,8 +179,9 @@ const (
 	wmMouseLeave    = 0x02A3
 	wmDpiChanged    = 0x02E0
 	wmApp           = 0x8000
-	wmShellRunUI    = wmApp + 301
-	wmShellRender   = wmApp + 302
+	wmShellRunUI     = wmApp + 301
+	wmShellRender    = wmApp + 302
+	wmShellLiveFrame = wmApp + 303
 
 	sashDIPWidth       = 5
 	collapsedRailDIP   = 54
@@ -298,6 +305,9 @@ type Window struct {
 	lastOverlayKey overlayRenderKey
 	lastOverlayX         int32
 	lastOverlayY         int32
+
+	// Coalesced frame redraw flag for optional main-window backdrop live mirror
+	liveFramePending atomic.Bool
 
 	// Outer border resize throttling state (UI thread only)
 	inSizeMove        bool
@@ -694,6 +704,8 @@ func (w *Window) computeStageLayoutOnUI() StageLayoutInfo {
 	w.layoutMu.RUnlock()
 
 	iconic, _, _ := procIsIconic.Call(w.mainHWND)
+	var wr rect
+	procGetWindowRect.Call(w.mainHWND, uintptr(unsafe.Pointer(&wr)))
 	pt := point{X: int32(stageX), Y: 0}
 	procClientToScreen.Call(w.mainHWND, uintptr(unsafe.Pointer(&pt)))
 
@@ -706,6 +718,10 @@ func (w *Window) computeStageLayoutOnUI() StageLayoutInfo {
 	return StageLayoutInfo{
 		MainHWND:    w.mainHWND,
 		HostVisible: iconic == 0,
+		MainLeft:    wr.Left,
+		MainTop:     wr.Top,
+		MainRight:   wr.Right,
+		MainBottom:  wr.Bottom,
 		StageX:      pt.X + gameRC.Left,
 		StageY:      pt.Y + gameRC.Top,
 		StageW:      gameRC.Right - gameRC.Left,
@@ -718,6 +734,7 @@ func (w *Window) syncAnchorOnUI() {
 		return
 	}
 	if w.launchpadMode {
+		w.mgr.SyncLiveCanvasLayout(w.computeStageLayoutOnUI())
 		w.hideOverlayOnUI()
 		w.syncPowerFloatOnUI()
 		w.keepSettingsAboveStageOnUI()
@@ -887,6 +904,17 @@ func (w *Window) canTransferFocusToStageOnUI(targetHostHWND uintptr) bool {
 	return fgOwner == w.mainHWND && fg != w.settingsHWND
 }
 
+func isWorkerWindowActivable(hwnd uintptr) bool {
+	if hwnd == 0 {
+		return false
+	}
+	if vis, _, _ := procIsWindowVisible.Call(hwnd); vis == 0 {
+		return false
+	}
+	ex, _, _ := procGetWindowLongW.Call(hwnd, gwlExStyle)
+	return (ex & 0x08000000) == 0 // ignore parked WS_EX_NOACTIVATE capturable background windows
+}
+
 func (w *Window) tryFocusWorkerOnceOnUI(ch *worker.FrameChannel) bool {
 	if w.mainHWND == 0 || w.closingMain || w.launchpadMode || ch == nil || w.mgr == nil {
 		return false
@@ -914,10 +942,8 @@ func (w *Window) tryFocusWorkerOnceOnUI(ch *worker.FrameChannel) bool {
 	if fg != 0 && fg != w.mainHWND && (w.powerFloatHWND == 0 || fg != w.powerFloatHWND) && w.mgr.HasWorkerHostHWND(fg) {
 		ch.BumpFocus()
 		wakeWorkerHost(ch)
-		if hostHWND != 0 {
-			if vis, _, _ := procIsWindowVisible.Call(hostHWND); vis != 0 {
-				procPostMessageW.Call(fg, flashhost.WmHostYieldForeground, uintptr(ch.WorkerPID()), hostHWND)
-			}
+		if isWorkerWindowActivable(hostHWND) {
+			procPostMessageW.Call(fg, flashhost.WmHostYieldForeground, uintptr(ch.WorkerPID()), hostHWND)
 		}
 		return false
 	}
@@ -939,10 +965,7 @@ func (w *Window) tryFocusWorkerOnceOnUI(ch *worker.FrameChannel) bool {
 	ch.BumpFocus()
 	wakeWorkerHost(ch)
 
-	if hostHWND == 0 {
-		return false
-	}
-	if vis, _, _ := procIsWindowVisible.Call(hostHWND); vis == 0 {
+	if !isWorkerWindowActivable(hostHWND) {
 		return false
 	}
 	procSetForegroundWin.Call(hostHWND)
@@ -1150,6 +1173,35 @@ func (w *Window) OnThemeChanged(st theme.State) {
 	})
 }
 
+func (w *Window) OnLiveCaptureFrame() {
+	if w.mainHWND == 0 || w.closingMain {
+		return
+	}
+	if w.liveFramePending.CompareAndSwap(false, true) {
+		r, _, _ := procPostMessageW.Call(w.mainHWND, wmShellLiveFrame, 0, 0)
+		if r == 0 {
+			w.liveFramePending.Store(false)
+		}
+	}
+}
+
+func (w *Window) OnLiveCaptureConfigChanged() {
+	w.runOnUI(func() {
+		if w.mainHWND == 0 || w.closingMain {
+			return
+		}
+		if !w.launchpadMode {
+			var cliRC rect
+			procGetClientRect.Call(w.mainHWND, uintptr(unsafe.Pointer(&cliRC)))
+			w.layoutMu.RLock()
+			sx := w.stageX
+			w.layoutMu.RUnlock()
+			stageRC := rect{Left: int32(sx), Top: 0, Right: cliRC.Right, Bottom: cliRC.Bottom}
+			procInvalidateRect.Call(w.mainHWND, uintptr(unsafe.Pointer(&stageRC)), 0)
+		}
+	})
+}
+
 func (w *Window) applyNativeThemeOnUI(nt theme.NativeTheme) {
 	if w.mainHWND == 0 || w.closingMain {
 		return
@@ -1322,11 +1374,43 @@ func mainWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 		if (wParam & 0xFFF0) == scKeyMenu {
 			return 0
 		}
+		if (wParam & 0xFFF0) == scMinimize && w != nil && !w.launchpadMode && w.mgr != nil && w.mgr.HasAnyCapturableBackgroundSession() {
+			// Proactively move capturable background/locked/active workers off-screen before DefWindowProc
+			// starts minimizing mainHWND so parked windows behind mainHWND never briefly peek out.
+			lay := w.computeStageLayoutOnUI()
+			lay.HostVisible = false
+			w.mgr.SyncStageLayout(lay)
+		}
 
 	case wmShellRunUI:
 		if fn, ok := gRunFns.LoadAndDelete(wParam); ok {
 			fn.(func())()
 			return 1
+		}
+		return 0
+
+	case wmShellLiveFrame:
+		if w != nil {
+			w.liveFramePending.Store(false)
+			if !w.closingMain && w.mgr != nil {
+				prefs := w.mgr.Store().Preferences()
+				if !w.launchpadMode && prefs.LiveCaptureEnabled && prefs.LiveCaptureBackdrop {
+					if iconic, _, _ := procIsIconic.Call(hwnd); iconic == 0 {
+						w.layoutMu.RLock()
+						sx, sw, sh := w.stageX, w.stageW, w.stageH
+						w.layoutMu.RUnlock()
+						dpi := getDPI(hwnd)
+						gameRC, _, _ := ComputeStageAndRulerInWorkspace(sw, sh, dpi, prefs.RulerEnabled)
+						invRC := rect{
+							Left:   int32(sx) + gameRC.Left,
+							Top:    gameRC.Top,
+							Right:  int32(sx) + gameRC.Right,
+							Bottom: gameRC.Bottom,
+						}
+						procInvalidateRect.Call(hwnd, uintptr(unsafe.Pointer(&invRC)), 0)
+					}
+				}
+			}
 		}
 		return 0
 
@@ -1455,8 +1539,9 @@ func (w *Window) paintLightBackdropOnUI() {
 	procSetBkMode.Call(memDC, transparentBk)
 
 	// Determine concise status text for idle vs connecting/loading/error
-	var titleText, subText string
-	subColor := parseHexColorBGR(w.nativeTheme.StageSubColor, 0x00A69E96)
+	var titleText, subText, hintText string
+	mutedColor := parseHexColorBGR(w.nativeTheme.StageSubColor, 0x00A69E96)
+	subColor := mutedColor
 	st := w.mgr.State()
 	var activeSess *SessionView
 	for i := range st.Sessions {
@@ -1489,7 +1574,30 @@ func (w *Window) paintLightBackdropOnUI() {
 			if subText == "" {
 				subText = "连接异常"
 			}
-			subColor = 0x002626DC // Soft crimson (BGR for #DC2626)
+			switch activeSess.ErrorCode {
+			case "edgeone_challenge":
+				hintText = "非登录器故障，请关闭代理/加速器或切换网络后重试"
+			case "server_http_error":
+				hintText = "官方服务器异常（非登录器故障），请等待恢复后重试"
+			case "login_timeout", "login_network_error":
+				hintText = "网络或官网问题（非登录器故障），请检查网络后重试"
+			case "launch_params_missing":
+				hintText = "游戏服可能维护中，请稍后重试或点击左侧「导出日志」"
+			default:
+				switch protocol.ClassifyErrorOrigin(activeSess.ErrorCode) {
+				case "network":
+					hintText = "网络或游戏服问题（非登录器故障），请检查网络后重试"
+				case "auth":
+					hintText = "请核对账号信息后点击左侧「重试」"
+				default:
+					hintText = "请点击左侧「重试」，反复出现可「导出日志」反馈"
+				}
+			}
+			if w.nativeTheme.DarkTitlebar {
+				subColor = 0x007171F8 // Soft coral red (BGR for #F87171) on dark backdrop
+			} else {
+				subColor = 0x002626DC // Soft crimson (BGR for #DC2626) on light backdrop
+			}
 		case "online":
 			// Clean light backdrop without centered placeholder text once live game window is online
 			titleText = ""
@@ -1520,6 +1628,96 @@ func (w *Window) paintLightBackdropOnUI() {
 		}
 	}
 
+	// Keep centered message column comfortably bounded so long error text wraps cleanly without clipping.
+	boxPadX := scaleDIP(28, dpi)
+	availW := rw - boxPadX*2
+	if availW < 120 {
+		availW = max(60, rw-16)
+	}
+	boxW := min(availW, scaleDIP(540, dpi))
+	boxLeft := (rw - boxW) / 2
+	boxRight := boxLeft + boxW
+
+	var hSubFont uintptr
+	var subPtr *uint16
+	subBlockH := 0
+	const multiLineFlags = dtCenter | dtWordBreak | dtNoPrefix | dtEditControl
+	if subText != "" {
+		subH := -scaleDIP(13, dpi)
+		hSubFont, _, _ = procCreateFontW.Call(
+			uintptr(int32(subH)), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, cleartypeQuality, 0, uintptr(unsafe.Pointer(fontFace)),
+		)
+		if ptr, err := syscall.UTF16PtrFromString(subText); err == nil {
+			subPtr = ptr
+			if hSubFont != 0 {
+				oldF, _, _ := procSelectObject.Call(memDC, hSubFont)
+				calcRC := rect{Left: int32(boxLeft), Top: 0, Right: int32(boxRight), Bottom: 0}
+				procDrawTextW.Call(memDC, uintptr(unsafe.Pointer(subPtr)), ^uintptr(0), uintptr(unsafe.Pointer(&calcRC)), multiLineFlags|dtCalcRect)
+				procSelectObject.Call(memDC, oldF)
+				subBlockH = int(calcRC.Bottom - calcRC.Top)
+			}
+		}
+		minSubH := scaleDIP(22, dpi)
+		maxSubH := scaleDIP(132, dpi)
+		if subBlockH < minSubH {
+			subBlockH = minSubH
+		}
+		if subBlockH > maxSubH {
+			subBlockH = maxSubH
+		}
+	}
+	if hSubFont != 0 {
+		defer procDeleteObject.Call(hSubFont)
+	}
+
+	var hHintFont uintptr
+	var hintPtr *uint16
+	hintBlockH := 0
+	if hintText != "" {
+		hintH := -scaleDIP(11, dpi)
+		hHintFont, _, _ = procCreateFontW.Call(
+			uintptr(int32(hintH)), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, cleartypeQuality, 0, uintptr(unsafe.Pointer(fontFace)),
+		)
+		if ptr, err := syscall.UTF16PtrFromString(hintText); err == nil {
+			hintPtr = ptr
+			if hHintFont != 0 {
+				oldF, _, _ := procSelectObject.Call(memDC, hHintFont)
+				calcRC := rect{Left: int32(boxLeft), Top: 0, Right: int32(boxRight), Bottom: 0}
+				procDrawTextW.Call(memDC, uintptr(unsafe.Pointer(hintPtr)), ^uintptr(0), uintptr(unsafe.Pointer(&calcRC)), multiLineFlags|dtCalcRect)
+				procSelectObject.Call(memDC, oldF)
+				hintBlockH = int(calcRC.Bottom - calcRC.Top)
+			}
+		}
+		if hintBlockH < scaleDIP(18, dpi) {
+			hintBlockH = scaleDIP(18, dpi)
+		}
+	}
+	if hHintFont != 0 {
+		defer procDeleteObject.Call(hHintFont)
+	}
+
+	titleBlockH := 0
+	if titleText != "" {
+		if activeSess != nil {
+			titleBlockH = scaleDIP(28, dpi)
+		} else {
+			titleBlockH = scaleDIP(36, dpi)
+		}
+	}
+	gapTitleSub := 0
+	if titleBlockH > 0 && subBlockH > 0 {
+		gapTitleSub = scaleDIP(10, dpi)
+	}
+	gapSubHint := 0
+	if subBlockH > 0 && hintBlockH > 0 {
+		gapSubHint = scaleDIP(12, dpi)
+	}
+	totalH := titleBlockH + gapTitleSub + subBlockH + gapSubHint + hintBlockH
+	curY := cy - totalH/2
+	if curY < scaleDIP(16, dpi) {
+		curY = scaleDIP(16, dpi)
+	}
+
 	if titleText != "" {
 		hTitleFont, _, _ := procCreateFontW.Call(
 			uintptr(int32(titleH)), 0, 0, 0, titleWeight, 0, 0, 0, 1, 0, 0, cleartypeQuality, 0, uintptr(unsafe.Pointer(fontFace)),
@@ -1527,34 +1725,45 @@ func (w *Window) paintLightBackdropOnUI() {
 		if hTitleFont != 0 {
 			oldF, _, _ := procSelectObject.Call(memDC, hTitleFont)
 			procSetTextColor.Call(memDC, titleColor)
-			tRC := rect{Left: 24, Top: int32(cy - scaleDIP(26, dpi)), Right: int32(rw - 24), Bottom: int32(cy + scaleDIP(14, dpi))}
-			if subText == "" {
-				tRC.Top = int32(cy - scaleDIP(18, dpi))
-				tRC.Bottom = int32(cy + scaleDIP(18, dpi))
-			}
+			tRC := rect{Left: int32(boxLeft), Top: int32(curY), Right: int32(boxRight), Bottom: int32(curY + titleBlockH)}
 			if tPtr, err := syscall.UTF16PtrFromString(titleText); err == nil {
-				procDrawTextW.Call(memDC, uintptr(unsafe.Pointer(tPtr)), ^uintptr(0), uintptr(unsafe.Pointer(&tRC)), dtCenter|dtVCenter|dtSingleLine|dtNoPrefix)
+				procDrawTextW.Call(memDC, uintptr(unsafe.Pointer(tPtr)), ^uintptr(0), uintptr(unsafe.Pointer(&tRC)), dtCenter|dtVCenter|dtSingleLine|dtNoPrefix|dtEndEllipsis)
 			}
 			procSelectObject.Call(memDC, oldF)
 			procDeleteObject.Call(hTitleFont)
 		}
+		curY += titleBlockH + gapTitleSub
 	}
 
-	if subText != "" {
-		subH := -scaleDIP(12, dpi)
-		hSubFont, _, _ := procCreateFontW.Call(
-			uintptr(int32(subH)), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, cleartypeQuality, 0, uintptr(unsafe.Pointer(fontFace)),
-		)
-		if hSubFont != 0 {
-			oldF, _, _ := procSelectObject.Call(memDC, hSubFont)
-			procSetTextColor.Call(memDC, subColor)
-			sRC := rect{Left: 24, Top: int32(cy + scaleDIP(8, dpi)), Right: int32(rw - 24), Bottom: int32(cy + scaleDIP(34, dpi))}
-			if sPtr, err := syscall.UTF16PtrFromString(subText); err == nil {
-				procDrawTextW.Call(memDC, uintptr(unsafe.Pointer(sPtr)), ^uintptr(0), uintptr(unsafe.Pointer(&sRC)), dtCenter|dtVCenter|dtSingleLine|dtNoPrefix)
+	if subPtr != nil && hSubFont != 0 {
+		oldF, _, _ := procSelectObject.Call(memDC, hSubFont)
+		procSetTextColor.Call(memDC, subColor)
+		sRC := rect{Left: int32(boxLeft), Top: int32(curY), Right: int32(boxRight), Bottom: int32(curY + subBlockH)}
+		procDrawTextW.Call(memDC, uintptr(unsafe.Pointer(subPtr)), ^uintptr(0), uintptr(unsafe.Pointer(&sRC)), multiLineFlags)
+		procSelectObject.Call(memDC, oldF)
+		curY += subBlockH + gapSubHint
+	}
+
+	if hintPtr != nil && hHintFont != 0 {
+		oldF, _, _ := procSelectObject.Call(memDC, hHintFont)
+		procSetTextColor.Call(memDC, mutedColor)
+		hRC := rect{Left: int32(boxLeft), Top: int32(curY), Right: int32(boxRight), Bottom: int32(curY + hintBlockH)}
+		procDrawTextW.Call(memDC, uintptr(unsafe.Pointer(hintPtr)), ^uintptr(0), uintptr(unsafe.Pointer(&hRC)), multiLineFlags)
+		procSelectObject.Call(memDC, oldF)
+	}
+
+	if st.Preferences.LiveCaptureEnabled && st.Preferences.LiveCaptureBackdrop && activeSess != nil && activeSess.Stage == "online" && w.mgr.LiveFrames() != nil {
+		lockedID := st.LiveCapture.LockedSessionID
+		w.mgr.LiveFrames().ReadFrame(func(pix []byte, fw, fh int, _ uint64, frameSID string) {
+			if lockedID != "" {
+				if frameSID != lockedID {
+					return
+				}
+			} else if frameSID != activeSess.ID {
+				return
 			}
-			procSelectObject.Call(memDC, oldF)
-			procDeleteObject.Call(hSubFont)
-		}
+			paintLiveFrameGDI(memDC, gameRC, pix, fw, fh)
+		})
 	}
 
 	if hasRuler {

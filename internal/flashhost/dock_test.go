@@ -677,3 +677,181 @@ func TestExclusiveSingleActiveFocusSwitchAndMouselessKeyInput(t *testing.T) {
 		t.Fatalf("expected PrepareHiddenStageSize to keep host1 hidden and inactive")
 	}
 }
+
+func TestParkCapturableBackgroundAndPseudoMinimize(t *testing.T) {
+	ocx := filepath.Join("..", "..", "runtime", "flash", "Flash64_19_0_0_162.ocx")
+	if _, err := os.Stat(ocx); err != nil {
+		t.Skipf("OCX not present at %s: %v", ocx, err)
+	}
+	EnablePerMonitorDPIv2()
+
+	as3SWF := []byte{
+		'F', 'W', 'S', 10,
+		0, 0, 0, 0,
+		0x30, 0x0A, 0x00, 0xA0, 0x00, 0x01,
+		0x00, 0x18,
+		0x01, 0x00,
+		0x44, 0x11, 0x08, 0x00, 0x00, 0x00,
+		0x43, 0x02, 0x00, 0x00, 0x00,
+		0x40, 0x00, 0x00, 0x00,
+	}
+	as3SWF[4] = byte(len(as3SWF))
+	swfPath := filepath.Join(t.TempDir(), "park_bg.swf")
+	if err := os.WriteFile(swfPath, as3SWF, 0o600); err != nil {
+		t.Fatalf("write test swf: %v", err)
+	}
+
+	mainReady := make(chan uintptr, 1)
+	mainQuit := make(chan struct{})
+	mainDone := make(chan struct{})
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		defer close(mainDone)
+
+		hInst, _, _ := procGetModuleHandleW.Call(0)
+		clsName, _ := syscall.UTF16PtrFromString("STATIC")
+		hwnd, _, _ := procCreateWindowExW.Call(
+			0,
+			uintptr(unsafe.Pointer(clsName)),
+			0,
+			wsOverlappedWindow|wsVisible,
+			120, 100, 1520, 820,
+			0, 0, hInst, 0,
+		)
+		mainReady <- hwnd
+		if hwnd == 0 {
+			return
+		}
+		var m msgStruct
+		for {
+			select {
+			case <-mainQuit:
+				procDestroyWindow.Call(hwnd)
+				return
+			default:
+				r, _, _ := procPeekMessageWTest.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0, 1)
+				if r != 0 {
+					procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
+					procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
+				} else {
+					time.Sleep(10 * time.Millisecond)
+				}
+			}
+		}
+	}()
+	mainHWND := <-mainReady
+	if mainHWND == 0 {
+		t.Fatalf("failed to create dummy mainHWND")
+	}
+	defer func() {
+		close(mainQuit)
+		<-mainDone
+	}()
+
+	host, err := Start(Config{
+		OCXPath:         ocx,
+		Title:           "DDT Hub Capturable Background Test",
+		Movie:           swfPath,
+		WMode:           "Direct",
+		Scale:           "ShowAll",
+		Quality:         "Best",
+		BGColor:         "22C55E",
+		BorderlessPopup: true,
+		StartHidden:     true,
+		OwnerHWND:       mainHWND,
+		Width:           1000,
+		Height:          600,
+	})
+	if err != nil {
+		t.Fatalf("flashhost.Start: %v", err)
+	}
+	defer host.Close()
+
+	host.SetMovieSettled(true)
+	host.ApplyDirectNativeRect(mainHWND, 360, 140, 1250, 750, false)
+	if !isWindowVisible(host.HWND()) || isBehindInZOrder(host.HWND(), mainHWND) {
+		t.Fatalf("precondition failed: host must be visible above mainHWND")
+	}
+
+	// 1. Hot-switch to capturable background behind main shell (visible, no owner, WS_EX_NOACTIVATE, strictly behind mainHWND)
+	host.ParkCapturableBackground(mainHWND, true, 360, 140, 1250, 750)
+	if !isWindowVisible(host.HWND()) {
+		t.Fatalf("expected parked capturable background host to remain WS_VISIBLE")
+	}
+	if owner, _, _ := procGetWindow.Call(host.HWND(), gwOwnerTest); owner != 0 {
+		t.Fatalf("expected GW_OWNER=0 while parked behind mainHWND, got 0x%X", owner)
+	}
+	exStyle, _, _ := procGetWindowLongW.Call(host.HWND(), gwlExStyle)
+	if (exStyle&wsExToolWindow) == 0 || (exStyle&wsExNoActivate) == 0 {
+		t.Fatalf("expected WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE while parked, got 0x%X", exStyle)
+	}
+	if !isBehindInZOrder(host.HWND(), mainHWND) {
+		t.Fatalf("expected parked capturable background host to sit strictly BEHIND mainHWND")
+	}
+	var wr rect
+	procGetWindowRectFH.Call(host.HWND(), uintptr(unsafe.Pointer(&wr)))
+	if wr.Left != 360 || wr.Top != 140 || (wr.Right-wr.Left) != 1250 || (wr.Bottom-wr.Top) != 750 {
+		t.Fatalf("expected parked behind rect (360,140,1250x750), got (%d,%d,%dx%d)",
+			wr.Left, wr.Top, wr.Right-wr.Left, wr.Bottom-wr.Top)
+	}
+	if host.NeedsParkedBackgroundRepair(mainHWND, true, 360, 140, 1250, 750) {
+		t.Fatalf("expected NeedsParkedBackgroundRepair=false when cleanly parked behind mainHWND")
+	}
+
+	// 2. Verify repair detects accidental Z-order leak in front of mainHWND
+	host.runOnUI(func() {
+		above := insertAfterAboveOwner(host.HWND(), mainHWND)
+		procSetWindowPos.Call(host.HWND(), above, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate|swpNoOwnerZOrder)
+	})
+	if isBehindInZOrder(host.HWND(), mainHWND) {
+		t.Fatalf("precondition failed: expected host forced above mainHWND")
+	}
+	if !host.NeedsParkedBackgroundRepair(mainHWND, true, 360, 140, 1250, 750) {
+		t.Fatalf("expected NeedsParkedBackgroundRepair=true after host slipped above mainHWND")
+	}
+	host.ParkCapturableBackground(mainHWND, true, 360, 140, 1250, 750)
+	if !isBehindInZOrder(host.HWND(), mainHWND) || host.NeedsParkedBackgroundRepair(mainHWND, true, 360, 140, 1250, 750) {
+		t.Fatalf("expected ParkCapturableBackground to repair host cleanly back behind mainHWND")
+	}
+
+	// 3. Hot-switch to pseudo-minimize off-screen (main shell minimized -> dockBehindOwner=false)
+	host.ParkCapturableBackground(mainHWND, false, 360, 140, 1250, 750)
+	if !isWindowVisible(host.HWND()) {
+		t.Fatalf("expected pseudo-minimized host to stay WS_VISIBLE for WGC capture")
+	}
+	if isWindowIconic(host.HWND()) {
+		t.Fatalf("expected pseudo-minimized host NOT to be WS_MINIMIZE iconic")
+	}
+	procGetWindowRectFH.Call(host.HWND(), uintptr(unsafe.Pointer(&wr)))
+	vx, _, _ := procGetSystemMetricsFH.Call(smXVirtualScreenFH)
+	vy, _, _ := procGetSystemMetricsFH.Call(smYVirtualScreenFH)
+	if (wr.Right-wr.Left) != 1250 || (wr.Bottom-wr.Top) != 750 {
+		t.Fatalf("expected pseudo-minimized host to preserve 1250x750 dimensions, got %dx%d",
+			wr.Right-wr.Left, wr.Bottom-wr.Top)
+	}
+	if int(wr.Right) > int(int32(vx)) && int(wr.Bottom) > int(int32(vy)) {
+		t.Fatalf("expected pseudo-minimized host strictly off-screen (virt=(%d,%d)), got rect=(%d,%d)..(%d,%d)",
+			int32(vx), int32(vy), wr.Left, wr.Top, wr.Right, wr.Bottom)
+	}
+	if host.NeedsParkedBackgroundRepair(mainHWND, false, 360, 140, 1250, 750) {
+		t.Fatalf("expected NeedsParkedBackgroundRepair=false when cleanly parked off-screen")
+	}
+
+	// 4. Promote back to foreground seamlessly & verify HideOwned still turns everything off cleanly
+	host.ApplyDirectNativeRect(mainHWND, 360, 140, 1250, 750, false)
+	if !isWindowVisible(host.HWND()) || isBehindInZOrder(host.HWND(), mainHWND) {
+		t.Fatalf("expected host restored above mainHWND after ApplyDirectNativeRect")
+	}
+	if owner, _, _ := procGetWindow.Call(host.HWND(), gwOwnerTest); owner != mainHWND {
+		t.Fatalf("expected GW_OWNER restored to mainHWND (0x%X), got 0x%X", mainHWND, owner)
+	}
+	exStyle, _, _ = procGetWindowLongW.Call(host.HWND(), gwlExStyle)
+	if (exStyle & wsExNoActivate) != 0 {
+		t.Fatalf("expected WS_EX_NOACTIVATE cleared on foreground restore, got 0x%X", exStyle)
+	}
+	host.HideOwned()
+	if isWindowVisible(host.HWND()) {
+		t.Fatalf("expected host hidden after HideOwned when disabling background capture")
+	}
+}

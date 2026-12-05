@@ -115,10 +115,11 @@ type ShmHeader struct {
 	FlashChildHWND uint64
 	FlashHostHWND  uint64
 
-	// Extended main->worker hotkey bindings & background sync policy
+	// Extended main->worker hotkey bindings & background sync/capture policy
 	HotkeyPowerTable      uint32
 	BackgroundSyncMode    int32
 	HotkeySpeedPresetMask uint32
+	BackgroundCapture     int32 // 0=off (HideOwned), 1=on (keep WS_VISIBLE behind main shell / off-screen pseudo-minimize)
 }
 
 // FrameChannel is a lock-free 256-byte shared-memory control channel between the main shell and one worker.
@@ -448,4 +449,22 @@ func (c *FrameChannel) BackgroundSyncMode() int32 {
 		return BackgroundSyncOff
 	}
 	return v
+}
+
+func (c *FrameChannel) SetBackgroundCapture(enabled bool) {
+	if c == nil || c.hdr == nil {
+		return
+	}
+	var v int32
+	if enabled {
+		v = 1
+	}
+	atomic.StoreInt32(&c.hdr.BackgroundCapture, v)
+}
+
+func (c *FrameChannel) BackgroundCapture() bool {
+	if c == nil || c.hdr == nil {
+		return false
+	}
+	return atomic.LoadInt32(&c.hdr.BackgroundCapture) != 0
 }

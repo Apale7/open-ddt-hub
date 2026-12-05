@@ -64,6 +64,7 @@ func StartServer(mgr *Manager, uiFS fs.FS) (*Server, error) {
 	mux.HandleFunc("/api/sessions/cycle", s.handleCycleSession)
 	mux.HandleFunc("/api/sessions/", s.handleSessionAction)
 	mux.HandleFunc("/api/speed", s.handleSpeed)
+	mux.HandleFunc("/api/live-capture/lock", s.handleLiveCaptureLock)
 	mux.HandleFunc("/api/preferences", s.handlePreferences)
 	mux.HandleFunc("/api/window/preset", s.handleWindowPreset)
 	mux.HandleFunc("/api/window/settings", s.handleWindowSettings)
@@ -749,6 +750,28 @@ func (s *Server) handleSessionAction(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *Server) handleLiveCaptureLock(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req struct {
+		SessionID string `json:"session_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.mgr.SetLiveCaptureLock(req.SessionID); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"live_capture": s.mgr.LiveCaptureState(),
+	})
+}
+
 func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost && r.Method != http.MethodPatch {
 		writeErr(w, http.StatusMethodNotAllowed, "POST required")
@@ -758,6 +781,11 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 		FlashQuality       *string `json:"flash_quality"`
 		FlashOCXPath       *string `json:"flash_ocx_path"`
 		BackgroundSyncMode *string `json:"background_sync_mode"`
+		BackgroundCapture  *bool   `json:"background_capture"`
+		LiveCaptureEnabled    *bool   `json:"live_capture_enabled"`
+		LiveCaptureResolution *string `json:"live_capture_resolution"`
+		LiveCaptureCursor     *bool   `json:"live_capture_cursor"`
+		LiveCaptureBackdrop   *bool   `json:"live_capture_backdrop"`
 		FontEnhance        *bool   `json:"font_enhance"`
 		SidebarWidth       *int    `json:"sidebar_width"`
 		SidebarCollapsed   *bool   `json:"sidebar_collapsed"`
@@ -899,6 +927,36 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.BackgroundSyncMode != nil {
 		if _, err := s.mgr.SetBackgroundSyncMode(*req.BackgroundSyncMode); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	if req.BackgroundCapture != nil {
+		if _, err := s.mgr.SetBackgroundCapture(*req.BackgroundCapture); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	if req.LiveCaptureEnabled != nil {
+		if _, err := s.mgr.SetLiveCaptureEnabled(*req.LiveCaptureEnabled); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	if req.LiveCaptureResolution != nil {
+		if _, err := s.mgr.SetLiveCaptureResolution(*req.LiveCaptureResolution); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	if req.LiveCaptureCursor != nil {
+		if _, err := s.mgr.SetLiveCaptureCursor(*req.LiveCaptureCursor); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	if req.LiveCaptureBackdrop != nil {
+		if _, err := s.mgr.SetLiveCaptureBackdrop(*req.LiveCaptureBackdrop); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}

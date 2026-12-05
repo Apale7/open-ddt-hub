@@ -20,7 +20,9 @@ import (
 
 func main() {
 	isWorker := flag.Bool("worker", false, "Run as an isolated single-account Flash worker subprocess")
-	shmName := flag.String("shm", "", "Shared memory mapping name (worker mode)")
+	isLiveCanvas := flag.Bool("live-canvas", false, "Run as an isolated fixed-resolution live-capture canvas subprocess")
+	parentPID := flag.Int("parent-pid", 0, "Parent shell PID watchdog (live-canvas mode)")
+	shmName := flag.String("shm", "", "Shared memory mapping name (worker / live-canvas mode)")
 	reportURL := flag.String("report", "", "Main shell callback URL (worker mode)")
 	authToken := flag.String("token", "", "Per-run auth token (worker mode)")
 
@@ -30,6 +32,10 @@ func main() {
 	debugUI := flag.Bool("debug-ui", false, "Enable WebView2 DevTools and context menu")
 	storePath := flag.String("store", "", "Optional override path for store.json")
 	flag.Parse()
+
+	if *isLiveCanvas {
+		os.Exit(shell.RunLiveCanvas(*shmName, *parentPID))
+	}
 
 	if *isWorker {
 		workerDataDir := appruntime.DefaultDataDir()

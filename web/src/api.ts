@@ -3,6 +3,7 @@ import type {
   AppState,
   ChannelImportItem,
   ChannelImportResult,
+  LiveCaptureStatus,
   Preferences,
   RuntimeStatus,
   SpeedScope,
@@ -174,6 +175,12 @@ export const api = {
 
   updatePreferences: (patch: Partial<Preferences>) =>
     req<Preferences>('/api/preferences', { method: 'POST', body: JSON.stringify(patch) }),
+
+  setLiveCaptureLock: (session_id: string) =>
+    req<{ ok: boolean; live_capture: LiveCaptureStatus }>('/api/live-capture/lock', {
+      method: 'POST',
+      body: JSON.stringify({ session_id }),
+    }),
 
   applyWindowPreset: (preset: string) =>
     req('/api/window/preset', { method: 'POST', body: JSON.stringify({ preset }) }),

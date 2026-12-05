@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
@@ -319,9 +320,20 @@ func ResolveExternalGameLaunch(
 		}
 	}
 
+	var extTransport http.RoundTripper
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+		tr := dt.Clone()
+		tr.DialContext = (&net.Dialer{
+			Timeout:   9 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext
+		extTransport = tr
+	}
+
 	hc := &http.Client{
-		Jar:     jar,
-		Timeout: 18 * time.Second,
+		Jar:       jar,
+		Timeout:   18 * time.Second,
+		Transport: extTransport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 10 {
 				return fmt.Errorf("too many redirects")
@@ -385,26 +397,52 @@ func ResolveExternalGameLaunch(
 		visited[currURL] = true
 		recordVisited(currURL)
 
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, currURL, nil)
-		if err != nil {
-			return nil, nil, trace, lastFinalURL, fmt.Errorf("build request (hop %d): %w", hop+1, err)
-		}
-		req.Header.Set("User-Agent", DefaultUserAgent)
-		req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-		req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9")
-		if curRef != "" {
-			req.Header.Set("Referer", curRef)
-		}
+		var resp *http.Response
+		var reqErr error
+		var activeCancel context.CancelFunc
+		for attempt := 0; attempt < 2; attempt++ {
+			attemptCtx, attemptCancel := context.WithTimeout(ctx, 10*time.Second)
+			req, buildErr := http.NewRequestWithContext(attemptCtx, http.MethodGet, currURL, nil)
+			if buildErr != nil {
+				attemptCancel()
+				return nil, nil, trace, lastFinalURL, fmt.Errorf("build request (hop %d): %w", hop+1, SanitizeTransportError(buildErr))
+			}
+			req.Header.Set("User-Agent", DefaultUserAgent)
+			req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+			req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9")
+			if curRef != "" {
+				req.Header.Set("Referer", curRef)
+			}
 
-		resp, err := hc.Do(req)
-		if err != nil {
-			trace = append(trace, fmt.Sprintf("hop %d: request error from %s: %v", hop+1, redactURLQuery(currURL), err))
-			return nil, nil, trace, lastFinalURL, fmt.Errorf("request game frame (hop %d): %w", hop+1, err)
+			resp, reqErr = hc.Do(req)
+			if reqErr == nil {
+				activeCancel = attemptCancel
+				break
+			}
+			attemptCancel()
+			reqErr = SanitizeTransportError(reqErr)
+			if attempt == 0 && ctx.Err() == nil && IsRetryableNetworkError(reqErr) {
+				trace = append(trace, fmt.Sprintf("hop %d: attempt 1 failed from %s (%v), retrying", hop+1, redactURLQuery(currURL), reqErr))
+				select {
+				case <-time.After(350 * time.Millisecond):
+				case <-ctx.Done():
+					return nil, nil, trace, lastFinalURL, fmt.Errorf("request game frame (hop %d): %w", hop+1, ctx.Err())
+				}
+				continue
+			}
+			break
+		}
+		if reqErr != nil {
+			trace = append(trace, fmt.Sprintf("hop %d: request error from %s: %v", hop+1, redactURLQuery(currURL), reqErr))
+			return nil, nil, trace, lastFinalURL, fmt.Errorf("request game frame (hop %d): %w", hop+1, reqErr)
 		}
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
 		_ = resp.Body.Close()
+		if activeCancel != nil {
+			activeCancel()
+		}
 		if readErr != nil {
-			return nil, nil, trace, lastFinalURL, fmt.Errorf("read game frame (hop %d): %w", hop+1, readErr)
+			return nil, nil, trace, lastFinalURL, fmt.Errorf("read game frame (hop %d): %w", hop+1, SanitizeTransportError(readErr))
 		}
 
 		if resp.Request != nil && resp.Request.URL != nil {
@@ -416,7 +454,11 @@ func ResolveExternalGameLaunch(
 		trace = append(trace, summarizePageHop(hop+1, resp.StatusCode, currURL, pageHTML))
 
 		if resp.StatusCode >= 400 {
-			return nil, collectCookies(currURL), trace, lastFinalURL, fmt.Errorf("game frame HTTP %d (hop %d)", resp.StatusCode, hop+1)
+			return nil, collectCookies(currURL), trace, lastFinalURL, &HTTPStatusError{
+				StatusCode: resp.StatusCode,
+				Host:       hostFromURL(currURL),
+				Hop:        hop + 1,
+			}
 		}
 
 		// 1. Direct binary SWF response
@@ -785,5 +827,5 @@ func redactQueryString(rawQuery string) string {
 			vals.Set(k, "***")
 		}
 	}
-	return vals.Encode()
+	return strings.ReplaceAll(vals.Encode(), "%2A%2A%2A", "***")
 }

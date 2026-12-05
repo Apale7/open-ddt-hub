@@ -68,3 +68,7 @@ func (m *Manager) flushFunnelEventPro(ev any) {}
 func (m *Manager) trackFeaturePro(view, result string) {}
 
 func (m *Manager) syncEditionSessionContext() {}
+
+func (ms *managedSession) applyExtReportPro(rep worker.WorkerReport) bool { return false }
+
+func (m *Manager) notifyExtPro() {}

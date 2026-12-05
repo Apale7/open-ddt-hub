@@ -43,6 +43,8 @@ const (
 	wmSysCommandFH        = 0x0112
 	scKeyMenuFH           = 0xF100
 	asfwAnyFH             = 0xFFFFFFFF
+	smXVirtualScreenFH    = 76
+	smYVirtualScreenFH    = 77
 	settingsWindowClassFH = "DDTHubSettingsWindow"
 )
 
@@ -58,6 +60,9 @@ var (
 	procGetKeyStateFH              = modUser32.NewProc("GetKeyState")
 	procGetAsyncKeyStateFH         = modUser32.NewProc("GetAsyncKeyState")
 	procIsWindowVisibleFH          = modUser32.NewProc("IsWindowVisible")
+	procIsIconicFH                 = modUser32.NewProc("IsIconic")
+	procGetWindowRectFH            = modUser32.NewProc("GetWindowRect")
+	procGetSystemMetricsFH         = modUser32.NewProc("GetSystemMetrics")
 	procGetClassNameW              = modUser32.NewProc("GetClassNameW")
 	procRedrawWindow               = modUser32.NewProc("RedrawWindow")
 	procTimeBeginPeriod            = modWinMM.NewProc("timeBeginPeriod")
@@ -193,6 +198,32 @@ func isWindowVisible(hwnd uintptr) bool {
 	return r != 0
 }
 
+func isWindowIconic(hwnd uintptr) bool {
+	if hwnd == 0 {
+		return false
+	}
+	r, _, _ := procIsIconicFH.Call(hwnd)
+	return r != 0
+}
+
+// computeOffscreenParkPos returns virtual-desktop coordinates strictly outside all monitors
+// (while staying away from Windows' -32000 iconic sentinel) for pseudo-minimized capture windows.
+func computeOffscreenParkPos(w, h int) (int, int) {
+	vx, _, _ := procGetSystemMetricsFH.Call(smXVirtualScreenFH)
+	vy, _, _ := procGetSystemMetricsFH.Call(smYVirtualScreenFH)
+	virtX := int(int32(vx))
+	virtY := int(int32(vy))
+	offX := virtX - w - 200
+	if offX > -16000 {
+		offX = -16000
+	}
+	offY := virtY - h - 200
+	if offY > -16000 {
+		offY = -16000
+	}
+	return offX, offY
+}
+
 func isWindowTopMost(hwnd uintptr) bool {
 	if hwnd == 0 {
 		return false
@@ -293,7 +324,7 @@ func (h *Host) flashChildHWNDOnUI() uintptr {
 // onto the embedded MacromediaFlashPlayerActiveX child HWND so Flash 19 dispatches AS3 Event.ACTIVATE
 // (clearing DDTank's dimmed inactive state) and accepts immediate keyboard input without a mouse click.
 func (h *Host) uiActivateAndFocusChildOnUI() {
-	if h == nil || h.hwnd == 0 || h.hiddenOwned || h.offscreen {
+	if h == nil || h.hwnd == 0 || h.hiddenOwned || h.parkedBackground || h.offscreen {
 		return
 	}
 	if h.oleObj != 0 && h.site != nil && h.site.activeObj == 0 {
@@ -353,7 +384,7 @@ func (h *Host) deactivateForBackgroundOnUI() {
 }
 
 func (h *Host) activateForegroundAndFocusOnUI() bool {
-	if h == nil || h.hwnd == 0 || h.hiddenOwned || h.offscreen || !isWindowVisible(h.hwnd) {
+	if h == nil || h.hwnd == 0 || h.hiddenOwned || h.parkedBackground || h.offscreen || !isWindowVisible(h.hwnd) {
 		return false
 	}
 	if !canSafelyActivateFocus(h.hwnd, h.ownerHWND) {
@@ -472,8 +503,10 @@ func (h *Host) ApplyDirectNativeRect(ownerHWND uintptr, screenX, screenY, width,
 		}
 
 		wasHiddenOwned := h.hiddenOwned
+		wasParkedBg := h.parkedBackground
 		wasResizedHidden := h.resizedWhileHidden
 		h.hiddenOwned = false
+		h.parkedBackground = false
 		h.resizedWhileHidden = false
 
 		modeChanged := !h.proportionalScale || h.offscreen
@@ -481,7 +514,7 @@ func (h *Host) ApplyDirectNativeRect(ownerHWND uintptr, screenX, screenY, width,
 			h.proportionalScale = true
 			h.offscreen = false
 		}
-		if modeChanged || wasHiddenOwned || !h.scaleGuardActive {
+		if modeChanged || wasHiddenOwned || wasParkedBg || !h.scaleGuardActive {
 			h.syncScaleGuardTimerOnUI()
 		}
 
@@ -494,7 +527,7 @@ func (h *Host) ApplyDirectNativeRect(ownerHWND uintptr, screenX, screenY, width,
 
 		// Guard ScaleMode BEFORE SetWindowPos triggers WM_SIZE so a session that booted in NoScale
 		// at 1000x600 switches cleanly to ShowAll before its HWND expands to (width x height).
-		if sizeChanged || modeChanged || !wasVisible || wasHiddenOwned {
+		if sizeChanged || modeChanged || !wasVisible || wasHiddenOwned || wasParkedBg {
 			h.checkScaleGuardOnUI()
 		}
 
@@ -549,12 +582,12 @@ func (h *Host) ApplyDirectNativeRect(ownerHWND uintptr, screenX, screenY, width,
 			)
 		}
 
-		if sizeChanged || modeChanged || !wasVisible || wasHiddenOwned {
+		if sizeChanged || modeChanged || !wasVisible || wasHiddenOwned || wasParkedBg {
 			h.checkScaleGuardOnUI()
 			h.resizeFlashToClient()
-			// Only bounce ExactFit -> ShowAll when dimensions changed from hidden boot/resize!
+			// Only bounce ExactFit -> ShowAll when dimensions changed from hidden/parked boot/resize!
 			// Skipping this when !sizeChanged && !wasResizedHidden keeps already-settled WMode="Direct" swapchains rock-steady.
-			if ((sizeChanged && (!wasVisible || wasHiddenOwned)) || wasResizedHidden) && !h.scaleHealing && h.flash != 0 {
+			if ((sizeChanged && (!wasVisible || wasHiddenOwned || wasParkedBg)) || wasResizedHidden) && !h.scaleHealing && h.flash != 0 {
 				comCall(h.flash, 14, uintptr(ScaleModeExactFit))
 				comCall(h.flash, 14, uintptr(ScaleModeShowAll))
 				h.putBSTRProp(49, "ShowAll")
@@ -605,6 +638,7 @@ func (h *Host) HideOwned() {
 			}
 		}
 		h.hiddenOwned = true
+		h.parkedBackground = false
 		// 1. Always hide at current dimensions FIRST (SWP_NOSIZE) before deactivating or changing styles/quality
 		//    so DWM removes the outgoing window cleanly with zero intermediate dimmed or shrinking frames.
 		procSetWindowPos.Call(
@@ -640,6 +674,189 @@ func (h *Host) HideOwned() {
 	})
 }
 
+// ParkCapturableBackground keeps a background (or pseudo-minimized) Flash host window WS_VISIBLE
+// so DWM/WGC external capture tools can continuously read live frames and send PostMessage input
+// without popping separate windows onto the desktop.
+//
+// When dockBehindOwner is true and ownerHWND is visible and non-iconic, the window parks at the exact
+// stage rect (screenX, screenY, width, height) tucked directly BEHIND ownerHWND (inside a real monitor
+// for rock-steady WMode="Direct" GPU presentation, yet 100% visually covered by the opaque main shell).
+// Otherwise (e.g. main shell minimized -> pseudo-minimize), it detaches Owner and parks strictly outside
+// all monitors at HWND_BOTTOM while keeping WS_VISIBLE and full stage dimensions intact.
+func (h *Host) ParkCapturableBackground(ownerHWND uintptr, dockBehindOwner bool, screenX, screenY, width, height int) {
+	if h == nil || h.hwnd == 0 {
+		return
+	}
+	h.runOnUI(func() {
+		if h.hwnd == 0 {
+			return
+		}
+		// Hand OS foreground cleanly back to mainHWND before stepping out of foreground so
+		// GetForegroundWindow() never drops to NULL when switching to a loading session.
+		if ownerHWND != 0 && isWindowVisible(ownerHWND) && !isWindowIconic(ownerHWND) {
+			if fg, _, _ := procGetForegroundWindowFH.Call(); fg == h.hwnd {
+				procAllowSetForegroundWindowFH.Call(asfwAnyFH)
+				procSetForegroundWindowFH.Call(ownerHWND)
+			}
+		}
+
+		wasHiddenOwned := h.hiddenOwned
+		wasResizedHidden := h.resizedWhileHidden
+		h.hiddenOwned = false
+		h.parkedBackground = true
+		h.resizedWhileHidden = false
+
+		modeChanged := !h.proportionalScale || h.offscreen
+		if modeChanged {
+			h.proportionalScale = true
+			h.offscreen = false
+		}
+
+		// Relinquish Win32 keyboard focus without tearing down OLE UI-activation so Flash remains
+		// responsive to PostMessage mouse/keyboard automation (matching an unfocused browser window).
+		h.onWindowDeactivatedOnUI()
+
+		// Clear GW_OWNER BEFORE placing behind ownerHWND or HWND_BOTTOM: Windows forbids an owned
+		// popup from sitting behind its owner and would auto-hide it when the owner minimizes.
+		ownerChanged := false
+		curOwner, _, _ := procGetWindowLongPtrW.Call(h.hwnd, gwlpHwndParent)
+		if curOwner != 0 {
+			procSetWindowLongPtrW.Call(h.hwnd, gwlpHwndParent, 0)
+			ownerChanged = true
+		}
+
+		exStyle, _, _ := procGetWindowLongW.Call(h.hwnd, gwlExStyle)
+		wantEx := exStyle | wsExToolWindow | wsExNoActivate
+		styleChanged := wantEx != exStyle
+		if styleChanged {
+			procSetWindowLongPtrW.Call(h.hwnd, gwlExStyle, wantEx)
+		}
+
+		var prevRC rect
+		procGetClientRect.Call(h.hwnd, uintptr(unsafe.Pointer(&prevRC)))
+		prevW := int(prevRC.Right - prevRC.Left)
+		prevH := int(prevRC.Bottom - prevRC.Top)
+
+		wantW, wantH := width, height
+		if !h.movieSettled.Load() {
+			wantW, wantH = h.designW, h.designH
+		} else if wantW <= 0 || wantH <= 0 {
+			if prevW > 0 && prevH > 0 {
+				wantW, wantH = prevW, prevH
+			} else {
+				wantW, wantH = h.designW, h.designH
+			}
+		}
+
+		behindMain := dockBehindOwner && ownerHWND != 0 && isWindowVisible(ownerHWND) && !isWindowIconic(ownerHWND)
+		var targetX, targetY int
+		var insertAfter uintptr
+		if behindMain {
+			targetX, targetY = screenX, screenY
+			insertAfter = ownerHWND
+		} else {
+			targetX, targetY = computeOffscreenParkPos(wantW, wantH)
+			insertAfter = hwndBottom
+		}
+
+		wasVisible := isWindowVisible(h.hwnd)
+		sizeChanged := prevW != wantW || prevH != wantH
+		if sizeChanged || modeChanged || !wasVisible || wasHiddenOwned {
+			h.checkScaleGuardOnUI()
+		}
+
+		if !wasVisible && sizeChanged {
+			procSetWindowPos.Call(
+				h.hwnd,
+				0,
+				uintptr(int32(targetX)),
+				uintptr(int32(targetY)),
+				uintptr(wantW),
+				uintptr(wantH),
+				swpNoZOrder|swpNoActivate|swpNoOwnerZOrder,
+			)
+			h.checkScaleGuardOnUI()
+			h.resizeFlashToClient()
+		}
+
+		flags := uintptr(swpShowWindow | swpNoActivate | swpNoOwnerZOrder)
+		if ownerChanged || styleChanged || modeChanged || !wasVisible {
+			flags |= swpFrameChanged
+		}
+		procSetWindowPos.Call(
+			h.hwnd,
+			insertAfter,
+			uintptr(int32(targetX)),
+			uintptr(int32(targetY)),
+			uintptr(wantW),
+			uintptr(wantH),
+			flags,
+		)
+		if behindMain && !isBehindInZOrder(h.hwnd, ownerHWND) {
+			procSetWindowPos.Call(
+				h.hwnd,
+				ownerHWND,
+				0, 0, 0, 0,
+				swpNoMove|swpNoSize|swpNoActivate|swpNoOwnerZOrder,
+			)
+		}
+
+		if sizeChanged || modeChanged || !wasVisible || wasHiddenOwned {
+			h.checkScaleGuardOnUI()
+			h.resizeFlashToClient()
+			if ((sizeChanged && (!wasVisible || wasHiddenOwned)) || wasResizedHidden) && !h.scaleHealing && h.flash != 0 {
+				comCall(h.flash, 14, uintptr(ScaleModeExactFit))
+				comCall(h.flash, 14, uintptr(ScaleModeShowAll))
+				h.putBSTRProp(49, "ShowAll")
+				h.putBSTRProp(43, "")
+				h.resizeFlashToClient()
+			}
+		}
+		if !wasVisible {
+			procRedrawWindow.Call(h.hwnd, 0, 0, rdwInvalidate|rdwAllChildren|rdwUpdatenow)
+		}
+		h.syncScaleGuardTimerOnUI()
+	})
+}
+
+// NeedsParkedBackgroundRepair checks (without COM or UI-thread hops) whether a capturable parked
+// background host lost WS_VISIBLE, accidentally kept GW_OWNER, drifted in front of ownerHWND, or
+// failed to move off-screen when the main shell minimized.
+func (h *Host) NeedsParkedBackgroundRepair(ownerHWND uintptr, dockBehindOwner bool, screenX, screenY, width, height int) bool {
+	if h == nil || h.hwnd == 0 {
+		return false
+	}
+	if !isWindowVisible(h.hwnd) {
+		return true
+	}
+	if curOwner, _, _ := procGetWindow.Call(h.hwnd, gwOwner); curOwner != 0 {
+		return true
+	}
+	var wr rect
+	procGetWindowRectFH.Call(h.hwnd, uintptr(unsafe.Pointer(&wr)))
+	curW := int(wr.Right - wr.Left)
+	curH := int(wr.Bottom - wr.Top)
+	wantW, wantH := width, height
+	if !h.movieSettled.Load() {
+		wantW, wantH = h.designW, h.designH
+	} else if wantW <= 0 || wantH <= 0 {
+		wantW, wantH = curW, curH
+	}
+	if wantW > 0 && wantH > 0 && (curW != wantW || curH != wantH) {
+		return true
+	}
+	behindMain := dockBehindOwner && ownerHWND != 0 && isWindowVisible(ownerHWND) && !isWindowIconic(ownerHWND)
+	if behindMain {
+		if int(wr.Left) != screenX || int(wr.Top) != screenY {
+			return true
+		}
+		return !isBehindInZOrder(h.hwnd, ownerHWND)
+	}
+	vx, _, _ := procGetSystemMetricsFH.Call(smXVirtualScreenFH)
+	vy, _, _ := procGetSystemMetricsFH.Call(smYVirtualScreenFH)
+	return int(wr.Right) > int(int32(vx)) && int(wr.Bottom) > int(int32(vy))
+}
+
 // PrepareHiddenStageSize pre-sizes a settled hidden background session to match the current stage
 // dimensions while keeping it completely hidden, unfocused, and in ShowAll mode. This ensures even
 // the very first switch to a background-launched account (or switching after resizing the main shell)
@@ -653,6 +870,7 @@ func (h *Host) PrepareHiddenStageSize(screenX, screenY, width, height int) {
 			return
 		}
 		h.hiddenOwned = true
+		h.parkedBackground = false
 		if !h.proportionalScale || h.offscreen {
 			h.proportionalScale = true
 			h.offscreen = false

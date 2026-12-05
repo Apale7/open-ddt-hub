@@ -60,10 +60,17 @@ export type SpeedScope = 'all' | 'active'
 export type PowerTableMode = 'dock' | 'float'
 export type PowerTableFloatLayout = 'split' | 'wide'
 
+export type LiveCaptureResolution = '1000x600' | '1250x750' | '1500x900'
+
 export interface Preferences extends EditionPreferencesFields {
   flash_quality: FlashQuality
   flash_ocx_path?: string
   background_sync_mode: BackgroundSyncMode
+  background_capture: boolean
+  live_capture_enabled: boolean
+  live_capture_resolution?: LiveCaptureResolution
+  live_capture_cursor: boolean
+  live_capture_backdrop: boolean
   font_enhance: boolean
   window_preset: string
   window_width: number
@@ -190,6 +197,7 @@ export interface SessionView extends EditionSessionViewFields {
   server_short: string
   stage: 'browser_login' | 'logging_in' | 'resolving' | 'loading' | 'online' | 'error'
   error?: string
+  error_code?: string
   muted: boolean
   active: boolean
   role_nick?: string
@@ -212,6 +220,21 @@ export interface SessionView extends EditionSessionViewFields {
   effective_speed: number
 }
 
+export interface LiveCaptureStatus {
+  supported: boolean
+  borderless: boolean
+  running: boolean
+  canvas_ready: boolean
+  canvas_title?: string
+  canvas_width?: number
+  canvas_height?: number
+  cursor_active: boolean
+  target_session_id?: string
+  target_label?: string
+  locked_session_id?: string
+  last_error?: string
+}
+
 export interface AppState extends EditionAppStateFields {
   app_version?: string
   catalog_rev?: number
@@ -226,6 +249,7 @@ export interface AppState extends EditionAppStateFields {
   active_session_id: string
   session_order_customized?: boolean
   theme?: ThemeState
+  live_capture?: LiveCaptureStatus
 }
 
 export interface ChannelImportItem {

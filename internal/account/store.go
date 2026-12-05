@@ -85,10 +85,15 @@ type ResolvedCredentials struct {
 
 // Preferences stores persisted desktop shell layout & visual choices.
 type Preferences struct {
-	FlashQuality       string `json:"flash_quality"`          // "low" | "medium" | "high" | "best"
+	FlashQuality       string `json:"flash_quality"`            // "low" | "medium" | "high" | "best"
 	FlashOCXPath       string `json:"flash_ocx_path,omitempty"` // "" / "auto" = automatic priority, or explicit OCX file path
-	BackgroundSyncMode string `json:"background_sync_mode"` // "off" (default, boot loading guard only) | "smart" (room/battle) | "always"
-	FontEnhance        bool   `json:"font_enhance"`         // true = Microsoft YaHei UI + AA (default), false = native SimSun
+	BackgroundSyncMode string `json:"background_sync_mode"`     // "off" (default, boot loading guard only) | "smart" (room/battle) | "always"
+	BackgroundCapture  bool   `json:"background_capture"`       // Keep background & minimized Flash workers WS_VISIBLE (parked behind shell / off-screen) for external WGC capture
+	LiveCaptureEnabled    bool   `json:"live_capture_enabled"`             // Enable out-of-band WGC live capture onto tucked fixed-size canvas ("DDT Hub 直播画布")
+	LiveCaptureResolution string `json:"live_capture_resolution,omitempty"` // Fixed 5:3 canvas pixels: "1000x600" (default) | "1250x750" | "1500x900"
+	LiveCaptureCursor     bool   `json:"live_capture_cursor"`              // Draw live mouse cursor on capture canvas (auto-hidden when locked in background)
+	LiveCaptureBackdrop   bool   `json:"live_capture_backdrop"`            // Optional fallback: also mirror frames onto main stage backdrop
+	FontEnhance        bool   `json:"font_enhance"`             // true = Microsoft YaHei UI + AA (default), false = native SimSun
 	WindowPreset       string `json:"window_preset"`        // "compact" | "medium" | "large" | "maximized" | "custom"
 	WindowWidth        int    `json:"window_width"`         // Logical DIP width
 	WindowHeight       int    `json:"window_height"`        // Logical DIP height
@@ -177,6 +182,11 @@ func DefaultPreferences() Preferences {
 	return Preferences{
 		FlashQuality:       "best",
 		BackgroundSyncMode: "off",
+		BackgroundCapture:  false,
+		LiveCaptureEnabled:    false,
+		LiveCaptureResolution: "1000x600",
+		LiveCaptureCursor:     true,
+		LiveCaptureBackdrop:   false,
 		FontEnhance:        true,
 		WindowPreset:       "medium",
 		WindowWidth:        1498,
@@ -680,6 +690,12 @@ func normalizePreferences(p Preferences) Preferences {
 		p.FlashQuality = def.FlashQuality
 	}
 	p.BackgroundSyncMode = NormalizeBackgroundSyncMode(p.BackgroundSyncMode)
+	switch strings.ToLower(strings.TrimSpace(p.LiveCaptureResolution)) {
+	case "1000x600", "1250x750", "1500x900":
+		p.LiveCaptureResolution = strings.ToLower(strings.TrimSpace(p.LiveCaptureResolution))
+	default:
+		p.LiveCaptureResolution = def.LiveCaptureResolution
+	}
 	p.FlashOCXPath = strings.TrimSpace(p.FlashOCXPath)
 	if strings.EqualFold(p.FlashOCXPath, "auto") {
 		p.FlashOCXPath = ""
