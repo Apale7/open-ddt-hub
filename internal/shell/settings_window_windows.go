@@ -18,6 +18,7 @@ import (
 var (
 	modComdlg32          = syscall.NewLazyDLL("comdlg32.dll")
 	procGetOpenFileNameW = modComdlg32.NewProc("GetOpenFileNameW")
+	procGetSaveFileNameW = modComdlg32.NewProc("GetSaveFileNameW")
 	procIsWindowVisible  = modUser32.NewProc("IsWindowVisible")
 	procGetAncestor      = modUser32.NewProc("GetAncestor")
 	procBringWindowToTop = modUser32.NewProc("BringWindowToTop")
@@ -37,10 +38,11 @@ const (
 	settingsMinWDIP     = 600
 	settingsMinHDIP     = 420
 
-	ofnPathMustExist = 0x00000800
-	ofnFileMustExist = 0x00001000
-	ofnNoChangeDir   = 0x00000008
-	vkEscape         = 0x1B
+	ofnOverwritePrompt = 0x00000002
+	ofnPathMustExist   = 0x00000800
+	ofnFileMustExist   = 0x00001000
+	ofnNoChangeDir     = 0x00000008
+	vkEscape           = 0x1B
 )
 
 // openFileNameW matches the exact 152-byte 64-bit Win32 OPENFILENAMEW layout.
@@ -448,6 +450,46 @@ func (w *Window) PickThemeCSSFile() (string, error) {
 	)
 }
 
+// PickTangoConfigFile opens a native Windows Open File Dialog for selecting Tango browser's accouts2.dat.
+func (w *Window) PickTangoConfigFile() (string, error) {
+	return w.pickFileDialog(
+		"选择糖果浏览器账号配置文件 (accouts2.dat)",
+		[]string{"糖果配置文件 (*.dat)", "*.dat", "所有文件 (*.*)", "*.*"},
+	)
+}
+
+// SaveErrorLogFile opens a native Windows Save File Dialog to export a privacy-sanitized diagnostic log file.
+func (w *Window) SaveErrorLogFile(defaultName string) (string, error) {
+	type res struct {
+		path string
+		err  error
+	}
+	ch := make(chan res, 1)
+	w.runOnUI(func() {
+		owner := w.mainHWND
+		if w.settingsHWND != 0 {
+			if vis, _, _ := procIsWindowVisible.Call(w.settingsHWND); vis != 0 {
+				owner = w.settingsHWND
+			}
+		}
+		p, err := showSaveFileDialogOnUI(
+			owner,
+			"导出 DDT Hub 错误日志",
+			defaultName,
+			"txt",
+			[]string{"文本日志 (*.txt)", "*.txt", "所有文件 (*.*)", "*.*"},
+		)
+		if owner != 0 {
+			if vis, _, _ := procIsWindowVisible.Call(owner); vis != 0 {
+				procSetForegroundWin.Call(owner)
+			}
+		}
+		ch <- res{path: p, err: err}
+	})
+	out := <-ch
+	return out.path, out.err
+}
+
 func (w *Window) pickFileDialog(title string, filters []string) (string, error) {
 	type res struct {
 		path string
@@ -489,6 +531,45 @@ func showOpenFileDialogOnUI(owner uintptr, title string, filters []string) (stri
 		Flags:       ofnFileMustExist | ofnPathMustExist | ofnNoChangeDir,
 	}
 	r, _, _ := procGetOpenFileNameW.Call(uintptr(unsafe.Pointer(&ofn)))
+	if r == 0 {
+		return "", nil
+	}
+	return syscall.UTF16ToString(fileBuf), nil
+}
+
+func showSaveFileDialogOnUI(owner uintptr, title, defaultName, defExt string, filters []string) (string, error) {
+	filterUTF16 := encodeDoubleNullUTF16(filters)
+	titlePtr, _ := syscall.UTF16PtrFromString(title)
+	var defExtPtr *uint16
+	if defExt != "" {
+		defExtPtr, _ = syscall.UTF16PtrFromString(defExt)
+	}
+	var initDirPtr *uint16
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		desktop := filepath.Join(home, "Desktop")
+		if info, stErr := os.Stat(desktop); stErr == nil && info.IsDir() {
+			initDirPtr, _ = syscall.UTF16PtrFromString(desktop)
+		}
+	}
+
+	fileBuf := make([]uint16, 1024)
+	if nameUTF16, err := syscall.UTF16FromString(defaultName); err == nil && len(nameUTF16) < len(fileBuf) {
+		copy(fileBuf, nameUTF16)
+	}
+
+	ofn := openFileNameW{
+		LStructSize:     uint32(unsafe.Sizeof(openFileNameW{})),
+		HwndOwner:       owner,
+		LpstrFilter:     &filterUTF16[0],
+		NFilterIndex:    1,
+		LpstrFile:       &fileBuf[0],
+		NMaxFile:        uint32(len(fileBuf)),
+		LpstrInitialDir: initDirPtr,
+		LpstrTitle:      titlePtr,
+		LpstrDefExt:     defExtPtr,
+		Flags:           ofnOverwritePrompt | ofnPathMustExist | ofnNoChangeDir,
+	}
+	r, _, _ := procGetSaveFileNameW.Call(uintptr(unsafe.Pointer(&ofn)))
 	if r == 0 {
 		return "", nil
 	}

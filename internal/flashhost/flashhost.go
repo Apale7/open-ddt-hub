@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"image"
 	"image/png"
+	"log"
 	"math"
 	"os"
 	"path/filepath"
@@ -17,6 +18,8 @@ import (
 	"syscall"
 	"time"
 	"unsafe"
+
+	"ddt-hub/internal/diaglog"
 )
 
 const (
@@ -1005,11 +1008,12 @@ type Host struct {
 	scaleCheckPosted     atomic.Bool
 	movieSettled         atomic.Bool
 	bgSync               atomic.Bool
-	hotkeyGuides         atomic.Uint32
-	hotkeySpeed       atomic.Uint32
-	hotkeyPrevTab     atomic.Uint32
-	hotkeyNextTab     atomic.Uint32
-	hotkeyPowerTable  atomic.Uint32
+	hotkeyGuides          atomic.Uint32
+	hotkeySpeed           atomic.Uint32
+	hotkeyPrevTab         atomic.Uint32
+	hotkeyNextTab         atomic.Uint32
+	hotkeyPowerTable      atomic.Uint32
+	hotkeySpeedPresetMask atomic.Uint32
 
 	// Persistent zero-allocation BGRA capture surface for real-time GPU upscaling
 	capDC   uintptr
@@ -1721,6 +1725,12 @@ func Start(cfg Config) (*Host, error) {
 					}
 					continue
 				}
+				if slot, ok := MatchSpeedPresetHotkey(h.hotkeySpeedPresetMask.Load(), vk, ctrlDown, altDown, shiftDown); ok {
+					if !isRepeat {
+						procPostMessageW.Call(h.ownerHWND, WmShellHotkey, HotkeyActionSpeedPreset, uintptr(slot))
+					}
+					continue
+				}
 			}
 			if h.site != nil && h.site.activeObj != 0 {
 				if comCall(h.site.activeObj, 5, uintptr(unsafe.Pointer(&m))) == sOK {
@@ -1879,20 +1889,33 @@ func (h *Host) initOnUIThread(absOCX string, cfg Config) error {
 	gHwndHost.Store(hwnd, h)
 
 	// Load local Flash OCX directly via LoadLibraryW + DllGetClassObject (100% Reg-Free)
+	diaglog.SetBreadcrumb("flash:load_library")
+	log.Printf("[flashhost] LoadLibraryW(%s)", filepath.Base(absOCX))
 	ocxPtr, _ := syscall.UTF16PtrFromString(absOCX)
 	hOcx, _, lastErr := procLoadLibraryW.Call(uintptr(unsafe.Pointer(ocxPtr)))
 	if hOcx == 0 {
 		return fmt.Errorf("LoadLibraryW(%s) failed: %v", absOCX, lastErr)
 	}
 	h.hOcx = hOcx
+	log.Printf("[flashhost] LoadLibraryW ok handle=0x%X", hOcx)
 	// Install in-process Flash 19 timeline/timer speed controller IAT hooks (0ms overhead at 1.0x)
 	initSpeed := 1.0
 	if cfg.InitialSpeed > 0 {
 		initSpeed = cfg.InitialSpeed
 	}
 	SetSpeedMultiplier(initSpeed)
-	_, _ = InstallFlashSpeedIATHook(hOcx)
-	_, _ = InstallFlashBgSyncIATHook(hOcx)
+	diaglog.SetBreadcrumb("flash:iat_speed")
+	if nSpd, errSpd := InstallFlashSpeedIATHook(hOcx); errSpd != nil {
+		log.Printf("[flashhost] speed IAT hook warn (patched=%d): %v", nSpd, errSpd)
+	} else {
+		log.Printf("[flashhost] speed IAT hook ok (patched=%d)", nSpd)
+	}
+	diaglog.SetBreadcrumb("flash:iat_bgsync")
+	if nBg, errBg := InstallFlashBgSyncIATHook(hOcx); errBg != nil {
+		log.Printf("[flashhost] bgsync IAT hook warn (patched=%d): %v", nBg, errBg)
+	} else {
+		log.Printf("[flashhost] bgsync IAT hook ok (patched=%d)", nBg)
+	}
 	if cfg.InitialBgSync {
 		h.SetBackgroundSyncActive(true)
 	}
@@ -1904,9 +1927,15 @@ func (h *Host) initOnUIThread(absOCX string, cfg Config) error {
 	SetFontEnhanceEnabled(fontEnhance)
 	if fontEnhance {
 		// Upgrade legacy bitmap SimSun -> crisp vector Microsoft YaHei UI + grayscale AA before Flash creates any fonts (0ms overhead)
-		_, _ = InstallFlashFontIATHook(hOcx)
+		diaglog.SetBreadcrumb("flash:iat_font")
+		if nFnt, errFnt := InstallFlashFontIATHook(hOcx); errFnt != nil {
+			log.Printf("[flashhost] font IAT hook warn (patched=%d): %v", nFnt, errFnt)
+		} else {
+			log.Printf("[flashhost] font IAT hook ok (patched=%d)", nFnt)
+		}
 	}
 
+	diaglog.SetBreadcrumb("flash:dll_get_class_object")
 	procName := []byte("DllGetClassObject\x00")
 	pfnGetClassObj, _, lastErr := procGetProcAddress.Call(hOcx, uintptr(unsafe.Pointer(&procName[0])))
 	if pfnGetClassObj == 0 {
@@ -1923,6 +1952,7 @@ func (h *Host) initOnUIThread(absOCX string, cfg Config) error {
 		return fmt.Errorf("DllGetClassObject(CLSID_ShockwaveFlash) failed: 0x%08X", uint32(hr))
 	}
 
+	diaglog.SetBreadcrumb("flash:create_instance")
 	hr = comCall(pCF, 3, 0, uintptr(unsafe.Pointer(&iidIOleObject)), uintptr(unsafe.Pointer(&h.oleObj)))
 	comRelease(pCF)
 	if !hrSucceeded(hr) || h.oleObj == 0 {
@@ -1944,17 +1974,20 @@ func (h *Host) initOnUIThread(absOCX string, cfg Config) error {
 	site.hostID = h.id
 	h.site = site
 
+	diaglog.SetBreadcrumb("flash:set_client_site")
 	hr = comCall(h.oleObj, 3, siteMem)
 	if !hrSucceeded(hr) {
 		return fmt.Errorf("IOleObject::SetClientSite failed: 0x%08X", uint32(hr))
 	}
 
+	diaglog.SetBreadcrumb("flash:persist_init")
 	var pPersist uintptr
 	if hrSucceeded(comCall(h.oleObj, 0, uintptr(unsafe.Pointer(&iidIPersistStreamInit)), uintptr(unsafe.Pointer(&pPersist)))) && pPersist != 0 {
 		comCall(pPersist, 8)
 		comRelease(pPersist)
 	}
 
+	diaglog.SetBreadcrumb("flash:qi_shockwave")
 	hr = comCall(h.oleObj, 0, uintptr(unsafe.Pointer(&iidIShockwaveFlash)), uintptr(unsafe.Pointer(&h.flash)))
 	if !hrSucceeded(hr) || h.flash == 0 {
 		return fmt.Errorf("QueryInterface(IID_IShockwaveFlash) failed: 0x%08X", uint32(hr))
@@ -2008,6 +2041,7 @@ func (h *Host) initOnUIThread(absOCX string, cfg Config) error {
 	procUpdateWindow.Call(hwnd)
 	procOleSetContainedObj.Call(h.oleObj, 1)
 
+	diaglog.SetBreadcrumb("flash:ole_doverb")
 	var rcClient rect
 	procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&rcClient)))
 	hr = comCall(h.oleObj, 11, oleiverbInPlaceActive, 0, siteMem, 0, hwnd, uintptr(unsafe.Pointer(&rcClient)))
@@ -2026,6 +2060,7 @@ func (h *Host) initOnUIThread(absOCX string, cfg Config) error {
 	}
 
 	if cfg.Movie != "" {
+		diaglog.SetBreadcrumb("flash:put_movie")
 		hr = h.putBSTRProp(22, cfg.Movie) // put_Movie
 		if !hrSucceeded(hr) {
 			return fmt.Errorf("IShockwaveFlash::put_Movie failed: 0x%08X", uint32(hr))
@@ -2037,6 +2072,8 @@ func (h *Host) initOnUIThread(absOCX string, cfg Config) error {
 		h.syncScaleGuardTimerOnUI()
 	}
 
+	diaglog.SetBreadcrumb("flash:ready")
+	log.Printf("[flashhost] ActiveX ready hwnd=0x%X wmode=%s quality=%s", hwnd, wmode, quality)
 	return nil
 }
 

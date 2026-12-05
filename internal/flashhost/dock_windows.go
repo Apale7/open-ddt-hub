@@ -719,4 +719,5 @@ func (h *Host) SetHotkeyBindings(b HotkeyBindings) {
 	h.hotkeyPrevTab.Store(b.PrevSession)
 	h.hotkeyNextTab.Store(b.NextSession)
 	h.hotkeyPowerTable.Store(b.TogglePowerTable)
+	h.hotkeySpeedPresetMask.Store(b.SpeedPresetMask)
 }

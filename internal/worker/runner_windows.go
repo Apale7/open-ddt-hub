@@ -11,10 +11,12 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"time"
 
+	"ddt-hub/internal/diaglog"
 	"ddt-hub/internal/flashhost"
 	"ddt-hub/internal/protocol"
 )
@@ -78,12 +80,15 @@ func fillReportTurnFields(rep *WorkerReport, r protocol.RoomState) {
 
 // RunWorker executes inside `ddthub.exe --worker ...` as an isolated pure DirectNative Flash 19 host process.
 func RunWorker(shmName, reportURL, authToken string) int {
+	diaglog.SetBreadcrumb("worker:dpi_init")
+	log.Printf("[worker] boot pid=%d", os.Getpid())
 	flashhost.EnablePerMonitorDPIv2()
 
+	diaglog.SetBreadcrumb("worker:read_stdin")
 	sc := bufio.NewScanner(os.Stdin)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	if !sc.Scan() {
-		log.Printf("[worker] failed to read launch payload from stdin")
+		log.Printf("[worker] failed to read launch payload from stdin: %v", sc.Err())
 		return 2
 	}
 	var payload LaunchPayload
@@ -91,8 +96,18 @@ func RunWorker(shmName, reportURL, authToken string) int {
 		log.Printf("[worker] invalid launch payload: %v", err)
 		return 2
 	}
+	log.Printf("[worker] payload ok ch=%s srv=%s ocx=%s quality=%s bgsync=%s fontEnhance=%v speed=%.2f preResolved=%v",
+		payload.Channel, payload.ServerKey, filepath.Base(payload.OCXPath),
+		payload.FlashQuality, payload.BackgroundSyncMode, payload.FontEnhance,
+		payload.InitialSpeed, payload.PreResolvedLaunch != nil)
 
-	httpClient := &http.Client{Timeout: 4 * time.Second}
+	// Explicitly bypass any system/env HTTP proxy when talking to our local 127.0.0.1 shell server.
+	httpClient := &http.Client{
+		Timeout: 4 * time.Second,
+		Transport: &http.Transport{
+			Proxy: nil,
+		},
+	}
 	sendReport := func(rep WorkerReport) {
 		if reportURL == "" {
 			return
@@ -105,6 +120,7 @@ func RunWorker(shmName, reportURL, authToken string) int {
 		}
 		req, err := http.NewRequest(http.MethodPost, reportURL, bytes.NewReader(raw))
 		if err != nil {
+			log.Printf("[worker] sendReport build req failed (stage=%s): %v", rep.Stage, err)
 			return
 		}
 		req.Header.Set("Content-Type", "application/json")
@@ -112,17 +128,27 @@ func RunWorker(shmName, reportURL, authToken string) int {
 			req.Header.Set("X-DDTHub-Token", authToken)
 		}
 		resp, err := httpClient.Do(req)
-		if err == nil && resp != nil {
+		if err != nil {
+			log.Printf("[worker] sendReport POST failed (stage=%s errCode=%s): %v", rep.Stage, rep.ErrorCode, err)
+			return
+		}
+		if resp != nil {
+			if resp.StatusCode >= 400 {
+				log.Printf("[worker] sendReport HTTP %d (stage=%s)", resp.StatusCode, rep.Stage)
+			}
 			_ = resp.Body.Close()
 		}
 	}
 
+	diaglog.SetBreadcrumb("worker:shm_open")
 	fc, err := OpenFrameChannel(shmName)
 	if err != nil {
+		log.Printf("[worker] shm_open_failed: %v", err)
 		sendReport(WorkerReport{Stage: "error", ErrorCode: "shm_open_failed", Error: fmt.Sprintf("打开共享内存失败: %v", err)})
 		return 1
 	}
 	defer fc.Close()
+	log.Printf("[worker] shm opened")
 
 	var launch *protocol.GameLaunchParams
 	var bridgeCookies map[string]string
@@ -130,6 +156,7 @@ func RunWorker(shmName, reportURL, authToken string) int {
 
 	if payload.PreResolvedLaunch != nil && strings.TrimSpace(payload.PreResolvedLaunch.MovieURL) != "" {
 		// Pre-resolved browser-login channel (e.g. qqgame_classic): skip 7road direct login completely.
+		diaglog.SetBreadcrumb("worker:preresolved_cookies")
 		payload.Password = ""
 		launch = payload.PreResolvedLaunch
 		bridgeCookies = payload.CookieMap
@@ -142,6 +169,7 @@ func RunWorker(shmName, reportURL, authToken string) int {
 				flashhost.SyncWinINetCookies(targetURL, ck)
 			}
 		}
+		log.Printf("[worker] pre-resolved launch cookies synced count=%d", len(payload.CookieMap))
 	} else {
 		var ok bool
 		launch, ok = resolveDirectWorkerLaunch(&payload, sendReport)
@@ -156,6 +184,7 @@ func RunWorker(shmName, reportURL, authToken string) int {
 	}
 
 	// Step 3: Start isolated per-account Classic HTTP + TCP transparent streaming bridge
+	diaglog.SetBreadcrumb("worker:bridge_start")
 	sendReport(WorkerReport{Stage: "loading", MovieHost: movieHost})
 	bridge, err := protocol.StartClassicBridge(protocol.BridgeOptions{
 		EnableTCPRelay:    true,
@@ -164,11 +193,13 @@ func RunWorker(shmName, reportURL, authToken string) int {
 		UpstreamReferer:   bridgeReferer,
 	})
 	if err != nil {
+		log.Printf("[worker] bridge_start_failed: %v", err)
 		sendReport(WorkerReport{Stage: "error", ErrorCode: "bridge_start_failed", Error: fmt.Sprintf("启动本地协议桥接失败: %v", err)})
 		return 1
 	}
 	defer bridge.Close()
 	payload.CookieMap = nil
+	log.Printf("[worker] bridge started movieHost=%s", movieHost)
 
 	targetMovie := launch.MovieURL
 	targetFlashVars := launch.FlashVars
@@ -301,6 +332,8 @@ func RunWorker(shmName, reportURL, authToken string) int {
 		initSpeed = flashhost.NormalizeSpeedMultiplier(payload.InitialSpeed)
 	}
 
+	diaglog.SetBreadcrumb("worker:flash_start")
+	log.Printf("[worker] starting flashhost ocx=%s", filepath.Base(payload.OCXPath))
 	bgPolicy.ResetLoading(time.Now())
 	host, err := flashhost.Start(flashhost.Config{
 		OCXPath:         payload.OCXPath,
@@ -350,10 +383,13 @@ func RunWorker(shmName, reportURL, authToken string) int {
 		},
 	})
 	if err != nil {
+		log.Printf("[worker] flash_host_failed: %v", err)
 		sendReport(WorkerReport{Stage: "error", ErrorCode: "flash_host_failed", Error: fmt.Sprintf("启动 Flash 容器失败: %v", err)})
 		return 1
 	}
 	defer host.Close()
+	diaglog.SetBreadcrumb("worker:running")
+	log.Printf("[worker] flashhost started ok")
 
 	host.SetSyncLayoutHandler(nudgeSync)
 

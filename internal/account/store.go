@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -28,34 +29,46 @@ type Group struct {
 	SortOrder int    `json:"sort_order"`
 }
 
-// AccountRecord is persisted on disk with DPAPI-encrypted password (optional for browser-login channels).
+// ChannelCredential stores one DPAPI-encrypted password per (channel, username),
+// shared across all servers and groups within that channel.
+type ChannelCredential struct {
+	Channel           string `json:"channel"`
+	Username          string `json:"username"`
+	EncryptedPassword string `json:"enc_password,omitempty"`
+}
+
+// AccountRecord is persisted on disk. Passwords live once per (channel, username) in Store.Credentials;
+// EncryptedPassword is retained with omitempty solely for automatic migration from legacy v1 store.json files.
+// EncryptedSecondaryPassword is per-character/server (DPAPI-encrypted) and never exposed in UI snapshots.
 type AccountRecord struct {
-	ID                string    `json:"id"`
-	GroupID           string    `json:"group_id"`
-	Channel           string    `json:"channel,omitempty"`
-	Username          string    `json:"username"`
-	EncryptedPassword string    `json:"enc_password,omitempty"`
-	Remark            string    `json:"remark,omitempty"`
-	RoleNick          string    `json:"role_nick,omitempty"`
-	RoleGrade         int       `json:"role_grade,omitempty"`
-	RoleFightPower    int64     `json:"role_fight_power,omitempty"`
-	LastLoginAt       time.Time `json:"last_login_at,omitempty"`
-	SortOrder         int       `json:"sort_order"`
+	ID                         string    `json:"id"`
+	GroupID                    string    `json:"group_id"`
+	Channel                    string    `json:"channel,omitempty"`
+	Username                   string    `json:"username"`
+	EncryptedPassword          string    `json:"enc_password,omitempty"`
+	EncryptedSecondaryPassword string    `json:"enc_secondary_password,omitempty"`
+	Remark                     string    `json:"remark,omitempty"`
+	RoleNick                   string    `json:"role_nick,omitempty"`
+	RoleGrade                  int       `json:"role_grade,omitempty"`
+	RoleFightPower             int64     `json:"role_fight_power,omitempty"`
+	LastLoginAt                time.Time `json:"last_login_at,omitempty"`
+	SortOrder                  int       `json:"sort_order"`
 }
 
 // AccountView is the safe JSON projection exposed to the frontend (never includes password or ciphertext).
 type AccountView struct {
-	ID             string    `json:"id"`
-	GroupID        string    `json:"group_id"`
-	Channel        string    `json:"channel"`
-	Username       string    `json:"username"`
-	HasPassword    bool      `json:"has_password"`
-	Remark         string    `json:"remark"`
-	RoleNick       string    `json:"role_nick,omitempty"`
-	RoleGrade      int       `json:"role_grade,omitempty"`
-	RoleFightPower int64     `json:"role_fight_power,omitempty"`
-	LastLoginAt    time.Time `json:"last_login_at,omitempty"`
-	SortOrder      int       `json:"sort_order"`
+	ID                   string    `json:"id"`
+	GroupID              string    `json:"group_id"`
+	Channel              string    `json:"channel"`
+	Username             string    `json:"username"`
+	HasPassword          bool      `json:"has_password"`
+	HasSecondaryPassword bool      `json:"has_secondary_password,omitempty"`
+	Remark               string    `json:"remark"`
+	RoleNick             string    `json:"role_nick,omitempty"`
+	RoleGrade            int       `json:"role_grade,omitempty"`
+	RoleFightPower       int64     `json:"role_fight_power,omitempty"`
+	LastLoginAt          time.Time `json:"last_login_at,omitempty"`
+	SortOrder            int       `json:"sort_order"`
 }
 
 // ResolvedCredentials contains decrypted launch credentials and resolved channel/server metadata.
@@ -112,7 +125,8 @@ type Preferences struct {
 	SpeedEnabled       bool      `json:"speed_enabled"`        // Master toggle for Flash speed control (starts false on cold launch)
 	SpeedMultiplier    float64   `json:"speed_multiplier"`     // Target multiplier 0.01..256.0 (<1: 0.01 step; >=1: 0.1 step)
 	SpeedScope         string    `json:"speed_scope"`          // "all" (sync all accounts) | "active" (independent per account)
-	SpeedPresets       []float64 `json:"speed_presets"`        // User-customizable quick/snap speed gears
+	SpeedPresets       []float64 `json:"speed_presets"`        // User-customizable quick/snap speed gears (ordered by user)
+	SpeedPresetHotkeys bool      `json:"speed_preset_hotkeys"` // Enable Alt+1..9 direct speed-preset hotkeys
 	SecSpeedOpen       bool      `json:"sec_speed_open"`       // Expand/collapse speed slider & presets body in sidebar
 	HotkeyToggleSpeed  string    `json:"hotkey_toggle_speed"`  // e.g. "Alt+S" or ""
 	HotkeyPrevSession  string    `json:"hotkey_prev_session"`  // Optional extra shortcut for previous logged-in account
@@ -126,7 +140,7 @@ type Preferences struct {
 }
 
 func DefaultSpeedPresets() []float64 {
-	return []float64{0.25, 0.5, 2, 5, 10, 256}
+	return []float64{2, 5, 10, 256, 0.5, 0.25}
 }
 
 var canonicalPowerMethodOrder = []string{
@@ -196,6 +210,7 @@ func DefaultPreferences() Preferences {
 		SpeedMultiplier:    2.0,
 		SpeedScope:         "all",
 		SpeedPresets:       DefaultSpeedPresets(),
+		SpeedPresetHotkeys: true,
 		SecSpeedOpen:       true,
 		HotkeyToggleSpeed:  "Alt+S",
 		HotkeyPrevSession:  "",
@@ -210,13 +225,14 @@ func DefaultPreferences() Preferences {
 }
 
 type storeFile struct {
-	Version             int             `json:"version"`
-	DefaultGroupsSeeded bool            `json:"default_groups_seeded,omitempty"`
-	SeededChannels      []string        `json:"seeded_channels,omitempty"`
-	GuidesHotkeyMask    int             `json:"guides_hotkey_mask,omitempty"` // bit 1 = horizontal distance, bit 2 = vertical height
-	Groups              []Group         `json:"groups"`
-	Accounts            []AccountRecord `json:"accounts"`
-	Preferences         Preferences     `json:"preferences"`
+	Version             int                 `json:"version"`
+	DefaultGroupsSeeded bool                `json:"default_groups_seeded,omitempty"`
+	SeededChannels      []string            `json:"seeded_channels,omitempty"`
+	GuidesHotkeyMask    int                 `json:"guides_hotkey_mask,omitempty"` // bit 1 = horizontal distance, bit 2 = vertical height
+	Groups              []Group             `json:"groups"`
+	Credentials         []ChannelCredential `json:"credentials,omitempty"`
+	Accounts            []AccountRecord     `json:"accounts"`
+	Preferences         Preferences         `json:"preferences"`
 	ProStoreFields
 }
 
@@ -225,6 +241,20 @@ type BatchAccountInput struct {
 	Username string `json:"username"`
 	Password string `json:"password"`
 	Remark   string `json:"remark"`
+}
+
+// ChannelImportItem represents an existing same-channel account to link into another group/server.
+type ChannelImportItem struct {
+	Username string `json:"username"`
+	Remark   string `json:"remark"`
+}
+
+// ChannelImportResult reports how many same-channel accounts were linked vs skipped.
+type ChannelImportResult struct {
+	GroupID  string        `json:"group_id"`
+	Imported int           `json:"imported"`
+	Skipped  int           `json:"skipped"`
+	Accounts []AccountView `json:"accounts"`
 }
 
 func buildDefaultQQGameGroup(sortOrder int) Group {
@@ -299,6 +329,7 @@ func appendSeededChannel(list []string, ch string) []string {
 
 // Snapshot is the safe read model returned to the UI.
 type Snapshot struct {
+	CatalogRev  uint64                         `json:"catalog_rev"`
 	Groups      []Group                        `json:"groups"`
 	Accounts    []AccountView                  `json:"accounts"`
 	Servers     []protocol.ClassicServerOption `json:"servers"`
@@ -306,11 +337,97 @@ type Snapshot struct {
 	Preferences Preferences                    `json:"preferences"`
 }
 
-// Store manages thread-safe persisted groups, encrypted accounts, and user preferences.
+// Store manages thread-safe persisted groups, shared per-channel encrypted credentials, accounts, and user preferences.
 type Store struct {
-	path string
-	mu   sync.RWMutex
-	data storeFile
+	path       string
+	mu         sync.RWMutex
+	data       storeFile
+	credByKey  map[string]string // credKey(channel, username) -> DPAPI base64 ciphertext
+	catalogRev uint64
+}
+
+func credKey(channel, username string) string {
+	return protocol.NormalizeChannelID(channel) + "\x00" + strings.ToLower(strings.TrimSpace(username))
+}
+
+// encryptSecretsConcurrent encrypts unique plaintext passwords via Windows DPAPI outside the store mutex.
+func encryptSecretsConcurrent(plainByKey map[string]string) (map[string]string, error) {
+	if len(plainByKey) == 0 {
+		return nil, nil
+	}
+	type job struct {
+		key   string
+		plain string
+	}
+	jobs := make([]job, 0, len(plainByKey))
+	for k, p := range plainByKey {
+		if p != "" {
+			jobs = append(jobs, job{key: k, plain: p})
+		}
+	}
+	if len(jobs) == 0 {
+		return nil, nil
+	}
+	if len(jobs) == 1 {
+		enc, err := ProtectSecret(jobs[0].plain)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]string{jobs[0].key: enc}, nil
+	}
+
+	workers := goruntime.NumCPU()
+	if workers < 2 {
+		workers = 2
+	}
+	if workers > 8 {
+		workers = 8
+	}
+	if workers > len(jobs) {
+		workers = len(jobs)
+	}
+
+	jobCh := make(chan job, len(jobs))
+	for _, j := range jobs {
+		jobCh <- j
+	}
+	close(jobCh)
+
+	var (
+		resMu    sync.Mutex
+		firstErr error
+		out      = make(map[string]string, len(jobs))
+		wg       sync.WaitGroup
+	)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := range jobCh {
+				resMu.Lock()
+				hasErr := firstErr != nil
+				resMu.Unlock()
+				if hasErr {
+					return
+				}
+				enc, err := ProtectSecret(j.plain)
+				resMu.Lock()
+				if err != nil {
+					if firstErr == nil {
+						firstErr = err
+					}
+				} else {
+					out[j.key] = enc
+				}
+				resMu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	return out, nil
 }
 
 // DefaultStorePath returns <ActiveDataDir>\store.json (%AppData%\ddt-hub\store.json by default,
@@ -324,7 +441,11 @@ func OpenStore(path string) (*Store, error) {
 	if strings.TrimSpace(path) == "" {
 		path = DefaultStorePath()
 	}
-	s := &Store{path: path}
+	s := &Store{
+		path:       path,
+		credByKey:  make(map[string]string),
+		catalogRev: 1,
+	}
 	if err := s.load(); err != nil {
 		return nil, err
 	}
@@ -333,21 +454,31 @@ func OpenStore(path string) (*Store, error) {
 
 func (s *Store) Path() string { return s.path }
 
+// CatalogRev returns a monotonically increasing revision bumped only when groups or accounts change.
+func (s *Store) CatalogRev() uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.catalogRev
+}
+
 func (s *Store) load() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.credByKey = make(map[string]string)
 
 	raw, err := os.ReadFile(s.path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			s.data = storeFile{
-				Version:             1,
+				Version:             2,
 				DefaultGroupsSeeded: true,
 				SeededChannels:      []string{protocol.Channel7RoadClassic, protocol.ChannelQQGameClassic, protocol.Channel4399Classic},
 				Groups:              buildDefaultGroups(),
+				Credentials:         []ChannelCredential{},
 				Accounts:            []AccountRecord{},
 				Preferences:         DefaultPreferences(),
 			}
+			s.catalogRev = 1
 			return s.saveLocked()
 		}
 		return fmt.Errorf("read store: %w", err)
@@ -359,8 +490,10 @@ func (s *Store) load() error {
 	if err := json.Unmarshal(raw, &f); err != nil {
 		return fmt.Errorf("parse store json: %w", err)
 	}
-	if f.Version == 0 {
-		f.Version = 1
+	needsMigrationSave := false
+	if f.Version < 2 {
+		f.Version = 2
+		needsMigrationSave = true
 	}
 	f.Preferences = normalizePreferences(f.Preferences)
 	if mask := guideMask(f.Preferences); mask != 0 {
@@ -406,14 +539,28 @@ func (s *Store) load() error {
 	if f.Accounts == nil {
 		f.Accounts = []AccountRecord{}
 	}
+	for _, c := range f.Credentials {
+		if strings.TrimSpace(c.Username) == "" || c.EncryptedPassword == "" {
+			continue
+		}
+		s.credByKey[credKey(c.Channel, c.Username)] = c.EncryptedPassword
+	}
 	for i := range f.Accounts {
 		if gCh, ok := grpChannels[f.Accounts[i].GroupID]; ok {
 			f.Accounts[i].Channel = gCh
 		} else {
 			f.Accounts[i].Channel = protocol.NormalizeChannelID(f.Accounts[i].Channel)
 		}
+		if f.Accounts[i].EncryptedPassword != "" {
+			k := credKey(f.Accounts[i].Channel, f.Accounts[i].Username)
+			if s.credByKey[k] == "" {
+				s.credByKey[k] = f.Accounts[i].EncryptedPassword
+			}
+			f.Accounts[i].EncryptedPassword = ""
+			needsMigrationSave = true
+		}
 	}
-	seededNow := false
+	seededNow := needsMigrationSave
 	if !f.DefaultGroupsSeeded {
 		f.DefaultGroupsSeeded = true
 		f.SeededChannels = appendSeededChannel(f.SeededChannels, protocol.Channel7RoadClassic)
@@ -467,10 +614,61 @@ func (s *Store) load() error {
 		seededNow = true
 	}
 	s.data = f
+	s.syncCredentialsSliceLocked()
+	s.catalogRev = 1
 	if seededNow {
 		return s.saveLocked()
 	}
 	return nil
+}
+
+// syncCredentialsSliceLocked garbage-collects unreferenced channel credentials and materializes
+// a deterministic sorted slice in s.data.Credentials for atomic JSON persistence.
+func (s *Store) syncCredentialsSliceLocked() {
+	type credMeta struct {
+		channel  string
+		username string
+	}
+	active := make(map[string]credMeta, len(s.data.Accounts))
+	for _, a := range s.data.Accounts {
+		u := strings.TrimSpace(a.Username)
+		if u == "" {
+			continue
+		}
+		ch := protocol.NormalizeChannelID(a.Channel)
+		k := credKey(ch, u)
+		if _, exists := active[k]; !exists {
+			active[k] = credMeta{channel: ch, username: u}
+		}
+	}
+	for k := range s.credByKey {
+		if _, ok := active[k]; !ok {
+			delete(s.credByKey, k)
+		}
+	}
+	creds := make([]ChannelCredential, 0, len(s.credByKey))
+	for k, enc := range s.credByKey {
+		if enc == "" {
+			continue
+		}
+		meta := active[k]
+		creds = append(creds, ChannelCredential{
+			Channel:           meta.channel,
+			Username:          meta.username,
+			EncryptedPassword: enc,
+		})
+	}
+	sort.Slice(creds, func(i, j int) bool {
+		if creds[i].Channel != creds[j].Channel {
+			return creds[i].Channel < creds[j].Channel
+		}
+		return strings.ToLower(creds[i].Username) < strings.ToLower(creds[j].Username)
+	})
+	s.data.Credentials = creds
+}
+
+func (s *Store) hasPasswordLocked(channel, username string) bool {
+	return s.credByKey[credKey(channel, username)] != ""
 }
 
 func normalizePreferences(p Preferences) Preferences {
@@ -615,7 +813,7 @@ func NormalizeSpeedValue(v float64) float64 {
 	return r
 }
 
-// NormalizeSpeedPresets cleans, deduplicates, sorts, and bounds user custom speed presets (1..9 items).
+// NormalizeSpeedPresets cleans, deduplicates (keeping first-seen user order), and bounds user custom speed presets (1..9 items).
 func NormalizeSpeedPresets(in []float64) []float64 {
 	if len(in) == 0 {
 		return DefaultSpeedPresets()
@@ -640,7 +838,6 @@ func NormalizeSpeedPresets(in []float64) []float64 {
 	if len(out) == 0 {
 		return DefaultSpeedPresets()
 	}
-	sort.Float64s(out)
 	return out
 }
 
@@ -667,7 +864,15 @@ func (s *Store) saveLocked() error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("mkdir store dir: %w", err)
 	}
-	buf, err := json.MarshalIndent(s.data, "", "  ")
+	var (
+		buf []byte
+		err error
+	)
+	if len(s.data.Accounts) >= 200 {
+		buf, err = json.Marshal(s.data)
+	} else {
+		buf, err = json.MarshalIndent(s.data, "", "  ")
+	}
 	if err != nil {
 		return fmt.Errorf("marshal store: %w", err)
 	}
@@ -708,17 +913,18 @@ func (s *Store) Snapshot() Snapshot {
 			ch = gc
 		}
 		accs[i] = AccountView{
-			ID:             a.ID,
-			GroupID:        a.GroupID,
-			Channel:        ch,
-			Username:       a.Username,
-			HasPassword:    a.EncryptedPassword != "",
-			Remark:         a.Remark,
-			RoleNick:       a.RoleNick,
-			RoleGrade:      a.RoleGrade,
-			RoleFightPower: a.RoleFightPower,
-			LastLoginAt:    a.LastLoginAt,
-			SortOrder:      a.SortOrder,
+			ID:                   a.ID,
+			GroupID:              a.GroupID,
+			Channel:              ch,
+			Username:             a.Username,
+			HasPassword:          s.hasPasswordLocked(ch, a.Username),
+			HasSecondaryPassword: a.EncryptedSecondaryPassword != "",
+			Remark:               a.Remark,
+			RoleNick:             a.RoleNick,
+			RoleGrade:            a.RoleGrade,
+			RoleFightPower:       a.RoleFightPower,
+			LastLoginAt:          a.LastLoginAt,
+			SortOrder:            a.SortOrder,
 		}
 	}
 	sort.SliceStable(accs, func(i, j int) bool {
@@ -730,6 +936,7 @@ func (s *Store) Snapshot() Snapshot {
 	prefsCopy.PowerTableMethods = append([]string(nil), s.data.Preferences.PowerTableMethods...)
 
 	return Snapshot{
+		CatalogRev:  s.catalogRev,
 		Groups:      groups,
 		Accounts:    accs,
 		Servers:     protocol.MergedClassicServers(),
@@ -854,10 +1061,29 @@ func (s *Store) CreateGroupWithChannel(name, channel, serverKey string) (Group, 
 		SortOrder: maxOrd + 1,
 	}
 	s.data.Groups = append(s.data.Groups, grp)
+	s.catalogRev++
 	if err := s.saveLocked(); err != nil {
 		return Group{}, err
 	}
 	return grp, nil
+}
+
+// SetAllGroupsCollapsed sets Collapsed on every group in a single atomic disk write.
+func (s *Store) SetAllGroupsCollapsed(collapsed bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	changed := false
+	for i := range s.data.Groups {
+		if s.data.Groups[i].Collapsed != collapsed {
+			s.data.Groups[i].Collapsed = collapsed
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	s.catalogRev++
+	return s.saveLocked()
 }
 
 func (s *Store) UpdateGroup(id, name, serverKey string, collapsed *bool) (Group, error) {
@@ -871,7 +1097,8 @@ func (s *Store) UpdateGroupWithChannel(id, name, channel, serverKey string, coll
 		if s.data.Groups[i].ID != id {
 			continue
 		}
-		targetChannel := protocol.NormalizeChannelID(s.data.Groups[i].Channel)
+		oldChannel := protocol.NormalizeChannelID(s.data.Groups[i].Channel)
+		targetChannel := oldChannel
 		channelChanged := false
 		if strings.TrimSpace(channel) != "" {
 			chOpt, ok := protocol.ResolveChannel(channel)
@@ -881,7 +1108,7 @@ func (s *Store) UpdateGroupWithChannel(id, name, channel, serverKey string, coll
 			if chOpt.ID != targetChannel {
 				if !chOpt.PasswordOptional {
 					for _, a := range s.data.Accounts {
-						if a.GroupID == id && a.EncryptedPassword == "" {
+						if a.GroupID == id && !s.hasPasswordLocked(oldChannel, a.Username) && !s.hasPasswordLocked(chOpt.ID, a.Username) {
 							return Group{}, errors.New("该分组内存在未保存密码的账号，无法切换到需要密码直登的渠道")
 						}
 					}
@@ -898,9 +1125,16 @@ func (s *Store) UpdateGroupWithChannel(id, name, channel, serverKey string, coll
 			s.data.Groups[i].Channel = targetChannel
 			for j := range s.data.Accounts {
 				if s.data.Accounts[j].GroupID == id {
+					u := s.data.Accounts[j].Username
+					if !s.hasPasswordLocked(targetChannel, u) {
+						if enc := s.credByKey[credKey(oldChannel, u)]; enc != "" {
+							s.credByKey[credKey(targetChannel, u)] = enc
+						}
+					}
 					s.data.Accounts[j].Channel = targetChannel
 				}
 			}
+			s.syncCredentialsSliceLocked()
 		}
 		if strings.TrimSpace(serverKey) != "" || channelChanged {
 			if chOpt, ok := protocol.ResolveChannel(targetChannel); ok {
@@ -922,6 +1156,7 @@ func (s *Store) UpdateGroupWithChannel(id, name, channel, serverKey string, coll
 		if collapsed != nil {
 			s.data.Groups[i].Collapsed = *collapsed
 		}
+		s.catalogRev++
 		if err := s.saveLocked(); err != nil {
 			return Group{}, err
 		}
@@ -952,6 +1187,8 @@ func (s *Store) DeleteGroup(id string) error {
 		}
 	}
 	s.data.Accounts = kept
+	s.syncCredentialsSliceLocked()
+	s.catalogRev++
 	return s.saveLocked()
 }
 
@@ -1002,6 +1239,7 @@ func (s *Store) ReorderGroups(orderedIDs []string) error {
 		reordered[i].SortOrder = i + 1
 	}
 	s.data.Groups = reordered
+	s.catalogRev++
 	return s.saveLocked()
 }
 
@@ -1067,6 +1305,7 @@ func (s *Store) ReorderGroupAccounts(groupID string, orderedIDs []string) error 
 	for i := range s.data.Accounts {
 		s.data.Accounts[i].SortOrder = i + 1
 	}
+	s.catalogRev++
 	return s.saveLocked()
 }
 
@@ -1168,10 +1407,31 @@ func (s *Store) CreateAccountInServer(groupID, serverKey, username, password, re
 }
 
 func (s *Store) CreateAccountWithChannel(groupID, channel, serverKey, username, password, remark string) (AccountView, error) {
+	return s.CreateAccountFull(groupID, channel, serverKey, username, password, remark, "")
+}
+
+func (s *Store) CreateAccountFull(groupID, channel, serverKey, username, password, remark, secondaryPassword string) (AccountView, error) {
 	username = strings.TrimSpace(username)
 	remark = strings.TrimSpace(remark)
+	secondaryPassword = strings.TrimSpace(secondaryPassword)
 	if username == "" {
 		return AccountView{}, errors.New("账号不能为空")
+	}
+
+	var enc string
+	var encSec string
+	var err error
+	if password != "" {
+		enc, err = ProtectSecret(password)
+		if err != nil {
+			return AccountView{}, fmt.Errorf("加密密码失败: %w", err)
+		}
+	}
+	if secondaryPassword != "" {
+		encSec, err = ProtectSecret(secondaryPassword)
+		if err != nil {
+			return AccountView{}, fmt.Errorf("加密二级密码失败: %w", err)
+		}
 	}
 
 	s.mu.Lock()
@@ -1181,15 +1441,12 @@ func (s *Store) CreateAccountWithChannel(groupID, channel, serverKey, username, 
 		return AccountView{}, err
 	}
 	chOpt, ok := protocol.ResolveChannel(resolvedChannel)
-	if password == "" && (!ok || !chOpt.PasswordOptional) {
+	k := credKey(resolvedChannel, username)
+	if enc == "" && !s.hasPasswordLocked(resolvedChannel, username) && (!ok || !chOpt.PasswordOptional) {
 		return AccountView{}, errors.New("密码不能为空")
 	}
-	var enc string
-	if password != "" {
-		enc, err = ProtectSecret(password)
-		if err != nil {
-			return AccountView{}, fmt.Errorf("加密密码失败: %w", err)
-		}
+	if enc != "" {
+		s.credByKey[k] = enc
 	}
 	maxOrd := 0
 	for _, a := range s.data.Accounts {
@@ -1198,26 +1455,29 @@ func (s *Store) CreateAccountWithChannel(groupID, channel, serverKey, username, 
 		}
 	}
 	rec := AccountRecord{
-		ID:                newID("acc"),
-		GroupID:           resolvedGroupID,
-		Channel:           resolvedChannel,
-		Username:          username,
-		EncryptedPassword: enc,
-		Remark:            remark,
-		SortOrder:         maxOrd + 1,
+		ID:                         newID("acc"),
+		GroupID:                    resolvedGroupID,
+		Channel:                    resolvedChannel,
+		Username:                   username,
+		EncryptedSecondaryPassword: encSec,
+		Remark:                     remark,
+		SortOrder:                  maxOrd + 1,
 	}
 	s.data.Accounts = append(s.data.Accounts, rec)
+	s.syncCredentialsSliceLocked()
+	s.catalogRev++
 	if err := s.saveLocked(); err != nil {
 		return AccountView{}, err
 	}
 	return AccountView{
-		ID:          rec.ID,
-		GroupID:     rec.GroupID,
-		Channel:     rec.Channel,
-		Username:    rec.Username,
-		HasPassword: rec.EncryptedPassword != "",
-		Remark:      rec.Remark,
-		SortOrder:   rec.SortOrder,
+		ID:                   rec.ID,
+		GroupID:              rec.GroupID,
+		Channel:              rec.Channel,
+		Username:             rec.Username,
+		HasPassword:          s.hasPasswordLocked(resolvedChannel, rec.Username),
+		HasSecondaryPassword: rec.EncryptedSecondaryPassword != "",
+		Remark:               rec.Remark,
+		SortOrder:            rec.SortOrder,
 	}, nil
 }
 
@@ -1230,6 +1490,31 @@ func (s *Store) BatchCreateAccountsWithChannel(groupID, channel, serverKey strin
 		return nil, errors.New("未提供待导入的账号")
 	}
 
+	// Pre-validate basic shape and collect unique plaintext passwords to encrypt outside the store mutex.
+	type cleanedItem struct {
+		username string
+		password string
+		remark   string
+	}
+	cleaned := make([]cleanedItem, 0, len(items))
+	uniquePlain := make(map[string]string, len(items))
+	for i, it := range items {
+		u := strings.TrimSpace(it.Username)
+		r := strings.TrimSpace(it.Remark)
+		if u == "" {
+			return nil, fmt.Errorf("第 %d 条账号缺少用户名", i+1)
+		}
+		cleaned = append(cleaned, cleanedItem{username: u, password: it.Password, remark: r})
+		if it.Password != "" {
+			uniquePlain[strings.ToLower(u)] = it.Password
+		}
+	}
+
+	encByLowerUser, err := encryptSecretsConcurrent(uniquePlain)
+	if err != nil {
+		return nil, fmt.Errorf("加密密码失败: %w", err)
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	resolvedGroupID, resolvedChannel, err := s.ensureGroupLocked(groupID, channel, serverKey)
@@ -1239,33 +1524,19 @@ func (s *Store) BatchCreateAccountsWithChannel(groupID, channel, serverKey strin
 	chOpt, ok := protocol.ResolveChannel(resolvedChannel)
 	pwdOptional := ok && chOpt.PasswordOptional
 
-	type prepared struct {
-		username string
-		encPwd   string
-		remark   string
-	}
-	prep := make([]prepared, 0, len(items))
-	for i, it := range items {
-		u := strings.TrimSpace(it.Username)
-		r := strings.TrimSpace(it.Remark)
-		if u == "" || (it.Password == "" && !pwdOptional) {
-			if pwdOptional {
-				label := strings.TrimSpace(chOpt.AccountLabel)
-				if label == "" {
-					label = "账号"
-				}
-				return nil, fmt.Errorf("第 %d 条账号缺少 %s", i+1, label)
-			}
+	// Validate password presence (allowing reuse of already-stored same-channel credentials or earlier batch rows).
+	for i, it := range cleaned {
+		lu := strings.ToLower(it.username)
+		hasPwd := encByLowerUser[lu] != "" || s.hasPasswordLocked(resolvedChannel, it.username)
+		if !hasPwd && !pwdOptional {
 			return nil, fmt.Errorf("第 %d 条账号缺少用户名或密码", i+1)
 		}
-		var enc string
-		if it.Password != "" {
-			enc, err = ProtectSecret(it.Password)
-			if err != nil {
-				return nil, fmt.Errorf("第 %d 条密码加密失败: %w", i+1, err)
-			}
+	}
+
+	for lu, enc := range encByLowerUser {
+		if enc != "" {
+			s.credByKey[credKey(resolvedChannel, lu)] = enc
 		}
-		prep = append(prep, prepared{username: u, encPwd: enc, remark: r})
 	}
 
 	maxOrd := 0
@@ -1274,17 +1545,16 @@ func (s *Store) BatchCreateAccountsWithChannel(groupID, channel, serverKey strin
 			maxOrd = a.SortOrder
 		}
 	}
-	views := make([]AccountView, 0, len(prep))
-	for _, p := range prep {
+	views := make([]AccountView, 0, len(cleaned))
+	for _, it := range cleaned {
 		maxOrd++
 		rec := AccountRecord{
-			ID:                newID("acc"),
-			GroupID:           resolvedGroupID,
-			Channel:           resolvedChannel,
-			Username:          p.username,
-			EncryptedPassword: p.encPwd,
-			Remark:            p.remark,
-			SortOrder:         maxOrd,
+			ID:        newID("acc"),
+			GroupID:   resolvedGroupID,
+			Channel:   resolvedChannel,
+			Username:  it.username,
+			Remark:    it.remark,
+			SortOrder: maxOrd,
 		}
 		s.data.Accounts = append(s.data.Accounts, rec)
 		views = append(views, AccountView{
@@ -1292,15 +1562,121 @@ func (s *Store) BatchCreateAccountsWithChannel(groupID, channel, serverKey strin
 			GroupID:     rec.GroupID,
 			Channel:     rec.Channel,
 			Username:    rec.Username,
-			HasPassword: rec.EncryptedPassword != "",
+			HasPassword: s.hasPasswordLocked(resolvedChannel, rec.Username),
 			Remark:      rec.Remark,
 			SortOrder:   rec.SortOrder,
 		})
 	}
+	s.syncCredentialsSliceLocked()
+	s.catalogRev++
 	if err := s.saveLocked(); err != nil {
 		return nil, err
 	}
 	return views, nil
+}
+
+// ImportAccountsFromChannel links existing same-channel accounts into target group/server
+// without re-entering or re-encrypting passwords, optionally skipping accounts already in target group.
+func (s *Store) ImportAccountsFromChannel(groupID, channel, serverKey string, items []ChannelImportItem, skipExisting bool) (*ChannelImportResult, error) {
+	if len(items) == 0 {
+		return nil, errors.New("未选择要导入的同渠道账号")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	resolvedGroupID, resolvedChannel, err := s.ensureGroupLocked(groupID, channel, serverKey)
+	if err != nil {
+		return nil, err
+	}
+	chOpt, ok := protocol.ResolveChannel(resolvedChannel)
+	pwdOptional := ok && chOpt.PasswordOptional
+
+	// Index existing accounts in this channel (to verify membership) and in the target group (for dedup).
+	knownInChannel := make(map[string]string)
+	inTargetGroup := make(map[string]bool)
+	maxOrd := 0
+	for _, a := range s.data.Accounts {
+		if a.SortOrder > maxOrd {
+			maxOrd = a.SortOrder
+		}
+		aCh := protocol.NormalizeChannelID(a.Channel)
+		if g, gok := s.findGroupLocked(a.GroupID); gok {
+			aCh = protocol.NormalizeChannelID(g.Channel)
+		}
+		lu := strings.ToLower(strings.TrimSpace(a.Username))
+		if aCh == resolvedChannel && lu != "" {
+			if _, exists := knownInChannel[lu]; !exists {
+				knownInChannel[lu] = a.Username
+			}
+		}
+		if a.GroupID == resolvedGroupID && lu != "" {
+			inTargetGroup[lu] = true
+		}
+	}
+
+	seenInput := make(map[string]bool, len(items))
+	views := make([]AccountView, 0, len(items))
+	skipped := 0
+	for _, it := range items {
+		u := strings.TrimSpace(it.Username)
+		if u == "" {
+			skipped++
+			continue
+		}
+		lu := strings.ToLower(u)
+		if seenInput[lu] {
+			skipped++
+			continue
+		}
+		seenInput[lu] = true
+
+		if skipExisting && inTargetGroup[lu] {
+			skipped++
+			continue
+		}
+		canonicalUser, existsInCh := knownInChannel[lu]
+		if !existsInCh {
+			return nil, fmt.Errorf("同渠道中不存在账号 %q", u)
+		}
+		if !pwdOptional && !s.hasPasswordLocked(resolvedChannel, canonicalUser) {
+			return nil, fmt.Errorf("账号 %q 未保存密码，无法导入到当前渠道", canonicalUser)
+		}
+
+		maxOrd++
+		rec := AccountRecord{
+			ID:        newID("acc"),
+			GroupID:   resolvedGroupID,
+			Channel:   resolvedChannel,
+			Username:  canonicalUser,
+			Remark:    strings.TrimSpace(it.Remark),
+			SortOrder: maxOrd,
+		}
+		s.data.Accounts = append(s.data.Accounts, rec)
+		inTargetGroup[lu] = true
+		views = append(views, AccountView{
+			ID:          rec.ID,
+			GroupID:     rec.GroupID,
+			Channel:     rec.Channel,
+			Username:    rec.Username,
+			HasPassword: s.hasPasswordLocked(resolvedChannel, rec.Username),
+			Remark:      rec.Remark,
+			SortOrder:   rec.SortOrder,
+		})
+	}
+
+	if len(views) > 0 {
+		s.syncCredentialsSliceLocked()
+		s.catalogRev++
+		if err := s.saveLocked(); err != nil {
+			return nil, err
+		}
+	}
+	return &ChannelImportResult{
+		GroupID:  resolvedGroupID,
+		Imported: len(views),
+		Skipped:  skipped,
+		Accounts: views,
+	}, nil
 }
 
 func (s *Store) UpdateAccount(id, groupID, username, password, remark string, clearRemark bool) (AccountView, error) {
@@ -1308,18 +1684,41 @@ func (s *Store) UpdateAccount(id, groupID, username, password, remark string, cl
 }
 
 func (s *Store) UpdateAccountWithOptions(id, groupID, username, password, remark string, clearRemark, clearPassword bool) (AccountView, error) {
+	return s.UpdateAccountFull(id, groupID, username, password, remark, clearRemark, clearPassword, "", false)
+}
+
+func (s *Store) UpdateAccountFull(id, groupID, username, password, remark string, clearRemark, clearPassword bool, secondaryPassword string, clearSecondaryPassword bool) (AccountView, error) {
+	var newEnc string
+	var newSecEnc string
+	var err error
+	if !clearPassword && password != "" {
+		newEnc, err = ProtectSecret(password)
+		if err != nil {
+			return AccountView{}, fmt.Errorf("加密密码失败: %w", err)
+		}
+	}
+	secondaryPassword = strings.TrimSpace(secondaryPassword)
+	if !clearSecondaryPassword && secondaryPassword != "" {
+		newSecEnc, err = ProtectSecret(secondaryPassword)
+		if err != nil {
+			return AccountView{}, fmt.Errorf("加密二级密码失败: %w", err)
+		}
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := range s.data.Accounts {
 		if s.data.Accounts[i].ID != id {
 			continue
 		}
-		targetGroupID := s.data.Accounts[i].GroupID
-		targetChannel := protocol.NormalizeChannelID(s.data.Accounts[i].Channel)
-		if g, ok := s.findGroupLocked(targetGroupID); ok {
-			targetChannel = protocol.NormalizeChannelID(g.Channel)
+		oldGroupID := s.data.Accounts[i].GroupID
+		oldChannel := protocol.NormalizeChannelID(s.data.Accounts[i].Channel)
+		if g, ok := s.findGroupLocked(oldGroupID); ok {
+			oldChannel = protocol.NormalizeChannelID(g.Channel)
 		}
-		if groupID != "" && groupID != targetGroupID {
+		targetGroupID := oldGroupID
+		targetChannel := oldChannel
+		if groupID != "" && groupID != oldGroupID {
 			g, ok := s.findGroupLocked(groupID)
 			if !ok {
 				return AccountView{}, errors.New("目标分组不存在")
@@ -1331,53 +1730,108 @@ func (s *Store) UpdateAccountWithOptions(id, groupID, username, password, remark
 		chOpt, chKnown := protocol.ResolveChannel(targetChannel)
 		pwdOptional := chKnown && chOpt.PasswordOptional
 
-		nextEnc := s.data.Accounts[i].EncryptedPassword
-		if clearPassword {
+		oldUsername := s.data.Accounts[i].Username
+		newUsername := oldUsername
+		if strings.TrimSpace(username) != "" {
+			newUsername = strings.TrimSpace(username)
+		}
+
+		oldKey := credKey(oldChannel, oldUsername)
+		newKey := credKey(targetChannel, newUsername)
+		oldEnc := s.credByKey[oldKey]
+
+		// Determine resulting encrypted password for newKey before mutating any state.
+		var resolvedEnc string
+		switch {
+		case clearPassword:
 			if !pwdOptional {
 				return AccountView{}, errors.New("当前渠道不支持清空密码")
 			}
-			nextEnc = ""
-		} else if password != "" {
-			enc, err := ProtectSecret(password)
-			if err != nil {
-				return AccountView{}, fmt.Errorf("加密密码失败: %w", err)
+			resolvedEnc = ""
+		case newEnc != "":
+			resolvedEnc = newEnc
+		default:
+			if existing := s.credByKey[newKey]; existing != "" {
+				resolvedEnc = existing
+			} else if newKey != oldKey && oldEnc != "" {
+				resolvedEnc = oldEnc
 			}
-			nextEnc = enc
 		}
-		if nextEnc == "" && !pwdOptional {
+
+		if resolvedEnc == "" && !pwdOptional {
 			return AccountView{}, errors.New("目标分组所属渠道需要填写密码")
 		}
 
+		// Commit mutations atomically.
+		if clearPassword {
+			delete(s.credByKey, newKey)
+		} else if resolvedEnc != "" {
+			s.credByKey[newKey] = resolvedEnc
+		}
 		s.data.Accounts[i].GroupID = targetGroupID
 		s.data.Accounts[i].Channel = targetChannel
-		s.data.Accounts[i].EncryptedPassword = nextEnc
-		if strings.TrimSpace(username) != "" {
-			s.data.Accounts[i].Username = strings.TrimSpace(username)
-		}
+		s.data.Accounts[i].Username = newUsername
+		s.data.Accounts[i].EncryptedPassword = ""
 		if clearRemark {
 			s.data.Accounts[i].Remark = ""
 		} else if remark != "" {
 			s.data.Accounts[i].Remark = strings.TrimSpace(remark)
 		}
+		if clearSecondaryPassword {
+			s.data.Accounts[i].EncryptedSecondaryPassword = ""
+		} else if newSecEnc != "" {
+			s.data.Accounts[i].EncryptedSecondaryPassword = newSecEnc
+		}
+		s.syncCredentialsSliceLocked()
+		s.catalogRev++
 		if err := s.saveLocked(); err != nil {
 			return AccountView{}, err
 		}
 		a := s.data.Accounts[i]
 		return AccountView{
-			ID:             a.ID,
-			GroupID:        a.GroupID,
-			Channel:        a.Channel,
-			Username:       a.Username,
-			HasPassword:    a.EncryptedPassword != "",
-			Remark:         a.Remark,
-			RoleNick:       a.RoleNick,
-			RoleGrade:      a.RoleGrade,
-			RoleFightPower: a.RoleFightPower,
-			LastLoginAt:    a.LastLoginAt,
-			SortOrder:      a.SortOrder,
+			ID:                   a.ID,
+			GroupID:              a.GroupID,
+			Channel:              a.Channel,
+			Username:             a.Username,
+			HasPassword:          s.hasPasswordLocked(a.Channel, a.Username),
+			HasSecondaryPassword: a.EncryptedSecondaryPassword != "",
+			Remark:               a.Remark,
+			RoleNick:             a.RoleNick,
+			RoleGrade:            a.RoleGrade,
+			RoleFightPower:       a.RoleFightPower,
+			LastLoginAt:          a.LastLoginAt,
+			SortOrder:            a.SortOrder,
 		}, nil
 	}
 	return AccountView{}, errors.New("账号不存在")
+}
+
+// ResolveSecondaryPassword decrypts and returns the saved secondary password for an account.
+// Intended solely for local one-click clipboard copy; never exposed in snapshots or logs.
+func (s *Store) ResolveSecondaryPassword(accountID string) (string, error) {
+	s.mu.RLock()
+	var encSec string
+	found := false
+	for i := range s.data.Accounts {
+		if s.data.Accounts[i].ID == accountID {
+			encSec = s.data.Accounts[i].EncryptedSecondaryPassword
+			found = true
+			break
+		}
+	}
+	s.mu.RUnlock()
+
+	if !found {
+		return "", errors.New("账号不存在")
+	}
+	if encSec == "" {
+		return "", errors.New("该账号未设置二级密码")
+	}
+	plain, err := UnprotectSecret(encSec)
+	if err != nil {
+		return "", fmt.Errorf("解密二级密码失败: %w", err)
+	}
+	return plain, nil
 }
 
 func (s *Store) DeleteAccount(id string) error {
@@ -1386,6 +1840,8 @@ func (s *Store) DeleteAccount(id string) error {
 	for i, a := range s.data.Accounts {
 		if a.ID == id {
 			s.data.Accounts = append(s.data.Accounts[:i], s.data.Accounts[i+1:]...)
+			s.syncCredentialsSliceLocked()
+			s.catalogRev++
 			return s.saveLocked()
 		}
 	}
@@ -1414,26 +1870,31 @@ func (s *Store) ResolveLaunchCredentials(accountID string) (ResolvedCredentials,
 			}
 		}
 	}
+	var encPwd string
+	var chID string
+	var srvKey string
+	if rec != nil {
+		chID = protocol.NormalizeChannelID(rec.Channel)
+		if hasGrp {
+			chID = protocol.NormalizeChannelID(grp.Channel)
+			srvKey = grp.ServerKey
+		}
+		encPwd = s.credByKey[credKey(chID, rec.Username)]
+	}
 	s.mu.RUnlock()
 
 	if rec == nil {
 		return ResolvedCredentials{}, errors.New("账号不存在")
 	}
 
-	chID := protocol.NormalizeChannelID(rec.Channel)
-	srvKey := ""
-	if hasGrp {
-		chID = protocol.NormalizeChannelID(grp.Channel)
-		srvKey = grp.ServerKey
-	}
 	chOpt, ok := protocol.ResolveChannel(chID)
 	if !ok {
 		return ResolvedCredentials{}, fmt.Errorf("当前客户端暂不支持该渠道: %q", chID)
 	}
 
 	var plainPwd string
-	if rec.EncryptedPassword != "" {
-		pwd, err := UnprotectSecret(rec.EncryptedPassword)
+	if encPwd != "" {
+		pwd, err := UnprotectSecret(encPwd)
 		if err != nil {
 			return ResolvedCredentials{}, fmt.Errorf("解密本地密码失败: %w", err)
 		}
@@ -1444,17 +1905,18 @@ func (s *Store) ResolveLaunchCredentials(accountID string) (ResolvedCredentials,
 
 	res := ResolvedCredentials{
 		Account: AccountView{
-			ID:             rec.ID,
-			GroupID:        rec.GroupID,
-			Channel:        chOpt.ID,
-			Username:       rec.Username,
-			HasPassword:    rec.EncryptedPassword != "",
-			Remark:         rec.Remark,
-			RoleNick:       rec.RoleNick,
-			RoleGrade:      rec.RoleGrade,
-			RoleFightPower: rec.RoleFightPower,
-			LastLoginAt:    rec.LastLoginAt,
-			SortOrder:      rec.SortOrder,
+			ID:                   rec.ID,
+			GroupID:              rec.GroupID,
+			Channel:              chOpt.ID,
+			Username:             rec.Username,
+			HasPassword:          encPwd != "",
+			HasSecondaryPassword: rec.EncryptedSecondaryPassword != "",
+			Remark:               rec.Remark,
+			RoleNick:             rec.RoleNick,
+			RoleGrade:            rec.RoleGrade,
+			RoleFightPower:       rec.RoleFightPower,
+			LastLoginAt:          rec.LastLoginAt,
+			SortOrder:            rec.SortOrder,
 		},
 		Channel: chOpt,
 	}
@@ -1520,6 +1982,7 @@ func (s *Store) UpdateAccountProfile(accountID, nick string, grade int, fightPow
 				s.data.Accounts[i].RoleFightPower = fightPower
 			}
 			s.data.Accounts[i].LastLoginAt = time.Now()
+			s.catalogRev++
 			_ = s.saveLocked()
 			return
 		}

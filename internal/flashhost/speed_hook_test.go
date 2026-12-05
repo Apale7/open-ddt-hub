@@ -89,6 +89,30 @@ func TestHotkeyExtensionsAndBuiltinTabCycle(t *testing.T) {
 			t.Fatalf("expected reserved shortcut %q to be rejected for custom rebinding", reserved)
 		}
 	}
+
+	// Speed preset Alt+1..9 bitmask matching (main digits only, never numpad or extra modifiers)
+	mask := uint32((1 << 0) | (1 << 2) | (1 << 8)) // Alt+1, Alt+3, Alt+9
+	if slot, ok := MatchSpeedPresetHotkey(mask, '1', false, true, false); !ok || slot != 0 {
+		t.Fatalf("expected Alt+1 -> slot 0, got slot=%d ok=%v", slot, ok)
+	}
+	if slot, ok := MatchSpeedPresetHotkey(mask, '3', false, true, false); !ok || slot != 2 {
+		t.Fatalf("expected Alt+3 -> slot 2, got slot=%d ok=%v", slot, ok)
+	}
+	if slot, ok := MatchSpeedPresetHotkey(mask, '9', false, true, false); !ok || slot != 8 {
+		t.Fatalf("expected Alt+9 -> slot 8, got slot=%d ok=%v", slot, ok)
+	}
+	if _, ok := MatchSpeedPresetHotkey(mask, '2', false, true, false); ok {
+		t.Fatalf("expected masked-out Alt+2 not to match")
+	}
+	if _, ok := MatchSpeedPresetHotkey(mask, '1', true, true, false); ok {
+		t.Fatalf("expected Ctrl+Alt+1 not to match speed preset")
+	}
+	if _, ok := MatchSpeedPresetHotkey(mask, '1', false, true, true); ok {
+		t.Fatalf("expected Alt+Shift+1 not to match speed preset")
+	}
+	if _, ok := MatchSpeedPresetHotkey(mask, 0x61, false, true, false); ok { // VK_NUMPAD1
+		t.Fatalf("expected Alt+Numpad1 not to match speed preset")
+	}
 }
 
 func buildSpeedVerifySWF(fps uint8) []byte {

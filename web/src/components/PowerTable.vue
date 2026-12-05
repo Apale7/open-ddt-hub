@@ -53,7 +53,7 @@ const DISTS_11_20 = [11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
 
 function connectStandaloneSSE() {
   es?.close()
-  es = new EventSource('/api/events')
+  es = new EventSource('/api/events?lite=1')
   es.addEventListener('state', (ev) => {
     try {
       standaloneState.value = JSON.parse((ev as MessageEvent).data) as AppState

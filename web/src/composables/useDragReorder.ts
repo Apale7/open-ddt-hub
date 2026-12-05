@@ -66,6 +66,7 @@ export function useDragReorder(opts: UseDragReorderOptions) {
   let suppressClick = false
   let suppressTimer: number | undefined
   let autoScrollRaf: number | undefined
+  let movePreviewRaf: number | undefined
 
   function markSuppressClick() {
     suppressClick = true
@@ -83,6 +84,10 @@ export function useDragReorder(opts: UseDragReorderOptions) {
     if (autoScrollRaf !== undefined) {
       window.cancelAnimationFrame(autoScrollRaf)
       autoScrollRaf = undefined
+    }
+    if (movePreviewRaf !== undefined) {
+      window.cancelAnimationFrame(movePreviewRaf)
+      movePreviewRaf = undefined
     }
   }
 
@@ -287,12 +292,18 @@ export function useDragReorder(opts: UseDragReorderOptions) {
 
     ghostPos.value = { x: ev.clientX, y: ev.clientY }
     ensureAutoScroll()
-    if (pending.kind === 'group') {
-      updateGroupDropTarget(ev.clientY)
-    } else if (pending.kind === 'account') {
-      updateAccountPreview(ev.clientX, ev.clientY)
-    } else {
-      updateSessionPreview(ev.clientX, ev.clientY)
+    if (movePreviewRaf === undefined) {
+      movePreviewRaf = window.requestAnimationFrame(() => {
+        movePreviewRaf = undefined
+        if (!pending || !pending.activated) return
+        if (pending.kind === 'group') {
+          updateGroupDropTarget(pending.lastY)
+        } else if (pending.kind === 'account') {
+          updateAccountPreview(pending.lastX, pending.lastY)
+        } else {
+          updateSessionPreview(pending.lastX, pending.lastY)
+        }
+      })
     }
   }
 

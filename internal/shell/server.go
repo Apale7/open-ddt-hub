@@ -46,11 +46,17 @@ func StartServer(mgr *Manager, uiFS fs.FS) (*Server, error) {
 	mux.HandleFunc("/api/events", s.handleSSE)
 	mux.HandleFunc("/api/groups", s.handleGroups)
 	mux.HandleFunc("/api/groups/reorder", s.handleReorderGroups)
+	mux.HandleFunc("/api/groups/collapse-all", s.handleCollapseAllGroups)
 	mux.HandleFunc("/api/groups/", s.handleGroupByID)
 	mux.HandleFunc("/api/accounts", s.handleAccounts)
 	mux.HandleFunc("/api/accounts/batch", s.handleBatchAccounts)
+	mux.HandleFunc("/api/accounts/import-channel", s.handleImportChannelAccounts)
 	mux.HandleFunc("/api/accounts/reorder", s.handleReorderAccounts)
 	mux.HandleFunc("/api/accounts/", s.handleAccountByID)
+	mux.HandleFunc("/api/import/tango/detect", s.handleTangoDetect)
+	mux.HandleFunc("/api/import/tango/pick", s.handleTangoPick)
+	mux.HandleFunc("/api/import/tango/preview", s.handleTangoPreview)
+	mux.HandleFunc("/api/import/tango/commit", s.handleTangoCommit)
 	mux.HandleFunc("/api/sessions/launch", s.handleLaunchAccount)
 	mux.HandleFunc("/api/sessions/launch-group", s.handleLaunchGroup)
 	mux.HandleFunc("/api/sessions/reorder", s.handleReorderSessions)
@@ -67,6 +73,8 @@ func StartServer(mgr *Manager, uiFS fs.FS) (*Server, error) {
 	mux.HandleFunc("/api/actions/open-url", s.handleOpenURL)
 	mux.HandleFunc("/api/actions/test-turn-sound", s.handleTestTurnSound)
 	mux.HandleFunc("/api/diagnostics", s.handleDiagnostics)
+	mux.HandleFunc("/api/diagnostics/report", s.handleDiagnosticsReport)
+	mux.HandleFunc("/api/diagnostics/export", s.handleExportErrorLog)
 	mux.HandleFunc("/api/runtime/import-ocx", s.handleImportOCX)
 	mux.HandleFunc("/api/runtime/refresh", s.handleRefreshRuntime)
 	mux.HandleFunc("/api/theme", s.handleThemeState)
@@ -131,14 +139,31 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 
+	q := r.URL.Query()
+	liteMode := q.Get("lite") == "1"
+	deltaMode := q.Get("delta") == "1"
+	var lastCatalogRev uint64
+
+	sendFrame := func(st AppState) {
+		var payload any = st
+		if liteMode {
+			payload = st.Lite()
+		} else if deltaMode && lastCatalogRev != 0 && st.CatalogRev == lastCatalogRev {
+			payload = st.Lite()
+		} else if deltaMode {
+			lastCatalogRev = st.CatalogRev
+		}
+		if raw, err := json.Marshal(payload); err == nil {
+			_, _ = fmt.Fprintf(w, "event: state\ndata: %s\n\n", raw)
+			flusher.Flush()
+		}
+	}
+
 	ch, unsub := s.mgr.Subscribe()
 	defer unsub()
 
-	// Send initial full state immediately
-	if raw, err := json.Marshal(s.mgr.State()); err == nil {
-		_, _ = fmt.Fprintf(w, "event: state\ndata: %s\n\n", raw)
-		flusher.Flush()
-	}
+	// Send initial state immediately
+	sendFrame(s.mgr.State())
 
 	ctx := r.Context()
 	for {
@@ -149,10 +174,7 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				return
 			}
-			if raw, err := json.Marshal(st); err == nil {
-				_, _ = fmt.Fprintf(w, "event: state\ndata: %s\n\n", raw)
-				flusher.Flush()
-			}
+			sendFrame(st)
 		}
 	}
 }
@@ -227,18 +249,19 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		GroupID   string `json:"group_id"`
-		Channel   string `json:"channel"`
-		ServerKey string `json:"server_key"`
-		Username  string `json:"username"`
-		Password  string `json:"password"`
-		Remark    string `json:"remark"`
+		GroupID           string `json:"group_id"`
+		Channel           string `json:"channel"`
+		ServerKey         string `json:"server_key"`
+		Username          string `json:"username"`
+		Password          string `json:"password"`
+		Remark            string `json:"remark"`
+		SecondaryPassword string `json:"secondary_password"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	acc, err := s.mgr.Store().CreateAccountWithChannel(req.GroupID, req.Channel, req.ServerKey, req.Username, req.Password, req.Remark)
+	acc, err := s.mgr.Store().CreateAccountFull(req.GroupID, req.Channel, req.ServerKey, req.Username, req.Password, req.Remark, req.SecondaryPassword)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -272,6 +295,119 @@ func (s *Server) handleBatchAccounts(w http.ResponseWriter, r *http.Request) {
 		"imported": len(created),
 		"accounts": created,
 	})
+}
+
+func (s *Server) handleCollapseAllGroups(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req struct {
+		Collapsed bool `json:"collapsed"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.mgr.Store().SetAllGroupsCollapsed(req.Collapsed); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.mgr.BroadcastState()
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleImportChannelAccounts(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req struct {
+		GroupID      string                      `json:"group_id"`
+		Channel      string                      `json:"channel"`
+		ServerKey    string                      `json:"server_key"`
+		Items        []account.ChannelImportItem `json:"items"`
+		SkipExisting *bool                       `json:"skip_existing"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	skipExisting := true
+	if req.SkipExisting != nil {
+		skipExisting = *req.SkipExisting
+	}
+	res, err := s.mgr.Store().ImportAccountsFromChannel(req.GroupID, req.Channel, req.ServerKey, req.Items, skipExisting)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.mgr.BroadcastState()
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleTangoDetect(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "GET required")
+		return
+	}
+	writeJSON(w, http.StatusOK, account.DetectTangoConfig())
+}
+
+func (s *Server) handleTangoPick(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	chosen, err := s.mgr.PickTangoConfigFile()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if chosen == "" {
+		writeJSON(w, http.StatusOK, map[string]any{"cancelled": true})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"cancelled": false, "path": chosen})
+}
+
+func (s *Server) handleTangoPreview(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req struct {
+		Path string `json:"path"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	preview, err := s.mgr.Store().PreviewTangoConfig(req.Path)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, preview)
+}
+
+func (s *Server) handleTangoCommit(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req account.TangoImportCommitRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	res, err := s.mgr.Store().CommitTangoImport(req)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.mgr.BroadcastState()
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleReorderGroups(w http.ResponseWriter, r *http.Request) {
@@ -323,36 +459,62 @@ func (s *Server) handleAccountByID(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "missing account id")
 		return
 	}
-	// Sub-action: POST /api/accounts/{id}/clear-profile
-	if parts := strings.Split(rest, "/"); len(parts) == 2 && parts[1] == "clear-profile" {
-		if r.Method != http.MethodPost {
-			writeErr(w, http.StatusMethodNotAllowed, "POST required")
+	// Sub-actions under /api/accounts/{id}/...
+	if parts := strings.Split(rest, "/"); len(parts) == 2 {
+		switch parts[1] {
+		case "clear-profile":
+			if r.Method != http.MethodPost {
+				writeErr(w, http.StatusMethodNotAllowed, "POST required")
+				return
+			}
+			if err := s.mgr.ClearAccountLoginCache(parts[0], false); err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+			return
+		case "copy-secondary-password":
+			if r.Method != http.MethodPost {
+				writeErr(w, http.StatusMethodNotAllowed, "POST required")
+				return
+			}
+			if err := s.mgr.CopyAccountSecondaryPassword(parts[0]); err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 			return
 		}
-		if err := s.mgr.ClearAccountLoginCache(parts[0], false); err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-		return
 	}
 
 	id := rest
 	switch r.Method {
 	case http.MethodPut, http.MethodPatch:
 		var req struct {
-			GroupID       string `json:"group_id"`
-			Username      string `json:"username"`
-			Password      string `json:"password"`
-			Remark        string `json:"remark"`
-			ClearRemark   bool   `json:"clear_remark"`
-			ClearPassword bool   `json:"clear_password"`
+			GroupID                string `json:"group_id"`
+			Username               string `json:"username"`
+			Password               string `json:"password"`
+			Remark                 string `json:"remark"`
+			ClearRemark            bool   `json:"clear_remark"`
+			ClearPassword          bool   `json:"clear_password"`
+			SecondaryPassword      string `json:"secondary_password"`
+			ClearSecondaryPassword bool   `json:"clear_secondary_password"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		acc, err := s.mgr.Store().UpdateAccountWithOptions(id, req.GroupID, req.Username, req.Password, req.Remark, req.ClearRemark, req.ClearPassword)
+		acc, err := s.mgr.Store().UpdateAccountFull(
+			id,
+			req.GroupID,
+			req.Username,
+			req.Password,
+			req.Remark,
+			req.ClearRemark,
+			req.ClearPassword,
+			req.SecondaryPassword,
+			req.ClearSecondaryPassword,
+		)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
@@ -408,12 +570,13 @@ func (s *Server) handleLaunchGroup(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		GroupID string `json:"group_id"`
+		Limit   int    `json:"limit"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	n, err := s.mgr.LaunchGroup(req.GroupID)
+	n, err := s.mgr.LaunchGroupWithLimit(req.GroupID, req.Limit)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -474,10 +637,12 @@ func (s *Server) handleSpeed(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Enabled    *bool    `json:"enabled"`
-		Multiplier *float64 `json:"multiplier"`
-		Scope      *string  `json:"scope"`
-		Toggle     bool     `json:"toggle"`
+		Enabled          *bool    `json:"enabled"`
+		Multiplier       *float64 `json:"multiplier"`
+		Scope            *string  `json:"scope"`
+		Toggle           bool     `json:"toggle"`
+		ToggleMultiplier *float64 `json:"toggle_multiplier"`
+		PresetIndex      *int     `json:"preset_index"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -486,6 +651,30 @@ func (s *Server) handleSpeed(w http.ResponseWriter, r *http.Request) {
 	if req.Toggle {
 		s.mgr.ToggleSpeedHotkey()
 		writeJSON(w, http.StatusOK, s.mgr.Store().Preferences())
+		return
+	}
+	if req.PresetIndex != nil {
+		curPrefs := s.mgr.Store().Preferences()
+		idx := *req.PresetIndex
+		if idx < 0 || idx >= len(curPrefs.SpeedPresets) {
+			writeErr(w, http.StatusBadRequest, "无效的变速档位索引")
+			return
+		}
+		prefs, _, err := s.mgr.ToggleSpeedPresetValue(curPrefs.SpeedPresets[idx])
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, prefs)
+		return
+	}
+	if req.ToggleMultiplier != nil {
+		prefs, _, err := s.mgr.ToggleSpeedPresetValue(*req.ToggleMultiplier)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, prefs)
 		return
 	}
 	prefs, err := s.mgr.UpdateSpeedState(req.Enabled, req.Multiplier, req.Scope)
@@ -543,6 +732,12 @@ func (s *Server) handleSessionAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	case "copy-secondary-password":
+		if err := s.mgr.CopySessionSecondaryPassword(sid); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	case "close":
 		if err := s.mgr.CloseSession(sid); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
@@ -592,6 +787,7 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 		SpeedMultiplier    *float64   `json:"speed_multiplier"`
 		SpeedScope         *string    `json:"speed_scope"`
 		SpeedPresets       *[]float64 `json:"speed_presets"`
+		SpeedPresetHotkeys *bool      `json:"speed_preset_hotkeys"`
 		SecSpeedOpen       *bool      `json:"sec_speed_open"`
 		HotkeyToggleSpeed  *string    `json:"hotkey_toggle_speed"`
 		HotkeyPrevSession  *string    `json:"hotkey_prev_session"`
@@ -739,10 +935,11 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 		req.HeightGuidesEnabled != nil || req.HeightGuidesDivisions != nil ||
 		req.PowerTableEnabled != nil || req.PowerTableMode != nil || req.PowerTableMethods != nil ||
 		req.PowerTableShowNotes != nil || req.PowerTableFloatTopmost != nil || req.PowerTableFloatLayout != nil
-	hotkeysChanged := req.HotkeyToggleGuides != nil || req.HotkeyToggleSpeed != nil || req.HotkeyPrevSession != nil || req.HotkeyNextSession != nil || req.HotkeyTogglePowerTable != nil
+	hotkeysChanged := req.HotkeyToggleGuides != nil || req.HotkeyToggleSpeed != nil || req.HotkeyPrevSession != nil || req.HotkeyNextSession != nil || req.HotkeyTogglePowerTable != nil ||
+		req.SpeedPresets != nil || req.SpeedPresetHotkeys != nil
 	miscChanged := req.FlashOCXPath != nil || req.ActivePaneHeight != nil || req.SecActiveOpen != nil || req.SecExplorerOpen != nil ||
 		req.TurnAlertEnabled != nil || req.TurnAlertSound != nil ||
-		req.SpeedPresets != nil || req.SecSpeedOpen != nil ||
+		req.SpeedPresets != nil || req.SpeedPresetHotkeys != nil || req.SecSpeedOpen != nil ||
 		req.ThemeWallpaperScope != nil || req.ThemeWallpaperBlur != nil || req.ThemeWallpaperDim != nil || req.ThemeSurfaceOpacity != nil ||
 		visualChanged || hotkeysChanged ||
 		hasProPreferencesPatch(req.proPreferencesPatch)
@@ -818,6 +1015,9 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 			}
 			if req.SpeedPresets != nil {
 				p.SpeedPresets = *req.SpeedPresets
+			}
+			if req.SpeedPresetHotkeys != nil {
+				p.SpeedPresetHotkeys = *req.SpeedPresetHotkeys
 			}
 			if req.SecSpeedOpen != nil {
 				p.SecSpeedOpen = *req.SecSpeedOpen
@@ -1028,6 +1228,37 @@ func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]string{
 		"text": s.mgr.BuildDiagnosticsText(),
+	})
+}
+
+func (s *Server) handleDiagnosticsReport(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "GET required")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{
+		"text": s.mgr.BuildErrorLogReport(),
+	})
+}
+
+func (s *Server) handleExportErrorLog(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	dst, size, cancelled, err := s.mgr.ExportErrorLog()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if cancelled {
+		writeJSON(w, http.StatusOK, map[string]any{"cancelled": true})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"cancelled": false,
+		"path":      dst,
+		"size":      size,
 	})
 }
 

@@ -252,3 +252,63 @@ func TestExtract4399GameBoxAndResolveExternalGameLaunch(t *testing.T) {
 		t.Fatalf("expected seeded 4399.com cookie preserved, got %+v", mergedCookies)
 	}
 }
+
+func TestResolveClassicServerAndURLMapping(t *testing.T) {
+	// Verify both ddt.wan.com and ddts.wan.com official Classic server play IDs resolve cleanly.
+	cases := []struct {
+		selector string
+		wantKey  string
+	}{
+		{"4048", "classic_1_3"},
+		{"6659", "classic_1_3"},
+		{"8665", "classic_1_3"},
+		{"11072", "classic_1_3"},
+		{"11140", "classic_4"},
+		{"11141", "classic_4"},
+		{"11308", "classic_5"},
+		{"11309", "classic_5"},
+		{"经典一区", "classic_1_3"},
+		{"经典四区", "classic_4"},
+		{"经典五区", "classic_5"},
+	}
+	for _, tc := range cases {
+		srv, ok := ResolveClassicServer(tc.selector)
+		if !ok || srv.Key != tc.wantKey {
+			t.Fatalf("ResolveClassicServer(%q) = (%+v, %v), want key %q", tc.selector, srv, ok, tc.wantKey)
+		}
+	}
+
+	urlCases := []struct {
+		rawURL     string
+		wantOK     bool
+		wantCh     string
+		wantSrvKey string
+	}{
+		{"{http://www.wan.com/game/play/id/8665.html?username=u1&pwd=secret}", true, Channel7RoadClassic, "classic_1_3"},
+		{"https://www.wan.com/game/play/id/11072.html", true, Channel7RoadClassic, "classic_1_3"},
+		{"{http://www.wan.com/game/play/id/11140.html?username=u2}", true, Channel7RoadClassic, "classic_4"},
+		{"https://www.wan.com/game/play/id/11141.html", true, Channel7RoadClassic, "classic_4"},
+		{"{http://www.wan.com/game/play/id/11308.html?username=u3}", true, Channel7RoadClassic, "classic_5"},
+		{"https://www.wan.com/game/play/id/11309.html", true, Channel7RoadClassic, "classic_5"},
+		{"{http://web.4399.com/stat/togame.php?target=ddts&server_id=S1&_tg=1}", true, Channel4399Classic, "4399_s1"},
+		{"https://web.4399.com/stat/togame.php?target=ddts&server_id=S3", true, Channel4399Classic, "4399_s3"},
+		{"https://minigame.qq.com/plat/social_hall/app_frame/index_v4.html?appid=10985&hall=5.16", true, ChannelQQGameClassic, QQGameClassicServerKey},
+		{"http://www.wan.com/game/play/id/99999.html", false, "", ""},
+		{"https://web.4399.com/stat/togame.php?target=othergame&server_id=S1", false, "", ""},
+		{"not-a-url", false, "", ""},
+	}
+	for _, tc := range urlCases {
+		got, ok := ResolveClassicURL(tc.rawURL)
+		if ok != tc.wantOK {
+			t.Fatalf("ResolveClassicURL(%q) ok=%v, want %v (got=%+v)", tc.rawURL, ok, tc.wantOK, got)
+		}
+		if tc.wantOK {
+			if got.Channel != tc.wantCh || got.ServerKey != tc.wantSrvKey {
+				t.Fatalf("ResolveClassicURL(%q) = (%q, %q), want (%q, %q)", tc.rawURL, got.Channel, got.ServerKey, tc.wantCh, tc.wantSrvKey)
+			}
+			if strings.Contains(got.BaseURL, "pwd=") || strings.Contains(got.BaseURL, "username=") {
+				t.Fatalf("ResolveClassicURL leaked query credentials into BaseURL: %q", got.BaseURL)
+			}
+		}
+	}
+}

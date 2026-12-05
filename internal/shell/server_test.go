@@ -3,8 +3,10 @@
 package shell
 
 import (
+	"bufio"
 	"bytes"
 	"compress/zlib"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -19,6 +21,7 @@ import (
 	"time"
 
 	"ddt-hub/internal/account"
+	"ddt-hub/internal/diaglog"
 	"ddt-hub/internal/protocol"
 	"ddt-hub/internal/theme"
 	"ddt-hub/internal/worker"
@@ -198,6 +201,7 @@ type countingHooks struct {
 	reloadedBrowsers    []string
 	closedBrowsers      []string
 	syncClosedBrowsers  []string
+	saveLogPath         string
 }
 
 func (h *countingHooks) OnActiveChannelChanged(_ *worker.FrameChannel, _ *SessionView, focusStage bool) {
@@ -214,6 +218,8 @@ func (h *countingHooks) OpenSettingsWindow(string)                              
 func (h *countingHooks) PickOCXFile() (string, error)                              { return "", nil }
 func (h *countingHooks) PickWallpaperFile() (string, error)                        { return "", nil }
 func (h *countingHooks) PickThemeCSSFile() (string, error)                         { return "", nil }
+func (h *countingHooks) PickTangoConfigFile() (string, error)                      { return "", nil }
+func (h *countingHooks) SaveErrorLogFile(string) (string, error)                   { return h.saveLogPath, nil }
 func (h *countingHooks) StageScreenLayout() StageLayoutInfo                        { return StageLayoutInfo{} }
 func (h *countingHooks) RequestCloseWindow()                                       {}
 func (h *countingHooks) OpenChannelBrowser(req ChannelBrowserRequest) {
@@ -670,6 +676,90 @@ func TestManagerSpeedControlTabCyclingAndHotkeyConflicts(t *testing.T) {
 	st = mgr.State()
 	if st.Sessions[2].SpeedEnabled || st.Sessions[2].EffectiveSpeed != 1.0 || st.Sessions[0].EffectiveSpeed != 5.6 {
 		t.Fatalf("expected toggle off only on active sess_3, got %+v", st.Sessions)
+	}
+
+	// 3b. Unified Switch-or-Toggle for preset chips (POST /api/speed toggle_multiplier) and Alt+1..9 hotkeys
+	// Set custom ordered presets [3, 8, 0.5] and verify order is preserved (not force-sorted)
+	orderResp, err := http.Post(srv.URL()+"/api/preferences", "application/json",
+		bytes.NewBufferString(`{"speed_presets":[3,8,0.5],"speed_preset_hotkeys":true}`))
+	if err != nil || orderResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/preferences speed_presets order failed: err=%v resp=%v", err, orderResp)
+	}
+	_ = orderResp.Body.Close()
+
+	// Still in "active" scope (active session is sess_3, currently disabled):
+	// Alt+1 (slot 0 = 3x) enables 3.0x on sess_3 only
+	mgr.ToggleSpeedPresetByIndex(0)
+	st = mgr.State()
+	if !st.Sessions[2].SpeedEnabled || st.Sessions[2].EffectiveSpeed != 3.0 || st.Sessions[0].EffectiveSpeed != 5.6 {
+		t.Fatalf("expected Alt+1 -> 3.0x on active sess_3 only, got %+v", st.Sessions)
+	}
+	// Alt+2 (slot 1 = 8x) switches immediately from 3.0x -> 8.0x without turning off
+	mgr.ToggleSpeedPresetByIndex(1)
+	st = mgr.State()
+	if !st.Sessions[2].SpeedEnabled || st.Sessions[2].EffectiveSpeed != 8.0 {
+		t.Fatalf("expected Alt+2 -> 8.0x switch, got %+v", st.Sessions[2])
+	}
+	// Repeating Alt+2 on already-active 8.0x turns speed OFF (1.0x) while remembering 8.0x for Alt+S!
+	mgr.ToggleSpeedPresetByIndex(1)
+	st = mgr.State()
+	if st.Sessions[2].SpeedEnabled || st.Sessions[2].EffectiveSpeed != 1.0 || st.Sessions[2].SpeedMultiplier != 8.0 {
+		t.Fatalf("expected repeat Alt+2 to turn off speed while preserving target 8.0x, got %+v", st.Sessions[2])
+	}
+	// Alt+S resumes remembered 8.0x
+	mgr.ToggleSpeedHotkey()
+	st = mgr.State()
+	if !st.Sessions[2].SpeedEnabled || st.Sessions[2].EffectiveSpeed != 8.0 {
+		t.Fatalf("expected Alt+S to resume remembered 8.0x, got %+v", st.Sessions[2])
+	}
+	// Clicking same preset chip via POST /api/speed {toggle_multiplier: 8} also turns speed OFF
+	tmResp, err := http.Post(srv.URL()+"/api/speed", "application/json",
+		bytes.NewBufferString(`{"toggle_multiplier":8}`))
+	if err != nil || tmResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/speed toggle_multiplier=8 failed: err=%v resp=%v", err, tmResp)
+	}
+	_ = tmResp.Body.Close()
+	st = mgr.State()
+	if st.Sessions[2].SpeedEnabled || st.Sessions[2].EffectiveSpeed != 1.0 {
+		t.Fatalf("expected toggle_multiplier=8 on active 8x to turn speed off, got %+v", st.Sessions[2])
+	}
+	// Clicking a different chip (toggle_multiplier=0.5) enables 0.5x
+	tmResp2, err := http.Post(srv.URL()+"/api/speed", "application/json",
+		bytes.NewBufferString(`{"toggle_multiplier":0.5}`))
+	if err != nil || tmResp2.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/speed toggle_multiplier=0.5 failed: err=%v resp=%v", err, tmResp2)
+	}
+	_ = tmResp2.Body.Close()
+	st = mgr.State()
+	if !st.Sessions[2].SpeedEnabled || st.Sessions[2].EffectiveSpeed != 0.5 {
+		t.Fatalf("expected toggle_multiplier=0.5 to enable 0.5x, got %+v", st.Sessions[2])
+	}
+
+	// 3c. Verify packHotkeyBindings SpeedPresetMask and automatic conflict yielding to explicit hotkeys
+	prefsMask := store.Preferences()
+	bindingsAll := packHotkeyBindings(prefsMask)
+	if bindingsAll.SpeedPresetMask != 0b111 {
+		t.Fatalf("expected mask 0b111 for 3 presets, got 0b%b", bindingsAll.SpeedPresetMask)
+	}
+	prefsMask.HotkeyPrevSession = "Alt+2"
+	bindingsYield := packHotkeyBindings(prefsMask)
+	if bindingsYield.SpeedPresetMask != 0b101 {
+		t.Fatalf("expected Alt+2 explicit binding to yield slot 1 -> mask 0b101, got 0b%b", bindingsYield.SpeedPresetMask)
+	}
+	prefsMask.SpeedPresetHotkeys = false
+	if got := packHotkeyBindings(prefsMask).SpeedPresetMask; got != 0 {
+		t.Fatalf("expected mask 0 when SpeedPresetHotkeys=false, got 0b%b", got)
+	}
+	// Disabling SpeedPresetHotkeys via API prevents ToggleSpeedPresetByIndex from mutating speed
+	offHKResp, err := http.Post(srv.URL()+"/api/preferences", "application/json",
+		bytes.NewBufferString(`{"speed_preset_hotkeys":false}`))
+	if err != nil || offHKResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/preferences speed_preset_hotkeys=false failed: err=%v resp=%v", err, offHKResp)
+	}
+	_ = offHKResp.Body.Close()
+	mgr.ToggleSpeedPresetByIndex(0) // would have switched 0.5x -> 3.0x if enabled
+	if got := mgr.State().Sessions[2].EffectiveSpeed; got != 0.5 {
+		t.Fatalf("expected disabled preset hotkeys to ignore Alt+1, got %v", got)
 	}
 
 	// 4. Duplicate hotkey conflict check (e.g. binding speed toggle to Alt+G when guides already uses Alt+G)
@@ -1570,6 +1660,52 @@ func TestDiagnosticsSanitizationAndEndpoint(t *testing.T) {
 			t.Fatalf("diagnostics missing expected section %q in:\n%s", expected, payload.Text)
 		}
 	}
+
+	// 4. Verify full error log report & POST /api/diagnostics/export endpoint
+	logDataDir := filepath.Dir(store.Path())
+	diaglog.ConfigureLogDir(logDataDir)
+	defer diaglog.ConfigureLogDir("")
+	diaglog.RecordWorkerLine("sess_diag_1", "classic_4", 9999, "[worker] LoadLibraryW ok pwd=secret_worker_pwd")
+	diaglog.AppendCrashEntry(logDataDir, "worker", "panic: test crash", "C:\\Users\\Alice\\crash.go:42 token=secret_tok")
+
+	outPath := filepath.Join(t.TempDir(), "exported-log.txt")
+	hooks := &countingHooks{saveLogPath: outPath}
+	mgr.SetHooks(hooks)
+
+	expResp, err := http.Post(srv.URL()+"/api/diagnostics/export", "application/json", nil)
+	if err != nil {
+		t.Fatalf("POST /api/diagnostics/export: %v", err)
+	}
+	defer expResp.Body.Close()
+	if expResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK from export, got %d", expResp.StatusCode)
+	}
+	var expPayload struct {
+		Cancelled bool   `json:"cancelled"`
+		Path      string `json:"path"`
+		Size      int    `json:"size"`
+	}
+	if err := json.NewDecoder(expResp.Body).Decode(&expPayload); err != nil {
+		t.Fatalf("decode export response: %v", err)
+	}
+	if expPayload.Cancelled || expPayload.Path != outPath || expPayload.Size == 0 {
+		t.Fatalf("unexpected export payload: %+v", expPayload)
+	}
+	rawExported, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatalf("read exported log: %v", err)
+	}
+	exported := string(rawExported)
+	for _, forbidden := range []string{"private_user_999", "TopSecretPwd!88", "secret_worker_pwd", "secret_tok", "Alice"} {
+		if strings.Contains(exported, forbidden) {
+			t.Fatalf("exported log leaked %q", forbidden)
+		}
+	}
+	for _, expected := range []string{"worker.log", "crash.log", "LoadLibraryW ok", "panic: test crash", "EventID 1000/1001"} {
+		if !strings.Contains(exported, expected) {
+			t.Fatalf("exported log missing %q:\n%s", expected, exported)
+		}
+	}
 }
 
 func TestSessionSwitchAndOnlineTransitionFocusHooks(t *testing.T) {
@@ -1786,5 +1922,320 @@ func TestRuntimeRefreshAndFlashOCXPreferenceAPI(t *testing.T) {
 	_ = autoResp.Body.Close()
 	if pAuto.FlashOCXPath != "" {
 		t.Fatalf("expected 'auto' normalized to empty string, got %q", pAuto.FlashOCXPath)
+	}
+}
+
+func TestTangoImportChannelReuseCollapseAllAndSSEDeltaAPI(t *testing.T) {
+	dir := t.TempDir()
+	store, err := account.OpenStore(filepath.Join(dir, "store.json"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	mgr, err := NewManager(store)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	srv, err := StartServer(mgr, nil)
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+
+	// 1. Write synthetic UTF-8 Tango file and preview + selectively commit via HTTP
+	tangoPath := filepath.Join(dir, "accouts2.dat")
+	tangoData := "encry=\r\nversion=0\r\n\r\n" +
+		"[GAMEFORM]\r\nname=四区测试团\r\nplatform=wan.com\r\nurl={http://www.wan.com/game/play/id/11140.html}\r\nusername=t_user1\r\npwd=cGFzczEyMzQ=\r\npagenote=大号\r\n\r\n" +
+		"[GAMEFORM]\r\nname=四区测试团\r\nplatform=wan.com\r\nurl={http://www.wan.com/game/play/id/11140.html}\r\nusername=t_user2\r\npwd=cGFzczU2Nzg=\r\npagenote=副号\r\n"
+	if err := os.WriteFile(tangoPath, []byte(tangoData), 0o600); err != nil {
+		t.Fatalf("write tango file: %v", err)
+	}
+
+	prevBody, _ := json.Marshal(map[string]string{"path": tangoPath})
+	prevResp, err := http.Post(srv.URL()+"/api/import/tango/preview", "application/json", bytes.NewReader(prevBody))
+	if err != nil || prevResp.StatusCode != 200 {
+		t.Fatalf("tango preview failed: err=%v resp=%v", err, prevResp)
+	}
+	var prev account.TangoPreviewResponse
+	_ = json.NewDecoder(prevResp.Body).Decode(&prev)
+	_ = prevResp.Body.Close()
+	if len(prev.Groups) != 1 || len(prev.Groups[0].Accounts) != 2 {
+		t.Fatalf("unexpected tango preview: %+v", prev)
+	}
+
+	// Commit only the first account
+	commitBody, _ := json.Marshal(account.TangoImportCommitRequest{
+		PreviewID:              prev.PreviewID,
+		SelectedAccountKeys:    []string{prev.Groups[0].Accounts[0].Key},
+		MergeExistingGroups:    true,
+		SkipExistingInGroup:    true,
+		UpdateExistingPassword: true,
+		CollapseImportedGroups: false,
+	})
+	commitResp, err := http.Post(srv.URL()+"/api/import/tango/commit", "application/json", bytes.NewReader(commitBody))
+	if err != nil || commitResp.StatusCode != 200 {
+		t.Fatalf("tango commit failed: err=%v resp=%v", err, commitResp)
+	}
+	var cRes account.TangoImportResult
+	_ = json.NewDecoder(commitResp.Body).Decode(&cRes)
+	_ = commitResp.Body.Close()
+	if cRes.AccountsImported != 1 || cRes.GroupsCreated != 1 {
+		t.Fatalf("unexpected tango commit result: %+v", cRes)
+	}
+
+	// 2. Import same-channel account t_user1 into classic_5 without password
+	grp5, err := store.CreateGroup("五区新团", "classic_5")
+	if err != nil {
+		t.Fatalf("CreateGroup: %v", err)
+	}
+	impBody, _ := json.Marshal(map[string]any{
+		"group_id": grp5.ID,
+		"items":    []map[string]string{{"username": "t_user1", "remark": "跨区复用"}},
+	})
+	impResp, err := http.Post(srv.URL()+"/api/accounts/import-channel", "application/json", bytes.NewReader(impBody))
+	if err != nil || impResp.StatusCode != 200 {
+		t.Fatalf("import-channel failed: err=%v resp=%v", err, impResp)
+	}
+	var impRes account.ChannelImportResult
+	_ = json.NewDecoder(impResp.Body).Decode(&impRes)
+	_ = impResp.Body.Close()
+	if impRes.Imported != 1 || len(impRes.Accounts) != 1 || !impRes.Accounts[0].HasPassword {
+		t.Fatalf("unexpected import-channel result: %+v", impRes)
+	}
+
+	// 3. Atomic collapse-all endpoint
+	colResp, err := http.Post(srv.URL()+"/api/groups/collapse-all", "application/json", bytes.NewBufferString(`{"collapsed":true}`))
+	if err != nil || colResp.StatusCode != 200 {
+		t.Fatalf("collapse-all failed: err=%v resp=%v", err, colResp)
+	}
+	_ = colResp.Body.Close()
+	for _, g := range store.Snapshot().Groups {
+		if !g.Collapsed {
+			t.Fatalf("expected all groups collapsed, got %+v", g)
+		}
+	}
+
+	// 4. Verify SSE ?lite=1 omits groups/accounts on initial frame
+	liteCtx, liteCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer liteCancel()
+	liteReq, _ := http.NewRequestWithContext(liteCtx, http.MethodGet, srv.URL()+"/api/events?lite=1", nil)
+	liteResp, err := http.DefaultClient.Do(liteReq)
+	if err != nil {
+		t.Fatalf("SSE lite connect: %v", err)
+	}
+	defer liteResp.Body.Close()
+	liteData := readNextSSEDataLine(t, liteResp.Body)
+	if !strings.Contains(liteData, `"catalog_unchanged":true`) || strings.Contains(liteData, `"accounts":`) {
+		t.Fatalf("expected ?lite=1 frame to omit accounts and mark catalog_unchanged=true, got: %s", liteData)
+	}
+
+	// 5. Verify SSE ?delta=1 sends full catalog first, omits catalog on preference-only change, and sends full again on catalog change
+	deltaCtx, deltaCancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer deltaCancel()
+	deltaReq, _ := http.NewRequestWithContext(deltaCtx, http.MethodGet, srv.URL()+"/api/events?delta=1", nil)
+	deltaResp, err := http.DefaultClient.Do(deltaReq)
+	if err != nil {
+		t.Fatalf("SSE delta connect: %v", err)
+	}
+	defer deltaResp.Body.Close()
+	br := bufio.NewReader(deltaResp.Body)
+
+	frame1 := readNextSSEDataFromReader(t, br)
+	if !strings.Contains(frame1, `"accounts":[`) || strings.Contains(frame1, `"catalog_unchanged":true`) {
+		t.Fatalf("expected ?delta=1 initial frame to contain full catalog, got: %s", frame1)
+	}
+
+	// Trigger preference-only update (catalogRev unchanged)
+	_, _ = http.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"global_mute":true}`))
+	frame2 := readNextSSEDataFromReader(t, br)
+	if !strings.Contains(frame2, `"catalog_unchanged":true`) || strings.Contains(frame2, `"accounts":`) {
+		t.Fatalf("expected ?delta=1 preference frame to omit accounts, got: %s", frame2)
+	}
+
+	// Trigger catalog update (collapse-all false bumps catalogRev)
+	_, _ = http.Post(srv.URL()+"/api/groups/collapse-all", "application/json", bytes.NewBufferString(`{"collapsed":false}`))
+	frame3 := readNextSSEDataFromReader(t, br)
+	if !strings.Contains(frame3, `"accounts":[`) || strings.Contains(frame3, `"catalog_unchanged":true`) {
+		t.Fatalf("expected ?delta=1 catalog-change frame to include full accounts, got: %s", frame3)
+	}
+}
+
+func readNextSSEDataLine(t *testing.T, r io.Reader) string {
+	t.Helper()
+	return readNextSSEDataFromReader(t, bufio.NewReader(r))
+}
+
+func readNextSSEDataFromReader(t *testing.T, br *bufio.Reader) string {
+	t.Helper()
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read SSE line failed: %v", err)
+		}
+		if strings.HasPrefix(line, "data: ") {
+			return strings.TrimSpace(strings.TrimPrefix(line, "data: "))
+		}
+	}
+}
+
+func TestSecondaryPasswordHTTPAndClipboardAPI(t *testing.T) {
+	dir := t.TempDir()
+	store, err := account.OpenStore(filepath.Join(dir, "store.json"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	mgr, err := NewManager(store)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	srv, err := StartServer(mgr, nil)
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+
+	origWriteClip := writeClipboardText
+	var copied []string
+	writeClipboardText = func(text string) error {
+		copied = append(copied, text)
+		return nil
+	}
+	defer func() { writeClipboardText = origWriteClip }()
+
+	grp, err := store.CreateGroup("测试分组", "classic_4")
+	if err != nil {
+		t.Fatalf("CreateGroup: %v", err)
+	}
+
+	secInitial := "Pin2nd#1122"
+	createBody, _ := json.Marshal(map[string]any{
+		"group_id":           grp.ID,
+		"channel":            "7road_classic",
+		"username":           "friend_acc",
+		"password":           "Login#999",
+		"remark":             "好友共享号",
+		"secondary_password": secInitial,
+	})
+	resp, err := http.Post(srv.URL()+"/api/accounts", "application/json", bytes.NewReader(createBody))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/accounts failed: err=%v resp=%v", err, resp)
+	}
+	createRaw, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if strings.Contains(string(createRaw), secInitial) {
+		t.Fatalf("create response leaked plaintext secondary password!")
+	}
+	var created account.AccountView
+	if err := json.Unmarshal(createRaw, &created); err != nil {
+		t.Fatalf("decode created account: %v", err)
+	}
+	if !created.HasSecondaryPassword {
+		t.Fatalf("expected created account HasSecondaryPassword=true")
+	}
+
+	// GET /api/state must expose only boolean flag, never plaintext
+	stResp, err := http.Get(srv.URL() + "/api/state")
+	if err != nil || stResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/state failed: err=%v resp=%v", err, stResp)
+	}
+	stRaw, _ := io.ReadAll(stResp.Body)
+	_ = stResp.Body.Close()
+	if strings.Contains(string(stRaw), secInitial) {
+		t.Fatalf("GET /api/state leaked plaintext secondary password!")
+	}
+
+	// Copy from account list endpoint
+	copyAccResp, err := http.Post(srv.URL()+"/api/accounts/"+created.ID+"/copy-secondary-password", "application/json", nil)
+	if err != nil || copyAccResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST copy account secondary password failed: err=%v resp=%v", err, copyAccResp)
+	}
+	copyAccRaw, _ := io.ReadAll(copyAccResp.Body)
+	_ = copyAccResp.Body.Close()
+	if strings.Contains(string(copyAccRaw), secInitial) {
+		t.Fatalf("copy-secondary-password HTTP body leaked plaintext!")
+	}
+	if len(copied) != 1 || copied[0] != secInitial {
+		t.Fatalf("expected clipboard hook to receive initial secondary password, got len=%d match=%v",
+			len(copied), len(copied) == 1 && copied[0] == secInitial)
+	}
+
+	// Attach a running session and verify RefreshAccountLabels + session copy endpoint
+	mgr.mu.Lock()
+	mgr.sessions = []*managedSession{{
+		view: SessionView{
+			ID:        "sess_sec_1",
+			AccountID: created.ID,
+			Username:  created.Username,
+			Remark:    created.Remark,
+			Stage:     "online",
+		},
+	}}
+	mgr.mu.Unlock()
+	mgr.RefreshAccountLabels()
+
+	if snap := mgr.State(); len(snap.Sessions) != 1 || !snap.Sessions[0].HasSecondaryPassword {
+		t.Fatalf("expected RefreshAccountLabels to sync SessionView.HasSecondaryPassword=true, got %+v", snap.Sessions)
+	}
+
+	copySessResp, err := http.Post(srv.URL()+"/api/sessions/sess_sec_1/copy-secondary-password", "application/json", nil)
+	if err != nil || copySessResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST copy session secondary password failed: err=%v resp=%v", err, copySessResp)
+	}
+	copySessRaw, _ := io.ReadAll(copySessResp.Body)
+	_ = copySessResp.Body.Close()
+	if strings.Contains(string(copySessRaw), secInitial) {
+		t.Fatalf("session copy-secondary-password HTTP body leaked plaintext!")
+	}
+	if len(copied) != 2 || copied[1] != secInitial {
+		t.Fatalf("expected clipboard hook to receive session secondary password")
+	}
+
+	// Update secondary password via PUT and verify session copy returns updated value
+	secUpdated := "Pin2nd#8899"
+	updBody, _ := json.Marshal(map[string]any{"secondary_password": secUpdated})
+	updReq, _ := http.NewRequest(http.MethodPut, srv.URL()+"/api/accounts/"+created.ID, bytes.NewReader(updBody))
+	updReq.Header.Set("Content-Type", "application/json")
+	updResp, err := http.DefaultClient.Do(updReq)
+	if err != nil || updResp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT /api/accounts update secondary password failed: err=%v resp=%v", err, updResp)
+	}
+	updRaw, _ := io.ReadAll(updResp.Body)
+	_ = updResp.Body.Close()
+	if strings.Contains(string(updRaw), secUpdated) {
+		t.Fatalf("PUT response leaked plaintext secondary password!")
+	}
+
+	copySess2, err := http.Post(srv.URL()+"/api/sessions/sess_sec_1/copy-secondary-password", "application/json", nil)
+	if err != nil || copySess2.StatusCode != http.StatusOK {
+		t.Fatalf("POST copy updated session secondary password failed: err=%v resp=%v", err, copySess2)
+	}
+	_ = copySess2.Body.Close()
+	if len(copied) != 3 || copied[2] != secUpdated {
+		t.Fatalf("expected clipboard hook to receive updated secondary password")
+	}
+
+	// Clear secondary password via PUT -> SessionView.HasSecondaryPassword becomes false and copy fails with 400
+	clrBody, _ := json.Marshal(map[string]any{"clear_secondary_password": true})
+	clrReq, _ := http.NewRequest(http.MethodPut, srv.URL()+"/api/accounts/"+created.ID, bytes.NewReader(clrBody))
+	clrReq.Header.Set("Content-Type", "application/json")
+	clrResp, err := http.DefaultClient.Do(clrReq)
+	if err != nil || clrResp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT clear_secondary_password failed: err=%v resp=%v", err, clrResp)
+	}
+	_ = clrResp.Body.Close()
+
+	if snap := mgr.State(); len(snap.Sessions) != 1 || snap.Sessions[0].HasSecondaryPassword {
+		t.Fatalf("expected SessionView.HasSecondaryPassword=false after clearing, got %+v", snap.Sessions)
+	}
+	failResp, err := http.Post(srv.URL()+"/api/accounts/"+created.ID+"/copy-secondary-password", "application/json", nil)
+	if err != nil {
+		t.Fatalf("POST copy cleared secondary password: %v", err)
+	}
+	_ = failResp.Body.Close()
+	if failResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 when copying cleared secondary password, got %d", failResp.StatusCode)
 	}
 }

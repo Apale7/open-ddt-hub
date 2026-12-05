@@ -4,11 +4,14 @@ package main
 
 import (
 	"flag"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 
 	"ddt-hub/internal/account"
+	"ddt-hub/internal/diaglog"
 	appruntime "ddt-hub/internal/runtime"
 	"ddt-hub/internal/shell"
 	"ddt-hub/internal/worker"
@@ -29,8 +32,21 @@ func main() {
 	flag.Parse()
 
 	if *isWorker {
-		code := worker.RunWorker(*shmName, *reportURL, *authToken)
-		os.Exit(code)
+		workerDataDir := appruntime.DefaultDataDir()
+		diaglog.InitWorker(workerDataDir)
+		diaglog.SetBreadcrumb("worker:boot")
+		exitCode := func() (code int) {
+			defer func() {
+				if r := recover(); r != nil {
+					stack := string(debug.Stack())
+					log.Printf("[worker] FATAL PANIC at %s: %v\n%s", diaglog.CurrentBreadcrumb(), r, stack)
+					diaglog.AppendCrashEntry(workerDataDir, "worker", fmt.Sprintf("panic: %v", r), stack)
+					code = 2
+				}
+			}()
+			return worker.RunWorker(*shmName, *reportURL, *authToken)
+		}()
+		os.Exit(exitCode)
 	}
 
 	maybeHandleProMode(proFlags, *storePath)
@@ -46,7 +62,20 @@ func main() {
 		os.Exit(0)
 	}
 
+	diaglog.InitMain(activeDataDir)
+	diaglog.SetBreadcrumb("main:startup")
+	defer func() {
+		if r := recover(); r != nil {
+			stack := string(debug.Stack())
+			log.Printf("[ddthub] FATAL PANIC at %s: %v\n%s", diaglog.CurrentBreadcrumb(), r, stack)
+			diaglog.AppendCrashEntry(activeDataDir, "main", fmt.Sprintf("panic: %v", r), stack)
+			releaseMutex()
+			os.Exit(2)
+		}
+	}()
+
 	if err := shell.EnsureWebView2Runtime(); err != nil {
+		log.Printf("[ddthub] EnsureWebView2Runtime failed: %v", err)
 		releaseMutex()
 		os.Exit(1)
 	}

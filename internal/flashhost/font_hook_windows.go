@@ -246,37 +246,53 @@ func patchModuleIAT(base uintptr, targetDLL string, replacements map[string]stru
 		return 0, fmt.Errorf("unsupported PE optional header magic 0x%X (need PE64)", magic)
 	}
 
-	importRVA := *(*uint32)(nativePtr(optHdr + 120))
-	importSize := *(*uint32)(nativePtr(optHdr + 124))
+	sizeOfImage := uintptr(*(*uint32)(nativePtr(optHdr + 56)))
+	if sizeOfImage < 0x1000 {
+		return 0, fmt.Errorf("invalid PE SizeOfImage 0x%X", sizeOfImage)
+	}
+
+	importRVA := uintptr(*(*uint32)(nativePtr(optHdr + 120)))
+	importSize := uintptr(*(*uint32)(nativePtr(optHdr + 124)))
 	if importRVA == 0 || importSize == 0 {
 		return 0, errors.New("PE module has no import directory")
+	}
+	if importRVA >= sizeOfImage {
+		return 0, fmt.Errorf("import directory RVA 0x%X outside image size 0x%X", importRVA, sizeOfImage)
 	}
 
 	patched := 0
 	descSize := unsafe.Sizeof(imageImportDescriptor{})
-	for off := uintptr(0); ; off += descSize {
-		desc := (*imageImportDescriptor)(nativePtr(base + uintptr(importRVA) + off))
+	for off := uintptr(0); off+descSize <= importSize && importRVA+off+descSize <= sizeOfImage; off += descSize {
+		desc := (*imageImportDescriptor)(nativePtr(base + importRVA + off))
 		if desc.Name == 0 || desc.FirstThunk == 0 {
 			break
+		}
+		if uintptr(desc.Name) >= sizeOfImage || uintptr(desc.FirstThunk) >= sizeOfImage {
+			continue
 		}
 		dllName := readCStringAt(base+uintptr(desc.Name), 256)
 		if !strings.EqualFold(dllName, targetDLL) {
 			continue
 		}
 
-		origThunkRVA := desc.OriginalFirstThunk
-		if origThunkRVA == 0 {
-			origThunkRVA = desc.FirstThunk
+		// After LoadLibraryW resolves imports, FirstThunk holds 64-bit absolute function addresses, NOT RVAs.
+		// Never fall back to FirstThunk when OriginalFirstThunk == 0, or dereferencing base+VA will AV-crash.
+		origThunkRVA := uintptr(desc.OriginalFirstThunk)
+		if origThunkRVA == 0 || origThunkRVA >= sizeOfImage {
+			continue
 		}
-		firstThunkRVA := desc.FirstThunk
+		firstThunkRVA := uintptr(desc.FirstThunk)
 
-		for idx := uintptr(0); ; idx += 8 {
-			intVal := *(*uint64)(nativePtr(base + uintptr(origThunkRVA) + idx))
-			iatSlot := base + uintptr(firstThunkRVA) + idx
+		for idx := uintptr(0); origThunkRVA+idx+8 <= sizeOfImage && firstThunkRVA+idx+8 <= sizeOfImage; idx += 8 {
+			intVal := *(*uint64)(nativePtr(base + origThunkRVA + idx))
+			iatSlot := base + firstThunkRVA + idx
 			if intVal == 0 {
 				break
 			}
 			if (intVal & (1 << 63)) != 0 {
+				continue
+			}
+			if intVal+2 >= uint64(sizeOfImage) {
 				continue
 			}
 			fnName := readCStringAt(base+uintptr(intVal)+2, 256)

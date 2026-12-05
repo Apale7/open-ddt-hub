@@ -8,6 +8,7 @@ import {
   SLIDER_ONE_X_POS,
   formatSpeedChip,
   formatSpeedReadout,
+  getSpeedPresetHotkeyConflicts,
   normalizePresetList,
   normalizeSpeed,
   parseSpeedInput,
@@ -52,6 +53,49 @@ const presets = computed<number[]>(() => {
   return raw && raw.length > 0 ? raw : DEFAULT_SPEED_PRESETS
 })
 const hotkeyLabel = computed(() => prefs.value?.hotkey_toggle_speed || '')
+const presetHotkeysEnabled = computed(() => prefs.value?.speed_preset_hotkeys ?? true)
+const presetConflicts = computed(() => getSpeedPresetHotkeyConflicts(prefs.value))
+
+function presetKey(v: number): string {
+  return String(Math.round(normalizeSpeed(v) * 100))
+}
+
+function presetHotkeyFor(idx: number): string {
+  if (!presetHotkeysEnabled.value || idx < 0 || idx >= 9) return ''
+  if (presetConflicts.value[idx]) return ''
+  return `Alt+${idx + 1}`
+}
+
+function isPresetActive(p: number): boolean {
+  return serverEnabled.value && Math.round(displaySpeed.value * 100) === Math.round(p * 100)
+}
+
+function presetChipTitle(p: number, idx: number): string {
+  const active = isPresetActive(p)
+  const base = active ? `当前 ${formatSpeedReadout(p)}×（再次点击关闭变速恢复 1.0×）` : `点击切换至 ${formatSpeedReadout(p)}×`
+  if (!presetHotkeysEnabled.value || idx < 0 || idx >= 9) return base
+  const conflict = presetConflicts.value[idx]
+  if (conflict) {
+    return `${base}（Alt+${idx + 1} 已绑定给「${conflict}」）`
+  }
+  return `${base} · Alt+${idx + 1}`
+}
+
+const railButtonTitle = computed(() => {
+  const head = serverEnabled.value
+    ? `变速已开启：${formatSpeedReadout(displaySpeed.value)}×（左键关闭`
+    : `变速已关闭：目标 ${formatSpeedReadout(displaySpeed.value)}×（左键开启`
+  const hkPart = hotkeyLabel.value ? ` · ${hotkeyLabel.value}` : ''
+  const lines = [`${head}${hkPart} · 右键快选档位 · 滚轮微调）`]
+  if (presetHotkeysEnabled.value && presets.value.length > 0) {
+    const items = presets.value.slice(0, 9).map((p, idx) => {
+      const conflict = presetConflicts.value[idx]
+      return conflict ? `${formatSpeedChip(p)}(让位)` : `Alt+${idx + 1} ${formatSpeedChip(p)}`
+    })
+    lines.push(`档位快切：${items.join(' / ')}`)
+  }
+  return lines.join('\n')
+})
 
 // Drag & inline edit state
 const trackRef = ref<HTMLElement | null>(null)
@@ -62,9 +106,24 @@ const editingValue = ref(false)
 const valueInputText = ref('')
 const valueInputRef = ref<HTMLInputElement | null>(null)
 
-// Custom preset editing state
+// Custom preset editing & drag-reorder state
 const editingPresets = ref(false)
 const newPresetText = ref('')
+const presetEditListRef = ref<HTMLElement | null>(null)
+const presetDragKey = ref('')
+const presetPreviewList = ref<number[] | null>(null)
+const displayedEditPresets = computed(() => presetPreviewList.value ?? presets.value)
+
+let pendingPresetDrag: {
+  key: string
+  startX: number
+  startY: number
+  activated: boolean
+} | null = null
+
+// Collapsed 54px rail right-click preset popover state
+const railRootRef = ref<HTMLElement | null>(null)
+const railMenuOpen = ref(false)
 
 let throttleTimer: number | undefined
 let pendingSpeed: number | null = null
@@ -79,11 +138,76 @@ watch(
   { immediate: true }
 )
 
+watch(
+  () => props.collapsed,
+  (isCollapsed) => {
+    if (!isCollapsed) {
+      closeRailMenu()
+    } else {
+      editingPresets.value = false
+      resetPresetDrag()
+    }
+  }
+)
+
+watch(editingPresets, (open) => {
+  if (!open) {
+    resetPresetDrag()
+  }
+})
+
+function onRailWindowPointerDown(ev: Event) {
+  const root = railRootRef.value
+  if (root && ev.target instanceof Node && root.contains(ev.target)) {
+    return
+  }
+  closeRailMenu()
+}
+
+function onRailWindowKeyDown(ev: KeyboardEvent) {
+  if (ev.key === 'Escape') {
+    closeRailMenu()
+  }
+}
+
+function openRailMenu() {
+  if (railMenuOpen.value) return
+  // Dismiss any open App-level context menus before showing the compact rail preset menu.
+  window.dispatchEvent(new Event('click'))
+  railMenuOpen.value = true
+  window.addEventListener('pointerdown', onRailWindowPointerDown, true)
+  window.addEventListener('contextmenu', onRailWindowPointerDown, true)
+  window.addEventListener('keydown', onRailWindowKeyDown, true)
+}
+
+function closeRailMenu() {
+  if (!railMenuOpen.value) return
+  railMenuOpen.value = false
+  window.removeEventListener('pointerdown', onRailWindowPointerDown, true)
+  window.removeEventListener('contextmenu', onRailWindowPointerDown, true)
+  window.removeEventListener('keydown', onRailWindowKeyDown, true)
+}
+
+function toggleRailMenu() {
+  if (railMenuOpen.value) {
+    closeRailMenu()
+  } else {
+    openRailMenu()
+  }
+}
+
+function onRailButtonClick() {
+  closeRailMenu()
+  void toggleSpeedPower()
+}
+
 onBeforeUnmount(() => {
   window.clearTimeout(throttleTimer)
   window.removeEventListener('pointermove', onPointerMove)
   window.removeEventListener('pointerup', onPointerUp)
   window.removeEventListener('pointercancel', onPointerUp)
+  closeRailMenu()
+  resetPresetDrag()
 })
 
 const displaySpeed = computed(() => (dragging.value ? localSpeed.value : serverMultiplier.value))
@@ -149,6 +273,30 @@ async function applySpeedImmediate(mult: number, autoEnable = true) {
       payload.enabled = true
     }
     await api.updateSpeed(payload)
+  } catch (e) {
+    emit('notify', (e as Error).message, true)
+  }
+}
+
+async function togglePresetSpeed(mult: number) {
+  const norm = normalizeSpeed(mult)
+  localSpeed.value = norm
+  try {
+    await api.updateSpeed({ toggle_multiplier: norm })
+  } catch (e) {
+    emit('notify', (e as Error).message, true)
+  }
+}
+
+async function onRailSelectPreset(mult: number) {
+  closeRailMenu()
+  await togglePresetSpeed(mult)
+}
+
+async function onRailResetNormal() {
+  closeRailMenu()
+  try {
+    await api.updateSpeed({ enabled: false })
   } catch (e) {
     emit('notify', (e as Error).message, true)
   }
@@ -281,7 +429,12 @@ async function onAddPreset() {
     emit('notify', '1.0× 原速可通过开关一键恢复，无需占档位', true)
     return
   }
-  if (presets.value.length >= 9 && !presets.value.some((p) => Math.round(p * 100) === Math.round(val * 100))) {
+  if (presets.value.some((p) => Math.round(p * 100) === Math.round(val * 100))) {
+    newPresetText.value = ''
+    emit('notify', `常用档位 ${formatSpeedChip(val)} 已存在`)
+    return
+  }
+  if (presets.value.length >= 9) {
     emit('notify', '最多自定义 9 个常用档位，请先删除旧档位', true)
     return
   }
@@ -302,38 +455,185 @@ async function onResetDefaultPresets() {
   newPresetText.value = ''
   await savePresets(DEFAULT_SPEED_PRESETS, '已恢复默认常用档位')
 }
+
+// --- Edit-Mode Preset Drag Reorder ---
+function detachPresetDragListeners() {
+  window.removeEventListener('pointermove', onPresetDragMove)
+  window.removeEventListener('pointerup', onPresetDragUp)
+  window.removeEventListener('pointercancel', onPresetDragCancel)
+  window.removeEventListener('blur', onPresetDragCancel)
+  window.removeEventListener('keydown', onPresetDragKeyDown, true)
+}
+
+function resetPresetDrag() {
+  detachPresetDragListeners()
+  pendingPresetDrag = null
+  presetDragKey.value = ''
+  presetPreviewList.value = null
+  document.body.style.cursor = ''
+}
+
+function onPresetDragKeyDown(ev: KeyboardEvent) {
+  if (ev.key === 'Escape' && pendingPresetDrag?.activated) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    resetPresetDrag()
+  }
+}
+
+function updatePresetDragPreview(clientX: number, clientY: number) {
+  const container = presetEditListRef.value
+  if (!container || !presetPreviewList.value || !pendingPresetDrag) return
+  const draggedKey = pendingPresetDrag.key
+  const els = Array.from(container.querySelectorAll<HTMLElement>('[data-preset-key]'))
+  if (els.length < 2) return
+
+  const draggedEl = els.find((el) => el.dataset.presetKey === draggedKey)
+  if (draggedEl) {
+    const r = draggedEl.getBoundingClientRect()
+    if (clientX >= r.left && clientX <= r.right && clientY >= r.top && clientY <= r.bottom) {
+      return
+    }
+  }
+
+  let hoveredKey = ''
+  for (const el of els) {
+    const k = el.dataset.presetKey || ''
+    if (!k || k === draggedKey) continue
+    const r = el.getBoundingClientRect()
+    if (clientX >= r.left && clientX <= r.right && clientY >= r.top && clientY <= r.bottom) {
+      hoveredKey = k
+      break
+    }
+  }
+  if (!hoveredKey) return
+
+  const list = [...presetPreviewList.value]
+  const fromIdx = list.findIndex((v) => presetKey(v) === draggedKey)
+  const toIdx = list.findIndex((v) => presetKey(v) === hoveredKey)
+  if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return
+
+  const [moved] = list.splice(fromIdx, 1)
+  list.splice(toIdx, 0, moved)
+  presetPreviewList.value = list
+}
+
+function onPresetDragMove(ev: PointerEvent) {
+  if (!pendingPresetDrag) return
+  if (!pendingPresetDrag.activated) {
+    const dist = Math.hypot(ev.clientX - pendingPresetDrag.startX, ev.clientY - pendingPresetDrag.startY)
+    if (dist < 4) return
+    pendingPresetDrag.activated = true
+    presetDragKey.value = pendingPresetDrag.key
+    presetPreviewList.value = [...presets.value]
+    window.getSelection()?.removeAllRanges()
+    document.body.style.cursor = 'grabbing'
+  }
+  updatePresetDragPreview(ev.clientX, ev.clientY)
+}
+
+async function onPresetDragUp() {
+  const preview = presetPreviewList.value ? [...presetPreviewList.value] : null
+  const wasActivated = Boolean(pendingPresetDrag?.activated)
+  resetPresetDrag()
+  if (!wasActivated || !preview) return
+
+  const cur = presets.value
+  const changed = preview.length === cur.length && preview.some((v, idx) => presetKey(v) !== presetKey(cur[idx]))
+  if (changed) {
+    await savePresets(preview)
+  }
+}
+
+function onPresetDragCancel() {
+  resetPresetDrag()
+}
+
+function onPresetDragStart(ev: PointerEvent, val: number) {
+  if (ev.button !== 0 || presets.value.length < 2) return
+  if (ev.target instanceof Element && ev.target.closest('button')) return
+  resetPresetDrag()
+  pendingPresetDrag = {
+    key: presetKey(val),
+    startX: ev.clientX,
+    startY: ev.clientY,
+    activated: false,
+  }
+  window.addEventListener('pointermove', onPresetDragMove)
+  window.addEventListener('pointerup', onPresetDragUp)
+  window.addEventListener('pointercancel', onPresetDragCancel)
+  window.addEventListener('blur', onPresetDragCancel)
+  window.addEventListener('keydown', onPresetDragKeyDown, true)
+}
 </script>
 
 <template>
   <!-- ==================== COLLAPSED 54px RAIL BUTTON ==================== -->
   <template v-if="collapsed">
-    <button
-      type="button"
-      data-ddt-part="rail-speed"
-      data-ddt-guard="keep"
-      class="w-[40px] h-[28px] rounded-[var(--ddt-radius-sm)] border flex items-center justify-center cursor-pointer transition px-0.5 overflow-hidden"
-      :class="
-        serverEnabled
-          ? isSlowdown
-            ? 'border-[var(--ddt-warn-border)] bg-[var(--ddt-warn-bg)] text-[var(--ddt-warn-text)] font-mono font-semibold text-[10px]'
-            : 'border-[var(--ddt-accent)] bg-[var(--ddt-accent-soft)] text-[var(--ddt-text-on-active)] font-mono font-semibold text-[10px]'
-          : 'border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] text-[var(--ddt-text-secondary)]'
-      "
-      :title="
-        (serverEnabled
-          ? `变速已开启：${formatSpeedReadout(displaySpeed)}×（点击关闭`
-          : `变速已关闭：目标 ${formatSpeedReadout(displaySpeed)}×（点击开启`) +
-        (hotkeyLabel ? ` · ${hotkeyLabel}` : '') +
-        ' · 滚轮微调倍率）'
-      "
-      @click="toggleSpeedPower"
-      @wheel="onWheelAdjust"
-    >
-      <span v-if="serverEnabled" class="leading-none tracking-tighter truncate">{{
-        formatSpeedChip(displaySpeed)
-      }}</span>
-      <Icon v-else name="zap" :size="14" />
-    </button>
+    <div ref="railRootRef" class="relative flex items-center justify-center">
+      <!-- Compact 46px vertical preset menu (fits cleanly inside 54px collapsed sidebar viewport) -->
+      <div
+        v-if="railMenuOpen"
+        data-ddt-part="context-menu"
+        class="absolute bottom-[calc(100%+4px)] left-1/2 -translate-x-1/2 w-[46px] max-h-[264px] overflow-y-auto thin-scroll py-0.5 bg-[var(--ddt-bg-menu)] border border-[var(--ddt-border-strong)] rounded-[var(--ddt-radius-md)] shadow-[var(--ddt-shadow-menu)] z-50 flex flex-col gap-0.5 px-0.5"
+        @click.stop
+        @contextmenu.prevent.stop
+      >
+        <button
+          v-for="(p, idx) in presets"
+          :key="p"
+          type="button"
+          class="w-full h-[21px] px-1 rounded-[var(--ddt-radius-sm)] flex items-center justify-center gap-0.5 font-mono text-[9.5px] leading-none tracking-tighter cursor-pointer transition shrink-0"
+          :class="
+            isPresetActive(p)
+              ? p < 1.0
+                ? 'bg-[var(--ddt-warn-bg)] text-[var(--ddt-warn-text)] font-semibold'
+                : 'bg-[var(--ddt-accent-soft)] text-[var(--ddt-text-on-active)] font-semibold'
+              : 'text-[var(--ddt-text-primary)] hover:bg-[var(--ddt-bg-card-hover)]'
+          "
+          :title="presetChipTitle(p, idx)"
+          @click="onRailSelectPreset(p)"
+        >
+          <span v-if="presetHotkeyFor(idx)" class="text-[8px] opacity-55 shrink-0">{{ idx + 1 }}</span>
+          <span class="truncate">{{ formatSpeedChip(p) }}</span>
+        </button>
+
+        <template v-if="serverEnabled">
+          <div class="h-px bg-[var(--ddt-border)] my-0.5 shrink-0" />
+          <button
+            type="button"
+            class="w-full h-[20px] px-1 rounded-[var(--ddt-radius-sm)] flex items-center justify-center font-mono text-[9.5px] leading-none text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card-hover)] hover:text-[var(--ddt-text-primary)] cursor-pointer transition shrink-0"
+            title="关闭变速恢复 1.0× 原速"
+            @click="onRailResetNormal"
+          >
+            1×关
+          </button>
+        </template>
+      </div>
+
+      <button
+        type="button"
+        data-ddt-part="rail-speed"
+        data-ddt-guard="keep"
+        class="w-[40px] h-[28px] rounded-[var(--ddt-radius-sm)] border flex items-center justify-center cursor-pointer transition px-0.5 overflow-hidden"
+        :class="
+          serverEnabled
+            ? isSlowdown
+              ? 'border-[var(--ddt-warn-border)] bg-[var(--ddt-warn-bg)] text-[var(--ddt-warn-text)] font-mono font-semibold text-[10px]'
+              : 'border-[var(--ddt-accent)] bg-[var(--ddt-accent-soft)] text-[var(--ddt-text-on-active)] font-mono font-semibold text-[10px]'
+            : 'border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] text-[var(--ddt-text-secondary)]'
+        "
+        :title="railButtonTitle"
+        @click="onRailButtonClick"
+        @contextmenu.prevent.stop="toggleRailMenu"
+        @wheel="onWheelAdjust"
+      >
+        <span v-if="serverEnabled" class="leading-none tracking-tighter truncate">{{
+          formatSpeedChip(displaySpeed)
+        }}</span>
+        <Icon v-else name="zap" :size="14" />
+      </button>
+    </div>
   </template>
 
   <!-- ==================== EXPANDED SIDEBAR DOCKED SPEED PANEL ==================== -->
@@ -526,27 +826,28 @@ async function onResetDefaultPresets() {
         <!-- Quick Snap Preset Chips (Normal Mode) -->
         <div v-if="!editingPresets" class="flex items-center flex-wrap gap-1">
           <button
-            v-for="p in presets"
+            v-for="(p, idx) in presets"
             :key="p"
             type="button"
-            class="h-[20px] px-1.5 rounded-[var(--ddt-radius-sm)] border font-mono text-[11px] leading-none cursor-pointer transition"
+            class="h-[20px] px-1.5 rounded-[var(--ddt-radius-sm)] border font-mono text-[11px] leading-none cursor-pointer transition inline-flex items-center gap-0.5"
             :class="
-              serverEnabled && Math.round(displaySpeed * 100) === Math.round(p * 100)
+              isPresetActive(p)
                 ? p < 1.0
                   ? 'bg-[var(--ddt-warn-bg)] border-[var(--ddt-warn-border)] text-[var(--ddt-warn-text)] font-semibold'
                   : 'bg-[var(--ddt-accent-soft)] border-[var(--ddt-accent)] text-[var(--ddt-text-on-active)] font-semibold'
                 : 'bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] border-[var(--ddt-border)] text-[var(--ddt-text-secondary)]'
             "
-            :title="`切换至 ${formatSpeedReadout(p)}×`"
-            @click="applySpeedImmediate(p, true)"
+            :title="presetChipTitle(p, idx)"
+            @click="togglePresetSpeed(p)"
           >
-            {{ formatSpeedChip(p) }}
+            <span v-if="presetHotkeyFor(idx)" class="text-[9px] leading-none opacity-55">{{ idx + 1 }}</span>
+            <span>{{ formatSpeedChip(p) }}</span>
           </button>
 
           <button
             type="button"
             class="h-[20px] px-1 rounded-[var(--ddt-radius-sm)] border border-dashed border-[var(--ddt-border-strong)] hover:border-[var(--ddt-accent)] hover:text-[var(--ddt-accent)] bg-[var(--ddt-bg-card)] text-[var(--ddt-text-muted)] flex items-center justify-center cursor-pointer ml-auto"
-            title="自定义常用档位（磁吸点位同步更新）"
+            title="自定义与拖拽排序常用档位（磁吸点位与 Alt+1~9 同步更新）"
             @click="editingPresets = true"
           >
             <Icon name="edit" :size="11" />
@@ -556,7 +857,7 @@ async function onResetDefaultPresets() {
         <!-- Inline Custom Preset Editor -->
         <div v-else class="p-1.5 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-card)] space-y-1.5">
           <div class="flex items-center justify-between text-[11px]">
-            <span class="font-medium text-[var(--ddt-text-primary)]">自定义常用档位（最多 9 个）</span>
+            <span class="font-medium text-[var(--ddt-text-primary)]">自定义档位（最多 9 个，可拖拽排序）</span>
             <div class="flex items-center gap-1.5">
               <button
                 type="button"
@@ -575,17 +876,34 @@ async function onResetDefaultPresets() {
             </div>
           </div>
 
-          <div class="flex items-center flex-wrap gap-1">
+          <div ref="presetEditListRef" class="flex items-center flex-wrap gap-1">
             <span
-              v-for="p in presets"
-              :key="p"
-              class="inline-flex items-center gap-0.5 h-[20px] pl-1.5 pr-1 rounded-[var(--ddt-radius-sm)] bg-[var(--ddt-bg-subtle)] border border-[var(--ddt-border)] font-mono text-[11px] text-[var(--ddt-text-primary)]"
+              v-for="(p, idx) in displayedEditPresets"
+              :key="presetKey(p)"
+              :data-preset-key="presetKey(p)"
+              class="inline-flex items-center gap-0.5 h-[20px] pl-1 pr-1 rounded-[var(--ddt-radius-sm)] border font-mono text-[11px] text-[var(--ddt-text-primary)] transition"
+              :class="[
+                presetDragKey === presetKey(p)
+                  ? 'bg-[var(--ddt-accent-soft)] border-dashed border-[var(--ddt-accent)] opacity-70 cursor-grabbing'
+                  : 'bg-[var(--ddt-bg-subtle)] border-[var(--ddt-border)]',
+                displayedEditPresets.length > 1 ? 'cursor-grab active:cursor-grabbing' : '',
+              ]"
+              :title="
+                (displayedEditPresets.length > 1 ? '按住拖拽调整顺序' : '') +
+                (presetHotkeyFor(idx) ? ` · 当前对应 ${presetHotkeyFor(idx)}` : '')
+              "
+              @pointerdown="onPresetDragStart($event, p)"
             >
+              <span v-if="presetHotkeyFor(idx)" class="text-[9px] text-[var(--ddt-text-muted)] leading-none mr-0.5">{{
+                idx + 1
+              }}</span>
+              <Icon v-else-if="displayedEditPresets.length > 1" name="grip" :size="9" class="text-[var(--ddt-text-muted)] opacity-70" />
               <span>{{ formatSpeedChip(p) }}</span>
               <button
                 type="button"
-                class="text-[var(--ddt-text-muted)] hover:text-[var(--ddt-danger-text)] cursor-pointer leading-none"
+                class="text-[var(--ddt-text-muted)] hover:text-[var(--ddt-danger-text)] cursor-pointer leading-none ml-0.5"
                 title="移除此档位"
+                @pointerdown.stop
                 @click="onRemovePreset(p)"
               >
                 <Icon name="close" :size="11" />

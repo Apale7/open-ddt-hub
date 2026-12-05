@@ -1,6 +1,7 @@
 package account
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -74,42 +75,51 @@ func TestStoreDPAPIEncryptionAndGroupCRUD(t *testing.T) {
 }
 
 func TestStoreSpeedPreferencesAndPresetsPersistence(t *testing.T) {
-	storePath := filepath.Join(t.TempDir(), "store.json")
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "store.json")
 	st, err := OpenStore(storePath)
 	if err != nil {
 		t.Fatalf("OpenStore: %v", err)
 	}
 
 	def := st.Preferences()
-	if def.SpeedEnabled || def.SpeedMultiplier != 2.0 || def.HotkeyToggleSpeed != "Alt+S" || def.SpeedScope != "all" {
+	if def.SpeedEnabled || def.SpeedMultiplier != 2.0 || def.HotkeyToggleSpeed != "Alt+S" || def.SpeedScope != "all" || !def.SpeedPresetHotkeys {
 		t.Fatalf("unexpected default speed prefs: %+v", def)
 	}
-	if len(def.SpeedPresets) != 6 || def.SpeedPresets[0] != 0.25 || def.SpeedPresets[5] != 256 {
+	wantDef := []float64{2, 5, 10, 256, 0.5, 0.25}
+	if len(def.SpeedPresets) != len(wantDef) {
 		t.Fatalf("unexpected default speed presets: %v", def.SpeedPresets)
 	}
+	for i := range wantDef {
+		if def.SpeedPresets[i] != wantDef[i] {
+			t.Fatalf("default preset[%d] = %v, want %v (full=%v)", i, def.SpeedPresets[i], wantDef[i], def.SpeedPresets)
+		}
+	}
 
+	// Custom presets preserve exact user order (deduplicated keeping first occurrence, normalized, capped at 9).
 	updated, err := st.UpdatePreferences(func(p *Preferences) {
 		p.SpeedEnabled = true
 		p.SpeedMultiplier = 0.126 // <1 -> rounds to 0.13 (2 decimals)
+		p.SpeedPresetHotkeys = false
 		p.SpeedPresets = []float64{10, 0.5, 2.36, 0.5, 500, 0.002}
 	})
 	if err != nil {
 		t.Fatalf("UpdatePreferences: %v", err)
 	}
-	if updated.SpeedMultiplier != 0.13 {
-		t.Fatalf("expected <1 multiplier normalized to 0.13, got %v", updated.SpeedMultiplier)
+	if updated.SpeedMultiplier != 0.13 || updated.SpeedPresetHotkeys {
+		t.Fatalf("expected <1 multiplier normalized to 0.13 and preset hotkeys false, got %+v", updated)
 	}
-	wantPresets := []float64{0.01, 0.5, 2.4, 10, 256}
+	wantPresets := []float64{10, 0.5, 2.4, 256, 0.01}
 	if len(updated.SpeedPresets) != len(wantPresets) {
 		t.Fatalf("expected presets %v, got %v", wantPresets, updated.SpeedPresets)
 	}
 	for i := range wantPresets {
 		if updated.SpeedPresets[i] != wantPresets[i] {
-			t.Fatalf("preset[%d] = %v, want %v", i, updated.SpeedPresets[i], wantPresets[i])
+			t.Fatalf("preset[%d] = %v, want %v (full=%v)", i, updated.SpeedPresets[i], wantPresets[i], updated.SpeedPresets)
 		}
 	}
 
-	// Reopening store from disk resets SpeedEnabled=false for cold-start safety while preserving multiplier & presets
+	// Reopening store from disk resets SpeedEnabled=false for cold-start safety while preserving multiplier, order & hotkey toggle.
 	stReload, err := OpenStore(storePath)
 	if err != nil {
 		t.Fatalf("reload OpenStore: %v", err)
@@ -118,8 +128,28 @@ func TestStoreSpeedPreferencesAndPresetsPersistence(t *testing.T) {
 	if reloaded.SpeedEnabled {
 		t.Fatalf("expected cold-start SpeedEnabled=false, got true")
 	}
-	if reloaded.SpeedMultiplier != 0.13 || len(reloaded.SpeedPresets) != len(wantPresets) {
-		t.Fatalf("expected saved SpeedMultiplier & SpeedPresets preserved, got %+v", reloaded)
+	if reloaded.SpeedMultiplier != 0.13 || reloaded.SpeedPresetHotkeys || len(reloaded.SpeedPresets) != len(wantPresets) {
+		t.Fatalf("expected saved SpeedMultiplier, SpeedPresetHotkeys & SpeedPresets preserved, got %+v", reloaded)
+	}
+	for i := range wantPresets {
+		if reloaded.SpeedPresets[i] != wantPresets[i] {
+			t.Fatalf("reloaded preset[%d] = %v, want %v", i, reloaded.SpeedPresets[i], wantPresets[i])
+		}
+	}
+
+	// Legacy store.json missing speed_preset_hotkeys inherits default true while keeping existing preset order intact.
+	legacyPath := filepath.Join(dir, "legacy_speed.json")
+	legacyJSON := `{"version":2,"default_groups_seeded":true,"preferences":{"speed_presets":[0.5,2,8]}}`
+	if err := os.WriteFile(legacyPath, []byte(legacyJSON), 0o600); err != nil {
+		t.Fatalf("write legacy speed json: %v", err)
+	}
+	stLegacy, err := OpenStore(legacyPath)
+	if err != nil {
+		t.Fatalf("OpenStore legacy speed: %v", err)
+	}
+	legPref := stLegacy.Preferences()
+	if !legPref.SpeedPresetHotkeys || len(legPref.SpeedPresets) != 3 || legPref.SpeedPresets[0] != 0.5 || legPref.SpeedPresets[2] != 8 {
+		t.Fatalf("expected legacy speed prefs preserved with SpeedPresetHotkeys=true, got %+v", legPref)
 	}
 }
 
@@ -670,5 +700,109 @@ func TestPowerTablePreferencesAndCollisionMigration(t *testing.T) {
 	colPref := stCol.Preferences()
 	if colPref.HotkeyTogglePowerTable != "" {
 		t.Fatalf("expected colliding default Alt+T cleared on migration, got %q", colPref.HotkeyTogglePowerTable)
+	}
+}
+
+func TestSecondaryPasswordStorageAndSecurity(t *testing.T) {
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "store.json")
+	st, err := OpenStore(storePath)
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+
+	g4, err := st.CreateGroup("四区好友", "classic_4")
+	if err != nil {
+		t.Fatalf("CreateGroup g4: %v", err)
+	}
+	g5, err := st.CreateGroup("五区好友", "classic_5")
+	if err != nil {
+		t.Fatalf("CreateGroup g5: %v", err)
+	}
+
+	sec4 := "SecPin#4488"
+	sec5 := "SecPin#5599"
+
+	// Same login username across servers has independent per-account secondary passwords.
+	a4, err := st.CreateAccountFull(g4.ID, "7road_classic", "", "shared_hero", "LoginPwd!1", "四区大号", "  "+sec4+" \n")
+	if err != nil {
+		t.Fatalf("CreateAccountFull a4: %v", err)
+	}
+	a5, err := st.CreateAccountFull(g5.ID, "7road_classic", "", "shared_hero", "", "五区小号", sec5)
+	if err != nil {
+		t.Fatalf("CreateAccountFull a5: %v", err)
+	}
+	aNoSec, err := st.CreateAccountFull(g4.ID, "7road_classic", "", "plain_hero", "LoginPwd!2", "无二级密码", "")
+	if err != nil {
+		t.Fatalf("CreateAccountFull aNoSec: %v", err)
+	}
+
+	if !a4.HasSecondaryPassword || !a5.HasSecondaryPassword || aNoSec.HasSecondaryPassword {
+		t.Fatalf("unexpected HasSecondaryPassword flags: a4=%v a5=%v aNoSec=%v",
+			a4.HasSecondaryPassword, a5.HasSecondaryPassword, aNoSec.HasSecondaryPassword)
+	}
+
+	// Verify zero plaintext leakage on disk or in UI snapshot JSON.
+	rawDisk, err := os.ReadFile(storePath)
+	if err != nil {
+		t.Fatalf("read store.json: %v", err)
+	}
+	if strings.Contains(string(rawDisk), sec4) || strings.Contains(string(rawDisk), sec5) {
+		t.Fatalf("plaintext secondary password leaked into store.json!")
+	}
+	snapBytes, err := json.Marshal(st.Snapshot())
+	if err != nil {
+		t.Fatalf("marshal snapshot: %v", err)
+	}
+	if strings.Contains(string(snapBytes), sec4) || strings.Contains(string(snapBytes), sec5) {
+		t.Fatalf("plaintext secondary password leaked into Snapshot JSON!")
+	}
+
+	// Re-open from disk and verify independent decryption.
+	stReload, err := OpenStore(storePath)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	got4, err := stReload.ResolveSecondaryPassword(a4.ID)
+	if err != nil || got4 != sec4 {
+		t.Fatalf("ResolveSecondaryPassword(a4): err=%v match=%v", err, got4 == sec4)
+	}
+	got5, err := stReload.ResolveSecondaryPassword(a5.ID)
+	if err != nil || got5 != sec5 {
+		t.Fatalf("ResolveSecondaryPassword(a5): err=%v match=%v", err, got5 == sec5)
+	}
+	if _, err := stReload.ResolveSecondaryPassword(aNoSec.ID); err == nil {
+		t.Fatalf("expected error resolving unset secondary password")
+	}
+
+	// Updating remark only must preserve existing secondary password.
+	kept, err := stReload.UpdateAccountFull(a4.ID, "", "", "", "四区改名", false, false, "", false)
+	if err != nil || !kept.HasSecondaryPassword {
+		t.Fatalf("expected secondary password preserved on remark update: err=%v view=%+v", err, kept)
+	}
+	if gotAfter, err := stReload.ResolveSecondaryPassword(a4.ID); err != nil || gotAfter != sec4 {
+		t.Fatalf("expected secondary password unchanged after remark update: err=%v match=%v", err, gotAfter == sec4)
+	}
+
+	// Updating with a new secondary password overwrites only this account.
+	sec4New := "NewSec#7700"
+	changed, err := stReload.UpdateAccountFull(a4.ID, "", "", "", "", false, false, " "+sec4New+" ", false)
+	if err != nil || !changed.HasSecondaryPassword {
+		t.Fatalf("UpdateAccountFull new secondary password failed: err=%v view=%+v", err, changed)
+	}
+	if gotNew, err := stReload.ResolveSecondaryPassword(a4.ID); err != nil || gotNew != sec4New {
+		t.Fatalf("expected updated secondary password on a4: err=%v match=%v", err, gotNew == sec4New)
+	}
+	if got5Still, err := stReload.ResolveSecondaryPassword(a5.ID); err != nil || got5Still != sec5 {
+		t.Fatalf("updating a4 secondary password must not mutate a5: err=%v match=%v", err, got5Still == sec5)
+	}
+
+	// Clearing secondary password removes it cleanly.
+	cleared, err := stReload.UpdateAccountFull(a4.ID, "", "", "", "", false, false, "", true)
+	if err != nil || cleared.HasSecondaryPassword {
+		t.Fatalf("expected HasSecondaryPassword=false after clear: err=%v view=%+v", err, cleared)
+	}
+	if _, err := stReload.ResolveSecondaryPassword(a4.ID); err == nil {
+		t.Fatalf("expected error resolving cleared secondary password")
 	}
 }

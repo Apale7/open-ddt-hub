@@ -35,9 +35,10 @@ type SessionView struct {
 	ID              string  `json:"id"`
 	AccountID       string  `json:"account_id"`
 	Channel         string  `json:"channel"`
-	Username        string  `json:"username"`
-	Remark          string  `json:"remark"`
-	ServerKey       string  `json:"server_key"`
+	Username             string  `json:"username"`
+	Remark               string  `json:"remark"`
+	HasSecondaryPassword bool    `json:"has_secondary_password,omitempty"`
+	ServerKey            string  `json:"server_key"`
 	ServerName      string  `json:"server_name"`
 	ServerShort     string  `json:"server_short"`
 	Stage           string  `json:"stage"` // "browser_login" | "logging_in" | "resolving" | "loading" | "online" | "error"
@@ -80,17 +81,53 @@ type managedSession struct {
 // AppState is the single unified state payload pushed over SSE and returned by GET /api/state.
 type AppState struct {
 	AppVersion             string                         `json:"app_version,omitempty"`
+	CatalogRev             uint64                         `json:"catalog_rev"`
 	Groups                 []account.Group                `json:"groups"`
-	Accounts        []account.AccountView          `json:"accounts"`
-	Servers         []protocol.ClassicServerOption `json:"servers"`
-	Channels        []protocol.ChannelOption       `json:"channels"`
-	Preferences     account.Preferences            `json:"preferences"`
-	Runtime         appruntime.Status              `json:"runtime"`
+	Accounts               []account.AccountView          `json:"accounts"`
+	Servers                []protocol.ClassicServerOption `json:"servers"`
+	Channels               []protocol.ChannelOption       `json:"channels"`
+	Preferences            account.Preferences            `json:"preferences"`
+	Runtime                appruntime.Status              `json:"runtime"`
 	Sessions               []SessionView                  `json:"sessions"`
 	ActiveSessionID        string                         `json:"active_session_id"`
 	SessionOrderCustomized bool                           `json:"session_order_customized"`
 	Theme                  theme.State                    `json:"theme"`
 	ProAppState
+}
+
+// AppStateLite is the compact SSE delta/lite projection that omits large groups/accounts slices
+// when the catalog revision has not changed (or for auxiliary windows like Settings / PowerTable).
+type AppStateLite struct {
+	AppVersion             string                         `json:"app_version,omitempty"`
+	CatalogRev             uint64                         `json:"catalog_rev"`
+	CatalogUnchanged       bool                           `json:"catalog_unchanged"`
+	Servers                []protocol.ClassicServerOption `json:"servers"`
+	Channels               []protocol.ChannelOption       `json:"channels"`
+	Preferences            account.Preferences            `json:"preferences"`
+	Runtime                appruntime.Status              `json:"runtime"`
+	Sessions               []SessionView                  `json:"sessions"`
+	ActiveSessionID        string                         `json:"active_session_id"`
+	SessionOrderCustomized bool                           `json:"session_order_customized"`
+	Theme                  theme.State                    `json:"theme"`
+	ProAppState
+}
+
+// Lite returns a compact copy of AppState without Groups and Accounts for high-frequency SSE updates.
+func (st AppState) Lite() AppStateLite {
+	return AppStateLite{
+		AppVersion:             st.AppVersion,
+		CatalogRev:             st.CatalogRev,
+		CatalogUnchanged:       true,
+		Servers:                st.Servers,
+		Channels:               st.Channels,
+		Preferences:            st.Preferences,
+		Runtime:                st.Runtime,
+		Sessions:               st.Sessions,
+		ActiveSessionID:        st.ActiveSessionID,
+		SessionOrderCustomized: st.SessionOrderCustomized,
+		Theme:                  st.Theme,
+		ProAppState:            st.ProAppState,
+	}
 }
 
 // StageLayoutInfo holds physical screen geometry of the centered 5:3 game stage for DirectNative workers.
@@ -115,6 +152,8 @@ type ShellHooks interface {
 	PickOCXFile() (string, error)
 	PickWallpaperFile() (string, error)
 	PickThemeCSSFile() (string, error)
+	PickTangoConfigFile() (string, error)
+	SaveErrorLogFile(defaultName string) (string, error)
 	StageScreenLayout() StageLayoutInfo
 	RequestCloseWindow()
 	OpenChannelBrowser(req ChannelBrowserRequest)
@@ -336,6 +375,7 @@ func (m *Manager) State() AppState {
 
 	st := AppState{
 		AppVersion:             version.Current(),
+		CatalogRev:             snap.CatalogRev,
 		Groups:                 snap.Groups,
 		Accounts:               snap.Accounts,
 		Servers:                snap.Servers,
@@ -462,9 +502,10 @@ func (m *Manager) LaunchAccount(accountID string, focus bool) (*SessionView, err
 				ID:              sessID,
 				AccountID:       accView.ID,
 				Channel:         resolved.Channel.ID,
-				Username:        accView.Username,
-				Remark:          accView.Remark,
-				ServerKey:       resolved.ServerKey,
+				Username:             accView.Username,
+				Remark:               accView.Remark,
+				HasSecondaryPassword: accView.HasSecondaryPassword,
+				ServerKey:            resolved.ServerKey,
 				ServerName:      resolved.ServerName,
 				ServerShort:     resolved.ServerShort,
 				Stage:           "browser_login",
@@ -557,11 +598,11 @@ func (m *Manager) startWorkerSubprocess(
 	initialMuted bool,
 	effSpeed float64,
 	payload worker.LaunchPayload,
-) (*worker.FrameChannel, *exec.Cmd, error) {
+) (*worker.FrameChannel, *exec.Cmd, *workerOutputCapture, error) {
 	shmName := fmt.Sprintf("Local\\DDTHub_%d_%s", os.Getpid(), sessID)
 	fc, err := worker.CreateFrameChannel(shmName)
 	if err != nil {
-		return nil, nil, fmt.Errorf("创建共享内存失败: %w", err)
+		return nil, nil, nil, fmt.Errorf("创建共享内存失败: %w", err)
 	}
 
 	fc.SetActive(active)
@@ -584,29 +625,41 @@ func (m *Manager) startWorkerSubprocess(
 	exePath, err := m.resolveWorkerExePath()
 	if err != nil {
 		fc.Close()
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
-	cmd, stdin, err := startWorkerCmd(exePath, shmName, reportURL, m.authToken)
+	cmd, stdin, outR, err := startWorkerCmd(exePath, shmName, reportURL, m.authToken)
 	if err != nil {
 		fc.Close()
-		return nil, nil, err
+		recordDiagEvent("[worker] spawn failed (%s): %v", payload.ServerKey, err)
+		return nil, nil, nil, err
 	}
+	pid := 0
+	if cmd.Process != nil {
+		pid = cmd.Process.Pid
+	}
+	outCap := startWorkerOutputCapture(sessID, payload.ServerKey, pid, outR)
+	recordDiagEvent("[worker] spawned pid=%d ch=%s srv=%s ocx=%s", pid, payload.Channel, payload.ServerKey, filepath.Base(payload.OCXPath))
+
 	if m.job != nil && cmd.Process != nil {
-		_ = m.job.AssignPID(cmd.Process.Pid)
+		if assignErr := m.job.AssignPID(cmd.Process.Pid); assignErr != nil {
+			recordDiagEvent("[worker] job assign warn pid=%d: %v", pid, assignErr)
+		}
 	}
 	if active && cmd.Process != nil {
 		allowForegroundForPID(uint32(cmd.Process.Pid))
 	}
 
 	rawPayload, _ := json.Marshal(payload)
-	_, _ = stdin.Write(append(rawPayload, '\n'))
+	if _, wErr := stdin.Write(append(rawPayload, '\n')); wErr != nil {
+		recordDiagEvent("[worker] stdin write warn pid=%d: %v", pid, wErr)
+	}
 	_ = stdin.Close()
 	// Wipe sensitive buffers (passwords / session cookies) ASAP.
 	for i := range rawPayload {
 		rawPayload[i] = 0
 	}
-	return fc, cmd, nil
+	return fc, cmd, outCap, nil
 }
 
 // CompleteBrowserLogin seamlessly hands off a browser_login session to an isolated native Flash 19 worker
@@ -675,7 +728,7 @@ func (m *Manager) CompleteBrowserLogin(sessionID string, launch *protocol.GameLa
 		InitialSpeed:       effSpeed,
 	}
 
-	fc, cmd, err := m.startWorkerSubprocess(sessionID, reportURL, prefs, hooks, isAct, muted, effSpeed, payload)
+	fc, cmd, outCap, err := m.startWorkerSubprocess(sessionID, reportURL, prefs, hooks, isAct, muted, effSpeed, payload)
 	if err != nil {
 		m.FailBrowserLogin(sessionID, err.Error())
 		return
@@ -703,7 +756,7 @@ func (m *Manager) CompleteBrowserLogin(sessionID string, launch *protocol.GameLa
 		return
 	}
 
-	go m.watchWorkerExit(sessionID, cmd)
+	go m.watchWorkerExit(sessionID, cmd, outCap)
 	m.syncEditionSessionContext()
 	m.notifyActiveHooks(stillActive)
 	m.BroadcastState()
@@ -733,8 +786,15 @@ func (m *Manager) FailBrowserLogin(sessionID, msg string) {
 	}
 }
 
-func (m *Manager) watchWorkerExit(sessID string, cmd *exec.Cmd) {
+func (m *Manager) watchWorkerExit(sessID string, cmd *exec.Cmd, outCap *workerOutputCapture) {
 	err := cmd.Wait()
+	if outCap != nil {
+		outCap.Wait(350 * time.Millisecond)
+	}
+	tailSummary := ""
+	if outCap != nil {
+		tailSummary = outCap.LastSummary()
+	}
 	m.mu.Lock()
 	var target *managedSession
 	for _, ms := range m.sessions {
@@ -766,10 +826,15 @@ func (m *Manager) watchWorkerExit(sessID string, cmd *exec.Cmd) {
 		exitElapsedMs, reportMissingFunnel = target.recordSessionExitPro()
 		if err != nil {
 			target.view.Error = "进程已意外退出"
-			recordDiagEvent("[worker] unexpected exit (%s): %v", exitSrvKey, err)
+			exitDesc := formatWorkerExitError(err)
+			if tailSummary != "" {
+				recordDiagEvent("[worker] unexpected exit (%s, %dms): %s | last=%s", exitSrvKey, exitElapsedMs, exitDesc, tailSummary)
+			} else {
+				recordDiagEvent("[worker] unexpected exit (%s, %dms): %s", exitSrvKey, exitElapsedMs, exitDesc)
+			}
 		} else {
 			target.view.Error = "游戏连接已关闭"
-			recordDiagEvent("[worker] closed (%s)", exitSrvKey)
+			recordDiagEvent("[worker] closed (%s, %dms)", exitSrvKey, exitElapsedMs)
 		}
 	}
 	hooks := m.hooks
@@ -783,15 +848,40 @@ func (m *Manager) watchWorkerExit(sessID string, cmd *exec.Cmd) {
 
 // LaunchGroup starts all non-running accounts in the specified group.
 func (m *Manager) LaunchGroup(groupID string) (int, error) {
+	return m.LaunchGroupWithLimit(groupID, 0)
+}
+
+// LaunchGroupWithLimit starts up to limit non-running accounts in the specified group (limit <= 0 starts all).
+func (m *Manager) LaunchGroupWithLimit(groupID string, limit int) (int, error) {
 	snap := m.store.Snapshot()
-	var targets []string
-	for _, a := range snap.Accounts {
-		if a.GroupID == groupID {
-			targets = append(targets, a.ID)
+	m.mu.RLock()
+	running := make(map[string]bool, len(m.sessions))
+	for _, ms := range m.sessions {
+		if ms.view.Stage != "error" {
+			running[ms.view.AccountID] = true
 		}
 	}
-	if len(targets) == 0 {
+	m.mu.RUnlock()
+
+	var allInGroup []string
+	var pending []string
+	for _, a := range snap.Accounts {
+		if a.GroupID == groupID {
+			allInGroup = append(allInGroup, a.ID)
+			if !running[a.ID] {
+				pending = append(pending, a.ID)
+			}
+		}
+	}
+	if len(allInGroup) == 0 {
 		return 0, errors.New("该分组下暂无账号")
+	}
+	targets := pending
+	if len(targets) == 0 {
+		targets = allInGroup
+	}
+	if limit > 0 && len(targets) > limit {
+		targets = targets[:limit]
 	}
 	started := 0
 	for i, accID := range targets {
@@ -1612,6 +1702,7 @@ func (m *Manager) RefreshAccountLabels() {
 		if a, ok := accMap[ms.view.AccountID]; ok {
 			ms.view.Username = a.Username
 			ms.view.Remark = a.Remark
+			ms.view.HasSecondaryPassword = a.HasSecondaryPassword
 			ms.view.Channel = a.Channel
 			if g, gok := grpMap[a.GroupID]; gok {
 				ms.view.Channel = protocol.NormalizeChannelID(g.Channel)
@@ -1805,12 +1896,36 @@ func packHotkeyBindings(prefs account.Preferences) flashhost.HotkeyBindings {
 	_, hkPrev, _ := flashhost.NormalizeHotkey(prefs.HotkeyPrevSession)
 	_, hkNext, _ := flashhost.NormalizeHotkey(prefs.HotkeyNextSession)
 	_, hkPower, _ := flashhost.NormalizeHotkey(prefs.HotkeyTogglePowerTable)
+
+	var presetMask uint32
+	if prefs.SpeedPresetHotkeys {
+		explicit := [5]uint32{hkGuides, hkSpeed, hkPrev, hkNext, hkPower}
+		n := len(prefs.SpeedPresets)
+		if n > 9 {
+			n = 9
+		}
+		for i := 0; i < n; i++ {
+			slotPacked := flashhost.HotkeyModAlt | uint32('1'+i)
+			conflict := false
+			for _, ex := range explicit {
+				if ex != 0 && ex == slotPacked {
+					conflict = true
+					break
+				}
+			}
+			if !conflict {
+				presetMask |= 1 << uint(i)
+			}
+		}
+	}
+
 	return flashhost.HotkeyBindings{
 		ToggleGuides:     hkGuides,
 		ToggleSpeed:      hkSpeed,
 		PrevSession:      hkPrev,
 		NextSession:      hkNext,
 		TogglePowerTable: hkPower,
+		SpeedPresetMask:  presetMask,
 	}
 }
 
@@ -1934,6 +2049,65 @@ func (m *Manager) ToggleSpeedHotkey() {
 	m.trackFeaturePro("speed_toggle", res)
 }
 
+// ToggleSpeedPresetValue implements unified switch-or-toggle semantics for preset chips and Alt+1..9 hotkeys:
+//   - If speed is already enabled at the same target multiplier, turn speed OFF (back to 1.0x) while remembering target;
+//   - Otherwise, switch immediately to target multiplier and enable speed (or turn OFF when target is 1.0x).
+func (m *Manager) ToggleSpeedPresetValue(mult float64) (account.Preferences, bool, error) {
+	target := account.NormalizeSpeedValue(mult)
+	if target == 1.0 {
+		off := false
+		updated, err := m.UpdateSpeedState(&off, nil, nil)
+		return updated, false, err
+	}
+
+	prefs := m.store.Preferences()
+	m.mu.RLock()
+	var curEnabled bool
+	var curMult float64
+	foundActive := false
+	if prefs.SpeedScope == "active" {
+		for _, ms := range m.sessions {
+			if ms.view.ID == m.activeSessionID {
+				curEnabled = ms.speedEnabled
+				curMult = ms.speedTarget
+				foundActive = true
+				break
+			}
+		}
+	}
+	m.mu.RUnlock()
+	if !foundActive {
+		curEnabled = prefs.SpeedEnabled
+		curMult = prefs.SpeedMultiplier
+	}
+
+	if curEnabled && flashhost.SpeedToCenti(curMult) == flashhost.SpeedToCenti(target) {
+		off := false
+		updated, err := m.UpdateSpeedState(&off, nil, nil)
+		return updated, false, err
+	}
+	on := true
+	updated, err := m.UpdateSpeedState(&on, &target, nil)
+	return updated, true, err
+}
+
+// ToggleSpeedPresetByIndex triggers preset slot (0..8) via Alt+1..9 or UI index.
+func (m *Manager) ToggleSpeedPresetByIndex(slot int) {
+	prefs := m.store.Preferences()
+	if !prefs.SpeedPresetHotkeys || slot < 0 || slot >= len(prefs.SpeedPresets) {
+		return
+	}
+	updated, enabledNow, err := m.ToggleSpeedPresetValue(prefs.SpeedPresets[slot])
+	if err != nil {
+		return
+	}
+	res := fmt.Sprintf("slot%d_disabled", slot+1)
+	if enabledNow {
+		res = fmt.Sprintf("slot%d_%.2fx", slot+1, updated.SpeedMultiplier)
+	}
+	m.trackFeaturePro("speed_preset", res)
+}
+
 func (m *Manager) ToggleGuidesHotkey() {
 	next, err := m.store.ToggleGuidesByHotkey()
 	if err != nil {
@@ -2044,6 +2218,16 @@ func (m *Manager) PickThemeCSSFile() (string, error) {
 	return hooks.PickThemeCSSFile()
 }
 
+func (m *Manager) PickTangoConfigFile() (string, error) {
+	m.mu.RLock()
+	hooks := m.hooks
+	m.mu.RUnlock()
+	if hooks == nil {
+		return "", errors.New("主窗口尚未初始化")
+	}
+	return hooks.PickTangoConfigFile()
+}
+
 func (m *Manager) OpenThemesDir() error {
 	dir := filepath.Join(filepath.Dir(m.store.Path()), "themes")
 	_ = os.MkdirAll(dir, 0o755)
@@ -2074,6 +2258,33 @@ func (m *Manager) OpenDataDir() error {
 	dir := filepath.Dir(m.store.Path())
 	_ = os.MkdirAll(dir, 0o755)
 	return exec.Command("explorer.exe", dir).Start()
+}
+
+// CopyAccountSecondaryPassword decrypts the account's saved secondary password and writes it directly
+// to the Windows clipboard without ever exposing plaintext over HTTP or to the frontend JS runtime.
+func (m *Manager) CopyAccountSecondaryPassword(accountID string) error {
+	plain, err := m.store.ResolveSecondaryPassword(strings.TrimSpace(accountID))
+	if err != nil {
+		return err
+	}
+	return writeClipboardText(plain)
+}
+
+// CopySessionSecondaryPassword copies the saved secondary password of a running session's account to clipboard.
+func (m *Manager) CopySessionSecondaryPassword(sessionID string) error {
+	m.mu.RLock()
+	var accID string
+	for _, ms := range m.sessions {
+		if ms.view.ID == sessionID {
+			accID = ms.view.AccountID
+			break
+		}
+	}
+	m.mu.RUnlock()
+	if accID == "" {
+		return errors.New("会话不存在")
+	}
+	return m.CopyAccountSecondaryPassword(accID)
 }
 
 // ClearFlashCache removes Adobe Flash SharedObjects & temporary cache files safely for the current user.

@@ -7,7 +7,7 @@
 
 export const MIN_SPEED = 0.01
 export const MAX_SPEED = 256.0
-export const DEFAULT_SPEED_PRESETS = [0.25, 0.5, 2, 5, 10, 256]
+export const DEFAULT_SPEED_PRESETS = [2, 5, 10, 256, 0.5, 0.25]
 
 // Piecewise track knots:
 //   [0.00 .. 0.28] -> 0.01 .. 1.00 (linear: every 0.01 step has uniform travel, 1.0x baseline at 28%)
@@ -168,6 +168,37 @@ export function normalizePresetList(list: number[]): number[] {
     out.push(v)
     if (out.length >= 9) break
   }
-  out.sort((a, b) => a - b)
   return out
+}
+
+export interface SpeedHotkeyConflictPrefs {
+  hotkey_toggle_speed?: string
+  hotkey_toggle_guides?: string
+  hotkey_toggle_power_table?: string
+  hotkey_prev_session?: string
+  hotkey_next_session?: string
+}
+
+// Returns a map from preset slot index (0..8, corresponding to Alt+1..Alt+9)
+// to the feature label whose explicit hotkey currently occupies that Alt+digit binding.
+export function getSpeedPresetHotkeyConflicts(prefs?: SpeedHotkeyConflictPrefs | null): Record<number, string> {
+  const conflicts: Record<number, string> = {}
+  if (!prefs) return conflicts
+  const entries: Array<{ label: string; raw?: string }> = [
+    { label: '变速开关', raw: prefs.hotkey_toggle_speed },
+    { label: '辅助线开关', raw: prefs.hotkey_toggle_guides },
+    { label: '力度表开关', raw: prefs.hotkey_toggle_power_table },
+    { label: '上一个账号', raw: prefs.hotkey_prev_session },
+    { label: '下一个账号', raw: prefs.hotkey_next_session },
+  ]
+  for (const item of entries) {
+    const cleaned = (item.raw || '').replace(/\s+/g, '').toLowerCase()
+    const m = /^alt\+([1-9])$/.exec(cleaned)
+    if (!m) continue
+    const slot = Number(m[1]) - 1
+    if (!(slot in conflicts)) {
+      conflicts[slot] = item.label
+    }
+  }
+  return conflicts
 }

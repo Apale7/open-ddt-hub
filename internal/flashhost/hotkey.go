@@ -16,6 +16,7 @@ const (
 	HotkeyActionPrevSession      uintptr = 3
 	HotkeyActionNextSession      uintptr = 4
 	HotkeyActionTogglePowerTable uintptr = 5
+	HotkeyActionSpeedPreset      uintptr = 6
 
 	CycleSessionNext uintptr = 1
 	CycleSessionPrev uintptr = 2
@@ -32,6 +33,7 @@ type HotkeyBindings struct {
 	PrevSession      uint32
 	NextSession      uint32
 	TogglePowerTable uint32
+	SpeedPresetMask  uint32 // bit i (0..8) enables Alt+(i+1) for speed preset slot i
 }
 
 // IsBuiltinCycleSessionKey matches standard browser tab-switching shortcuts:
@@ -182,4 +184,21 @@ func MatchPackedHotkey(packed uint32, vk uint32, ctrlDown, altDown, shiftDown bo
 	wantAlt := (packed & HotkeyModAlt) != 0
 	wantShift := (packed & HotkeyModShift) != 0
 	return ctrlDown == wantCtrl && altDown == wantAlt && shiftDown == wantShift
+}
+
+// MatchSpeedPresetHotkey checks whether (vk, mods) matches an enabled Alt+1..9 speed preset slot (0..8).
+// Only main keyboard digit keys '1'..'9' are matched so Windows Alt+Numpad input codes remain untouched.
+func MatchSpeedPresetHotkey(mask uint32, vk uint32, ctrlDown, altDown, shiftDown bool) (slot int, ok bool) {
+	if mask == 0 || ctrlDown || !altDown || shiftDown {
+		return 0, false
+	}
+	k := vk & 0xFFFF
+	if k < '1' || k > '9' {
+		return 0, false
+	}
+	idx := int(k - '1')
+	if (mask & (1 << uint(idx))) == 0 {
+		return 0, false
+	}
+	return idx, true
 }

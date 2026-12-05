@@ -7,6 +7,7 @@ import { edition } from '../edition'
 import { syncAppTheme } from '../theme/engine'
 import type { AppState, BackgroundSyncMode, FlashQuality } from '../types'
 import { DEFAULT_POWER_METHODS, POWER_METHODS } from '../utils/powerTable'
+import { DEFAULT_SPEED_PRESETS, getSpeedPresetHotkeyConflicts } from '../utils/speed'
 
 type SettingsTab = string
 
@@ -99,6 +100,7 @@ const manualOCXPath = ref('')
 const busyOCX = ref(false)
 const busyRefreshRuntime = ref(false)
 const busyDiag = ref(false)
+const busyExportLog = ref(false)
 const copiedDiag = ref(false)
 const showDiagPreview = ref(false)
 const diagText = ref('')
@@ -126,7 +128,7 @@ function selectTab(raw: string) {
 
 function connectEvents() {
   es?.close()
-  es = new EventSource('/api/events')
+  es = new EventSource('/api/events?lite=1')
   es.addEventListener('state', (ev) => {
     try {
       const next = JSON.parse((ev as MessageEvent).data) as AppState
@@ -166,6 +168,22 @@ onBeforeUnmount(() => {
 })
 
 const prefs = computed(() => state.value?.preferences)
+const speedPresetsCount = computed(() => {
+  const list = prefs.value?.speed_presets
+  return list && list.length > 0 ? Math.min(9, list.length) : DEFAULT_SPEED_PRESETS.length
+})
+const speedPresetConflictHints = computed(() => {
+  if (!(prefs.value?.speed_preset_hotkeys ?? true)) return []
+  const conflicts = getSpeedPresetHotkeyConflicts(prefs.value)
+  const hints: string[] = []
+  for (let i = 0; i < speedPresetsCount.value; i++) {
+    const label = conflicts[i]
+    if (label) {
+      hints.push(`Alt+${i + 1} 已绑定给「${label}」`)
+    }
+  }
+  return hints
+})
 const activeBgSyncMode = computed<BackgroundSyncMode>(() => prefs.value?.background_sync_mode || 'off')
 const activeBgSyncDesc = computed(() => BG_SYNC_MODES.find((m) => m.key === activeBgSyncMode.value)?.desc || BG_SYNC_MODES[0].desc)
 const activeSessionId = computed(() => state.value?.active_session_id || '')
@@ -504,6 +522,21 @@ async function onToggleDiagPreview() {
     notify((e as Error).message, true)
   } finally {
     busyDiag.value = false
+  }
+}
+
+async function onExportErrorLog() {
+  if (busyExportLog.value) return
+  busyExportLog.value = true
+  try {
+    const res = await api.exportErrorLog()
+    if (res.cancelled) return
+    const fileName = (res.path || '').split(/[\\/]/).pop() || '错误日志.txt'
+    notify(`错误日志已导出：${fileName}`)
+  } catch (e) {
+    notify((e as Error).message, true)
+  } finally {
+    busyExportLog.value = false
   }
 }
 </script>
@@ -1131,6 +1164,40 @@ async function onToggleDiagPreview() {
             </div>
           </div>
 
+          <!-- Direct Speed Preset Hotkeys (Alt+1 ~ Alt+9) -->
+          <div class="p-3 rounded-[var(--ddt-radius-md)] border border-[var(--ddt-border)] bg-[var(--ddt-bg-subtle)] space-y-2">
+            <label class="flex items-center justify-between gap-3 cursor-pointer">
+              <div>
+                <div class="font-medium text-[var(--ddt-text-primary)] flex items-center gap-2">
+                  <span>变速档位直达快捷键</span>
+                  <span class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] bg-[var(--ddt-bg-card)] border border-[var(--ddt-border)] font-mono text-[10.5px] font-normal text-[var(--ddt-text-secondary)]">
+                    {{ speedPresetsCount > 1 ? `Alt+1 ~ Alt+${speedPresetsCount}` : 'Alt+1' }}
+                  </span>
+                </div>
+                <div class="text-[11px] text-[var(--ddt-text-muted)] mt-0.5">
+                  按侧栏常用档位顺序一键切档；重复按下当前已激活档位可关闭变速恢复 1.0×，可在侧栏拖拽调整档位顺序
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                class="w-4 h-4 accent-[var(--ddt-accent)] cursor-pointer shrink-0 ml-2"
+                :checked="prefs?.speed_preset_hotkeys ?? true"
+                @change="
+                  patchPref(
+                    { speed_preset_hotkeys: ($event.target as HTMLInputElement).checked },
+                    ($event.target as HTMLInputElement).checked ? '已开启变速档位快捷键（Alt+1~9）' : '已关闭变速档位快捷键'
+                  )
+                "
+              />
+            </label>
+            <div
+              v-if="speedPresetConflictHints.length > 0"
+              class="text-[11px] text-[var(--ddt-warn-text)] bg-[var(--ddt-warn-bg)] border border-[var(--ddt-warn-border)] rounded-[var(--ddt-radius-sm)] px-2 py-1"
+            >
+              冲突自动让位：{{ speedPresetConflictHints.join('、') }}，对应档位热键已自动跳过。
+            </div>
+          </div>
+
           <!-- Toggle Guides Shortcut -->
           <div class="p-3 rounded-[var(--ddt-radius-md)] border border-[var(--ddt-border)] bg-[var(--ddt-bg-subtle)] flex items-center justify-between gap-3">
             <div>
@@ -1330,27 +1397,36 @@ async function onToggleDiagPreview() {
 
         <!-- Troubleshooting & Environment Diagnostics -->
         <section class="p-3.5 rounded-[var(--ddt-radius-md)] border border-[var(--ddt-border)] bg-[var(--ddt-bg-subtle)] space-y-2.5">
-          <div class="flex items-start justify-between gap-3">
+          <div class="space-y-2">
             <div>
-              <div class="font-medium text-[var(--ddt-text-primary)]">问题排查与环境信息</div>
-              <div class="text-[11px] text-[var(--ddt-text-muted)] mt-0.5">
-                反馈问题时可一键复制本机系统、DPI、组件状态及脱敏日志（不含任何账号密码）
+              <div class="font-medium text-[var(--ddt-text-primary)]">问题排查与错误日志</div>
+              <div class="text-[11px] text-[var(--ddt-text-muted)] mt-0.5 leading-relaxed">
+                遇到进程异常退出或进服失败时，可一键导出完整脱敏错误日志（含主/子进程输出、崩溃堆栈及系统崩溃记录，不含账号密码与 Cookie）
               </div>
             </div>
-            <div class="flex items-center gap-1.5 shrink-0">
+            <div class="flex items-center flex-wrap gap-1.5">
+              <button
+                type="button"
+                :disabled="busyExportLog"
+                class="px-2.5 py-1.5 rounded-[var(--ddt-radius-sm)] text-[11px] font-medium flex items-center gap-1 cursor-pointer disabled:opacity-50 transition bg-[var(--ddt-accent)] hover:bg-[var(--ddt-accent-hover)] text-[var(--ddt-text-on-accent)]"
+                @click="onExportErrorLog"
+              >
+                <Icon name="import" :size="12" />
+                <span>{{ busyExportLog ? '正在导出...' : '导出错误日志 (.txt)' }}</span>
+              </button>
               <button
                 type="button"
                 :disabled="busyDiag"
-                class="px-2.5 py-1.5 rounded-[var(--ddt-radius-sm)] text-[11px] font-medium flex items-center gap-1 cursor-pointer disabled:opacity-50 transition"
+                class="px-2.5 py-1.5 rounded-[var(--ddt-radius-sm)] text-[11px] font-medium flex items-center gap-1 cursor-pointer disabled:opacity-50 transition border"
                 :class="
                   copiedDiag
-                    ? 'bg-emerald-600 text-white'
-                    : 'bg-[var(--ddt-accent)] hover:bg-[var(--ddt-accent-hover)] text-[var(--ddt-text-on-accent)]'
+                    ? 'bg-emerald-600 text-white border-emerald-600'
+                    : 'bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] border-[var(--ddt-border-strong)] text-[var(--ddt-text-primary)]'
                 "
                 @click="onCopyDiagnostics"
               >
                 <Icon :name="copiedDiag ? 'check' : 'clipboard'" :size="12" />
-                <span>{{ copiedDiag ? '已复制' : busyDiag ? '采集中...' : '一键复制环境信息' }}</span>
+                <span>{{ copiedDiag ? '已复制' : busyDiag ? '采集中...' : '复制环境摘要' }}</span>
               </button>
               <button
                 type="button"

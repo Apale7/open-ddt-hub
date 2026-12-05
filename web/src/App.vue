@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import Icon from './components/Icon.vue'
 import SpeedControl from './components/SpeedControl.vue'
 import PowerTable from './components/PowerTable.vue'
+import TangoImportPanel from './components/TangoImportPanel.vue'
+import ChannelImportPanel from './components/ChannelImportPanel.vue'
 import { api } from './api'
 import { edition } from './edition'
 import { syncAppTheme } from './theme/engine'
@@ -12,19 +14,53 @@ import { parseBatchAccounts, parseQuickAccount } from './utils/parseAccount'
 import { formatSpeedChip } from './utils/speed'
 import { useDragReorder } from './composables/useDragReorder'
 
+const SAFE_LAUNCH_GROUP_LIMIT = 8
+const EMPTY_ACCOUNTS: AccountView[] = []
+
 const state = ref<AppState | null>(null)
+const catalogGroups = shallowRef<Group[]>([])
+const catalogAccounts = shallowRef<AccountView[]>([])
+const catalogRev = ref(0)
+
 const showSearch = ref(false)
 const searchQuery = ref('')
+const debouncedSearch = ref('')
+let searchDebounceTimer: number | undefined
+
 const channelFilter = ref<string>('all')
+const launchpadViewMode = ref<'cards' | 'compact'>(
+  (() => {
+    try {
+      return window.localStorage.getItem('ddt_launchpad_view') === 'compact' ? 'compact' : 'cards'
+    } catch {
+      return 'cards'
+    }
+  })()
+)
 const toastText = ref('')
 const toastErr = ref(false)
 let toastTimer: number | undefined
 
-// Modal / inline drawer form state (CRUD, batch import & optional extension drawer)
-type DrawerMode = 'none' | 'group-create' | 'group-edit' | 'account-create' | 'account-edit' | 'batch-import' | 'ext'
+// Modal / inline drawer form state (CRUD, unified import & optional extension drawer)
+type DrawerMode =
+  | 'none'
+  | 'group-create'
+  | 'group-edit'
+  | 'account-create'
+  | 'account-edit'
+  | 'batch-import'
+  | 'ext'
 const drawer = ref<DrawerMode>('none')
+const batchImportTab = ref<'text' | 'tango' | 'channel'>('text')
 const submitting = ref(false)
+const tangoBusy = ref(false)
 const showPwd = ref(false)
+const showSecPwd = ref(false)
+const copiedSecKey = ref('')
+let copiedSecTimer: number | undefined
+
+// Safe-guard confirmation modal when launching a large group (> SAFE_LAUNCH_GROUP_LIMIT accounts)
+const launchGroupConfirm = ref<{ group: Group; pendingCount: number } | null>(null)
 
 const groupForm = ref({ id: '', name: '', channel: '7road_classic', server_key: 'classic_4' })
 const accForm = ref({
@@ -37,6 +73,9 @@ const accForm = ref({
   remark: '',
   has_password: false,
   clear_password: false,
+  secondary_password: '',
+  has_secondary_password: false,
+  clear_secondary_password: false,
 })
 const batchForm = ref({ group_id: '', channel: '7road_classic', server_key: 'classic_4', raw_text: '' })
 const quickPasteText = ref('')
@@ -47,6 +86,13 @@ const quickParseErr = ref(false)
 const selectedAccountId = ref('')
 const explorerRef = ref<HTMLElement | null>(null)
 const sessionsRef = ref<HTMLElement | null>(null)
+
+// Virtual scrolling metrics for both Launchpad workbench and Sidebar account tree
+const explorerScrollTop = ref(0)
+const explorerViewportH = ref(600)
+const explorerViewportW = ref(1100)
+let explorerResizeObs: ResizeObserver | null = null
+let explorerScrollRaf: number | undefined
 
 // Account & Session right-click context menu state
 const ctxMenu = ref<{
@@ -114,16 +160,27 @@ function closeContextMenu() {
   }
 }
 
+function applyIncomingState(next: AppState) {
+  if (!next.catalog_unchanged) {
+    catalogGroups.value = next.groups || []
+    catalogAccounts.value = next.accounts || []
+    catalogRev.value = next.catalog_rev || 0
+  }
+  state.value = next.catalog_unchanged
+    ? { ...next, groups: catalogGroups.value, accounts: catalogAccounts.value }
+    : next
+  if (!draggingH.value && next.preferences?.active_pane_height) {
+    localPaneHeight.value = next.preferences.active_pane_height
+  }
+}
+
 function connectEvents() {
   es?.close()
-  es = new EventSource('/api/events')
+  es = new EventSource('/api/events?delta=1')
   es.addEventListener('state', (ev) => {
     try {
       const next = JSON.parse((ev as MessageEvent).data) as AppState
-      state.value = next
-      if (!draggingH.value && next.preferences?.active_pane_height) {
-        localPaneHeight.value = next.preferences.active_pane_height
-      }
+      applyIncomingState(next)
     } catch {
       // ignore malformed frame
     }
@@ -131,11 +188,61 @@ function connectEvents() {
   es.onerror = () => {
     window.setTimeout(() => {
       if (!state.value) {
-        api.getState().then((s) => (state.value = s)).catch(() => {})
+        api.getState().then((s) => applyIncomingState(s)).catch(() => {})
       }
     }, 1000)
   }
 }
+
+function setLaunchpadViewMode(mode: 'cards' | 'compact') {
+  launchpadViewMode.value = mode
+  try {
+    window.localStorage.setItem('ddt_launchpad_view', mode)
+  } catch {
+    // ignore
+  }
+}
+
+watch(searchQuery, (val) => {
+  window.clearTimeout(searchDebounceTimer)
+  const trimmed = val.trim()
+  if (!trimmed) {
+    debouncedSearch.value = ''
+    return
+  }
+  searchDebounceTimer = window.setTimeout(() => {
+    debouncedSearch.value = trimmed
+  }, 100)
+})
+
+function onExplorerScroll(ev: Event) {
+  closeContextMenu()
+  const el = ev.target as HTMLElement
+  if (explorerScrollRaf !== undefined) return
+  explorerScrollRaf = window.requestAnimationFrame(() => {
+    explorerScrollRaf = undefined
+    explorerScrollTop.value = el.scrollTop
+  })
+}
+
+watch(
+  explorerRef,
+  (el) => {
+    explorerResizeObs?.disconnect()
+    explorerResizeObs = null
+    if (!el) return
+    explorerViewportH.value = el.clientHeight || 600
+    explorerViewportW.value = el.clientWidth || 1100
+    explorerScrollTop.value = el.scrollTop || 0
+    explorerResizeObs = new ResizeObserver(() => {
+      if (!explorerRef.value) return
+      explorerViewportH.value = explorerRef.value.clientHeight || 600
+      explorerViewportW.value = explorerRef.value.clientWidth || 1100
+    })
+    explorerResizeObs.observe(el)
+  },
+  { flush: 'post' }
+)
 
 function updateRootWidth() {
   rootWidth.value = window.innerWidth
@@ -149,11 +256,15 @@ function onGlobalKeydown(ev: KeyboardEvent) {
     return
   }
   if (ev.key === 'Escape') {
+    if (launchGroupConfirm.value) {
+      launchGroupConfirm.value = null
+      return
+    }
     if (ctxMenu.value.visible || sessCtxMenu.value.visible) {
       closeContextMenu()
       return
     }
-    if (drawer.value !== 'none' && !submitting.value) {
+    if (drawer.value !== 'none' && !submitting.value && !tangoBusy.value) {
       drawer.value = 'none'
       return
     }
@@ -170,7 +281,7 @@ onMounted(async () => {
   window.addEventListener('keydown', onGlobalKeydown)
   try {
     const s = await api.getState()
-    state.value = s
+    applyIncomingState(s)
     localPaneHeight.value = s.preferences.active_pane_height || 164
     const viewName =
       s.sessions.length === 0
@@ -191,6 +302,10 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onGlobalKeydown)
   window.clearInterval(turnClockTimer)
   window.clearInterval(previewCountdownTimer)
+  window.clearTimeout(searchDebounceTimer)
+  window.clearTimeout(copiedSecTimer)
+  explorerResizeObs?.disconnect()
+  if (explorerScrollRaf !== undefined) window.cancelAnimationFrame(explorerScrollRaf)
   es?.close()
 })
 
@@ -287,11 +402,56 @@ const servers = computed(() => state.value?.servers || [])
 const channels = computed<ChannelOption[]>(() =>
   state.value?.channels && state.value.channels.length > 0 ? state.value.channels : FALLBACK_CHANNELS
 )
-const groups = computed(() => state.value?.groups || [])
-const accounts = computed(() => state.value?.accounts || [])
+const groups = computed(() => catalogGroups.value)
+const accounts = computed(() => catalogAccounts.value)
 const sessions = computed(() => state.value?.sessions || [])
 const activeSessionId = computed(() => state.value?.active_session_id || '')
+const activeSession = computed(() => sessions.value.find((s) => s.id === activeSessionId.value) || null)
 const turnAlertEnabled = computed(() => prefs.value?.turn_alert_enabled ?? true)
+
+// O(1) lookup maps to eliminate linear scans across 1,000+ accounts
+const groupById = computed(() => {
+  const m = new Map<string, Group>()
+  for (const g of groups.value) m.set(g.id, g)
+  return m
+})
+
+const channelCredentialIndex = computed(() => {
+  const m = new Map<string, { hasPassword: boolean; count: number }>()
+  const gMap = groupById.value
+  for (const a of accounts.value) {
+    const g = gMap.get(a.group_id)
+    const ch = g ? normalizeChannel(g.channel) : normalizeChannel(a.channel)
+    const lu = a.username.trim().toLowerCase()
+    if (!lu) continue
+    const k = `${ch}\0${lu}`
+    const cur = m.get(k)
+    if (!cur) {
+      m.set(k, { hasPassword: a.has_password, count: 1 })
+    } else {
+      cur.count++
+      if (a.has_password) cur.hasPassword = true
+    }
+  }
+  return m
+})
+
+const accFormReusesChannelPwd = computed(() => {
+  if (drawer.value !== 'account-create') return false
+  const u = accForm.value.username.trim().toLowerCase()
+  if (!u) return false
+  const ch = normalizeChannel(accForm.value.channel)
+  return Boolean(channelCredentialIndex.value.get(`${ch}\0${u}`)?.hasPassword)
+})
+
+const accFormSharedOtherGroupCount = computed(() => {
+  if (drawer.value !== 'account-edit') return 0
+  const u = accForm.value.username.trim().toLowerCase()
+  if (!u) return 0
+  const ch = normalizeChannel(accForm.value.channel)
+  const info = channelCredentialIndex.value.get(`${ch}\0${u}`)
+  return info && info.count > 1 ? info.count - 1 : 0
+})
 
 function normalizeChannel(ch?: string): string {
   const s = (ch || '').trim().toLowerCase()
@@ -388,7 +548,7 @@ function groupChannel(g: Group): string {
 
 function accountChannel(a: AccountView): string {
   if (a.channel) return normalizeChannel(a.channel)
-  const g = groups.value.find((grp) => grp.id === a.group_id)
+  const g = groupById.value.get(a.group_id)
   return g ? groupChannel(g) : '7road_classic'
 }
 
@@ -508,43 +668,91 @@ const sessionByAccount = computed(() => {
   return m
 })
 
-function accountsInGroup(groupId: string): AccountView[] {
-  const q = searchQuery.value.trim().toLowerCase()
-  const filtered = accounts.value.filter((a) => {
-    if (a.group_id !== groupId) return false
-    if (!q) return true
-    return (
-      a.username.toLowerCase().includes(q) ||
-      a.remark.toLowerCase().includes(q) ||
-      Boolean(a.role_nick && a.role_nick.toLowerCase().includes(q))
-    )
-  })
-  if (
-    !q &&
-    drag.dragKind.value === 'account' &&
-    drag.dragGroupId.value === groupId &&
-    drag.accPreviewIds.value
-  ) {
-    const byId = new Map(filtered.map((a) => [a.id, a]))
-    const ordered: AccountView[] = []
-    for (const id of drag.accPreviewIds.value) {
-      const hit = byId.get(id)
-      if (hit) ordered.push(hit)
+// Single O(N) grouping index over catalogAccounts (zero re-runs on session/battle SSE deltas)
+const accountsByGroupRaw = computed(() => {
+  const m = new Map<string, AccountView[]>()
+  for (const a of accounts.value) {
+    let arr = m.get(a.group_id)
+    if (!arr) {
+      arr = []
+      m.set(a.group_id, arr)
     }
-    return ordered
+    arr.push(a)
   }
-  return filtered
+  return m
+})
+
+// Single O(N) filtered catalog supporting both account fields AND group name search
+const filteredCatalog = computed(() => {
+  const cf = channelFilter.value
+  const q = debouncedSearch.value.trim().toLowerCase()
+  const rawMap = accountsByGroupRaw.value
+  const dragKind = drag.dragKind.value
+  const dragGrp = drag.dragGroupId.value
+  const previewIds = drag.accPreviewIds.value
+
+  const visGroups: Group[] = []
+  const byGroup = new Map<string, AccountView[]>()
+  let totalMatched = 0
+
+  for (const g of groups.value) {
+    if (cf !== 'all' && groupChannel(g) !== cf) continue
+    const rawList = rawMap.get(g.id) || EMPTY_ACCOUNTS
+
+    let list: AccountView[]
+    if (!q) {
+      if (dragKind === 'account' && dragGrp === g.id && previewIds) {
+        const byId = new Map(rawList.map((a) => [a.id, a]))
+        const ordered: AccountView[] = []
+        for (const id of previewIds) {
+          const hit = byId.get(id)
+          if (hit) ordered.push(hit)
+        }
+        list = ordered
+      } else {
+        list = rawList
+      }
+      visGroups.push(g)
+      byGroup.set(g.id, list)
+      totalMatched += list.length
+    } else {
+      const groupNameHit = g.name.toLowerCase().includes(q)
+      if (groupNameHit) {
+        list = rawList
+      } else {
+        list = rawList.filter(
+          (a) =>
+            a.username.toLowerCase().includes(q) ||
+            a.remark.toLowerCase().includes(q) ||
+            Boolean(a.role_nick && a.role_nick.toLowerCase().includes(q))
+        )
+      }
+      if (groupNameHit || list.length > 0) {
+        visGroups.push(g)
+        byGroup.set(g.id, list)
+        totalMatched += list.length
+      }
+    }
+  }
+  return { visibleGroups: visGroups, byGroup, totalMatched }
+})
+
+function accountsInGroup(groupId: string): AccountView[] {
+  return filteredCatalog.value.byGroup.get(groupId) || EMPTY_ACCOUNTS
 }
+
+const anyGroupExpanded = computed(() => groups.value.some((g) => !g.collapsed))
 
 async function commitGroupOrder(orderedIDs: string[]) {
   if (state.value) {
-    const byId = new Map(state.value.groups.map((g) => [g.id, g]))
+    const byId = new Map(catalogGroups.value.map((g) => [g.id, g]))
     const next: Group[] = []
     for (const id of orderedIDs) {
       const g = byId.get(id)
       if (g) next.push({ ...g, sort_order: next.length + 1 })
     }
-    if (next.length === state.value.groups.length) {
+    if (next.length === catalogGroups.value.length) {
+      catalogGroups.value = next
       state.value = { ...state.value, groups: next }
     }
   }
@@ -552,14 +760,14 @@ async function commitGroupOrder(orderedIDs: string[]) {
     await api.reorderGroups(orderedIDs)
   } catch (e) {
     notify((e as Error).message, true)
-    api.getState().then((s) => (state.value = s)).catch(() => {})
+    api.getState().then((s) => applyIncomingState(s)).catch(() => {})
   }
 }
 
 async function commitAccountOrder(groupId: string, orderedIDs: string[]) {
   if (state.value) {
     const groupAccById = new Map(
-      state.value.accounts.filter((a) => a.group_id === groupId).map((a) => [a.id, a])
+      (accountsByGroupRaw.value.get(groupId) || EMPTY_ACCOUNTS).map((a) => [a.id, a])
     )
     const reorderedGroup: AccountView[] = []
     for (const id of orderedIDs) {
@@ -568,11 +776,12 @@ async function commitAccountOrder(groupId: string, orderedIDs: string[]) {
     }
     if (reorderedGroup.length === groupAccById.size) {
       let ptr = 0
-      const nextAccounts = state.value.accounts.map((a, idx) => {
+      const nextAccounts = catalogAccounts.value.map((a, idx) => {
         if (a.group_id !== groupId) return { ...a, sort_order: idx + 1 }
         const picked = reorderedGroup[ptr++]
         return { ...picked, sort_order: idx + 1 }
       })
+      catalogAccounts.value = nextAccounts
       state.value = { ...state.value, accounts: nextAccounts }
     }
   }
@@ -580,7 +789,7 @@ async function commitAccountOrder(groupId: string, orderedIDs: string[]) {
     await api.reorderAccounts(groupId, orderedIDs)
   } catch (e) {
     notify((e as Error).message, true)
-    api.getState().then((s) => (state.value = s)).catch(() => {})
+    api.getState().then((s) => applyIncomingState(s)).catch(() => {})
   }
 }
 
@@ -645,7 +854,7 @@ const drag = useDragReorder({
   sessionContainerRef: sessionsRef,
   getGroupIds: () => groups.value.map((g) => g.id),
   getGroupAccountIds: (groupId: string) =>
-    accounts.value.filter((a) => a.group_id === groupId).map((a) => a.id),
+    (accountsByGroupRaw.value.get(groupId) || EMPTY_ACCOUNTS).map((a) => a.id),
   getSessionIds: () => sessions.value.map((s) => s.id),
   isDisabled: () => Boolean(searchQuery.value.trim()) || channelFilter.value !== 'all' || drawer.value !== 'none',
   isSessionDisabled: () => drawer.value !== 'none',
@@ -750,27 +959,177 @@ function formatLastLogin(iso?: string): string {
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
 }
 
-const visibleGroups = computed(() => {
-  const cf = channelFilter.value
-  const q = searchQuery.value.trim()
-  return groups.value.filter((g) => {
-    if (cf !== 'all' && groupChannel(g) !== cf) return false
-    if (!q) return true
-    return accountsInGroup(g.id).length > 0
-  })
-})
+const visibleGroups = computed(() => filteredCatalog.value.visibleGroups)
+const totalMatchedAccounts = computed(() => filteredCatalog.value.totalMatched)
 
 // Flattened list of currently expanded & visible accounts for ArrowUp/ArrowDown/Enter keyboard navigation
 const flatVisibleAccounts = computed<AccountView[]>(() => {
   const list: AccountView[] = []
-  const searching = Boolean(searchQuery.value.trim())
+  const searching = Boolean(debouncedSearch.value.trim())
+  const byGrp = filteredCatalog.value.byGroup
   for (const g of visibleGroups.value) {
     if (!g.collapsed || searching) {
-      list.push(...accountsInGroup(g.id))
+      const accs = byGrp.get(g.id)
+      if (accs && accs.length > 0) {
+        for (const a of accs) list.push(a)
+      }
     }
   }
   return list
 })
+
+// ==================== VIRTUAL SCROLL LAYOUTS (LAUNCHPAD & SIDEBAR) ====================
+type LaunchpadVirtualRow =
+  | { kind: 'group-header'; key: string; group: Group; count: number; top: number; height: number }
+  | { kind: 'card-row'; key: string; group: Group; items: AccountView[]; top: number; height: number }
+  | { kind: 'compact-row'; key: string; group: Group; account: AccountView; top: number; height: number }
+  | { kind: 'empty-group'; key: string; group: Group; top: number; height: number }
+
+const launchpadCols = computed(() => {
+  const innerW = Math.min(1440, Math.max(240, explorerViewportW.value - 40))
+  return Math.max(1, Math.floor((innerW + 10) / (232 + 10)))
+})
+
+const launchpadVirtual = computed(() => {
+  const rows: LaunchpadVirtualRow[] = []
+  const groupTopMap = new Map<string, number>()
+  const accTopMap = new Map<string, { top: number; height: number }>()
+  const searching = Boolean(debouncedSearch.value.trim())
+  const byGrp = filteredCatalog.value.byGroup
+  const compact = launchpadViewMode.value === 'compact'
+  const cols = launchpadCols.value
+
+  let y = 0
+  const vis = visibleGroups.value
+  for (let gi = 0; gi < vis.length; gi++) {
+    const g = vis[gi]
+    if (gi > 0) y += compact ? 10 : 16
+    const list = byGrp.get(g.id) || EMPTY_ACCOUNTS
+    groupTopMap.set(g.id, y)
+    const headerH = compact ? 36 : 40
+    rows.push({ kind: 'group-header', key: `lh:${g.id}`, group: g, count: list.length, top: y, height: headerH })
+    y += headerH
+
+    if (!g.collapsed || searching) {
+      if (list.length === 0 && !searching) {
+        const emptyH = compact ? 44 : 94
+        rows.push({ kind: 'empty-group', key: `le:${g.id}`, group: g, top: y, height: emptyH })
+        y += emptyH
+      } else if (compact) {
+        const rowH = 34
+        for (let i = 0; i < list.length; i++) {
+          const a = list[i]
+          accTopMap.set(a.id, { top: y, height: rowH })
+          rows.push({ kind: 'compact-row', key: `lc:${a.id}`, group: g, account: a, top: y, height: rowH })
+          y += rowH
+        }
+      } else {
+        const rowH = 96
+        for (let i = 0; i < list.length; i += cols) {
+          const slice = list.slice(i, i + cols)
+          for (const a of slice) accTopMap.set(a.id, { top: y, height: rowH })
+          rows.push({ kind: 'card-row', key: `lr:${g.id}:${slice[0].id}`, group: g, items: slice, top: y, height: rowH })
+          y += rowH
+        }
+      }
+    }
+  }
+  return { rows, totalHeight: y, groupTopMap, accTopMap }
+})
+
+function findFirstVirtualIndex<T extends { top: number; height: number }>(rows: T[], targetTop: number): number {
+  let lo = 0
+  let hi = rows.length - 1
+  let ans = rows.length
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1
+    if (rows[mid].top + rows[mid].height >= targetTop) {
+      ans = mid
+      hi = mid - 1
+    } else {
+      lo = mid + 1
+    }
+  }
+  return ans
+}
+
+const launchpadVisibleRows = computed(() => {
+  const { rows, totalHeight } = launchpadVirtual.value
+  if (rows.length === 0) return [] as LaunchpadVirtualRow[]
+  const clampedTop = Math.min(explorerScrollTop.value, Math.max(0, totalHeight - explorerViewportH.value))
+  const overscanPx = 320
+  const minY = Math.max(0, clampedTop - overscanPx)
+  const maxY = clampedTop + explorerViewportH.value + overscanPx
+  const start = findFirstVirtualIndex(rows, minY)
+  if (start >= rows.length) return [] as LaunchpadVirtualRow[]
+  let end = start
+  while (end < rows.length && rows[end].top <= maxY) {
+    end++
+  }
+  return rows.slice(start, end)
+})
+
+type SidebarVirtualRow =
+  | { kind: 'group'; key: string; group: Group; count: number; top: number; height: number }
+  | { kind: 'account'; key: string; group: Group; account: AccountView; top: number; height: number }
+
+const SIDEBAR_ROW_H = 26
+
+const sidebarVirtual = computed(() => {
+  const rows: SidebarVirtualRow[] = []
+  const accTopMap = new Map<string, { top: number; height: number }>()
+  const searching = Boolean(debouncedSearch.value.trim())
+  const byGrp = filteredCatalog.value.byGroup
+  let y = 0
+
+  for (const g of visibleGroups.value) {
+    const list = byGrp.get(g.id) || EMPTY_ACCOUNTS
+    rows.push({ kind: 'group', key: `sg:${g.id}`, group: g, count: list.length, top: y, height: SIDEBAR_ROW_H })
+    y += SIDEBAR_ROW_H
+    if (!g.collapsed || searching) {
+      for (const a of list) {
+        accTopMap.set(a.id, { top: y, height: SIDEBAR_ROW_H })
+        rows.push({ kind: 'account', key: `sa:${a.id}`, group: g, account: a, top: y, height: SIDEBAR_ROW_H })
+        y += SIDEBAR_ROW_H
+      }
+    }
+  }
+  return { rows, totalHeight: y, accTopMap }
+})
+
+const sidebarVisibleSlice = computed(() => {
+  const { rows, totalHeight } = sidebarVirtual.value
+  if (rows.length === 0) return { offsetY: 0, items: [] as SidebarVirtualRow[] }
+  const clampedTop = Math.min(explorerScrollTop.value, Math.max(0, totalHeight - explorerViewportH.value))
+  const overscan = 10
+  const start = Math.max(0, Math.floor(clampedTop / SIDEBAR_ROW_H) - overscan)
+  const count = Math.ceil(explorerViewportH.value / SIDEBAR_ROW_H) + overscan * 2
+  const end = Math.min(rows.length, start + count)
+  return {
+    offsetY: start * SIDEBAR_ROW_H,
+    items: rows.slice(start, end),
+  }
+})
+
+watch([debouncedSearch, channelFilter, launchpadViewMode], () => {
+  explorerScrollTop.value = 0
+  if (explorerRef.value) explorerRef.value.scrollTop = 0
+})
+
+async function jumpToGroup(g: Group) {
+  if (g.collapsed && !debouncedSearch.value.trim()) {
+    try {
+      await api.updateGroup(g.id, { collapsed: false })
+    } catch {
+      // continue scrolling even if toggle fails
+    }
+  }
+  await nextTick()
+  const top = launchpadVirtual.value.groupTopMap.get(g.id)
+  if (top !== undefined && explorerRef.value) {
+    explorerRef.value.scrollTo({ top, behavior: 'smooth' })
+  }
+}
 
 const secActiveOpen = computed(() => prefs.value?.sec_active_open ?? true)
 const secExplorerOpen = computed(() => prefs.value?.sec_explorer_open ?? true)
@@ -876,13 +1235,26 @@ async function onLaunchAccount(accId: string, focus = true) {
   }
 }
 
-async function onLaunchGroup(groupId: string) {
+async function executeLaunchGroup(groupId: string, limit?: number) {
+  launchGroupConfirm.value = null
   try {
-    const res = await api.launchGroup(groupId)
+    const res = await api.launchGroup(groupId, limit)
     notify(`已启动 ${res.started} 个账号`)
   } catch (e) {
     notify((e as Error).message, true)
   }
+}
+
+async function onLaunchGroup(groupId: string) {
+  const g = groupById.value.get(groupId)
+  const allAccs = accountsByGroupRaw.value.get(groupId) || EMPTY_ACCOUNTS
+  const runningMap = sessionByAccount.value
+  const pendingCount = allAccs.filter((a) => !runningMap[a.id] || runningMap[a.id].stage === 'error').length
+  if (g && pendingCount > SAFE_LAUNCH_GROUP_LIMIT) {
+    launchGroupConfirm.value = { group: g, pendingCount }
+    return
+  }
+  await executeLaunchGroup(groupId)
 }
 
 async function onActivateSession(sid: string) {
@@ -952,6 +1324,22 @@ async function onCloseSession(sid: string) {
   }
 }
 
+let exportingErrorLog = false
+async function onExportErrorLog() {
+  if (exportingErrorLog) return
+  exportingErrorLog = true
+  try {
+    const res = await api.exportErrorLog()
+    if (res.cancelled) return
+    const fileName = (res.path || '').split(/[\\/]/).pop() || '错误日志.txt'
+    notify(`错误日志已导出：${fileName}`)
+  } catch (e) {
+    notify((e as Error).message, true)
+  } finally {
+    exportingErrorLog = false
+  }
+}
+
 async function onRestartSession(sid: string) {
   closeContextMenu()
   if (!sid) return
@@ -1006,7 +1394,7 @@ function onSessionAuxClick(ev: MouseEvent, sid: string) {
 function openSessionContextMenu(ev: MouseEvent, s: SessionView) {
   ctxMenu.value.visible = false
   const menuW = 152
-  const menuH = state.value?.session_order_customized ? 160 : 128
+  const menuH = (state.value?.session_order_customized ? 160 : 128) + (s.has_secondary_password ? 30 : 0)
   const x = Math.max(4, Math.min(window.innerWidth - menuW - 4, ev.clientX))
   const y = Math.max(4, Math.min(window.innerHeight - menuH - 4, ev.clientY))
   sessCtxMenu.value = {
@@ -1027,16 +1415,30 @@ async function onToggleGroupCollapse(g: Group) {
 }
 
 async function onCollapseAllGroups() {
-  const anyOpen = groups.value.some((g) => !g.collapsed)
-  await Promise.all(groups.value.map((g) => api.updateGroup(g.id, { collapsed: anyOpen }).catch(() => {})))
+  const anyOpen = anyGroupExpanded.value
+  try {
+    await api.collapseAllGroups(anyOpen)
+  } catch (e) {
+    notify((e as Error).message, true)
+  }
 }
 
 // --- Keyboard Navigation & Right-Click Context Menu for Explorer ---
 function scrollAccountIntoView(accId: string) {
-  nextTick(() => {
-    const el = explorerRef.value?.querySelector(`[data-acc-id="${accId}"]`) as HTMLElement | null
-    el?.scrollIntoView({ block: 'nearest' })
-  })
+  const el = explorerRef.value
+  if (!el) return
+  const pos = isLaunchpad.value
+    ? launchpadVirtual.value.accTopMap.get(accId)
+    : sidebarVirtual.value.accTopMap.get(accId)
+  if (!pos) return
+  const viewTop = el.scrollTop
+  const viewBottom = viewTop + el.clientHeight
+  const padding = isLaunchpad.value ? 16 : 0
+  if (pos.top + padding < viewTop) {
+    el.scrollTop = Math.max(0, pos.top)
+  } else if (pos.top + pos.height + padding > viewBottom) {
+    el.scrollTop = Math.max(0, pos.top + pos.height + padding - el.clientHeight)
+  }
 }
 
 function onExplorerKeydown(ev: KeyboardEvent) {
@@ -1068,7 +1470,7 @@ function onExplorerKeydown(ev: KeyboardEvent) {
 function openAccountContextMenu(ev: MouseEvent, acc: AccountView) {
   selectedAccountId.value = acc.id
   const menuW = 160
-  const menuH = 132
+  const menuH = 132 + (acc.has_secondary_password ? 30 : 0)
   const x = Math.max(4, Math.min(window.innerWidth - menuW - 4, ev.clientX))
   const y = Math.max(4, Math.min(window.innerHeight - menuH - 4, ev.clientY))
   ctxMenu.value = {
@@ -1200,6 +1602,7 @@ async function openCreateAccount(defaultGroupId = '', defaultServerKey = '', def
   closeContextMenu()
   await ensureExpandedForDrawer()
   showPwd.value = false
+  showSecPwd.value = false
   quickPasteText.value = ''
   quickParseHint.value = ''
   quickParseErr.value = false
@@ -1228,17 +1631,25 @@ async function openCreateAccount(defaultGroupId = '', defaultServerKey = '', def
     remark: '',
     has_password: false,
     clear_password: false,
+    secondary_password: '',
+    has_secondary_password: false,
+    clear_secondary_password: false,
   }
   drawer.value = 'account-create'
 }
 
-async function openBatchImport(defaultGroupId = '', defaultServerKey = '', defaultChannel = '') {
+async function openBatchImport(
+  defaultGroupId = '',
+  defaultServerKey = '',
+  defaultChannel = '',
+  initialTab: 'text' | 'tango' | 'channel' = 'text'
+) {
   closeContextMenu()
   await ensureExpandedForDrawer()
   let ch = normalizeChannel(defaultChannel || (channelFilter.value !== 'all' ? channelFilter.value : '7road_classic'))
   let targetGroupId = defaultGroupId
   if (targetGroupId) {
-    const grp = groups.value.find((g) => g.id === targetGroupId)
+    const grp = groupById.value.get(targetGroupId)
     if (grp) ch = groupChannel(grp)
   }
   const meta = channelMeta(ch)
@@ -1255,6 +1666,8 @@ async function openBatchImport(defaultGroupId = '', defaultServerKey = '', defau
     server_key: fallbackSrv,
     raw_text: '',
   }
+  batchImportTab.value = initialTab
+  tangoBusy.value = false
   drawer.value = 'batch-import'
 }
 
@@ -1277,6 +1690,7 @@ async function openEditAccount(a: AccountView) {
   closeContextMenu()
   await ensureExpandedForDrawer()
   showPwd.value = false
+  showSecPwd.value = false
   quickPasteText.value = ''
   quickParseHint.value = ''
   quickParseErr.value = false
@@ -1292,6 +1706,9 @@ async function openEditAccount(a: AccountView) {
     remark: a.remark,
     has_password: a.has_password,
     clear_password: false,
+    secondary_password: '',
+    has_secondary_password: Boolean(a.has_secondary_password),
+    clear_secondary_password: false,
   }
   drawer.value = 'account-edit'
 }
@@ -1400,7 +1817,7 @@ async function submitAccountForm() {
     notify(`请输入${meta.account_label}`, true)
     return
   }
-  if (drawer.value === 'account-create' && !meta.password_optional && !accForm.value.password) {
+  if (drawer.value === 'account-create' && !meta.password_optional && !accForm.value.password && !accFormReusesChannelPwd.value) {
     notify('请输入密码', true)
     return
   }
@@ -1415,6 +1832,7 @@ async function submitAccountForm() {
         username: accForm.value.username.trim(),
         password: accForm.value.password,
         remark: accForm.value.remark.trim(),
+        secondary_password: accForm.value.secondary_password.trim() || undefined,
       })
       selectedAccountId.value = created.id
     } else {
@@ -1425,6 +1843,10 @@ async function submitAccountForm() {
         remark: accForm.value.remark.trim(),
         clear_remark: accForm.value.remark.trim() === '',
         clear_password: meta.password_optional ? accForm.value.clear_password : false,
+        secondary_password: accForm.value.clear_secondary_password
+          ? undefined
+          : accForm.value.secondary_password.trim() || undefined,
+        clear_secondary_password: accForm.value.clear_secondary_password,
       })
     }
     drawer.value = 'none'
@@ -1432,6 +1854,36 @@ async function submitAccountForm() {
     notify((e as Error).message, true)
   } finally {
     submitting.value = false
+  }
+}
+
+function markCopiedSec(key: string) {
+  copiedSecKey.value = key
+  window.clearTimeout(copiedSecTimer)
+  copiedSecTimer = window.setTimeout(() => {
+    if (copiedSecKey.value === key) copiedSecKey.value = ''
+  }, 1500)
+}
+
+async function onCopyAccountSecondaryPassword(a: AccountView) {
+  closeContextMenu()
+  try {
+    await api.copyAccountSecondaryPassword(a.id)
+    markCopiedSec(`acc:${a.id}`)
+    notify(`已复制「${accountLabel(a.remark, a.username)}」的二级密码`)
+  } catch (e) {
+    notify((e as Error).message, true)
+  }
+}
+
+async function onCopySessionSecondaryPassword(s: SessionView) {
+  closeContextMenu()
+  try {
+    await api.copySessionSecondaryPassword(s.id)
+    markCopiedSec(`sess:${s.id}`)
+    notify(`已复制「${accountLabel(s.remark, s.username)}」的二级密码`)
+  } catch (e) {
+    notify((e as Error).message, true)
   }
 }
 
@@ -1542,7 +1994,7 @@ function stageDotClass(s: SessionView): string {
             <input
               v-model="searchQuery"
               type="text"
-              placeholder="搜索备注 / 角色名 / 账号..."
+              placeholder="搜索分组 / 备注 / 角色名 / 账号..."
               class="w-full h-[28px] pl-7 pr-6 bg-[var(--ddt-bg-card)] border border-[var(--ddt-border-strong)] rounded-[var(--ddt-radius-sm)] text-[12px] text-[var(--ddt-text-primary)] placeholder:text-[var(--ddt-text-muted)] focus:outline-none focus:border-[var(--ddt-accent)]"
             />
             <button
@@ -1555,6 +2007,13 @@ function stageDotClass(s: SessionView): string {
               <Icon name="close" :size="12" />
             </button>
           </div>
+
+          <span
+            v-if="debouncedSearch.trim()"
+            class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] bg-[var(--ddt-accent-soft)] text-[var(--ddt-text-on-active)] font-mono text-[11px] shrink-0"
+          >
+            命中 {{ totalMatchedAccounts }}
+          </span>
 
           <div
             v-if="channels.length > 1"
@@ -1605,11 +2064,11 @@ function stageDotClass(s: SessionView): string {
           <button
             type="button"
             class="h-[28px] px-2.5 bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] border border-[var(--ddt-border-strong)] text-[var(--ddt-text-primary)] rounded-[var(--ddt-radius-sm)] flex items-center gap-1 cursor-pointer transition"
-            title="多行粘贴批量导入账号"
+            title="导入账号（支持文本批量粘贴、糖果浏览器配置、同渠道复用）"
             @click="openBatchImport()"
           >
             <Icon name="import" :size="13" class="text-[var(--ddt-text-secondary)]" />
-            <span>批量导入</span>
+            <span>导入账号</span>
           </button>
 
           <button
@@ -1732,7 +2191,82 @@ function stageDotClass(s: SessionView): string {
         @open-settings="openSettings"
       />
 
-      <!-- Main Tiled Grid Workspace -->
+      <!-- Secondary Navigation & Density Bar (Quick Group Jump + Collapse All + Cards/Compact Toggle) -->
+      <div
+        v-if="groups.length > 0"
+        class="relative z-10 px-4 py-1.5 bg-[var(--ddt-bg-panel)] border-b border-[var(--ddt-border)] flex items-center justify-between gap-2 shrink-0"
+      >
+        <div
+          v-if="visibleGroups.length > 3"
+          class="flex items-center gap-1 overflow-x-auto thin-scroll min-w-0 flex-1 py-0.5"
+        >
+          <button
+            v-for="g in visibleGroups"
+            :key="`jump:${g.id}`"
+            type="button"
+            class="px-2 py-0.5 rounded-[var(--ddt-radius-sm)] border text-[11px] whitespace-nowrap shrink-0 flex items-center gap-1 cursor-pointer transition"
+            :class="
+              !g.collapsed
+                ? 'border-[var(--ddt-accent-border)] bg-[var(--ddt-bg-card)] text-[var(--ddt-text-primary)] hover:border-[var(--ddt-accent)]'
+                : 'border-[var(--ddt-border)] bg-[var(--ddt-bg-subtle)] text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card)] hover:text-[var(--ddt-text-primary)]'
+            "
+            :title="`快速定位并展开「${g.name}」(${groupBadgeText(g)})`"
+            @click="jumpToGroup(g)"
+          >
+            <span class="max-w-[120px] truncate">{{ g.name }}</span>
+            <span class="font-mono text-[10px] text-[var(--ddt-text-muted)]">{{ accountsInGroup(g.id).length }}</span>
+          </button>
+        </div>
+        <div v-else class="text-[11px] text-[var(--ddt-text-muted)] truncate">
+          {{ visibleGroups.length }} 个分组 · {{ totalMatchedAccounts }} 个账号
+        </div>
+
+        <div class="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            class="h-[24px] px-2 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] text-[11px] text-[var(--ddt-text-secondary)] hover:text-[var(--ddt-text-primary)] flex items-center gap-1 cursor-pointer transition"
+            :title="anyGroupExpanded ? '一键折叠全部分组' : '一键展开全部分组'"
+            @click="onCollapseAllGroups"
+          >
+            <Icon name="collapse-all" :size="12" />
+            <span>{{ anyGroupExpanded ? '全部折叠' : '全部展开' }}</span>
+          </button>
+
+          <div
+            class="flex items-center bg-[var(--ddt-bg-subtle)] border border-[var(--ddt-border)] p-0.5 rounded-[var(--ddt-radius-sm)]"
+            title="切换账号显示视图密度"
+          >
+            <button
+              type="button"
+              class="h-[20px] px-1.5 rounded-[var(--ddt-radius-sm)] text-[11px] flex items-center gap-1 cursor-pointer transition"
+              :class="
+                launchpadViewMode === 'cards'
+                  ? 'bg-[var(--ddt-bg-card)] text-[var(--ddt-text-primary)] font-medium shadow-xs'
+                  : 'text-[var(--ddt-text-secondary)] hover:text-[var(--ddt-text-primary)]'
+              "
+              @click="setLaunchpadViewMode('cards')"
+            >
+              <Icon name="grid" :size="11" />
+              <span>卡片</span>
+            </button>
+            <button
+              type="button"
+              class="h-[20px] px-1.5 rounded-[var(--ddt-radius-sm)] text-[11px] flex items-center gap-1 cursor-pointer transition"
+              :class="
+                launchpadViewMode === 'compact'
+                  ? 'bg-[var(--ddt-bg-card)] text-[var(--ddt-text-primary)] font-medium shadow-xs'
+                  : 'text-[var(--ddt-text-secondary)] hover:text-[var(--ddt-text-primary)]'
+              "
+              @click="setLaunchpadViewMode('compact')"
+            >
+              <Icon name="list" :size="11" />
+              <span>紧凑</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Main Virtualized Tiled Grid / Compact List Workspace -->
       <div
         ref="explorerRef"
         data-ddt-part="workbench"
@@ -1740,20 +2274,20 @@ function stageDotClass(s: SessionView): string {
         tabindex="0"
         class="relative z-10 flex-1 min-h-0 overflow-y-auto thin-scroll px-5 py-4 bg-[var(--ddt-bg-workbench)] focus:outline-none"
         @keydown="onExplorerKeydown"
-        @scroll="closeContextMenu"
+        @scroll="onExplorerScroll"
       >
-        <div class="max-w-[1440px] mx-auto space-y-5">
+        <div class="max-w-[1440px] mx-auto">
           <!-- Case A: User deleted ALL groups -->
           <div
             v-if="state && groups.length === 0"
             data-ddt-part="account-card"
-            class="mt-8 mx-auto max-w-[460px] p-6 bg-[var(--ddt-bg-card)] border border-[var(--ddt-border)] rounded-[var(--ddt-radius-md)] text-center space-y-3"
+            class="mt-8 mx-auto max-w-[500px] p-6 bg-[var(--ddt-bg-card)] border border-[var(--ddt-border)] rounded-[var(--ddt-radius-md)] text-center space-y-3"
           >
             <div class="text-[14px] font-semibold text-[var(--ddt-text-primary)]">尚未创建分组或录入账号</div>
             <div class="text-[12px] text-[var(--ddt-text-secondary)] leading-relaxed">
-              可直接添加账号或批量导入，系统将根据所选经典服自动建立分组。
+              可直接添加账号、文本批量导入，或一键读取糖果浏览器配置文件勾选导入。
             </div>
-            <div class="flex items-center justify-center gap-2 pt-1">
+            <div class="flex flex-wrap items-center justify-center gap-2 pt-1">
               <button
                 type="button"
                 class="px-3.5 py-1.5 bg-[var(--ddt-accent)] hover:bg-[var(--ddt-accent-hover)] text-[var(--ddt-text-on-accent)] font-medium rounded-[var(--ddt-radius-sm)] flex items-center gap-1.5 cursor-pointer"
@@ -1768,7 +2302,7 @@ function stageDotClass(s: SessionView): string {
                 @click="openBatchImport()"
               >
                 <Icon name="import" :size="13" />
-                <span>批量导入</span>
+                <span>导入账号</span>
               </button>
               <button
                 type="button"
@@ -1789,7 +2323,7 @@ function stageDotClass(s: SessionView): string {
             <div class="text-[var(--ddt-text-secondary)]">
               {{
                 searchQuery.trim()
-                  ? `未找到匹配「${searchQuery.trim()}」的账号`
+                  ? `未找到匹配「${searchQuery.trim()}」的分组或账号`
                   : `尚未创建「${channelMeta(channelFilter).name}」账号分组`
               }}
             </div>
@@ -1812,228 +2346,355 @@ function stageDotClass(s: SessionView): string {
             </div>
           </div>
 
-          <!-- Case C: Server Group Sections & Account Card Grids -->
-          <section
-            v-for="g in visibleGroups"
-            :key="g.id"
-            :data-drag-group-el="g.id"
-            data-ddt-part="group-section"
-            class="relative space-y-2 transition-opacity"
-            :class="drag.dragKind.value === 'group' && drag.dragGroupId.value === g.id ? 'opacity-50' : ''"
+          <!-- Case C: Virtualized Server Group Sections & Account Cards / Compact Rows -->
+          <div
+            v-else
+            class="relative w-full"
+            :style="{ height: `${launchpadVirtual.totalHeight}px` }"
           >
-            <div
-              v-if="drag.groupDropTarget.value?.groupId === g.id"
-              class="absolute inset-x-0 h-[2px] bg-[var(--ddt-accent)] rounded-full pointer-events-none z-20"
-              :class="drag.groupDropTarget.value.position === 'before' ? '-top-[5px]' : '-bottom-[5px]'"
-            >
-              <span class="absolute -left-1 -top-[3px] w-2 h-2 rounded-full bg-[var(--ddt-accent)]" />
-            </div>
-            <!-- Group Section Header -->
-            <div
-              data-ddt-part="group-header"
-              class="group flex items-center justify-between gap-2 pb-1 border-b border-[var(--ddt-border)]"
-              @pointerdown="drag.onGroupPointerDown($event, g.id, g.name)"
-            >
+            <template v-for="row in launchpadVisibleRows" :key="row.key">
+              <!-- Virtual Row 1: Group Section Header -->
               <div
-                class="flex items-center gap-1.5 min-w-0 py-0.5"
-                :class="!searchQuery.trim() && channelFilter === 'all' && groups.length > 1 ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'"
-                :title="!searchQuery.trim() && channelFilter === 'all' && groups.length > 1 ? '点击折叠/展开 · 拖拽可调整分组顺序' : '点击折叠/展开'"
-                @click="onToggleGroupCollapse(g)"
+                v-if="row.kind === 'group-header'"
+                :data-drag-group-el="row.group.id"
+                data-ddt-part="group-header"
+                class="absolute left-0 right-0 group flex items-center justify-between gap-2 pb-1 border-b border-[var(--ddt-border)] transition-opacity"
+                :class="drag.dragKind.value === 'group' && drag.dragGroupId.value === row.group.id ? 'opacity-50' : ''"
+                :style="{ top: `${row.top}px`, height: `${row.height - 6}px` }"
+                @pointerdown="drag.onGroupPointerDown($event, row.group.id, row.group.name)"
               >
-                <Icon
-                  v-if="!searchQuery.trim() && channelFilter === 'all' && groups.length > 1"
-                  name="grip"
-                  :size="12"
-                  class="text-[var(--ddt-text-muted)] opacity-60 group-hover:opacity-100 shrink-0"
-                />
-                <Icon
-                  :name="g.collapsed && !searchQuery ? 'chev-right' : 'chev-down'"
-                  :size="14"
-                  class="text-[var(--ddt-text-secondary)]"
-                />
-                <span class="text-[13px] font-semibold text-[var(--ddt-text-primary)] truncate">{{ g.name }}</span>
-                <span
-                  v-if="groupChannel(g) !== '7road_classic'"
-                  class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] text-[11px] shrink-0"
-                  :class="channelBadgeClass(groupChannel(g), { border: true })"
+                <div
+                  v-if="drag.groupDropTarget.value?.groupId === row.group.id"
+                  class="absolute inset-x-0 h-[2px] bg-[var(--ddt-accent)] rounded-full pointer-events-none z-20"
+                  :class="drag.groupDropTarget.value.position === 'before' ? '-top-[4px]' : '-bottom-[4px]'"
                 >
-                  {{ groupLaunchpadTagText(g) }}
-                </span>
-                <span
-                  v-else-if="g.name !== groupFullLabel(g)"
-                  class="px-1.5 py-0.5 bg-[var(--ddt-badge-7road-bg)] text-[var(--ddt-badge-7road-text)] rounded-[var(--ddt-radius-sm)] text-[11px] shrink-0"
-                >
-                  {{ groupBadgeText(g) }}
-                </span>
-                <span class="text-[11px] font-mono text-[var(--ddt-text-muted)] shrink-0">
-                  {{ accountsInGroup(g.id).length }}
-                </span>
-              </div>
+                  <span class="absolute -left-1 -top-[3px] w-2 h-2 rounded-full bg-[var(--ddt-accent)]" />
+                </div>
 
-              <div class="flex items-center gap-1 shrink-0" @click.stop>
-                <button
-                  v-if="accountsInGroup(g.id).length > 0"
-                  type="button"
-                  class="px-2 py-0.5 rounded-[var(--ddt-radius-sm)] text-[11px] text-[var(--ddt-text-primary)] hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-1 cursor-pointer transition"
-                  title="一键启动本组全部账号"
-                  @click="onLaunchGroup(g.id)"
+                <div
+                  class="flex items-center gap-1.5 min-w-0 py-0.5"
+                  :class="!searchQuery.trim() && channelFilter === 'all' && groups.length > 1 ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'"
+                  :title="!searchQuery.trim() && channelFilter === 'all' && groups.length > 1 ? '点击折叠/展开 · 拖拽可调整分组顺序' : '点击折叠/展开'"
+                  @click="onToggleGroupCollapse(row.group)"
                 >
-                  <Icon name="play" :size="10" class="text-[var(--ddt-accent)]" />
-                  <span>全组登录</span>
-                </button>
-                <button
-                  type="button"
-                  class="px-2 py-0.5 rounded-[var(--ddt-radius-sm)] text-[11px] text-[var(--ddt-text-primary)] hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-1 cursor-pointer transition"
-                  title="添加账号到此分组"
-                  @click="openCreateAccount(g.id, g.server_key, groupChannel(g))"
-                >
-                  <Icon name="plus" :size="12" />
-                  <span>添加</span>
-                </button>
-                <button
-                  type="button"
-                  class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] text-[11px] text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-1 cursor-pointer transition"
-                  title="批量导入账号到此分组"
-                  @click="openBatchImport(g.id, g.server_key, groupChannel(g))"
-                >
-                  <Icon name="import" :size="12" />
-                  <span>导入</span>
-                </button>
-                <button
-                  type="button"
-                  class="p-1 rounded-[var(--ddt-radius-sm)] text-[var(--ddt-text-secondary)] hover:text-[var(--ddt-text-primary)] hover:bg-[var(--ddt-bg-card-hover)] cursor-pointer transition"
-                  title="重命名或修改分组渠道/区服"
-                  @click="openEditGroup(g)"
-                >
-                  <Icon name="edit" :size="12" />
-                </button>
-                <button
-                  type="button"
-                  class="px-1 py-0.5 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-danger-bg)] hover:text-[var(--ddt-danger-text)] cursor-pointer transition"
-                  :class="confirmDeleteKey === `group:${g.id}` ? 'text-[var(--ddt-danger-text)] font-medium bg-[var(--ddt-danger-bg)]' : 'text-[var(--ddt-text-muted)]'"
-                  title="删除分组（组内账号也会一并移除）"
-                  @click="requestDelete('group', g.id)"
-                >
-                  <span v-if="confirmDeleteKey === `group:${g.id}`" class="text-[11px]">确认删除</span>
-                  <Icon v-else name="trash" :size="12" />
-                </button>
-              </div>
-            </div>
-
-            <!-- Group Card Grid -->
-            <div
-              v-if="!g.collapsed || searchQuery"
-              class="grid grid-cols-[repeat(auto-fill,minmax(232px,1fr))] gap-2.5"
-            >
-              <!-- Account Cards -->
-              <div
-                v-for="a in accountsInGroup(g.id)"
-                :key="a.id"
-                :data-acc-id="a.id"
-                :data-drag-acc-group="g.id"
-                data-ddt-part="account-card"
-                :data-ddt-state="selectedAccountId === a.id ? 'selected' : undefined"
-                class="group/card relative min-h-[84px] px-3 py-2.5 border rounded-[var(--ddt-radius-md)] flex flex-col justify-between gap-1.5 cursor-pointer transition"
-                :class="
-                  drag.dragKind.value === 'account' && drag.dragAccountId.value === a.id
-                    ? 'border-dashed border-[var(--ddt-accent)] bg-[var(--ddt-accent-soft)] opacity-65'
-                    : selectedAccountId === a.id
-                      ? 'bg-[var(--ddt-bg-active-soft)] border-[var(--ddt-accent)] shadow-[var(--ddt-shadow-card)]'
-                      : 'bg-[var(--ddt-bg-card)] border-[var(--ddt-border)] hover:border-[var(--ddt-accent-border)] hover:shadow-[var(--ddt-shadow-card)]'
-                "
-                title="单击选中 · 双击或按回车登录 · 拖拽调整组内顺序（右键更多操作）"
-                @pointerdown="drag.onAccountPointerDown($event, g.id, a.id, accountCardTitle(a))"
-                @click="selectAccount(a.id)"
-                @dblclick="onLaunchAccount(a.id, true)"
-                @contextmenu.prevent="openAccountContextMenu($event, a)"
-              >
-                <!-- Top Row: Title + Zone Badge -->
-                <div class="flex items-start justify-between gap-2 min-w-0">
-                  <div class="min-w-0 flex-1">
-                    <div class="text-[13px] font-semibold text-[var(--ddt-text-primary)] truncate">
-                      {{ accountCardTitle(a) }}
-                    </div>
-                    <div class="text-[11px] font-mono text-[var(--ddt-text-muted)] truncate mt-0.5">
-                      {{ accountCardSub(a) }}
-                    </div>
-                  </div>
+                  <Icon
+                    v-if="!searchQuery.trim() && channelFilter === 'all' && groups.length > 1"
+                    name="grip"
+                    :size="12"
+                    class="text-[var(--ddt-text-muted)] opacity-60 group-hover:opacity-100 shrink-0"
+                  />
+                  <Icon
+                    :name="row.group.collapsed && !debouncedSearch.trim() ? 'chev-right' : 'chev-down'"
+                    :size="14"
+                    class="text-[var(--ddt-text-secondary)]"
+                  />
+                  <span class="text-[13px] font-semibold text-[var(--ddt-text-primary)] truncate">{{ row.group.name }}</span>
                   <span
-                    class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] text-[10px] font-medium shrink-0"
-                    :class="channelBadgeClass(groupChannel(g), { border: true })"
+                    v-if="groupChannel(row.group) !== '7road_classic'"
+                    class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] text-[11px] shrink-0"
+                    :class="channelBadgeClass(groupChannel(row.group), { border: true })"
                   >
-                    {{ groupBadgeText(g) }}
+                    {{ groupLaunchpadTagText(row.group) }}
+                  </span>
+                  <span
+                    v-else-if="row.group.name !== groupFullLabel(row.group)"
+                    class="px-1.5 py-0.5 bg-[var(--ddt-badge-7road-bg)] text-[var(--ddt-badge-7road-text)] rounded-[var(--ddt-radius-sm)] text-[11px] shrink-0"
+                  >
+                    {{ groupBadgeText(row.group) }}
+                  </span>
+                  <span class="text-[11px] font-mono text-[var(--ddt-text-muted)] shrink-0">
+                    {{ row.count }}
                   </span>
                 </div>
 
-                <!-- Bottom Row: Character/Login Metadata + Quick Actions -->
-                <div class="flex items-center justify-between gap-1.5 pt-1 border-t border-[var(--ddt-border-subtle)]">
-                  <div class="flex items-center gap-1.5 text-[11px] text-[var(--ddt-text-muted)] min-w-0 truncate">
-                    <span v-if="a.role_grade" class="px-1 bg-[var(--ddt-bg-subtle)] text-[var(--ddt-text-secondary)] rounded-[var(--ddt-radius-sm)] font-mono">
-                      Lv.{{ a.role_grade }}
-                    </span>
-                    <span v-if="a.role_fight_power" class="truncate">
-                      战力 {{ formatFightPower(a.role_fight_power) }}
-                    </span>
-                    <span v-else-if="formatLastLogin(a.last_login_at)" class="truncate">
-                      {{ formatLastLogin(a.last_login_at) }}
-                    </span>
-                    <span v-else-if="!a.role_grade" class="text-[var(--ddt-text-muted)] truncate">
-                      {{ accountCardDefaultHint(a) }}
+                <div class="flex items-center gap-1 shrink-0" @click.stop>
+                  <button
+                    v-if="row.count > 0"
+                    type="button"
+                    class="px-2 py-0.5 rounded-[var(--ddt-radius-sm)] text-[11px] text-[var(--ddt-text-primary)] hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-1 cursor-pointer transition"
+                    title="一键启动本组账号"
+                    @click="onLaunchGroup(row.group.id)"
+                  >
+                    <Icon name="play" :size="10" class="text-[var(--ddt-accent)]" />
+                    <span>全组登录</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="px-2 py-0.5 rounded-[var(--ddt-radius-sm)] text-[11px] text-[var(--ddt-text-primary)] hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-1 cursor-pointer transition"
+                    title="添加账号到此分组"
+                    @click="openCreateAccount(row.group.id, row.group.server_key, groupChannel(row.group))"
+                  >
+                    <Icon name="plus" :size="12" />
+                    <span>添加</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] text-[11px] text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-1 cursor-pointer transition"
+                    title="导入账号到此分组（支持文本批量 / 糖果配置 / 同渠道复用）"
+                    @click="openBatchImport(row.group.id, row.group.server_key, groupChannel(row.group), 'text')"
+                  >
+                    <Icon name="import" :size="12" />
+                    <span>导入</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="p-1 rounded-[var(--ddt-radius-sm)] text-[var(--ddt-text-secondary)] hover:text-[var(--ddt-text-primary)] hover:bg-[var(--ddt-bg-card-hover)] cursor-pointer transition"
+                    title="重命名或修改分组渠道/区服"
+                    @click="openEditGroup(row.group)"
+                  >
+                    <Icon name="edit" :size="12" />
+                  </button>
+                  <button
+                    type="button"
+                    class="px-1 py-0.5 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-danger-bg)] hover:text-[var(--ddt-danger-text)] cursor-pointer transition"
+                    :class="confirmDeleteKey === `group:${row.group.id}` ? 'text-[var(--ddt-danger-text)] font-medium bg-[var(--ddt-danger-bg)]' : 'text-[var(--ddt-text-muted)]'"
+                    title="删除分组（组内账号也会一并移除）"
+                    @click="requestDelete('group', row.group.id)"
+                  >
+                    <span v-if="confirmDeleteKey === `group:${row.group.id}`" class="text-[11px]">确认删除</span>
+                    <Icon v-else name="trash" :size="12" />
+                  </button>
+                </div>
+              </div>
+
+              <!-- Virtual Row 2: Account Cards Grid Row -->
+              <div
+                v-else-if="row.kind === 'card-row'"
+                class="absolute left-0 right-0 grid gap-2.5"
+                :style="{
+                  top: `${row.top}px`,
+                  height: `${row.height - 10}px`,
+                  gridTemplateColumns: `repeat(${launchpadCols}, minmax(0, 1fr))`,
+                }"
+              >
+                <div
+                  v-for="a in row.items"
+                  :key="a.id"
+                  :data-acc-id="a.id"
+                  :data-drag-acc-group="row.group.id"
+                  data-ddt-part="account-card"
+                  :data-ddt-state="selectedAccountId === a.id ? 'selected' : undefined"
+                  class="group/card relative h-[86px] px-3 py-2.5 border rounded-[var(--ddt-radius-md)] flex flex-col justify-between gap-1.5 cursor-pointer transition"
+                  :class="
+                    drag.dragKind.value === 'account' && drag.dragAccountId.value === a.id
+                      ? 'border-dashed border-[var(--ddt-accent)] bg-[var(--ddt-accent-soft)] opacity-65'
+                      : selectedAccountId === a.id
+                        ? 'bg-[var(--ddt-bg-active-soft)] border-[var(--ddt-accent)] shadow-[var(--ddt-shadow-card)]'
+                        : 'bg-[var(--ddt-bg-card)] border-[var(--ddt-border)] hover:border-[var(--ddt-accent-border)] hover:shadow-[var(--ddt-shadow-card)]'
+                  "
+                  title="单击选中 · 双击或按回车登录 · 拖拽调整组内顺序（右键更多操作）"
+                  @pointerdown="drag.onAccountPointerDown($event, row.group.id, a.id, accountCardTitle(a))"
+                  @click="selectAccount(a.id)"
+                  @dblclick="onLaunchAccount(a.id, true)"
+                  @contextmenu.prevent="openAccountContextMenu($event, a)"
+                >
+                  <div class="flex items-start justify-between gap-2 min-w-0">
+                    <div class="min-w-0 flex-1">
+                      <div class="text-[13px] font-semibold text-[var(--ddt-text-primary)] truncate">
+                        {{ accountCardTitle(a) }}
+                      </div>
+                      <div class="text-[11px] font-mono text-[var(--ddt-text-muted)] truncate mt-0.5">
+                        {{ accountCardSub(a) }}
+                      </div>
+                    </div>
+                    <span
+                      class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] text-[10px] font-medium shrink-0"
+                      :class="channelBadgeClass(groupChannel(row.group), { border: true })"
+                    >
+                      {{ groupBadgeText(row.group) }}
                     </span>
                   </div>
 
-                  <div class="flex items-center gap-0.5 shrink-0" @click.stop @dblclick.stop>
-                    <button
-                      type="button"
-                      class="p-1 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card-hover)] text-[var(--ddt-text-secondary)] cursor-pointer transition"
-                      :class="selectedAccountId === a.id ? 'opacity-90' : 'opacity-0 group-hover/card:opacity-100'"
-                      title="编辑账号"
-                      @click="openEditAccount(a)"
-                    >
-                      <Icon name="edit" :size="12" />
-                    </button>
-                    <button
-                      type="button"
-                      class="px-1 py-0.5 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-danger-bg)] hover:text-[var(--ddt-danger-text)] cursor-pointer transition"
-                      :class="
-                        confirmDeleteKey === `account:${a.id}`
-                          ? 'text-[var(--ddt-danger-text)] font-medium opacity-100 bg-[var(--ddt-danger-bg)]'
-                          : selectedAccountId === a.id
-                            ? 'opacity-90 text-[var(--ddt-text-secondary)]'
-                            : 'opacity-0 group-hover/card:opacity-100 text-[var(--ddt-text-secondary)]'
-                      "
-                      title="删除账号"
-                      @click="requestDelete('account', a.id)"
-                    >
-                      <span v-if="confirmDeleteKey === `account:${a.id}`" class="text-[11px]">确认</span>
-                      <Icon v-else name="trash" :size="12" />
-                    </button>
-                    <button
-                      type="button"
-                      data-ddt-guard="keep-inline"
-                      class="ml-0.5 px-2 py-0.5 rounded-[var(--ddt-radius-sm)] text-[11px] font-medium bg-[var(--ddt-accent-soft)] text-[var(--ddt-text-on-active)] border border-[var(--ddt-accent-border)] hover:bg-[var(--ddt-accent)] hover:text-[var(--ddt-text-on-accent)] hover:border-[var(--ddt-accent)] flex items-center gap-1 cursor-pointer transition"
-                      title="一键登录此账号"
-                      @click="onLaunchAccount(a.id, true)"
-                    >
-                      <Icon name="play" :size="10" />
-                      <span>登录</span>
-                    </button>
+                  <div class="flex items-center justify-between gap-1.5 pt-1 border-t border-[var(--ddt-border-subtle)]">
+                    <div class="flex items-center gap-1.5 text-[11px] text-[var(--ddt-text-muted)] min-w-0 truncate">
+                      <span v-if="a.role_grade" class="px-1 bg-[var(--ddt-bg-subtle)] text-[var(--ddt-text-secondary)] rounded-[var(--ddt-radius-sm)] font-mono">
+                        Lv.{{ a.role_grade }}
+                      </span>
+                      <span v-if="a.role_fight_power" class="truncate">
+                        战力 {{ formatFightPower(a.role_fight_power) }}
+                      </span>
+                      <span v-else-if="formatLastLogin(a.last_login_at)" class="truncate">
+                        {{ formatLastLogin(a.last_login_at) }}
+                      </span>
+                      <span v-else-if="!a.role_grade" class="text-[var(--ddt-text-muted)] truncate">
+                        {{ accountCardDefaultHint(a) }}
+                      </span>
+                    </div>
+
+                    <div class="flex items-center gap-0.5 shrink-0" @click.stop @dblclick.stop>
+                      <button
+                        type="button"
+                        class="p-1 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card-hover)] text-[var(--ddt-text-secondary)] cursor-pointer transition"
+                        :class="selectedAccountId === a.id ? 'opacity-90' : 'opacity-0 group-hover/card:opacity-100'"
+                        title="编辑账号"
+                        @click="openEditAccount(a)"
+                      >
+                        <Icon name="edit" :size="12" />
+                      </button>
+                      <button
+                        type="button"
+                        class="px-1 py-0.5 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-danger-bg)] hover:text-[var(--ddt-danger-text)] cursor-pointer transition"
+                        :class="
+                          confirmDeleteKey === `account:${a.id}`
+                            ? 'text-[var(--ddt-danger-text)] font-medium opacity-100 bg-[var(--ddt-danger-bg)]'
+                            : selectedAccountId === a.id
+                              ? 'opacity-90 text-[var(--ddt-text-secondary)]'
+                              : 'opacity-0 group-hover/card:opacity-100 text-[var(--ddt-text-secondary)]'
+                        "
+                        title="删除账号"
+                        @click="requestDelete('account', a.id)"
+                      >
+                        <span v-if="confirmDeleteKey === `account:${a.id}`" class="text-[11px]">确认</span>
+                        <Icon v-else name="trash" :size="12" />
+                      </button>
+                      <button
+                        v-if="a.has_secondary_password"
+                        type="button"
+                        class="p-1 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card-hover)] cursor-pointer transition"
+                        :class="
+                          copiedSecKey === `acc:${a.id}`
+                            ? 'text-[var(--ddt-success-text)] opacity-100'
+                            : 'text-[var(--ddt-text-secondary)] opacity-80 hover:opacity-100 hover:text-[var(--ddt-accent)]'
+                        "
+                        title="一键复制二级密码"
+                        @click="onCopyAccountSecondaryPassword(a)"
+                      >
+                        <Icon :name="copiedSecKey === `acc:${a.id}` ? 'check' : 'key'" :size="12" />
+                      </button>
+                      <button
+                        type="button"
+                        data-ddt-guard="keep-inline"
+                        class="ml-0.5 px-2 py-0.5 rounded-[var(--ddt-radius-sm)] text-[11px] font-medium bg-[var(--ddt-accent-soft)] text-[var(--ddt-text-on-active)] border border-[var(--ddt-accent-border)] hover:bg-[var(--ddt-accent)] hover:text-[var(--ddt-text-on-accent)] hover:border-[var(--ddt-accent)] flex items-center gap-1 cursor-pointer transition"
+                        title="一键登录此账号"
+                        @click="onLaunchAccount(a.id, true)"
+                      >
+                        <Icon name="play" :size="10" />
+                        <span>登录</span>
+                      </button>
+                    </div>
                   </div>
                 </div>
               </div>
 
-              <!-- Empty Group Actionable Placeholder Card -->
-              <button
-                v-if="accountsInGroup(g.id).length === 0 && !searchQuery"
-                type="button"
-                class="min-h-[84px] px-3 py-2.5 rounded-[var(--ddt-radius-md)] border border-dashed border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-subtle)] hover:bg-[var(--ddt-bg-card)] hover:border-[var(--ddt-accent)] text-[var(--ddt-text-secondary)] hover:text-[var(--ddt-accent)] flex items-center justify-center gap-1.5 cursor-pointer transition"
-                @click="openCreateAccount(g.id, g.server_key, groupChannel(g))"
+              <!-- Virtual Row 3: Compact List Account Row (High-Density Mode for 1,000+ Accounts) -->
+              <div
+                v-else-if="row.kind === 'compact-row'"
+                :data-acc-id="row.account.id"
+                :data-drag-acc-group="row.group.id"
+                data-ddt-part="account-card"
+                :data-ddt-state="selectedAccountId === row.account.id ? 'selected' : undefined"
+                class="group/card absolute left-0 right-0 px-3 border-b border-[var(--ddt-border-subtle)] flex items-center justify-between gap-3 cursor-pointer transition"
+                :class="
+                  drag.dragKind.value === 'account' && drag.dragAccountId.value === row.account.id
+                    ? 'border border-dashed border-[var(--ddt-accent)] bg-[var(--ddt-accent-soft)] opacity-65'
+                    : selectedAccountId === row.account.id
+                      ? 'bg-[var(--ddt-bg-active-soft)] text-[var(--ddt-text-on-active)]'
+                      : 'bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)]'
+                "
+                :style="{ top: `${row.top}px`, height: `${row.height}px` }"
+                title="单击选中 · 双击或按回车登录 · 拖拽调整组内顺序（右键更多操作）"
+                @pointerdown="drag.onAccountPointerDown($event, row.group.id, row.account.id, accountCardTitle(row.account))"
+                @click="selectAccount(row.account.id)"
+                @dblclick="onLaunchAccount(row.account.id, true)"
+                @contextmenu.prevent="openAccountContextMenu($event, row.account)"
               >
-                <Icon name="plus" :size="14" />
-                <span class="font-medium">添加到 {{ g.name }}</span>
-              </button>
-            </div>
-          </section>
+                <div class="flex items-center gap-2.5 min-w-0 flex-1">
+                  <span class="text-[12px] font-medium text-[var(--ddt-text-primary)] truncate max-w-[30%]">
+                    {{ accountCardTitle(row.account) }}
+                  </span>
+                  <span class="text-[11px] font-mono text-[var(--ddt-text-muted)] truncate max-w-[26%]">
+                    {{ accountCardSub(row.account) }}
+                  </span>
+                  <span v-if="row.account.role_grade" class="px-1 bg-[var(--ddt-bg-subtle)] text-[var(--ddt-text-secondary)] rounded-[var(--ddt-radius-sm)] font-mono text-[10px] shrink-0">
+                    Lv.{{ row.account.role_grade }}
+                  </span>
+                  <span v-if="row.account.role_fight_power" class="text-[11px] text-[var(--ddt-text-muted)] truncate shrink-0">
+                    战力 {{ formatFightPower(row.account.role_fight_power) }}
+                  </span>
+                  <span v-else-if="formatLastLogin(row.account.last_login_at)" class="text-[11px] text-[var(--ddt-text-muted)] truncate shrink-0">
+                    {{ formatLastLogin(row.account.last_login_at) }}
+                  </span>
+                </div>
+
+                <div class="flex items-center gap-1 shrink-0" @click.stop @dblclick.stop>
+                  <button
+                    type="button"
+                    class="p-1 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-subtle)] text-[var(--ddt-text-secondary)] cursor-pointer transition"
+                    :class="selectedAccountId === row.account.id ? 'opacity-90' : 'opacity-0 group-hover/card:opacity-100'"
+                    title="编辑账号"
+                    @click="openEditAccount(row.account)"
+                  >
+                    <Icon name="edit" :size="12" />
+                  </button>
+                  <button
+                    type="button"
+                    class="px-1 py-0.5 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-danger-bg)] hover:text-[var(--ddt-danger-text)] cursor-pointer transition"
+                    :class="
+                      confirmDeleteKey === `account:${row.account.id}`
+                        ? 'text-[var(--ddt-danger-text)] font-medium opacity-100 bg-[var(--ddt-danger-bg)]'
+                        : selectedAccountId === row.account.id
+                          ? 'opacity-90 text-[var(--ddt-text-secondary)]'
+                          : 'opacity-0 group-hover/card:opacity-100 text-[var(--ddt-text-secondary)]'
+                    "
+                    title="删除账号"
+                    @click="requestDelete('account', row.account.id)"
+                  >
+                    <span v-if="confirmDeleteKey === `account:${row.account.id}`" class="text-[11px]">确认</span>
+                    <Icon v-else name="trash" :size="12" />
+                  </button>
+                  <button
+                    v-if="row.account.has_secondary_password"
+                    type="button"
+                    class="p-1 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-subtle)] cursor-pointer transition"
+                    :class="
+                      copiedSecKey === `acc:${row.account.id}`
+                        ? 'text-[var(--ddt-success-text)] opacity-100'
+                        : 'text-[var(--ddt-text-secondary)] opacity-80 hover:opacity-100 hover:text-[var(--ddt-accent)]'
+                    "
+                    title="一键复制二级密码"
+                    @click="onCopyAccountSecondaryPassword(row.account)"
+                  >
+                    <Icon :name="copiedSecKey === `acc:${row.account.id}` ? 'check' : 'key'" :size="12" />
+                  </button>
+                  <button
+                    type="button"
+                    data-ddt-guard="keep-inline"
+                    class="ml-0.5 px-2 py-0.5 rounded-[var(--ddt-radius-sm)] text-[11px] font-medium bg-[var(--ddt-accent-soft)] text-[var(--ddt-text-on-active)] border border-[var(--ddt-accent-border)] hover:bg-[var(--ddt-accent)] hover:text-[var(--ddt-text-on-accent)] hover:border-[var(--ddt-accent)] flex items-center gap-1 cursor-pointer transition"
+                    title="一键登录此账号"
+                    @click="onLaunchAccount(row.account.id, true)"
+                  >
+                    <Icon name="play" :size="10" />
+                    <span>登录</span>
+                  </button>
+                </div>
+              </div>
+
+              <!-- Virtual Row 4: Empty Group Placeholder -->
+              <div
+                v-else
+                class="absolute left-0 right-0 flex items-center gap-2"
+                :style="{ top: `${row.top}px`, height: `${row.height - 8}px` }"
+              >
+                <button
+                  type="button"
+                  class="h-full px-4 rounded-[var(--ddt-radius-md)] border border-dashed border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-subtle)] hover:bg-[var(--ddt-bg-card)] hover:border-[var(--ddt-accent)] text-[var(--ddt-text-secondary)] hover:text-[var(--ddt-accent)] flex items-center justify-center gap-1.5 cursor-pointer transition"
+                  :class="launchpadViewMode === 'cards' ? 'w-[240px]' : 'w-auto'"
+                  @click="openCreateAccount(row.group.id, row.group.server_key, groupChannel(row.group))"
+                >
+                  <Icon name="plus" :size="14" />
+                  <span class="font-medium">添加到 {{ row.group.name }}</span>
+                </button>
+                <button
+                  type="button"
+                  class="h-full px-3.5 rounded-[var(--ddt-radius-md)] border border-dashed border-[var(--ddt-border)] bg-[var(--ddt-bg-subtle)] hover:bg-[var(--ddt-bg-card)] hover:border-[var(--ddt-accent)] text-[var(--ddt-text-secondary)] hover:text-[var(--ddt-accent)] flex items-center justify-center gap-1.5 cursor-pointer transition text-[12px]"
+                  @click="openBatchImport(row.group.id, row.group.server_key, groupChannel(row.group), 'channel')"
+                >
+                  <Icon name="layers" :size="13" />
+                  <span>从同渠道复用账号</span>
+                </button>
+              </div>
+            </template>
+          </div>
         </div>
       </div>
 
@@ -2135,6 +2796,21 @@ function stageDotClass(s: SessionView): string {
           data-ddt-part="sidebar-footer"
           class="flex flex-col items-center gap-1.5 pt-2 border-t border-[var(--ddt-border)] w-full shrink-0"
         >
+          <button
+            v-if="activeSession?.has_secondary_password"
+            type="button"
+            class="w-[40px] h-[26px] rounded-[var(--ddt-radius-sm)] border flex items-center justify-center cursor-pointer transition"
+            :class="
+              copiedSecKey === `sess:${activeSession.id}`
+                ? 'border-[var(--ddt-success-border)] bg-[var(--ddt-success-bg)] text-[var(--ddt-success-text)]'
+                : 'border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] text-[var(--ddt-text-secondary)] hover:text-[var(--ddt-accent)]'
+            "
+            :title="`一键复制当前账号（${accountLabel(activeSession.remark, activeSession.username)}）的二级密码`"
+            @click="onCopySessionSecondaryPassword(activeSession)"
+          >
+            <Icon :name="copiedSecKey === `sess:${activeSession.id}` ? 'check' : 'key'" :size="13" />
+          </button>
+
           <component
             :is="edition.RailExtra"
             v-if="edition.RailExtra"
@@ -2373,6 +3049,20 @@ function stageDotClass(s: SessionView): string {
               >{{ s.server_short }}</span>
 
               <button
+                v-if="s.has_secondary_password"
+                type="button"
+                class="p-0.5 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card-hover)] cursor-pointer transition"
+                :class="
+                  copiedSecKey === `sess:${s.id}`
+                    ? 'text-[var(--ddt-success-text)] opacity-100'
+                    : 'text-[var(--ddt-text-secondary)] opacity-80 group-hover:opacity-100 hover:text-[var(--ddt-accent)]'
+                "
+                title="一键复制二级密码"
+                @click.stop="onCopySessionSecondaryPassword(s)"
+              >
+                <Icon :name="copiedSecKey === `sess:${s.id}` ? 'check' : 'key'" :size="12" />
+              </button>
+              <button
                 class="p-0.5 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card-hover)] cursor-pointer"
                 :class="prefs?.global_mute ? 'text-[var(--ddt-danger-text)]' : s.muted ? 'text-[var(--ddt-text-muted)]' : 'text-[var(--ddt-text-primary)]'"
                 :title="
@@ -2405,10 +3095,18 @@ function stageDotClass(s: SessionView): string {
 
           <div
             v-if="s.stage === 'error' && s.error"
-            class="pl-6 pr-2 py-0.5 text-[11px] text-[var(--ddt-danger-text)] bg-[var(--ddt-danger-bg)] border-b border-[var(--ddt-danger-border)] truncate"
+            class="pl-6 pr-1.5 py-0.5 text-[11px] text-[var(--ddt-danger-text)] bg-[var(--ddt-danger-bg)] border-b border-[var(--ddt-danger-border)] flex items-center justify-between gap-1.5"
             :title="s.error"
           >
-            {{ s.error }}
+            <span class="truncate min-w-0">{{ s.error }}</span>
+            <button
+              type="button"
+              class="shrink-0 px-1.5 py-[1px] rounded-[2px] text-[10px] border border-[var(--ddt-danger-border)] bg-[var(--ddt-bg-card)]/80 hover:bg-[var(--ddt-bg-card)] text-[var(--ddt-danger-text)] cursor-pointer"
+              title="导出完整脱敏错误日志 (.txt) 用于排查"
+              @click.stop="onExportErrorLog"
+            >
+              导出日志
+            </button>
           </div>
         </div>
       </div>
@@ -2470,7 +3168,7 @@ function stageDotClass(s: SessionView): string {
           </button>
           <button
             class="p-1 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card-hover)] text-[var(--ddt-text-secondary)] cursor-pointer"
-            title="批量导入账号"
+            title="导入账号（文本批量 / 糖果配置 / 同渠道复用）"
             @click="openBatchImport()"
           >
             <Icon name="import" :size="13" />
@@ -2496,7 +3194,7 @@ function stageDotClass(s: SessionView): string {
         <input
           v-model="searchQuery"
           type="text"
-          placeholder="搜索备注 / 账号"
+          placeholder="搜索分组 / 备注 / 账号"
           class="w-full px-2 py-1 border border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-card)] text-[var(--ddt-text-primary)] placeholder:text-[var(--ddt-text-muted)] focus:outline-none focus:border-[var(--ddt-accent)]"
         />
       </div>
@@ -2537,10 +3235,10 @@ function stageDotClass(s: SessionView): string {
         tabindex="0"
         class="relative z-10 flex-1 min-h-0 overflow-y-auto thin-scroll py-0.5 focus:outline-none"
         @keydown="onExplorerKeydown"
-        @scroll="closeContextMenu"
+        @scroll="onExplorerScroll"
       >
         <div v-if="visibleGroups.length === 0" class="px-3 py-4 text-[var(--ddt-text-muted)] flex items-center justify-between gap-2">
-          <span>{{ searchQuery.trim() ? '无匹配账号' : channelFilter !== 'all' ? `暂无${channelMeta(channelFilter).short_name}分组` : '暂无分组' }}</span>
+          <span>{{ searchQuery.trim() ? '无匹配分组或账号' : channelFilter !== 'all' ? `暂无${channelMeta(channelFilter).short_name}分组` : '暂无分组' }}</span>
           <button
             v-if="!searchQuery.trim()"
             class="text-[var(--ddt-accent)] hover:underline cursor-pointer shrink-0"
@@ -2550,177 +3248,190 @@ function stageDotClass(s: SessionView): string {
           </button>
         </div>
 
-        <div
-          v-for="g in visibleGroups"
-          :key="g.id"
-          :data-drag-group-el="g.id"
-          class="relative transition-opacity"
-          :class="drag.dragKind.value === 'group' && drag.dragGroupId.value === g.id ? 'opacity-50' : ''"
-        >
-          <div
-            v-if="drag.groupDropTarget.value?.groupId === g.id"
-            class="absolute inset-x-1 h-[2px] bg-[var(--ddt-accent)] rounded-full pointer-events-none z-20"
-            :class="drag.groupDropTarget.value.position === 'before' ? 'top-0' : 'bottom-0'"
-          />
-          <!-- Group Directory Header (Batch Launch remains Single-Click) -->
-          <div
-            data-ddt-part="group-header"
-            class="group h-[26px] px-1.5 flex items-center justify-between gap-1 hover:bg-[var(--ddt-bg-card-hover)]"
-            :class="!searchQuery.trim() && channelFilter === 'all' && groups.length > 1 ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'"
-            :title="!searchQuery.trim() && channelFilter === 'all' && groups.length > 1 ? '点击折叠/展开 · 拖拽调整分组顺序' : ''"
-            @pointerdown="drag.onGroupPointerDown($event, g.id, g.name)"
-            @click="onToggleGroupCollapse(g)"
-          >
-            <div class="flex items-center gap-1 min-w-0 flex-1">
-              <Icon
-                v-if="!searchQuery.trim() && channelFilter === 'all' && groups.length > 1"
-                name="grip"
-                :size="11"
-                class="text-[var(--ddt-text-muted)] opacity-0 group-hover:opacity-100 shrink-0 -ml-0.5"
-              />
-              <Icon :name="g.collapsed && !searchQuery ? 'chev-right' : 'chev-down'" :size="13" class="text-[var(--ddt-text-secondary)]" />
-              <span class="font-medium truncate">{{ g.name }}</span>
-              <span
-                class="px-1 rounded-[var(--ddt-radius-sm)] shrink-0"
-                :class="channelBadgeClass(groupChannel(g), { sidebar: true })"
-              >{{ groupSidebarBadgeText(g) }}</span>
-            </div>
-
-            <div class="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 shrink-0" @click.stop>
-              <button
-                class="p-0.5 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card)] text-[var(--ddt-text-primary)] cursor-pointer"
-                title="批量登录本组"
-                @click="onLaunchGroup(g.id)"
+        <div v-else :style="{ height: `${sidebarVirtual.totalHeight}px`, position: 'relative' }">
+          <div :style="{ transform: `translateY(${sidebarVisibleSlice.offsetY}px)` }">
+            <template v-for="row in sidebarVisibleSlice.items" :key="row.key">
+              <!-- Sidebar Virtual Group Header Row -->
+              <div
+                v-if="row.kind === 'group'"
+                :data-drag-group-el="row.group.id"
+                data-ddt-part="group-header"
+                class="group relative h-[26px] px-1.5 flex items-center justify-between gap-1 hover:bg-[var(--ddt-bg-card-hover)] transition-opacity"
+                :class="[
+                  drag.dragKind.value === 'group' && drag.dragGroupId.value === row.group.id ? 'opacity-50' : '',
+                  !searchQuery.trim() && channelFilter === 'all' && groups.length > 1 ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer',
+                ]"
+                :title="!searchQuery.trim() && channelFilter === 'all' && groups.length > 1 ? '点击折叠/展开 · 拖拽调整分组顺序' : ''"
+                @pointerdown="drag.onGroupPointerDown($event, row.group.id, row.group.name)"
+                @click="onToggleGroupCollapse(row.group)"
               >
-                <Icon name="play" :size="11" />
-              </button>
-              <button
-                class="p-0.5 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card)] text-[var(--ddt-text-primary)] cursor-pointer"
-                title="添加账号"
-                @click="openCreateAccount(g.id, g.server_key, groupChannel(g))"
-              >
-                <Icon name="plus" :size="13" />
-              </button>
-              <button
-                class="p-0.5 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card)] text-[var(--ddt-text-primary)] cursor-pointer"
-                title="编辑分组"
-                @click="openEditGroup(g)"
-              >
-                <Icon name="edit" :size="12" />
-              </button>
-              <button
-                class="px-1 py-0.5 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-danger-bg)] hover:text-[var(--ddt-danger-text)] cursor-pointer"
-                :class="confirmDeleteKey === `group:${g.id}` ? 'text-[var(--ddt-danger-text)] font-medium opacity-100' : 'text-[var(--ddt-text-secondary)]'"
-                title="删除分组"
-                @click="requestDelete('group', g.id)"
-              >
-                <span v-if="confirmDeleteKey === `group:${g.id}`">确认</span>
-                <Icon v-else name="trash" :size="12" />
-              </button>
-            </div>
-          </div>
+                <div
+                  v-if="drag.groupDropTarget.value?.groupId === row.group.id"
+                  class="absolute inset-x-1 h-[2px] bg-[var(--ddt-accent)] rounded-full pointer-events-none z-20"
+                  :class="drag.groupDropTarget.value.position === 'before' ? 'top-0' : 'bottom-0'"
+                />
 
-          <!-- Accounts Tree Items with Single-Click Select & Double-Click / ▶ Launch -->
-          <div
-            v-if="!g.collapsed || searchQuery"
-            class="ml-[12px] border-l border-[var(--ddt-border)]"
-          >
-            <div
-              v-for="a in accountsInGroup(g.id)"
-              :key="a.id"
-              :data-acc-id="a.id"
-              :data-drag-acc-group="g.id"
-              data-ddt-part="account-row"
-              :data-ddt-state="selectedAccountId === a.id ? 'selected' : sessionByAccount[a.id]?.active ? 'active' : undefined"
-              class="group relative h-[26px] pl-2.5 pr-1.5 flex items-center justify-between gap-1 cursor-pointer"
-              :class="
-                drag.dragKind.value === 'account' && drag.dragAccountId.value === a.id
-                  ? 'bg-[var(--ddt-accent-soft)] border border-dashed border-[var(--ddt-accent)] opacity-65'
-                  : selectedAccountId === a.id
-                    ? 'bg-[var(--ddt-bg-active)] text-[var(--ddt-text-on-active)]'
-                    : sessionByAccount[a.id]?.active
-                      ? 'bg-[var(--ddt-bg-active-soft)] text-[var(--ddt-text-on-active)]'
-                      : 'hover:bg-[var(--ddt-bg-card-hover)]'
-              "
-              title="单击选中 · 双击或按回车登录 · 拖拽调整组内顺序（右键更多操作）"
-              @pointerdown="drag.onAccountPointerDown($event, g.id, a.id, accountLabel(a.remark, a.username))"
-              @click="selectAccount(a.id)"
-              @dblclick="onLaunchAccount(a.id, true)"
-              @contextmenu.prevent="openAccountContextMenu($event, a)"
-            >
-              <span
-                v-if="selectedAccountId === a.id"
-                class="absolute left-0 inset-y-0.5 w-[2px] bg-[var(--ddt-accent)]"
-              />
-
-              <div class="flex items-center gap-1.5 min-w-0 flex-1">
-                <span class="truncate" :class="selectedAccountId === a.id ? 'font-medium' : ''">{{
-                  accountLabel(a.remark, a.username)
-                }}</span>
-                <span
-                  v-if="showSubDetail && a.remark"
-                  class="font-mono text-[var(--ddt-text-muted)] truncate opacity-80"
-                >{{ a.username }}</span>
-              </div>
-
-              <!-- Isolated Action Cluster: stop click & dblclick so Edit/Delete never trigger login -->
-              <div class="flex items-center gap-0.5 shrink-0" @click.stop @dblclick.stop>
-                <button
-                  v-if="sessionByAccount[a.id] && sessionByAccount[a.id].stage !== 'error'"
-                  type="button"
-                  class="w-4 h-4 flex items-center justify-center rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card-hover)] cursor-pointer"
-                  :title="
-                    sessionByAccount[a.id].stage === 'browser_login'
-                      ? `${browserStageLabel(sessionByAccount[a.id].channel)}（左键切换至此号 · 中键退出此号）`
-                      : '已在线（左键切换至此号 · 中键退出此号）'
-                  "
-                  @click="onActivateSession(sessionByAccount[a.id].id)"
-                  @mousedown="onSessionMiddleDown"
-                  @auxclick="onSessionAuxClick($event, sessionByAccount[a.id].id)"
-                >
-                  <span
-                    class="w-1.5 h-1.5 rounded-full"
-                    :class="stageDotClass(sessionByAccount[a.id])"
+                <div class="flex items-center gap-1 min-w-0 flex-1">
+                  <Icon
+                    v-if="!searchQuery.trim() && channelFilter === 'all' && groups.length > 1"
+                    name="grip"
+                    :size="11"
+                    class="text-[var(--ddt-text-muted)] opacity-0 group-hover:opacity-100 shrink-0 -ml-0.5"
                   />
-                </button>
-                <button
-                  v-else
-                  type="button"
-                  class="px-1 py-0.5 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-accent-soft)] text-[var(--ddt-accent)] transition cursor-pointer"
-                  :class="selectedAccountId === a.id ? 'opacity-100' : 'opacity-70 group-hover:opacity-100'"
-                  title="单击一键登录"
-                  @click="onLaunchAccount(a.id, true)"
-                >
-                  <Icon name="play" :size="11" />
-                </button>
+                  <Icon :name="row.group.collapsed && !debouncedSearch.trim() ? 'chev-right' : 'chev-down'" :size="13" class="text-[var(--ddt-text-secondary)]" />
+                  <span class="font-medium truncate">{{ row.group.name }}</span>
+                  <span
+                    class="px-1 rounded-[var(--ddt-radius-sm)] shrink-0"
+                    :class="channelBadgeClass(groupChannel(row.group), { sidebar: true })"
+                  >{{ groupSidebarBadgeText(row.group) }}</span>
+                  <span class="font-mono text-[10px] text-[var(--ddt-text-muted)] shrink-0">{{ row.count }}</span>
+                </div>
 
-                <button
-                  type="button"
-                  class="p-0.5 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card-hover)] text-[var(--ddt-text-secondary)] cursor-pointer"
-                  :class="selectedAccountId === a.id ? 'opacity-90' : 'opacity-0 group-hover:opacity-100'"
-                  title="编辑账号"
-                  @click="openEditAccount(a)"
-                >
-                  <Icon name="edit" :size="12" />
-                </button>
-                <button
-                  type="button"
-                  class="px-0.5 py-0.5 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-danger-bg)] hover:text-[var(--ddt-danger-text)] cursor-pointer"
-                  :class="
-                    confirmDeleteKey === `account:${a.id}`
-                      ? 'text-[var(--ddt-danger-text)] font-medium opacity-100'
-                      : selectedAccountId === a.id
-                        ? 'opacity-90 text-[var(--ddt-text-secondary)]'
-                        : 'opacity-0 group-hover:opacity-100 text-[var(--ddt-text-secondary)]'
-                  "
-                  title="删除账号"
-                  @click="requestDelete('account', a.id)"
-                >
-                  <span v-if="confirmDeleteKey === `account:${a.id}`">确认</span>
-                  <Icon v-else name="trash" :size="12" />
-                </button>
+                <div class="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 shrink-0" @click.stop>
+                  <button
+                    class="p-0.5 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card)] text-[var(--ddt-text-primary)] cursor-pointer"
+                    title="批量登录本组"
+                    @click="onLaunchGroup(row.group.id)"
+                  >
+                    <Icon name="play" :size="11" />
+                  </button>
+                  <button
+                    class="p-0.5 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card)] text-[var(--ddt-text-primary)] cursor-pointer"
+                    title="添加账号"
+                    @click="openCreateAccount(row.group.id, row.group.server_key, groupChannel(row.group))"
+                  >
+                    <Icon name="plus" :size="13" />
+                  </button>
+                  <button
+                    class="p-0.5 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card)] text-[var(--ddt-text-primary)] cursor-pointer"
+                    title="编辑分组"
+                    @click="openEditGroup(row.group)"
+                  >
+                    <Icon name="edit" :size="12" />
+                  </button>
+                  <button
+                    class="px-1 py-0.5 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-danger-bg)] hover:text-[var(--ddt-danger-text)] cursor-pointer"
+                    :class="confirmDeleteKey === `group:${row.group.id}` ? 'text-[var(--ddt-danger-text)] font-medium opacity-100' : 'text-[var(--ddt-text-secondary)]'"
+                    title="删除分组"
+                    @click="requestDelete('group', row.group.id)"
+                  >
+                    <span v-if="confirmDeleteKey === `group:${row.group.id}`">确认</span>
+                    <Icon v-else name="trash" :size="12" />
+                  </button>
+                </div>
               </div>
-            </div>
+
+              <!-- Sidebar Virtual Account Row -->
+              <div
+                v-else
+                :data-acc-id="row.account.id"
+                :data-drag-acc-group="row.group.id"
+                data-ddt-part="account-row"
+                :data-ddt-state="selectedAccountId === row.account.id ? 'selected' : sessionByAccount[row.account.id]?.active ? 'active' : undefined"
+                class="group relative ml-[12px] border-l border-[var(--ddt-border)] h-[26px] pl-2.5 pr-1.5 flex items-center justify-between gap-1 cursor-pointer"
+                :class="
+                  drag.dragKind.value === 'account' && drag.dragAccountId.value === row.account.id
+                    ? 'bg-[var(--ddt-accent-soft)] border border-dashed border-[var(--ddt-accent)] opacity-65'
+                    : selectedAccountId === row.account.id
+                      ? 'bg-[var(--ddt-bg-active)] text-[var(--ddt-text-on-active)]'
+                      : sessionByAccount[row.account.id]?.active
+                        ? 'bg-[var(--ddt-bg-active-soft)] text-[var(--ddt-text-on-active)]'
+                        : 'hover:bg-[var(--ddt-bg-card-hover)]'
+                "
+                title="单击选中 · 双击或按回车登录 · 拖拽调整组内顺序（右键更多操作）"
+                @pointerdown="drag.onAccountPointerDown($event, row.group.id, row.account.id, accountLabel(row.account.remark, row.account.username))"
+                @click="selectAccount(row.account.id)"
+                @dblclick="onLaunchAccount(row.account.id, true)"
+                @contextmenu.prevent="openAccountContextMenu($event, row.account)"
+              >
+                <span
+                  v-if="selectedAccountId === row.account.id"
+                  class="absolute left-0 inset-y-0.5 w-[2px] bg-[var(--ddt-accent)]"
+                />
+
+                <div class="flex items-center gap-1.5 min-w-0 flex-1">
+                  <span class="truncate" :class="selectedAccountId === row.account.id ? 'font-medium' : ''">{{
+                    accountLabel(row.account.remark, row.account.username)
+                  }}</span>
+                  <span
+                    v-if="showSubDetail && row.account.remark"
+                    class="font-mono text-[var(--ddt-text-muted)] truncate opacity-80"
+                  >{{ row.account.username }}</span>
+                </div>
+
+                <!-- Isolated Action Cluster: stop click & dblclick so Edit/Delete never trigger login -->
+                <div class="flex items-center gap-0.5 shrink-0" @click.stop @dblclick.stop>
+                  <button
+                    v-if="row.account.has_secondary_password"
+                    type="button"
+                    class="p-0.5 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card-hover)] cursor-pointer transition"
+                    :class="
+                      copiedSecKey === `acc:${row.account.id}`
+                        ? 'text-[var(--ddt-success-text)] opacity-100'
+                        : 'text-[var(--ddt-text-secondary)] opacity-75 group-hover:opacity-100 hover:text-[var(--ddt-accent)]'
+                    "
+                    title="一键复制二级密码"
+                    @click="onCopyAccountSecondaryPassword(row.account)"
+                  >
+                    <Icon :name="copiedSecKey === `acc:${row.account.id}` ? 'check' : 'key'" :size="11" />
+                  </button>
+                  <button
+                    v-if="sessionByAccount[row.account.id] && sessionByAccount[row.account.id].stage !== 'error'"
+                    type="button"
+                    class="w-4 h-4 flex items-center justify-center rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card-hover)] cursor-pointer"
+                    :title="
+                      sessionByAccount[row.account.id].stage === 'browser_login'
+                        ? `${browserStageLabel(sessionByAccount[row.account.id].channel)}（左键切换至此号 · 中键退出此号）`
+                        : '已在线（左键切换至此号 · 中键退出此号）'
+                    "
+                    @click="onActivateSession(sessionByAccount[row.account.id].id)"
+                    @mousedown="onSessionMiddleDown"
+                    @auxclick="onSessionAuxClick($event, sessionByAccount[row.account.id].id)"
+                  >
+                    <span
+                      class="w-1.5 h-1.5 rounded-full"
+                      :class="stageDotClass(sessionByAccount[row.account.id])"
+                    />
+                  </button>
+                  <button
+                    v-else
+                    type="button"
+                    class="px-1 py-0.5 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-accent-soft)] text-[var(--ddt-accent)] transition cursor-pointer"
+                    :class="selectedAccountId === row.account.id ? 'opacity-100' : 'opacity-70 group-hover:opacity-100'"
+                    title="单击一键登录"
+                    @click="onLaunchAccount(row.account.id, true)"
+                  >
+                    <Icon name="play" :size="11" />
+                  </button>
+
+                  <button
+                    type="button"
+                    class="p-0.5 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card-hover)] text-[var(--ddt-text-secondary)] cursor-pointer"
+                    :class="selectedAccountId === row.account.id ? 'opacity-90' : 'opacity-0 group-hover:opacity-100'"
+                    title="编辑账号"
+                    @click="openEditAccount(row.account)"
+                  >
+                    <Icon name="edit" :size="12" />
+                  </button>
+                  <button
+                    type="button"
+                    class="px-0.5 py-0.5 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-danger-bg)] hover:text-[var(--ddt-danger-text)] cursor-pointer"
+                    :class="
+                      confirmDeleteKey === `account:${row.account.id}`
+                        ? 'text-[var(--ddt-danger-text)] font-medium opacity-100'
+                        : selectedAccountId === row.account.id
+                          ? 'opacity-90 text-[var(--ddt-text-secondary)]'
+                          : 'opacity-0 group-hover:opacity-100 text-[var(--ddt-text-secondary)]'
+                    "
+                    title="删除账号"
+                    @click="requestDelete('account', row.account.id)"
+                  >
+                    <span v-if="confirmDeleteKey === `account:${row.account.id}`">确认</span>
+                    <Icon v-else name="trash" :size="12" />
+                  </button>
+                </div>
+              </div>
+            </template>
           </div>
         </div>
       </div>
@@ -2807,6 +3518,16 @@ function stageDotClass(s: SessionView): string {
       :style="{ left: `${sessCtxMenu.x}px`, top: `${sessCtxMenu.y}px` }"
       @click.stop
     >
+      <button
+        v-if="sessCtxMenu.session.has_secondary_password"
+        type="button"
+        class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-2 cursor-pointer"
+        @click="onCopySessionSecondaryPassword(sessCtxMenu.session)"
+      >
+        <Icon name="key" :size="12" class="text-[var(--ddt-accent)]" />
+        <span>复制二级密码</span>
+      </button>
+
       <button
         type="button"
         class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-2 cursor-pointer"
@@ -2911,6 +3632,16 @@ function stageDotClass(s: SessionView): string {
       <div class="my-1 border-t border-[var(--ddt-border)]" />
 
       <button
+        v-if="ctxMenu.account.has_secondary_password"
+        type="button"
+        class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-2 cursor-pointer"
+        @click="onCopyAccountSecondaryPassword(ctxMenu.account)"
+      >
+        <Icon name="key" :size="12" class="text-[var(--ddt-accent)]" />
+        <span>复制二级密码</span>
+      </button>
+
+      <button
         type="button"
         class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-2 cursor-pointer"
         @click="openEditAccount(ctxMenu.account)"
@@ -2929,6 +3660,60 @@ function stageDotClass(s: SessionView): string {
       </button>
     </div>
 
+    <!-- ==================== SAFE GUARD CONFIRMATION FOR LARGE GROUP LAUNCH ==================== -->
+    <div
+      v-if="launchGroupConfirm"
+      class="absolute inset-0 z-40 bg-[var(--ddt-bg-overlay)] flex items-center justify-center p-4"
+      @mousedown.self="launchGroupConfirm = null"
+    >
+      <div class="w-full max-w-[390px] bg-[var(--ddt-bg-menu)] border border-[var(--ddt-border-strong)] rounded-[var(--ddt-radius-md)] shadow-[var(--ddt-shadow-menu)] overflow-hidden">
+        <div class="h-[32px] px-3 border-b border-[var(--ddt-border)] bg-[var(--ddt-bg-section-header)] flex items-center justify-between font-semibold">
+          <span class="flex items-center gap-1.5 text-[var(--ddt-warn-text)]">
+            <Icon name="alert" :size="14" />
+            <span>大分组启动防误触提醒</span>
+          </span>
+          <button
+            type="button"
+            class="p-0.5 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card-hover)] cursor-pointer"
+            @click="launchGroupConfirm = null"
+          >
+            <Icon name="close" :size="14" />
+          </button>
+        </div>
+        <div class="p-3.5 space-y-3 text-[12px]">
+          <p class="text-[var(--ddt-text-primary)] leading-relaxed">
+            分组「<strong>{{ launchGroupConfirm.group.name }}</strong>」共有
+            <strong class="font-mono text-[var(--ddt-accent)]">{{ launchGroupConfirm.pendingCount }}</strong>
+            个未登录账号。同时拉起过多游戏窗口会消耗大量内存并可能导致系统卡顿。
+          </p>
+          <div class="flex flex-wrap justify-end gap-1.5 pt-1">
+            <button
+              type="button"
+              class="px-3 py-1 bg-[var(--ddt-bg-card)] border border-[var(--ddt-border-strong)] text-[var(--ddt-text-primary)] rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card-hover)] cursor-pointer"
+              @click="launchGroupConfirm = null"
+            >
+              取消
+            </button>
+            <button
+              v-if="launchGroupConfirm.pendingCount <= 16"
+              type="button"
+              class="px-3 py-1 bg-[var(--ddt-bg-card)] border border-[var(--ddt-border-strong)] text-[var(--ddt-text-primary)] rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card-hover)] cursor-pointer"
+              @click="executeLaunchGroup(launchGroupConfirm.group.id)"
+            >
+              全部启动 ({{ launchGroupConfirm.pendingCount }})
+            </button>
+            <button
+              type="button"
+              class="px-3.5 py-1 bg-[var(--ddt-accent)] hover:bg-[var(--ddt-accent-hover)] text-[var(--ddt-text-on-accent)] font-medium rounded-[var(--ddt-radius-sm)] cursor-pointer"
+              @click="executeLaunchGroup(launchGroupConfirm.group.id, SAFE_LAUNCH_GROUP_LIMIT)"
+            >
+              仅启动前 {{ SAFE_LAUNCH_GROUP_LIMIT }} 个
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <!-- ==================== ADAPTIVE MODAL (LAUNCHPAD) / INLINE DRAWER (SIDEBAR) ==================== -->
     <div
       v-if="drawer !== 'none'"
@@ -2938,15 +3723,23 @@ function stageDotClass(s: SessionView): string {
           ? 'absolute inset-0 z-30 bg-[var(--ddt-bg-overlay)] flex items-center justify-center p-4'
           : 'absolute inset-0 z-30 bg-[var(--ddt-bg-menu)] flex flex-col'
       "
-      @mousedown.self="!submitting && (drawer = 'none')"
+      @mousedown.self="!submitting && !tangoBusy && (drawer = 'none')"
     >
       <div
         data-ddt-part="drawer-panel"
         :class="
           isLaunchpad
             ? [
-                'w-full max-h-[86vh] bg-[var(--ddt-bg-menu)] border border-[var(--ddt-border-strong)] rounded-[var(--ddt-radius-md)] shadow-[var(--ddt-shadow-menu)] flex flex-col overflow-hidden',
-                drawer === 'batch-import' || drawer === 'ext' ? 'max-w-[500px]' : 'max-w-[420px]',
+                'w-full max-h-[86vh] bg-[var(--ddt-bg-menu)] border border-[var(--ddt-border-strong)] rounded-[var(--ddt-radius-md)] shadow-[var(--ddt-shadow-menu)] flex flex-col overflow-hidden transition-[max-width] duration-150',
+                drawer === 'batch-import'
+                  ? batchImportTab === 'tango'
+                    ? 'max-w-[780px] h-[84vh] max-h-[760px]'
+                    : batchImportTab === 'channel'
+                      ? 'max-w-[580px] h-[78vh] max-h-[700px]'
+                      : 'max-w-[520px]'
+                  : drawer === 'ext'
+                    ? 'max-w-[500px]'
+                    : 'max-w-[420px]',
               ]
             : 'w-full h-full flex flex-col min-h-0'
         "
@@ -2963,14 +3756,15 @@ function stageDotClass(s: SessionView): string {
                     : drawer === 'account-edit'
                       ? '编辑账号'
                       : drawer === 'batch-import'
-                        ? '批量导入账号'
+                        ? '导入账号'
                         : edition.extraDrawerTitle
             }}
           </span>
           <button
             type="button"
             data-ddt-guard="keep"
-            class="p-0.5 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card-hover)] cursor-pointer"
+            :disabled="submitting || tangoBusy"
+            class="p-0.5 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card-hover)] disabled:opacity-40 cursor-pointer"
             @click="drawer = 'none'"
           >
             <Icon name="close" :size="14" />
@@ -3189,9 +3983,9 @@ function stageDotClass(s: SessionView): string {
               <input
                 v-model="accForm.password"
                 :type="showPwd ? 'text' : 'password'"
-                :required="drawer === 'account-create' && !accChannelMeta.password_optional"
+                :required="drawer === 'account-create' && !accChannelMeta.password_optional && !accFormReusesChannelPwd"
                 :disabled="accForm.clear_password"
-                :placeholder="passwordInputPlaceholder(accChannelMeta)"
+                :placeholder="accFormReusesChannelPwd ? '留空将直接复用同渠道已保存密码' : passwordInputPlaceholder(accChannelMeta)"
                 autocomplete="off"
                 class="w-full pl-2.5 pr-7 py-1.5 bg-[var(--ddt-bg-card)] border border-[var(--ddt-border-strong)] rounded-[var(--ddt-radius-sm)] text-[var(--ddt-text-primary)] placeholder:text-[var(--ddt-text-muted)] disabled:opacity-50 focus:outline-none focus:border-[var(--ddt-accent)]"
               />
@@ -3202,6 +3996,12 @@ function stageDotClass(s: SessionView): string {
               >
                 <Icon :name="showPwd ? 'eye-off' : 'eye'" :size="13" />
               </button>
+            </div>
+            <div v-if="accFormReusesChannelPwd" class="text-[11px] text-[var(--ddt-success-text)] leading-snug">
+              已检测到同渠道保存密码，密码留空可直接复用；填写新密码则同步更新。
+            </div>
+            <div v-if="accFormSharedOtherGroupCount > 0" class="text-[11px] text-[var(--ddt-info-text)] leading-snug">
+              修改密码将自动同步至同渠道下另外 {{ accFormSharedOtherGroupCount }} 个分组中的该账号。
             </div>
             <div v-if="accChannelMeta.password_hint" class="text-[11px] text-[var(--ddt-text-muted)] leading-snug">
               {{ accChannelMeta.password_hint }}
@@ -3223,6 +4023,47 @@ function stageDotClass(s: SessionView): string {
               class="w-full px-2.5 py-1.5 bg-[var(--ddt-bg-card)] border border-[var(--ddt-border-strong)] rounded-[var(--ddt-radius-sm)] text-[var(--ddt-text-primary)] placeholder:text-[var(--ddt-text-muted)] focus:outline-none focus:border-[var(--ddt-accent)]"
             />
           </div>
+          <div class="space-y-1">
+            <label class="block text-[var(--ddt-text-secondary)]">
+              {{
+                drawer === 'account-edit' && accForm.has_secondary_password
+                  ? '二级密码（留空保持当前，输入新值可覆盖）'
+                  : '二级密码（选填，用于一键复制）'
+              }}
+            </label>
+            <div class="relative flex items-center">
+              <input
+                v-model="accForm.secondary_password"
+                :type="showSecPwd ? 'text' : 'password'"
+                :disabled="accForm.clear_secondary_password"
+                :placeholder="
+                  drawer === 'account-edit' && accForm.has_secondary_password
+                    ? '已加密保存，留空不改'
+                    : '不在界面直接展示，列表可一键复制'
+                "
+                autocomplete="off"
+                class="w-full pl-2.5 pr-7 py-1.5 bg-[var(--ddt-bg-card)] border border-[var(--ddt-border-strong)] rounded-[var(--ddt-radius-sm)] text-[var(--ddt-text-primary)] placeholder:text-[var(--ddt-text-muted)] disabled:opacity-50 focus:outline-none focus:border-[var(--ddt-accent)]"
+              />
+              <button
+                type="button"
+                class="absolute right-1.5 text-[var(--ddt-text-muted)] hover:text-[var(--ddt-text-primary)] cursor-pointer"
+                :title="showSecPwd ? '隐藏输入' : '显示输入'"
+                @click="showSecPwd = !showSecPwd"
+              >
+                <Icon :name="showSecPwd ? 'eye-off' : 'eye'" :size="13" />
+              </button>
+            </div>
+            <div class="text-[11px] text-[var(--ddt-text-muted)] leading-snug">
+              本地加密保存且不在界面明文展示，设置后可在账号列表与已登录栏一键复制。
+            </div>
+            <label
+              v-if="drawer === 'account-edit' && accForm.has_secondary_password"
+              class="flex items-center gap-1.5 pt-0.5 text-[11px] text-[var(--ddt-text-secondary)] cursor-pointer select-none"
+            >
+              <input v-model="accForm.clear_secondary_password" type="checkbox" class="accent-[var(--ddt-accent)]" />
+              <span>清除已保存的二级密码</span>
+            </label>
+          </div>
           <div class="flex justify-end gap-1.5 pt-2">
             <button
               type="button"
@@ -3241,12 +4082,80 @@ function stageDotClass(s: SessionView): string {
           </div>
         </form>
 
-        <!-- Batch Import Form -->
-        <form
+        <!-- Unified Import Drawer (3 Orthogonal Sources: Text Paste | Tango Browser | Same-Channel Reuse) -->
+        <div
           v-else-if="drawer === 'batch-import'"
-          class="p-3.5 space-y-2.5 flex-1 flex flex-col min-h-0 overflow-y-auto"
-          @submit.prevent="submitBatchImport"
+          class="flex-1 flex flex-col min-h-0 overflow-hidden"
         >
+          <div class="px-3 py-1.5 border-b border-[var(--ddt-border)] bg-[var(--ddt-bg-panel)] flex items-center shrink-0">
+            <div class="flex items-center w-full bg-[var(--ddt-bg-subtle)] border border-[var(--ddt-border)] p-0.5 rounded-[var(--ddt-radius-sm)]">
+              <button
+                type="button"
+                class="flex-1 py-1 px-2 rounded-[var(--ddt-radius-sm)] text-[11px] flex items-center justify-center gap-1 cursor-pointer transition whitespace-nowrap"
+                :class="
+                  batchImportTab === 'text'
+                    ? 'bg-[var(--ddt-bg-card)] text-[var(--ddt-text-primary)] font-medium shadow-xs'
+                    : 'text-[var(--ddt-text-secondary)] hover:text-[var(--ddt-text-primary)]'
+                "
+                @click="batchImportTab = 'text'"
+              >
+                <Icon name="import" :size="12" />
+                <span>文本批量</span>
+              </button>
+              <button
+                type="button"
+                class="flex-1 py-1 px-2 rounded-[var(--ddt-radius-sm)] text-[11px] flex items-center justify-center gap-1 cursor-pointer transition whitespace-nowrap"
+                :class="
+                  batchImportTab === 'tango'
+                    ? 'bg-[var(--ddt-bg-card)] text-[var(--ddt-text-primary)] font-medium shadow-xs'
+                    : 'text-[var(--ddt-text-secondary)] hover:text-[var(--ddt-text-primary)]'
+                "
+                @click="batchImportTab = 'tango'"
+              >
+                <Icon name="folder-open" :size="12" />
+                <span>糖果浏览器</span>
+              </button>
+              <button
+                type="button"
+                class="flex-1 py-1 px-2 rounded-[var(--ddt-radius-sm)] text-[11px] flex items-center justify-center gap-1 cursor-pointer transition whitespace-nowrap"
+                :class="
+                  batchImportTab === 'channel'
+                    ? 'bg-[var(--ddt-bg-card)] text-[var(--ddt-text-primary)] font-medium shadow-xs'
+                    : 'text-[var(--ddt-text-secondary)] hover:text-[var(--ddt-text-primary)]'
+                "
+                @click="batchImportTab = 'channel'"
+              >
+                <Icon name="layers" :size="12" />
+                <span>同渠道复用</span>
+              </button>
+            </div>
+          </div>
+
+          <TangoImportPanel
+            v-if="batchImportTab === 'tango'"
+            @close="drawer = 'none'"
+            @notify="notify"
+            @busy="tangoBusy = $event"
+          />
+
+          <ChannelImportPanel
+            v-else-if="batchImportTab === 'channel'"
+            :groups="groups"
+            :accounts="accounts"
+            :channels="channels"
+            :servers="servers"
+            :initial-group-id="batchForm.group_id"
+            :initial-channel="batchForm.channel"
+            :initial-server-key="batchForm.server_key"
+            @close="drawer = 'none'"
+            @notify="notify"
+          />
+
+          <form
+            v-else
+            class="p-3.5 space-y-2.5 flex-1 flex flex-col min-h-0 overflow-y-auto"
+            @submit.prevent="submitBatchImport"
+          >
           <div class="space-y-1 shrink-0">
             <label class="block text-[var(--ddt-text-secondary)]">游戏渠道</label>
             <div class="flex flex-wrap gap-1.5">
@@ -3339,7 +4248,8 @@ function stageDotClass(s: SessionView): string {
               {{ submitting ? '正在导入...' : `导入 ${batchParsed.valid.length || ''} 个账号` }}
             </button>
           </div>
-        </form>
+          </form>
+        </div>
 
         <component
           :is="edition.ExtDrawer"

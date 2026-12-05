@@ -3,17 +3,17 @@
 package shell
 
 import (
+	"errors"
 	"fmt"
-	"io"
-	"log"
 	"os"
-	"regexp"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"ddt-hub/internal/diaglog"
 	"ddt-hub/internal/version"
 
 	"github.com/jchv/go-webview2/webviewloader"
@@ -26,11 +26,7 @@ const (
 )
 
 var (
-	reDiagUserPath = regexp.MustCompile(`(?i)[a-z]:\\users\\[^\\/\s"']+`)
-	reDiagSecretKV = regexp.MustCompile(`(?i)\b(pwd|password|pass|key|ticket|token|secret|cookie|session_id|access_key|secret_key)=([^&\s"']+)`)
-
 	diagCaptureOnce sync.Once
-	globalDiagLog   = newDiagRingBuffer(diagLogMaxEntries)
 )
 
 type diagRingBuffer struct {
@@ -101,60 +97,20 @@ func (b *diagRingBuffer) Snapshot() []string {
 	return out
 }
 
-// InstallDiagLogCapture tees Go's standard logger output into the in-memory sanitized diagnostic ring buffer.
+// InstallDiagLogCapture ensures Go's standard logger is tee'd into the persistent sanitized diagnostic log
+// and in-memory ring buffer without being short-circuited by invalid Windows GUI stderr handles.
 func InstallDiagLogCapture() {
 	diagCaptureOnce.Do(func() {
-		prev := log.Writer()
-		if prev == nil {
-			prev = os.Stderr
-		}
-		log.SetOutput(io.MultiWriter(prev, globalDiagLog))
+		diaglog.InitMain(diaglog.DataDir())
 	})
 }
 
 func recordDiagEvent(format string, args ...any) {
-	globalDiagLog.Record(fmt.Sprintf(format, args...))
+	diaglog.RecordEvent(format, args...)
 }
 
 func sanitizeDiagText(s string) string {
-	s = strings.ReplaceAll(s, "\r", " ")
-	s = strings.ReplaceAll(s, "\n", " ")
-	s = strings.ReplaceAll(s, "\t", " ")
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return ""
-	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		s = replaceCaseInsensitive(s, home, "%UserProfile%")
-	}
-	s = reDiagUserPath.ReplaceAllString(s, `%UserProfile%`)
-	s = reDiagSecretKV.ReplaceAllString(s, `$1=***`)
-	runes := []rune(s)
-	if len(runes) > diagLogMaxRunes {
-		s = string(runes[:diagLogMaxRunes-1]) + "…"
-	}
-	return s
-}
-
-func replaceCaseInsensitive(src, oldSub, newSub string) string {
-	if oldSub == "" {
-		return src
-	}
-	lowerSrc := strings.ToLower(src)
-	lowerOld := strings.ToLower(oldSub)
-	var b strings.Builder
-	start := 0
-	for {
-		idx := strings.Index(lowerSrc[start:], lowerOld)
-		if idx < 0 {
-			b.WriteString(src[start:])
-			break
-		}
-		b.WriteString(src[start : start+idx])
-		b.WriteString(newSub)
-		start += idx + len(oldSub)
-	}
-	return b.String()
+	return diaglog.SanitizeLine(s, diagLogMaxRunes)
 }
 
 func collectWindowsOSDesc(fallbackBuild string) string {
@@ -329,6 +285,15 @@ func (m *Manager) BuildDiagnosticsText() string {
 		osDesc, runtime.GOOS, runtime.GOARCH, screenText, env.DPI, dpiPct, monCount)
 	fmt.Fprintf(&b, "组件: WebView2 %s | Flash OCX: %s(%s, %s) | 数据目录: %s\n",
 		wvVer, ocxState, ocxSrc, ocxPath, dataDir)
+	if len(st.Runtime.Candidates) > 0 {
+		candParts := make([]string, 0, len(st.Runtime.Candidates))
+		for _, c := range st.Runtime.Candidates {
+			candParts = append(candParts, fmt.Sprintf("%s(v%s)", c.Source, c.Version))
+		}
+		fmt.Fprintf(&b, "候选OCX(%d): %s | 配置选择: %s | 内置包: %s\n",
+			len(st.Runtime.Candidates), strings.Join(candParts, ", "),
+			sanitizeDiagText(st.Runtime.SelectedOCX), boolCN(st.Runtime.BundledOCX))
+	}
 	fmt.Fprintf(&b, "窗口: preset=%s (%dx%d, 最大化=%s) | 侧栏: %s | 画质: %s | 后台同步: %s | 字体增强: %s\n",
 		p.WindowPreset, p.WindowWidth, p.WindowHeight, boolCN(p.WindowMaximized), sidebarState, p.FlashQuality, p.BackgroundSyncMode, boolCN(p.FontEnhance))
 	fmt.Fprintf(&b, "辅助: 变速=%s | 标尺=%s | 辅助线=%s | 高度线=%s | 力度表=%s | 静音=%s/跟随=%s/出手=%s\n",
@@ -352,11 +317,11 @@ func (m *Manager) BuildDiagnosticsText() string {
 		}
 	}
 
-	logs := globalDiagLog.Snapshot()
+	logs := diaglog.SnapshotRing()
 	if len(logs) > 0 {
 		start := 0
-		if len(logs) > 20 {
-			start = len(logs) - 20
+		if len(logs) > 25 {
+			start = len(logs) - 25
 		}
 		recent := logs[start:]
 		fmt.Fprintf(&b, "近期日志(最近%d条，已脱敏):\n", len(recent))
@@ -366,4 +331,90 @@ func (m *Manager) BuildDiagnosticsText() string {
 	}
 
 	return strings.TrimRight(b.String(), "\n")
+}
+
+func (m *Manager) activeLogDataDir() string {
+	if m != nil && m.store != nil {
+		if p := strings.TrimSpace(m.store.Path()); p != "" {
+			return filepath.Dir(p)
+		}
+	}
+	if d := diaglog.DataDir(); d != "" {
+		return d
+	}
+	return m.RuntimeStatus().DataDir
+}
+
+// BuildErrorLogReport builds a full privacy-sanitized troubleshooting report combining environment info,
+// persistent app.log, worker.log breadcrumbs/stderr, native/Go crash.log, and Windows Application crash events.
+func (m *Manager) BuildErrorLogReport() string {
+	var b strings.Builder
+	b.WriteString(m.BuildDiagnosticsText())
+	b.WriteString("\n\n")
+
+	st := m.State()
+	b.WriteString("================ Flash OCX 候选详情 ================\n")
+	if len(st.Runtime.Candidates) == 0 {
+		b.WriteString("(无可用候选 OCX)\n")
+	} else {
+		for i, c := range st.Runtime.Candidates {
+			fmt.Fprintf(&b, "  #%d source=%s ver=%s label=%s path=%s\n",
+				i+1, c.Source, c.Version, sanitizeDiagText(c.Label), sanitizeDiagText(c.Path))
+		}
+	}
+
+	dataDir := m.activeLogDataDir()
+	fmt.Fprintf(&b, "日志目录: %s\n\n", sanitizeDiagText(diaglog.LogDir(dataDir)))
+
+	writeSection := func(title, body string) {
+		fmt.Fprintf(&b, "================ %s ================\n", title)
+		if strings.TrimSpace(body) == "" {
+			b.WriteString("(暂无记录)\n\n")
+			return
+		}
+		b.WriteString(strings.TrimRight(body, "\n"))
+		b.WriteString("\n\n")
+	}
+
+	writeSection("子进程运行与异常输出 (worker.log)", diaglog.ReadLogTail(dataDir, diaglog.WorkerLogName, 64*1024))
+	writeSection("崩溃与异常堆栈 (crash.log)", diaglog.ReadLogTail(dataDir, diaglog.CrashLogName, 48*1024))
+	writeSection("主进程运行日志 (app.log)", diaglog.ReadLogTail(dataDir, diaglog.AppLogName, 48*1024))
+
+	winEvents := diaglog.QueryRecentWindowsCrashEvents(10)
+	if len(winEvents) > 0 {
+		writeSection("Windows 应用程序崩溃事件 (EventID 1000/1001)", strings.Join(winEvents, "\n"))
+	} else {
+		writeSection("Windows 应用程序崩溃事件 (EventID 1000/1001)", "(未检索到与本程序或 Flash 相关的系统崩溃记录)")
+	}
+
+	return strings.TrimRight(b.String(), "\n") + "\n"
+}
+
+// ExportErrorLog opens a native Windows Save File Dialog and writes the complete sanitized error log report.
+func (m *Manager) ExportErrorLog() (savedPath string, size int, cancelled bool, err error) {
+	m.mu.RLock()
+	hooks := m.hooks
+	m.mu.RUnlock()
+	if hooks == nil {
+		return "", 0, false, errors.New("主窗口尚未初始化")
+	}
+	defaultName := fmt.Sprintf("DDTHub-error-log-%s.txt", time.Now().Format("20060102-150405"))
+	dstPath, err := hooks.SaveErrorLogFile(defaultName)
+	if err != nil {
+		return "", 0, false, err
+	}
+	if strings.TrimSpace(dstPath) == "" {
+		return "", 0, true, nil
+	}
+	if !strings.HasSuffix(strings.ToLower(dstPath), ".txt") && !strings.HasSuffix(strings.ToLower(dstPath), ".log") {
+		dstPath += ".txt"
+	}
+
+	report := m.BuildErrorLogReport()
+	crlf := strings.ReplaceAll(strings.ReplaceAll(report, "\r\n", "\n"), "\n", "\r\n")
+	if err := os.WriteFile(dstPath, []byte(crlf), 0o644); err != nil {
+		return "", 0, false, fmt.Errorf("写入日志文件失败: %w", err)
+	}
+	recordDiagEvent("[diag] exported error log (%d bytes)", len(crlf))
+	return dstPath, len(crlf), false, nil
 }

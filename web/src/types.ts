@@ -45,6 +45,7 @@ export interface AccountView {
   channel?: string
   username: string
   has_password: boolean
+  has_secondary_password?: boolean
   remark: string
   role_nick?: string
   role_grade?: number
@@ -96,6 +97,7 @@ export interface Preferences extends EditionPreferencesFields {
   speed_multiplier: number
   speed_scope: SpeedScope
   speed_presets: number[]
+  speed_preset_hotkeys: boolean
   sec_speed_open: boolean
   hotkey_toggle_speed: string
   hotkey_prev_session: string
@@ -182,6 +184,7 @@ export interface SessionView extends EditionSessionViewFields {
   channel?: string
   username: string
   remark: string
+  has_secondary_password?: boolean
   server_key: string
   server_name: string
   server_short: string
@@ -211,6 +214,8 @@ export interface SessionView extends EditionSessionViewFields {
 
 export interface AppState extends EditionAppStateFields {
   app_version?: string
+  catalog_rev?: number
+  catalog_unchanged?: boolean
   groups: Group[]
   accounts: AccountView[]
   servers: ClassicServerOption[]
@@ -221,4 +226,85 @@ export interface AppState extends EditionAppStateFields {
   active_session_id: string
   session_order_customized?: boolean
   theme?: ThemeState
+}
+
+export interface ChannelImportItem {
+  username: string
+  remark: string
+}
+
+export interface ChannelImportResult {
+  group_id: string
+  imported: number
+  skipped: number
+  accounts: AccountView[]
+}
+
+export interface TangoDetectResult {
+  path: string
+  exists: boolean
+  size?: number
+  mod_time_ms?: number
+}
+
+export interface TangoUnsupportedURL {
+  base_url: string
+  count: number
+  sample_groups?: string[]
+}
+
+export interface TangoPreviewAccount {
+  key: string
+  username: string
+  remark: string
+  has_password: boolean
+  already_in_target: boolean
+  exists_in_channel: boolean
+  duplicate_merged?: number
+}
+
+export interface TangoPreviewGroup {
+  key: string
+  name: string
+  channel: string
+  server_key: string
+  server_name: string
+  server_short: string
+  matched_group_id?: string
+  matched_group_name?: string
+  raw_count: number
+  dedup_removed: number
+  existing_in_target_count: number
+  accounts: TangoPreviewAccount[]
+}
+
+export interface TangoPreviewResponse {
+  preview_id: string
+  file_path: string
+  total_raw_rows: number
+  total_dedup_removed: number
+  total_valid_accounts: number
+  unique_channel_accounts: number
+  invalid_count: number
+  unsupported_count: number
+  unsupported_urls?: TangoUnsupportedURL[]
+  groups: TangoPreviewGroup[]
+}
+
+export interface TangoImportCommitRequest {
+  preview_id: string
+  selected_account_keys: string[]
+  merge_existing_groups: boolean
+  skip_existing_in_group: boolean
+  update_existing_password: boolean
+  collapse_imported_groups: boolean
+}
+
+export interface TangoImportResult {
+  groups_created: number
+  groups_merged: number
+  accounts_imported: number
+  accounts_skipped: number
+  credentials_saved: number
+  credentials_updated: number
 }

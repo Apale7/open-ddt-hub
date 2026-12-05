@@ -116,8 +116,9 @@ type ShmHeader struct {
 	FlashHostHWND  uint64
 
 	// Extended main->worker hotkey bindings & background sync policy
-	HotkeyPowerTable   uint32
-	BackgroundSyncMode int32
+	HotkeyPowerTable      uint32
+	BackgroundSyncMode    int32
+	HotkeySpeedPresetMask uint32
 }
 
 // FrameChannel is a lock-free 256-byte shared-memory control channel between the main shell and one worker.
@@ -390,6 +391,7 @@ func (c *FrameChannel) SetHotkeyBindings(b flashhost.HotkeyBindings) {
 	atomic.StoreUint32(&c.hdr.HotkeyPrevTab, b.PrevSession)
 	atomic.StoreUint32(&c.hdr.HotkeyNextTab, b.NextSession)
 	atomic.StoreUint32(&c.hdr.HotkeyPowerTable, b.TogglePowerTable)
+	atomic.StoreUint32(&c.hdr.HotkeySpeedPresetMask, b.SpeedPresetMask)
 }
 
 func (c *FrameChannel) HotkeyBindings() flashhost.HotkeyBindings {
@@ -402,6 +404,7 @@ func (c *FrameChannel) HotkeyBindings() flashhost.HotkeyBindings {
 		PrevSession:      atomic.LoadUint32(&c.hdr.HotkeyPrevTab),
 		NextSession:      atomic.LoadUint32(&c.hdr.HotkeyNextTab),
 		TogglePowerTable: atomic.LoadUint32(&c.hdr.HotkeyPowerTable),
+		SpeedPresetMask:  atomic.LoadUint32(&c.hdr.HotkeySpeedPresetMask),
 	}
 }
 

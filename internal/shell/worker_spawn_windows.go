@@ -3,6 +3,7 @@
 package shell
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
 	"io"
@@ -10,8 +11,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
+	"sync"
 	"syscall"
+	"time"
 	"unsafe"
+
+	"ddt-hub/internal/diaglog"
 )
 
 const (
@@ -137,7 +143,7 @@ func (m *Manager) resolveWorkerExePath() (string, error) {
 	return resolved, nil
 }
 
-func buildWorkerCommand(exePath, shmName, reportURL, authToken string, inheritStdIO bool) (*exec.Cmd, io.WriteCloser, error) {
+func buildWorkerCommand(exePath, shmName, reportURL, authToken string, attachOutputPipe bool) (*exec.Cmd, io.WriteCloser, *os.File, *os.File, error) {
 	cmd := exec.Command(exePath,
 		"--worker",
 		"--shm", shmName,
@@ -145,59 +151,81 @@ func buildWorkerCommand(exePath, shmName, reportURL, authToken string, inheritSt
 		"--token", authToken,
 	)
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindowFlag}
-	if inheritStdIO {
-		if isUsableStdHandle(os.Stdout) {
-			cmd.Stdout = os.Stdout
-		}
-		if isUsableStdHandle(os.Stderr) {
-			cmd.Stderr = os.Stderr
+
+	var outR, outW *os.File
+	if attachOutputPipe {
+		if r, w, pErr := os.Pipe(); pErr == nil {
+			outR, outW = r, w
+			cmd.Stdout = outW
+			cmd.Stderr = outW
 		}
 	}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		return nil, nil, fmt.Errorf("创建 worker stdin 管道失败: %w", err)
+		if outR != nil {
+			_ = outR.Close()
+		}
+		if outW != nil {
+			_ = outW.Close()
+		}
+		return nil, nil, nil, nil, fmt.Errorf("创建 worker stdin 管道失败: %w", err)
 	}
-	return cmd, stdin, nil
+	return cmd, stdin, outR, outW, nil
 }
 
-func startWorkerCmd(exePath, shmName, reportURL, authToken string) (*exec.Cmd, io.WriteCloser, error) {
-	cmd, stdin, err := buildWorkerCommand(exePath, shmName, reportURL, authToken, true)
-	if err != nil {
-		return nil, nil, err
+func startWorkerCmd(exePath, shmName, reportURL, authToken string) (*exec.Cmd, io.WriteCloser, *os.File, error) {
+	tryStart := func(targetExe string, withPipe bool) (*exec.Cmd, io.WriteCloser, *os.File, error) {
+		cmd, stdin, outR, outW, err := buildWorkerCommand(targetExe, shmName, reportURL, authToken, withPipe)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		startErr := cmd.Start()
+		if outW != nil {
+			// Parent closes write end immediately after child inherits it so outR observes EOF on child exit.
+			_ = outW.Close()
+		}
+		if startErr == nil {
+			return cmd, stdin, outR, nil
+		}
+		_ = stdin.Close()
+		if outR != nil {
+			_ = outR.Close()
+		}
+		return nil, nil, nil, startErr
 	}
-	startErr := cmd.Start()
-	if startErr == nil {
-		return cmd, stdin, nil
-	}
-	_ = stdin.Close()
 
-	// Retry once without inherited stdout/stderr if std handle duplication failed.
-	if (cmd.Stdout != nil || cmd.Stderr != nil) && errors.Is(startErr, errInvalidHandle) {
-		if cmd2, stdin2, pipeErr := buildWorkerCommand(exePath, shmName, reportURL, authToken, false); pipeErr == nil {
-			if err2 := cmd2.Start(); err2 == nil {
-				return cmd2, stdin2, nil
-			} else {
-				_ = stdin2.Close()
-				startErr = err2
-			}
+	cmd, stdin, outR, startErr := tryStart(exePath, true)
+	if startErr == nil {
+		return cmd, stdin, outR, nil
+	}
+
+	// Retry once without output pipe if std handle duplication failed.
+	if errors.Is(startErr, errInvalidHandle) {
+		if cmd2, stdin2, outR2, err2 := tryStart(exePath, false); err2 == nil {
+			return cmd2, stdin2, outR2, nil
+		} else {
+			startErr = err2
 		}
 	}
 
 	// Retry with 8.3 short path when path exceeds legacy MAX_PATH.
 	if len(exePath) >= longPathFallbackLen || errors.Is(startErr, errFilenameExcdRng) || errors.Is(startErr, errPathNotFound) {
 		if shortExe := getShortPathName(exePath); shortExe != "" && shortExe != exePath {
-			if cmd3, stdin3, pipeErr := buildWorkerCommand(shortExe, shmName, reportURL, authToken, false); pipeErr == nil {
-				if err3 := cmd3.Start(); err3 == nil {
-					return cmd3, stdin3, nil
+			if cmd3, stdin3, outR3, err3 := tryStart(shortExe, true); err3 == nil {
+				return cmd3, stdin3, outR3, nil
+			} else if errors.Is(err3, errInvalidHandle) {
+				if cmd4, stdin4, outR4, err4 := tryStart(shortExe, false); err4 == nil {
+					return cmd4, stdin4, outR4, nil
 				} else {
-					_ = stdin3.Close()
-					startErr = err3
+					startErr = err4
 				}
+			} else {
+				startErr = err3
 			}
 		}
 	}
 
-	return nil, nil, formatWorkerStartError(startErr)
+	return nil, nil, nil, formatWorkerStartError(startErr)
 }
 
 func formatWorkerStartError(err error) error {
@@ -216,4 +244,100 @@ func formatWorkerStartError(err error) error {
 	default:
 		return fmt.Errorf("启动账号子进程失败: %w", err)
 	}
+}
+
+const maxWorkerCaptureLines = 40
+
+type workerOutputCapture struct {
+	mu    sync.Mutex
+	lines []string
+	done  chan struct{}
+}
+
+func startWorkerOutputCapture(sessID, srvKey string, pid int, outR *os.File) *workerOutputCapture {
+	done := make(chan struct{})
+	c := &workerOutputCapture{done: done}
+	if outR == nil {
+		close(done)
+		return c
+	}
+	mirrorStderr := isUsableStdHandle(os.Stderr)
+	go func() {
+		defer close(done)
+		defer outR.Close()
+		sc := bufio.NewScanner(outR)
+		sc.Buffer(make([]byte, 0, 16*1024), 256*1024)
+		for sc.Scan() {
+			raw := sc.Text()
+			if mirrorStderr {
+				_, _ = os.Stderr.WriteString(raw + "\n")
+			}
+			diaglog.RecordWorkerLine(sessID, srvKey, pid, raw)
+			clean := diaglog.SanitizeLine(raw, 220)
+			if clean == "" {
+				continue
+			}
+			c.mu.Lock()
+			if len(c.lines) >= maxWorkerCaptureLines {
+				copy(c.lines, c.lines[1:])
+				c.lines[len(c.lines)-1] = clean
+			} else {
+				c.lines = append(c.lines, clean)
+			}
+			c.mu.Unlock()
+		}
+	}()
+	return c
+}
+
+func (c *workerOutputCapture) Wait(timeout time.Duration) {
+	if c == nil || c.done == nil {
+		return
+	}
+	if timeout <= 0 {
+		<-c.done
+		return
+	}
+	select {
+	case <-c.done:
+	case <-time.After(timeout):
+	}
+}
+
+func (c *workerOutputCapture) LastSummary() string {
+	if c == nil {
+		return ""
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.lines) == 0 {
+		return ""
+	}
+	// Prefer a panic / exception headline if present near the tail; otherwise return the last 2 breadcrumbs.
+	for i := len(c.lines) - 1; i >= 0; i-- {
+		low := strings.ToLower(c.lines[i])
+		if strings.Contains(low, "panic:") || strings.Contains(low, "fatal") || strings.Contains(low, "exception 0x") || strings.Contains(low, "runtime:") {
+			return c.lines[i]
+		}
+	}
+	if len(c.lines) >= 2 {
+		return c.lines[len(c.lines)-2] + " -> " + c.lines[len(c.lines)-1]
+	}
+	return c.lines[len(c.lines)-1]
+}
+
+func formatWorkerExitError(err error) string {
+	if err == nil {
+		return "exit code 0"
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		code := exitErr.ExitCode()
+		u32 := uint32(code)
+		if u32 >= 0x80000000 {
+			return fmt.Sprintf("exit code 0x%08X (%d)", u32, int32(u32))
+		}
+		return fmt.Sprintf("exit code %d", code)
+	}
+	return err.Error()
 }

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestIsUsableStdHandle(t *testing.T) {
@@ -86,12 +87,14 @@ func TestStartWorkerCmdSpaceAndChinesePath(t *testing.T) {
 	src := `package main
 import (
 	"bufio"
+	"fmt"
 	"os"
 	"strings"
 )
 func main() {
 	for _, a := range os.Args[1:] {
 		if a == "--worker" {
+			fmt.Fprintln(os.Stderr, "[worker] stub boot ok")
 			sc := bufio.NewScanner(os.Stdin)
 			if sc.Scan() && strings.Contains(sc.Text(), "test_shm") {
 				os.Exit(0)
@@ -116,15 +119,20 @@ func main() {
 		t.Fatalf("build stub failed: %v\n%s", err, string(out))
 	}
 
-	cmd, stdin, err := startWorkerCmd(exePath, "test_shm", "http://127.0.0.1:1/report", "tok123")
+	cmd, stdin, outR, err := startWorkerCmd(exePath, "test_shm", "http://127.0.0.1:1/report", "tok123")
 	if err != nil {
 		t.Fatalf("startWorkerCmd failed: %v", err)
 	}
+	cap := startWorkerOutputCapture("sess-test", "5", cmd.Process.Pid, outR)
 	if _, err := stdin.Write([]byte("{\"shm\":\"test_shm\"}\n")); err != nil {
 		t.Fatalf("stdin write failed: %v", err)
 	}
 	_ = stdin.Close()
 	if err := cmd.Wait(); err != nil {
 		t.Fatalf("worker exited with error: %v", err)
+	}
+	cap.Wait(time.Second)
+	if got := cap.LastSummary(); !strings.Contains(got, "[worker] stub boot ok") {
+		t.Fatalf("expected captured GUI worker stderr line, got %q", got)
 	}
 }

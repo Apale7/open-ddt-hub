@@ -1,4 +1,19 @@
-import type { AccountView, AppState, Preferences, RuntimeStatus, SpeedScope, ThemeInfo, ThemeState, WallpaperInfo } from './types'
+import type {
+  AccountView,
+  AppState,
+  ChannelImportItem,
+  ChannelImportResult,
+  Preferences,
+  RuntimeStatus,
+  SpeedScope,
+  TangoDetectResult,
+  TangoImportCommitRequest,
+  TangoImportResult,
+  TangoPreviewResponse,
+  ThemeInfo,
+  ThemeState,
+  WallpaperInfo,
+} from './types'
 import { editionApi } from './edition/api'
 
 async function req<T = unknown>(url: string, init?: RequestInit): Promise<T> {
@@ -28,6 +43,9 @@ export const api = {
   reorderGroups: (ids: string[]) =>
     req<{ ok: boolean }>('/api/groups/reorder', { method: 'POST', body: JSON.stringify({ ids }) }),
 
+  collapseAllGroups: (collapsed: boolean) =>
+    req<{ ok: boolean }>('/api/groups/collapse-all', { method: 'POST', body: JSON.stringify({ collapsed }) }),
+
   createAccount: (payload: {
     group_id: string
     channel?: string
@@ -35,6 +53,7 @@ export const api = {
     username: string
     password: string
     remark: string
+    secondary_password?: string
   }) => req<AccountView>('/api/accounts', { method: 'POST', body: JSON.stringify(payload) }),
 
   batchCreateAccounts: (payload: {
@@ -48,6 +67,34 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  importChannelAccounts: (payload: {
+    group_id: string
+    channel?: string
+    server_key?: string
+    items: ChannelImportItem[]
+    skip_existing?: boolean
+  }) =>
+    req<ChannelImportResult>('/api/accounts/import-channel', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  detectTangoConfig: () => req<TangoDetectResult>('/api/import/tango/detect'),
+
+  pickTangoConfig: () => req<{ cancelled: boolean; path?: string }>('/api/import/tango/pick', { method: 'POST' }),
+
+  previewTangoConfig: (path = '') =>
+    req<TangoPreviewResponse>('/api/import/tango/preview', {
+      method: 'POST',
+      body: JSON.stringify({ path }),
+    }),
+
+  commitTangoImport: (payload: TangoImportCommitRequest) =>
+    req<TangoImportResult>('/api/import/tango/commit', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
   updateAccount: (
     id: string,
     payload: {
@@ -57,8 +104,13 @@ export const api = {
       remark?: string
       clear_remark?: boolean
       clear_password?: boolean
+      secondary_password?: string
+      clear_secondary_password?: boolean
     }
   ) => req(`/api/accounts/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(payload) }),
+
+  copyAccountSecondaryPassword: (id: string) =>
+    req<{ ok: boolean }>(`/api/accounts/${encodeURIComponent(id)}/copy-secondary-password`, { method: 'POST' }),
 
   deleteAccount: (id: string) =>
     req(`/api/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
@@ -75,8 +127,11 @@ export const api = {
   launchAccount: (account_id: string, focus = true) =>
     req('/api/sessions/launch', { method: 'POST', body: JSON.stringify({ account_id, focus }) }),
 
-  launchGroup: (group_id: string) =>
-    req<{ started: number }>('/api/sessions/launch-group', { method: 'POST', body: JSON.stringify({ group_id }) }),
+  launchGroup: (group_id: string, limit?: number) =>
+    req<{ started: number }>('/api/sessions/launch-group', {
+      method: 'POST',
+      body: JSON.stringify(limit && limit > 0 ? { group_id, limit } : { group_id }),
+    }),
 
   reorderSessions: (ids: string[]) =>
     req<{ ok: boolean }>('/api/sessions/reorder', { method: 'POST', body: JSON.stringify({ ids }) }),
@@ -99,14 +154,23 @@ export const api = {
   clearSessionLogin: (id: string) =>
     req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}/clear-login`, { method: 'POST' }),
 
+  copySessionSecondaryPassword: (id: string) =>
+    req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}/copy-secondary-password`, { method: 'POST' }),
+
   closeSession: (id: string) =>
     req(`/api/sessions/${encodeURIComponent(id)}/close`, { method: 'POST' }),
 
   cycleSession: (delta: 1 | -1) =>
     req<{ ok: boolean }>('/api/sessions/cycle', { method: 'POST', body: JSON.stringify({ delta }) }),
 
-  updateSpeed: (payload: { enabled?: boolean; multiplier?: number; scope?: SpeedScope; toggle?: boolean }) =>
-    req<Preferences>('/api/speed', { method: 'POST', body: JSON.stringify(payload) }),
+  updateSpeed: (payload: {
+    enabled?: boolean
+    multiplier?: number
+    scope?: SpeedScope
+    toggle?: boolean
+    toggle_multiplier?: number
+    preset_index?: number
+  }) => req<Preferences>('/api/speed', { method: 'POST', body: JSON.stringify(payload) }),
 
   updatePreferences: (patch: Partial<Preferences>) =>
     req<Preferences>('/api/preferences', { method: 'POST', body: JSON.stringify(patch) }),
@@ -139,6 +203,13 @@ export const api = {
   clearCache: () => req<{ removed: number }>('/api/actions/clear-cache', { method: 'POST' }),
 
   getDiagnostics: () => req<{ text: string }>('/api/diagnostics'),
+
+  getDiagnosticsReport: () => req<{ text: string }>('/api/diagnostics/report'),
+
+  exportErrorLog: () =>
+    req<{ cancelled: boolean; path?: string; size?: number }>('/api/diagnostics/export', {
+      method: 'POST',
+    }),
 
   importOCX: (path: string) =>
     req('/api/runtime/import-ocx', { method: 'POST', body: JSON.stringify({ path }) }),

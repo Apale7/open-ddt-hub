@@ -42,6 +42,9 @@ defineProps<{
     | 'palette'
     | 'image'
     | 'undo'
+    | 'list'
+    | 'layers'
+    | 'key'
   size?: number
 }>()
 </script>
@@ -248,6 +251,25 @@ defineProps<{
     <template v-else-if="name === 'undo'">
       <path d="M3 7v6h6" />
       <path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13" />
+    </template>
+    <template v-else-if="name === 'list'">
+      <line x1="8" y1="6" x2="21" y2="6" />
+      <line x1="8" y1="12" x2="21" y2="12" />
+      <line x1="8" y1="18" x2="21" y2="18" />
+      <line x1="3" y1="6" x2="3.01" y2="6" />
+      <line x1="3" y1="12" x2="3.01" y2="12" />
+      <line x1="3" y1="18" x2="3.01" y2="18" />
+    </template>
+    <template v-else-if="name === 'layers'">
+      <polygon points="12 2 2 7 12 12 22 7 12 2" />
+      <polyline points="2 17 12 22 22 17" />
+      <polyline points="2 12 12 17 22 12" />
+    </template>
+    <template v-else-if="name === 'key'">
+      <circle cx="7.5" cy="15.5" r="4.5" />
+      <path d="m21 3-9.3 9.3" />
+      <path d="m16 8 2.5 2.5" />
+      <path d="m18.5 5.5 2.5 2.5" />
     </template>
   </svg>
 </template>

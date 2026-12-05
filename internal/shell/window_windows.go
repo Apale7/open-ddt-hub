@@ -818,6 +818,11 @@ func (w *Window) handleAppAcceleratorKey(vk uint) bool {
 			return true
 		}
 	}
+	bindings := packHotkeyBindings(prefs)
+	if slot, ok := flashhost.MatchSpeedPresetHotkey(bindings.SpeedPresetMask, uint32(vk), ctrlDown, altDown, shiftDown); ok {
+		go w.mgr.ToggleSpeedPresetByIndex(slot)
+		return true
+	}
 	return false
 }
 
@@ -1355,6 +1360,8 @@ func mainWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 				go w.mgr.ActivateRelativeSession(1)
 			case flashhost.HotkeyActionTogglePowerTable:
 				go w.mgr.TogglePowerTableHotkey()
+			case flashhost.HotkeyActionSpeedPreset:
+				go w.mgr.ToggleSpeedPresetByIndex(int(lParam))
 			}
 		}
 		return 0
