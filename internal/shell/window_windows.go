@@ -1123,6 +1123,9 @@ func (w *Window) OnVisualPrefsChanged() {
 			return
 		}
 		prefs := w.mgr.Store().Preferences()
+		if w.overlayHWND != 0 {
+			configureOverlayWindowAffinity(w.overlayHWND, prefs)
+		}
 		nextExtraDIP := computeBottomExtraDIP(prefs)
 		prevExtraDIP := w.lastBottomExtraDIP
 		w.lastRulerEnabled = prefs.RulerEnabled

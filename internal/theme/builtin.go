@@ -15,11 +15,11 @@ const BuiltinDarkCSS = `/* @name 深空暗夜 */
   --ddt-native-stage-bg: #0d1017;
   --ddt-native-stage-title: #2a3344;
   --ddt-native-stage-sub: #748196;
-  --ddt-native-ruler-bg: #131823;
-  --ddt-native-ruler-border: #273042;
-  --ddt-native-ruler-tick: #8a97ad;
-  --ddt-native-ruler-text: #cbd5e1;
-  --ddt-native-ruler-center: #60a5fa;
+  --ddt-native-ruler-bg: #070a10;
+  --ddt-native-ruler-border: #334155;
+  --ddt-native-ruler-tick: #22d3ee;
+  --ddt-native-ruler-text: #f8fafc;
+  --ddt-native-ruler-center: #facc15;
   --ddt-native-dark-titlebar: 1;
 
   /* 界面表面与层级 */
@@ -112,11 +112,11 @@ const BuiltinLightReferenceCSS = `/* @name 经典浅灰 */
   --ddt-native-stage-bg: #fafafa;
   --ddt-native-stage-title: #c2c9d0;
   --ddt-native-stage-sub: #969ea6;
-  --ddt-native-ruler-bg: #f1f4f8;
-  --ddt-native-ruler-border: #cfd6de;
-  --ddt-native-ruler-tick: #8f9ba8;
-  --ddt-native-ruler-text: #353f4b;
-  --ddt-native-ruler-center: #0066b8;
+  --ddt-native-ruler-bg: #ffffff;
+  --ddt-native-ruler-border: #64748b;
+  --ddt-native-ruler-tick: #1d4ed8;
+  --ddt-native-ruler-text: #090d16;
+  --ddt-native-ruler-center: #dc2626;
   --ddt-native-dark-titlebar: 0;
 
   /* 界面表面与文字 */

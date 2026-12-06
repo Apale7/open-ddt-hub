@@ -4,9 +4,11 @@ package shell
 
 import (
 	"testing"
+	"unsafe"
 
 	"ddt-hub/internal/account"
 	"ddt-hub/internal/flashhost"
+	"ddt-hub/internal/theme"
 )
 
 func TestStageAndRulerStrictAspectAndAlignment(t *testing.T) {
@@ -218,5 +220,119 @@ func TestPowerTableDockHeightAndWorkspaceAspect(t *testing.T) {
 
 	if u := buildPowerTableURL("http://127.0.0.1:54321", "float"); u != "http://127.0.0.1:54321/?mode=float&view=powertable" {
 		t.Fatalf("unexpected power table URL: %q", u)
+	}
+}
+
+func renderRulerDIBForTest(t *testing.T, rw, rh int, dpi uint32, nt theme.NativeTheme) []byte {
+	t.Helper()
+	hdcScreen, _, _ := procGetDC.Call(0)
+	if hdcScreen == 0 {
+		t.Fatalf("GetDC(0) failed")
+	}
+	defer procReleaseDC.Call(0, hdcScreen)
+
+	hdcMem, _, _ := procCreateCompatibleDC.Call(hdcScreen)
+	if hdcMem == 0 {
+		t.Fatalf("CreateCompatibleDC failed")
+	}
+	defer procDeleteDC.Call(hdcMem)
+
+	var bmi bitmapInfo
+	bmi.BmiHeader.BiSize = uint32(unsafe.Sizeof(bmi.BmiHeader))
+	bmi.BmiHeader.BiWidth = int32(rw)
+	bmi.BmiHeader.BiHeight = -int32(rh)
+	bmi.BmiHeader.BiPlanes = 1
+	bmi.BmiHeader.BiBitCount = 32
+	bmi.BmiHeader.BiCompression = biRGB
+
+	var pvBits uintptr
+	hBmp, _, _ := procCreateDIBSection.Call(hdcScreen, uintptr(unsafe.Pointer(&bmi)), dibRGBColors, uintptr(unsafe.Pointer(&pvBits)), 0, 0)
+	if hBmp == 0 || pvBits == 0 {
+		t.Fatalf("CreateDIBSection failed")
+	}
+	defer procDeleteObject.Call(hBmp)
+
+	oldBmp, _, _ := procSelectObject.Call(hdcMem, hBmp)
+	defer procSelectObject.Call(hdcMem, oldBmp)
+
+	rulerRC := rect{Left: 0, Top: 0, Right: int32(rw), Bottom: int32(rh)}
+	paintBottomRulerGDI(hdcMem, rulerRC, dpi, nt)
+
+	src := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&pvBits))), rw*rh*4)
+	out := make([]byte, len(src))
+	copy(out, src)
+	return out
+}
+
+func countContiguousTickWidth(pix []byte, rw, y, centerX int, bgBGR uintptr) int {
+	isBG := func(x int) bool {
+		off := (y*rw + x) * 4
+		b := uintptr(pix[off+0])
+		g := uintptr(pix[off+1])
+		r := uintptr(pix[off+2])
+		bgr := (b << 16) | (g << 8) | r
+		return bgr == bgBGR
+	}
+	if isBG(centerX) {
+		return 0
+	}
+	l := centerX
+	for l > 0 && !isBG(l-1) {
+		l--
+	}
+	r := centerX
+	for r+1 < rw && !isBG(r+1) {
+		r++
+	}
+	return r - l + 1
+}
+
+func TestBottomRulerDistinctThemesAndTickThickness(t *testing.T) {
+	light := theme.DefaultLightNative()
+	dark := theme.DefaultDarkNative()
+	if light.RulerBgColor == dark.RulerBgColor ||
+		light.RulerTickColor == dark.RulerTickColor ||
+		light.RulerTextColor == dark.RulerTextColor ||
+		light.RulerCenterColor == dark.RulerCenterColor {
+		t.Fatalf("expected distinct light and dark ruler palettes, light=%+v dark=%+v", light, dark)
+	}
+
+	const rw = 1250
+	const dpi = 96
+	rh := scaleDIP(rulerDIPHeight, dpi)
+	for _, tc := range []struct {
+		name string
+		nt   theme.NativeTheme
+	}{
+		{"light", light},
+		{"dark", dark},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pix := renderRulerDIBForTest(t, rw, rh, dpi, tc.nt)
+			bgBGR := parseHexColorBGR(tc.nt.RulerBgColor, 0)
+
+			// Check tick widths at y = 3 (inside top border=1 + minorLen=6)
+			minorX := (1*rw + 50) / 100
+			medX := (1*rw + 10) / 20
+			majX := StageTickX(rw, 1)
+			centerX := StageTickX(rw, 5)
+
+			minorW := countContiguousTickWidth(pix, rw, 3, minorX, bgBGR)
+			medW := countContiguousTickWidth(pix, rw, 3, medX, bgBGR)
+			majW := countContiguousTickWidth(pix, rw, 3, majX, bgBGR)
+			centerW := countContiguousTickWidth(pix, rw, 3, centerX, bgBGR)
+
+			if minorW < 2 || medW < 3 || majW < 4 || centerW < 5 {
+				t.Fatalf("%s tick widths too thin: minor=%d med=%d maj=%d center=%d", tc.name, minorW, medW, majW, centerW)
+			}
+
+			// Verify center tick uses exact center color
+			off := (3*rw + centerX) * 4
+			gotCenterBGR := (uintptr(pix[off+0]) << 16) | (uintptr(pix[off+1]) << 8) | uintptr(pix[off+2])
+			wantCenterBGR := parseHexColorBGR(tc.nt.RulerCenterColor, 0)
+			if gotCenterBGR != wantCenterBGR {
+				t.Fatalf("%s center tick color=%#06x, want %#06x", tc.name, gotCenterBGR, wantCenterBGR)
+			}
+		})
 	}
 }

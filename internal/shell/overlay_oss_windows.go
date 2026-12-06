@@ -2,4 +2,6 @@
 
 package shell
 
-func configureOverlayWindowAffinity(hwnd uintptr) {}
+import "ddt-hub/internal/account"
+
+func configureOverlayWindowAffinity(hwnd uintptr, prefs account.Preferences) {}

@@ -22,6 +22,7 @@ export interface EditionConfig {
   SettingsVersionCard: Component | null
   RuntimeSetupAction: Component | null
   RuntimeFooterSection: Component | null
+  MeasureExtra: Component | null
 }
 
 export const edition: EditionConfig = {
@@ -83,4 +84,5 @@ export const edition: EditionConfig = {
   SettingsVersionCard: null,
   RuntimeSetupAction: null,
   RuntimeFooterSection: null,
+  MeasureExtra: null,
 }

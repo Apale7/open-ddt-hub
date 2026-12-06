@@ -45,11 +45,11 @@ func DefaultLightNative() NativeTheme {
 		StageBgColor:     "#FAFAFA",
 		StageTitleColor:  "#C2C9D0",
 		StageSubColor:    "#969EA6",
-		RulerBgColor:     "#F1F4F8",
-		RulerBorderColor: "#CFD6DE",
-		RulerTickColor:   "#8F9BA8",
-		RulerTextColor:   "#353F4B",
-		RulerCenterColor: "#0066B8",
+		RulerBgColor:     "#FFFFFF",
+		RulerBorderColor: "#64748B",
+		RulerTickColor:   "#1D4ED8",
+		RulerTextColor:   "#090D16",
+		RulerCenterColor: "#DC2626",
 		DarkTitlebar:     false,
 	}
 }
@@ -61,11 +61,11 @@ func DefaultDarkNative() NativeTheme {
 		StageBgColor:     "#0D1017",
 		StageTitleColor:  "#2A3344",
 		StageSubColor:    "#748196",
-		RulerBgColor:     "#131823",
-		RulerBorderColor: "#273042",
-		RulerTickColor:   "#8A97AD",
-		RulerTextColor:   "#CBD5E1",
-		RulerCenterColor: "#60A5FA",
+		RulerBgColor:     "#070A10",
+		RulerBorderColor: "#334155",
+		RulerTickColor:   "#22D3EE",
+		RulerTextColor:   "#F8FAFC",
+		RulerCenterColor: "#FACC15",
 		DarkTitlebar:     true,
 	}
 }

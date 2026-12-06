@@ -15,10 +15,8 @@ import (
 var (
 	procUpdateLayeredWindow   = modUser32.NewProc("UpdateLayeredWindow")
 	procSetWindowLongPtrShell = modUser32.NewProc("SetWindowLongPtrW")
-	procGetWindowLongPtrShell    = modUser32.NewProc("GetWindowLongPtrW")
-	procCreatePen                = modGdi32.NewProc("CreatePen")
-	procMoveToEx                 = modGdi32.NewProc("MoveToEx")
-	procLineTo                   = modGdi32.NewProc("LineTo")
+	procGetWindowLongPtrShell = modUser32.NewProc("GetWindowLongPtrW")
+	procCreatePen             = modGdi32.NewProc("CreatePen")
 
 	overlayCBOnce    sync.Once
 	overlayWndProcCB uintptr
@@ -34,16 +32,15 @@ const (
 	ulwAlpha              = 0x00000002
 	acSrcOver             = 0x00
 	acSrcAlpha            = 0x01
-	gwlpHwndParentShell   = ^uintptr(7) // -8: sets/clears Owner HWND on WS_POPUP
-	psSolid               = 0
-	swpNoSizeShell        = 0x0001
-	swpShowWindowShell    = 0x0040
-	swpHideWindowShell    = 0x0080
+	gwlpHwndParentShell = ^uintptr(7) // -8: sets/clears Owner HWND on WS_POPUP
+	swpNoSizeShell      = 0x0001
+	swpShowWindowShell  = 0x0040
+	swpHideWindowShell  = 0x0080
 
 	biRGB        = 0
 	dibRGBColors = 0
 
-	rulerDIPHeight = 24
+	rulerDIPHeight = 28
 )
 
 type bitmapInfoHeader struct {
@@ -190,6 +187,49 @@ func fitExact5x3(availW, availH int) (int, int) {
 	return k * 5, k * 3
 }
 
+func blendBGR(c1, c2 uintptr, weight2Pct int) uintptr {
+	r1, g1, b1 := c1&0xFF, (c1>>8)&0xFF, (c1>>16)&0xFF
+	r2, g2, b2 := c2&0xFF, (c2>>8)&0xFF, (c2>>16)&0xFF
+	w2 := uintptr(max(0, min(100, weight2Pct)))
+	w1 := 100 - w2
+	r := (r1*w1 + r2*w2 + 50) / 100
+	g := (g1*w1 + g2*w2 + 50) / 100
+	b := (b1*w1 + b2*w2 + 50) / 100
+	return (b << 16) | (g << 8) | r
+}
+
+func fillSolidRect(memDC, brush uintptr, left, top, right, bottom int) {
+	if brush == 0 || right <= left || bottom <= top {
+		return
+	}
+	rc := rect{
+		Left:   int32(left),
+		Top:    int32(top),
+		Right:  int32(right),
+		Bottom: int32(bottom),
+	}
+	procFillRect.Call(memDC, uintptr(unsafe.Pointer(&rc)), brush)
+}
+
+func drawRulerTickBar(memDC, brush uintptr, cx, minX, maxX, topY, height, width int) {
+	if brush == 0 || height <= 0 || width <= 0 || maxX <= minX {
+		return
+	}
+	if width > maxX-minX {
+		width = maxX - minX
+	}
+	l := cx - width/2
+	if l < minX {
+		l = minX
+	}
+	r := l + width
+	if r > maxX {
+		r = maxX
+		l = r - width
+	}
+	fillSolidRect(memDC, brush, l, topY, r, topY+height)
+}
+
 // paintBottomRulerGDI draws the 0..10 artillery screen-distance ruler into memDC (whose origin 0,0 is at stageX,0).
 func paintBottomRulerGDI(memDC uintptr, rulerRC rect, dpi uint32, nt theme.NativeTheme) {
 	rw := int(rulerRC.Right - rulerRC.Left)
@@ -198,11 +238,12 @@ func paintBottomRulerGDI(memDC uintptr, rulerRC rect, dpi uint32, nt theme.Nativ
 		return
 	}
 
-	bgCol := parseHexColorBGR(nt.RulerBgColor, 0x00F8F4F1)
-	borderCol := parseHexColorBGR(nt.RulerBorderColor, 0x00CFD6DE)
-	tickCol := parseHexColorBGR(nt.RulerTickColor, 0x008F9BA8)
-	textCol := parseHexColorBGR(nt.RulerTextColor, 0x004B3F35)
-	centerCol := parseHexColorBGR(nt.RulerCenterColor, 0x00B86600)
+	bgCol := parseHexColorBGR(nt.RulerBgColor, 0x00FFFFFF)
+	borderCol := parseHexColorBGR(nt.RulerBorderColor, 0x008B7464)
+	tickCol := parseHexColorBGR(nt.RulerTickColor, 0x00D84E1D)
+	textCol := parseHexColorBGR(nt.RulerTextColor, 0x00160D09)
+	centerCol := parseHexColorBGR(nt.RulerCenterColor, 0x002626DC)
+	medCol := blendBGR(tickCol, textCol, 45)
 
 	bgBrush, _, _ := procCreateSolidBrush.Call(bgCol)
 	if bgBrush != 0 {
@@ -210,67 +251,69 @@ func paintBottomRulerGDI(memDC uintptr, rulerRC rect, dpi uint32, nt theme.Nativ
 		procDeleteObject.Call(bgBrush)
 	}
 
-	penBorder, _, _ := procCreatePen.Call(psSolid, 1, borderCol)
-	penMinor, _, _ := procCreatePen.Call(psSolid, 1, borderCol)
-	penMedium, _, _ := procCreatePen.Call(psSolid, 1, tickCol)
-	penMajor, _, _ := procCreatePen.Call(psSolid, 1, textCol)
-	penCenter, _, _ := procCreatePen.Call(psSolid, max(1, uintptr(scaleDIP(1, dpi))), centerCol)
+	borderBrush, _, _ := procCreateSolidBrush.Call(borderCol)
+	minorBrush, _, _ := procCreateSolidBrush.Call(tickCol)
+	medBrush, _, _ := procCreateSolidBrush.Call(medCol)
+	majorBrush, _, _ := procCreateSolidBrush.Call(textCol)
+	centerBrush, _, _ := procCreateSolidBrush.Call(centerCol)
 	defer func() {
-		for _, p := range []uintptr{penBorder, penMinor, penMedium, penMajor, penCenter} {
-			if p != 0 {
-				procDeleteObject.Call(p)
+		for _, b := range []uintptr{borderBrush, minorBrush, medBrush, majorBrush, centerBrush} {
+			if b != 0 {
+				procDeleteObject.Call(b)
 			}
 		}
 	}()
 
 	x0 := int(rulerRC.Left)
+	x1 := x0 + rw
 	topY := int(rulerRC.Top)
 	botY := int(rulerRC.Bottom)
 
-	// Top & bottom subtle borders
-	if penBorder != 0 {
-		oldP, _, _ := procSelectObject.Call(memDC, penBorder)
-		procMoveToEx.Call(memDC, uintptr(x0), uintptr(topY), 0)
-		procLineTo.Call(memDC, uintptr(x0+rw), uintptr(topY))
-		procMoveToEx.Call(memDC, uintptr(x0), uintptr(botY-1), 0)
-		procLineTo.Call(memDC, uintptr(x0+rw), uintptr(botY-1))
-		procSelectObject.Call(memDC, oldP)
+	borderThick := max(1, scaleDIP(1, dpi))
+	fillSolidRect(memDC, borderBrush, x0, topY, x1, topY+borderThick)
+	fillSolidRect(memDC, borderBrush, x0, botY-borderThick, x1, botY)
+
+	tickTop := topY + borderThick
+	minorLen := max(4, scaleDIP(6, dpi))
+	medLen := max(7, scaleDIP(10, dpi))
+	majLen := max(9, scaleDIP(13, dpi))
+	centerLen := max(10, scaleDIP(14, dpi))
+
+	minorW := max(1, scaleDIP(1, dpi))
+	medW := max(2, scaleDIP(2, dpi))
+	majW := max(3, scaleDIP(3, dpi))
+	centerW := max(4, scaleDIP(4, dpi))
+	if rw >= 900 {
+		minorW = max(2, scaleDIP(2, dpi))
+		medW = max(3, scaleDIP(3, dpi))
+		majW = max(4, scaleDIP(4, dpi))
+		centerW = max(5, scaleDIP(5, dpi))
 	}
 
-	minorLen := max(3, scaleDIP(4, dpi))
-	medLen := max(5, scaleDIP(7, dpi))
-	majLen := max(7, scaleDIP(10, dpi))
-
 	// 0.1 distance fine ticks (100 subdivisions across full screen when wide enough)
-	if rw >= 750 && penMinor != 0 {
-		oldP, _, _ := procSelectObject.Call(memDC, penMinor)
+	if rw >= 600 && minorBrush != 0 {
 		for k := 1; k < 100; k++ {
 			if k%5 == 0 {
 				continue
 			}
 			tx := x0 + (k*rw+50)/100
-			procMoveToEx.Call(memDC, uintptr(tx), uintptr(topY+1), 0)
-			procLineTo.Call(memDC, uintptr(tx), uintptr(topY+1+minorLen))
+			drawRulerTickBar(memDC, minorBrush, tx, x0, x1, tickTop, minorLen, minorW)
 		}
-		procSelectObject.Call(memDC, oldP)
 	}
 
 	// 0.5 distance half ticks (j = 1, 3, ..., 19 out of 20)
-	if penMedium != 0 {
-		oldP, _, _ := procSelectObject.Call(memDC, penMedium)
+	if medBrush != 0 {
 		for j := 1; j < 20; j += 2 {
 			tx := x0 + (j*rw+10)/20
-			procMoveToEx.Call(memDC, uintptr(tx), uintptr(topY+1), 0)
-			procLineTo.Call(memDC, uintptr(tx), uintptr(topY+1+medLen))
+			drawRulerTickBar(memDC, medBrush, tx, x0, x1, tickTop, medLen, medW)
 		}
-		procSelectObject.Call(memDC, oldP)
 	}
 
-	// 0..10 major ticks & crisp numbers
+	// 0..10 major ticks & crisp bold numbers
 	fontFace, _ := syscall.UTF16PtrFromString("Segoe UI")
-	fontH := -max(9, scaleDIP(10, dpi))
+	fontH := -max(11, scaleDIP(12, dpi))
 	hFontReg, _, _ := procCreateFontW.Call(
-		uintptr(int32(fontH)), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, cleartypeQuality, 0, uintptr(unsafe.Pointer(fontFace)),
+		uintptr(int32(fontH)), 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, cleartypeQuality, 0, uintptr(unsafe.Pointer(fontFace)),
 	)
 	defer func() {
 		if hFontReg != 0 {
@@ -289,42 +332,37 @@ func paintBottomRulerGDI(memDC uintptr, rulerRC rect, dpi uint32, nt theme.Nativ
 
 	for i := 0; i <= 10; i++ {
 		tx := x0 + StageTickX(rw, i)
-		pen := penMajor
+		brush := majorBrush
 		txtColor := textCol
+		tickW := majW
+		tickLen := majLen
 		if i == 5 {
-			pen = penCenter
+			brush = centerBrush
 			txtColor = centerCol
+			tickW = centerW
+			tickLen = centerLen
 		}
-		if pen != 0 {
-			oldP, _, _ := procSelectObject.Call(memDC, pen)
-			procMoveToEx.Call(memDC, uintptr(tx), uintptr(topY), 0)
-			procLineTo.Call(memDC, uintptr(tx), uintptr(topY+majLen))
-			if i == 5 && scaleDIP(1, dpi) >= 2 {
-				procMoveToEx.Call(memDC, uintptr(tx+1), uintptr(topY), 0)
-				procLineTo.Call(memDC, uintptr(tx+1), uintptr(topY+majLen))
-			}
-			procSelectObject.Call(memDC, oldP)
-		}
+		drawRulerTickBar(memDC, brush, tx, x0, x1, tickTop, tickLen, tickW)
 
 		if hFontReg != 0 {
 			procSetTextColor.Call(memDC, txtColor)
 			lbl := strconv.Itoa(i)
 			lPtr, _ := syscall.UTF16PtrFromString(lbl)
-			lblTop := int32(topY + majLen - scaleDIP(1, dpi))
-			lblBot := int32(botY - 1)
+			lblTop := int32(tickTop + majLen - scaleDIP(2, dpi))
+			lblBot := int32(botY - borderThick)
 			var lRC rect
 			flags := uintptr(dtVCenter | dtSingleLine | dtNoPrefix)
 			switch i {
 			case 0:
-				pad := int32(scaleDIP(3, dpi))
-				lRC = rect{Left: int32(x0) + pad, Top: lblTop, Right: int32(x0) + int32(scaleDIP(24, dpi)), Bottom: lblBot}
+				pad := int32(scaleDIP(4, dpi))
+				lRC = rect{Left: int32(x0) + pad, Top: lblTop, Right: int32(x0) + int32(scaleDIP(28, dpi)), Bottom: lblBot}
 				flags |= dtLeft
 			case 10:
-				pad := int32(scaleDIP(3, dpi))
-				lRC = rect{Left: int32(x0+rw) - int32(scaleDIP(28, dpi)), Top: lblTop, Right: int32(x0+rw) - pad, Bottom: lblBot}
+				pad := int32(scaleDIP(4, dpi))
+				lRC = rect{Left: int32(x0+rw) - int32(scaleDIP(32, dpi)), Top: lblTop, Right: int32(x0+rw) - pad, Bottom: lblBot}
 				flags |= dtRight
 			default:
-				halfSpan := int32(scaleDIP(14, dpi))
+				halfSpan := int32(scaleDIP(16, dpi))
 				lRC = rect{Left: int32(tx) - halfSpan, Top: lblTop, Right: int32(tx) + halfSpan, Bottom: lblBot}
 				flags |= dtCenter
 			}
@@ -390,7 +428,9 @@ func (w *Window) ensureOverlayWindowOnUI() uintptr {
 		return 0
 	}
 	w.overlayHWND = hwnd
-	configureOverlayWindowAffinity(hwnd)
+	if w.mgr != nil {
+		configureOverlayWindowAffinity(hwnd, w.mgr.Store().Preferences())
+	}
 	return hwnd
 }
 

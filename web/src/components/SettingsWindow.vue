@@ -1210,7 +1210,7 @@ async function onExportErrorLog() {
                 </span>
               </div>
               <div class="text-[11px] text-[var(--ddt-text-muted)]">
-                仅在进入游戏对战（角度/力度条出现时）自动展示，大厅、房间与结算页自动隐藏；不抢焦点、不污染截图
+                仅在进入游戏对战（角度/力度条出现时）自动展示，大厅、房间与结算页自动隐藏；全程不抢游戏焦点
               </div>
             </div>
             <input
@@ -1287,6 +1287,8 @@ async function onExportErrorLog() {
               @change="patchPref({ guides_show_labels: ($event.target as HTMLInputElement).checked })"
             />
           </label>
+
+          <component :is="edition.MeasureExtra" v-if="edition.MeasureExtra" :state="state" @notify="notify" />
         </section>
 
         <section class="space-y-4">
