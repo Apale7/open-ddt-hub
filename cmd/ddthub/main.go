@@ -34,7 +34,21 @@ func main() {
 	flag.Parse()
 
 	if *isLiveCanvas {
-		os.Exit(shell.RunLiveCanvas(*shmName, *parentPID))
+		lcDataDir := appruntime.DefaultDataDir()
+		diaglog.InitLiveCanvas(lcDataDir)
+		diaglog.SetBreadcrumb("live_canvas:boot")
+		exitCode := func() (code int) {
+			defer func() {
+				if r := recover(); r != nil {
+					stack := string(debug.Stack())
+					log.Printf("[live-canvas] FATAL PANIC at %s: %v\n%s", diaglog.CurrentBreadcrumb(), r, stack)
+					diaglog.AppendCrashEntry(lcDataDir, "live-canvas", fmt.Sprintf("panic: %v", r), stack)
+					code = 2
+				}
+			}()
+			return shell.RunLiveCanvas(*shmName, *parentPID)
+		}()
+		os.Exit(exitCode)
 	}
 
 	if *isWorker {

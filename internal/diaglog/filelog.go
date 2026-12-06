@@ -225,8 +225,17 @@ func ConfigureLogDir(dataDir string) {
 	workerLog.Configure(filepath.Join(dir, WorkerLogName), maxRollingFileBytes)
 }
 
-// InitWorker configures Go crash output and native SEH crash fallback for a --worker subprocess.
+// InitWorker configures Go crash output and native SEH/VCH crash fallback for a --worker subprocess.
 func InitWorker(dataDir string) {
+	initSubprocessCrash(dataDir, "worker")
+}
+
+// InitLiveCanvas configures Go crash output and native SEH/VCH crash fallback for a --live-canvas subprocess.
+func InitLiveCanvas(dataDir string) {
+	initSubprocessCrash(dataDir, "live-canvas")
+}
+
+func initSubprocessCrash(dataDir, role string) {
 	d := strings.TrimSpace(dataDir)
 	if d == "" {
 		return
@@ -234,7 +243,7 @@ func InitWorker(dataDir string) {
 	globalMu.Lock()
 	globalDir = d
 	globalMu.Unlock()
-	installCrashFile(d, "worker")
+	installCrashFile(d, role)
 }
 
 func installCrashFile(dataDir, role string) {

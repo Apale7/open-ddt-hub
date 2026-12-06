@@ -450,3 +450,117 @@ func TestLiveCanvasSharedMemoryAndCursorDraw(t *testing.T) {
 		t.Fatalf("ParseLiveCaptureResolution(unknown) = %dx%d", w, h)
 	}
 }
+
+func TestGDIWindowCapturerFallback(t *testing.T) {
+	const greenBGR = 0x0000FF00 // R=0, G=255, B=0
+	hw, cleanup := createSolidTestWindow(t, "GDIFallback", wsPopupShell|wsVisible, wsExToolWindowShell|wsExNoActivateShell, 0, 80, 80, 240, 144, greenBGR)
+	defer cleanup()
+	time.Sleep(80 * time.Millisecond)
+
+	var cap gdiWindowCapturer
+	defer cap.Close()
+	store := &liveFrameStore{}
+	got, err := cap.Capture(hw, store, "sess_gdi")
+	if err != nil || !got {
+		t.Fatalf("gdiWindowCapturer.Capture failed: got=%v err=%v", got, err)
+	}
+	var fw, fh int
+	var sid string
+	var r, g, b byte
+	ok := store.ReadFrame(func(pix []byte, w, h int, _ uint64, target string) {
+		fw, fh, sid = w, h, target
+		off := ((h/2)*w + (w / 2)) * 4
+		b, g, r = pix[off+0], pix[off+1], pix[off+2]
+	})
+	if !ok || fw != 240 || fh != 144 || sid != "sess_gdi" || r != 0 || g != 255 || b != 0 {
+		t.Fatalf("unexpected GDI captured frame: ok=%v %dx%d sid=%q rgb=(%d,%d,%d)", ok, fw, fh, sid, r, g, b)
+	}
+}
+
+func TestLiveCanvasCaptureTargetStatusAndDowngradeLadder(t *testing.T) {
+	shmName := fmt.Sprintf("Local\\DDTHubTestLiveCapIPC_%d", time.Now().UnixNano())
+	writer, err := createLiveCanvasChannel(shmName)
+	if err != nil {
+		t.Fatalf("createLiveCanvasChannel: %v", err)
+	}
+	defer writer.Close()
+	reader, err := openLiveCanvasChannel(shmName)
+	if err != nil {
+		t.Fatalf("openLiveCanvasChannel: %v", err)
+	}
+	defer reader.Close()
+
+	// 1. Target HWND + mode + sessionID round-trip across SHM
+	writer.SetCaptureTarget(0x12345, "sess_target_1", liveCaptureModeWGCWARP, true)
+	gotHW, gotSID, gotMode, enabled := reader.ReadCaptureTarget()
+	if !enabled || gotHW != 0x12345 || gotSID != "sess_target_1" || gotMode != liveCaptureModeWGCWARP {
+		t.Fatalf("unexpected ReadCaptureTarget: enabled=%v hw=0x%X sid=%q mode=%d", enabled, gotHW, gotSID, gotMode)
+	}
+
+	// 2. Capture status + session-tagged frame round-trip across SHM
+	reader.SetCaptureStatus(true, true, liveCaptureBackendGDI, "")
+	run, bl, backend, errTxt, seq := writer.CaptureStatus()
+	if !run || !bl || backend != liveCaptureBackendGDI || errTxt != "" || seq == 0 {
+		t.Fatalf("unexpected CaptureStatus: run=%v bl=%v backend=%d err=%q seq=%d", run, bl, backend, errTxt, seq)
+	}
+	pix := make([]byte, 8*4*4)
+	pix[0], pix[1], pix[2], pix[3] = 0xAA, 0xBB, 0xCC, 0xFF
+	reader.PublishBGRAForSession(pix, 8, 4, "sess_target_1")
+	var gotW, gotH int
+	var gotFrameSID string
+	var gotB, gotG, gotR byte
+	ok := writer.ReadActiveFrame(func(p []byte, w, h int, _ uint64, sid string) {
+		gotW, gotH, gotFrameSID = w, h, sid
+		gotB, gotG, gotR = p[0], p[1], p[2]
+	})
+	if !ok || gotW != 8 || gotH != 4 || gotFrameSID != "sess_target_1" || gotB != 0xAA || gotG != 0xBB || gotR != 0xCC {
+		t.Fatalf("unexpected ReadActiveFrame: ok=%v %dx%d sid=%q bgr=%02X%02X%02X", ok, gotW, gotH, gotFrameSID, gotB, gotG, gotR)
+	}
+
+	// 3. Supervisor crash downgrade ladder: wgc_hw -> wgc_warp -> gdi -> max 3 GDI retries -> stop
+	host := newLiveCanvasHost(nil)
+	host.wantRunning = true
+	respawn, _, next := host.recordUnexpectedExitLocked(liveCaptureModeWGCHW, "exit code 2")
+	if !respawn || next != liveCaptureModeWGCWARP {
+		t.Fatalf("expected downgrade wgc_hw -> wgc_warp, got respawn=%v next=%d", respawn, next)
+	}
+	respawn, _, next = host.recordUnexpectedExitLocked(liveCaptureModeWGCWARP, "exit code 2")
+	if !respawn || next != liveCaptureModeGDI {
+		t.Fatalf("expected downgrade wgc_warp -> gdi, got respawn=%v next=%d", respawn, next)
+	}
+	for i := 1; i <= 3; i++ {
+		respawn, _, next = host.recordUnexpectedExitLocked(liveCaptureModeGDI, "exit code 2")
+		if !respawn || next != liveCaptureModeGDI {
+			t.Fatalf("expected GDI retry %d, got respawn=%v next=%d", i, respawn, next)
+		}
+	}
+	respawn, _, _ = host.recordUnexpectedExitLocked(liveCaptureModeGDI, "exit code 2")
+	if respawn || host.lastErr == "" {
+		t.Fatalf("expected GDI retries exhausted with error, got respawn=%v lastErr=%q", respawn, host.lastErr)
+	}
+}
+
+func TestWGCWarpDriverInit(t *testing.T) {
+	if !ProbeWGCCapabilities().Supported {
+		t.Skip("WGC not supported on this OS")
+	}
+	done := make(chan error, 1)
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		eng, err := newWGCEngineOnMTAWithDriver(true)
+		if err != nil {
+			done <- err
+			return
+		}
+		defer eng.Close()
+		if !eng.usedWarp {
+			done <- fmt.Errorf("expected usedWarp=true when preferWarp=true")
+			return
+		}
+		done <- nil
+	}()
+	if err := <-done; err != nil {
+		t.Fatalf("WARP WGC init failed: %v", err)
+	}
+}

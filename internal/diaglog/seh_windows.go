@@ -14,14 +14,16 @@ import (
 )
 
 const (
-	exceptionContinueSearch             = 0
-	getModuleHandleExFlagUnchangedRef   = 0x00000002
-	getModuleHandleExFlagFromAddress    = 0x00000004
-	fileAppendData                      = 0x00000004
-	fileShareRead                       = 0x00000001
-	fileShareWrite                      = 0x00000002
-	openAlways                          = 4
-	fileAttributeNormal                 = 0x00000080
+	exceptionContinueSearch           = 0
+	getModuleHandleExFlagUnchangedRef = 0x00000002
+	getModuleHandleExFlagFromAddress  = 0x00000004
+	fileAppendData                    = 0x00000004
+	fileShareRead                     = 0x00000001
+	fileShareWrite                    = 0x00000002
+	fileShareDelete                   = 0x00000004
+	openAlways                        = 4
+	fileAttributeNormal               = 0x00000080
+	stdErrorHandleDL                  = ^uintptr(11) // -12 (STD_ERROR_HANDLE)
 )
 
 type exceptionPointers struct {
@@ -42,6 +44,10 @@ type exceptionRecord struct {
 var (
 	modKernel32DL                 = syscall.NewLazyDLL("kernel32.dll")
 	procSetUnhandledExceptionFilt = modKernel32DL.NewProc("SetUnhandledExceptionFilter")
+	procGetStdHandleDL            = modKernel32DL.NewProc("GetStdHandle")
+	procSetStdHandleDL            = modKernel32DL.NewProc("SetStdHandle")
+	procGetHandleInformationDL    = modKernel32DL.NewProc("GetHandleInformation")
+	procGetFileTypeDL             = modKernel32DL.NewProc("GetFileType")
 	procGetModuleHandleExW        = modKernel32DL.NewProc("GetModuleHandleExW")
 	procGetModuleFileNameW        = modKernel32DL.NewProc("GetModuleFileNameW")
 	procCreateFileW               = modKernel32DL.NewProc("CreateFileW")
@@ -70,6 +76,49 @@ func CurrentBreadcrumb() string {
 	return "unknown"
 }
 
+func isValidWinHandle(h uintptr) bool {
+	if h == 0 || h == ^uintptr(0) {
+		return false
+	}
+	var flags uint32
+	if r, _, _ := procGetHandleInformationDL.Call(h, uintptr(unsafe.Pointer(&flags))); r == 0 {
+		return false
+	}
+	ft, _, _ := procGetFileTypeDL.Call(h)
+	return ft != 0
+}
+
+// bindInvalidStdErrToCrashFile redirects Windows STD_ERROR_HANDLE to crashPath ONLY when the process
+// has no valid stderr handle (the normal case for -H=windowsgui executables launched from Explorer).
+// Go's runtime.winthrow() writes native Windows DLL crash traces (Exception 0x..., PC, goroutine stacks,
+// and registers) via write1(2) -> GetStdHandle(STD_ERROR_HANDLE) while skipping debug.SetCrashOutput's
+// crashFD because winthrow does not increment g0.m.dying. Binding STD_ERROR_HANDLE to a non-inheritable
+// append handle on crash.log ensures those native crash dumps are captured with zero callback overhead.
+func bindInvalidStdErrToCrashFile(crashPtr *uint16) {
+	if crashPtr == nil {
+		return
+	}
+	cur, _, _ := procGetStdHandleDL.Call(stdErrorHandleDL)
+	if isValidWinHandle(cur) {
+		return
+	}
+	hFile, _, _ := procCreateFileW.Call(
+		uintptr(unsafe.Pointer(crashPtr)),
+		fileAppendData,
+		fileShareRead|fileShareWrite|fileShareDelete,
+		0, // lpSecurityAttributes=NULL => bInheritHandle=FALSE (never leaked to child processes)
+		openAlways,
+		fileAttributeNormal,
+		0,
+	)
+	if hFile == 0 || hFile == ^uintptr(0) {
+		return
+	}
+	if ok, _, _ := procSetStdHandleDL.Call(stdErrorHandleDL, hFile); ok == 0 {
+		_, _, _ = procCloseHandleDL.Call(hFile)
+	}
+}
+
 func installNativeCrashFallback(crashPath, role string) {
 	if crashPath == "" {
 		return
@@ -81,22 +130,46 @@ func installNativeCrashFallback(crashPath, role string) {
 		}
 		sehCrashPtr = p16
 		sehRole = role
+		bindInvalidStdErrToCrashFile(p16)
 		sehCallback = syscall.NewCallback(unhandledExceptionFilter)
 		_, _, _ = procSetUnhandledExceptionFilt.Call(sehCallback)
 	})
+}
+
+func moduleFromAddress(addr uintptr) uintptr {
+	if addr == 0 {
+		return 0
+	}
+	var hMod uintptr
+	r, _, _ := procGetModuleHandleExW.Call(
+		getModuleHandleExFlagUnchangedRef|getModuleHandleExFlagFromAddress,
+		addr,
+		uintptr(unsafe.Pointer(&hMod)),
+	)
+	if r == 0 {
+		return 0
+	}
+	return hMod
 }
 
 func unhandledExceptionFilter(epPtr uintptr) uintptr {
 	defer func() {
 		_ = recover()
 	}()
-	if epPtr == 0 || sehCrashPtr == nil || !sehHandling.CompareAndSwap(false, true) {
+	if epPtr == 0 || sehCrashPtr == nil {
 		return exceptionContinueSearch
 	}
-
 	ep := (*exceptionPointers)(unsafe.Pointer(epPtr))
 	if ep == nil || ep.ExceptionRecord == nil {
 		return exceptionContinueSearch
+	}
+	writeNativeCrashRecord("NATIVE_SEH_CRASH", ep)
+	return exceptionContinueSearch
+}
+
+func writeNativeCrashRecord(kind string, ep *exceptionPointers) {
+	if ep == nil || ep.ExceptionRecord == nil || sehCrashPtr == nil || !sehHandling.CompareAndSwap(false, true) {
+		return
 	}
 	rec := ep.ExceptionRecord
 	code := rec.ExceptionCode
@@ -105,24 +178,16 @@ func unhandledExceptionFilter(epPtr uintptr) uintptr {
 	modName := "<unknown>"
 	var modBase uintptr
 	var rva uintptr
-	if addr != 0 {
-		var hMod uintptr
-		r, _, _ := procGetModuleHandleExW.Call(
-			getModuleHandleExFlagUnchangedRef|getModuleHandleExFlagFromAddress,
-			addr,
-			uintptr(unsafe.Pointer(&hMod)),
-		)
-		if r != 0 && hMod != 0 {
-			modBase = hMod
-			if addr >= hMod {
-				rva = addr - hMod
-			}
-			var pathBuf [512]uint16
-			n, _, _ := procGetModuleFileNameW.Call(hMod, uintptr(unsafe.Pointer(&pathBuf[0])), uintptr(len(pathBuf)))
-			if n > 0 && int(n) < len(pathBuf) {
-				full := syscall.UTF16ToString(pathBuf[:n])
-				modName = filepath.Base(full) + " (" + SanitizeLine(full, 200) + ")"
-			}
+	if hMod := moduleFromAddress(addr); hMod != 0 {
+		modBase = hMod
+		if addr >= hMod {
+			rva = addr - hMod
+		}
+		var pathBuf [512]uint16
+		n, _, _ := procGetModuleFileNameW.Call(hMod, uintptr(unsafe.Pointer(&pathBuf[0])), uintptr(len(pathBuf)))
+		if n > 0 && int(n) < len(pathBuf) {
+			full := syscall.UTF16ToString(pathBuf[:n])
+			modName = filepath.Base(full) + " (" + SanitizeLine(full, 200) + ")"
 		}
 	}
 
@@ -139,12 +204,12 @@ func unhandledExceptionFilter(epPtr uintptr) uintptr {
 	}
 
 	msg := fmt.Sprintf(
-		"=== [%s] NATIVE_SEH_CRASH role=%s pid=%d breadcrumb=%s ===\n"+
+		"=== [%s] %s role=%s pid=%d breadcrumb=%s ===\n"+
 			"exception=0x%08X (%s) flags=0x%X addr=0x%X%s\n"+
 			"module=%s base=0x%X rva=0x%X\n"+
 			"=== END ===\n",
 		time.Now().Format("2006-01-02 15:04:05.000"),
-		sehRole, os.Getpid(), CurrentBreadcrumb(),
+		kind, sehRole, os.Getpid(), CurrentBreadcrumb(),
 		code, describeWinException(code), rec.ExceptionFlags, addr, extra,
 		modName, modBase, rva,
 	)
@@ -170,7 +235,6 @@ func unhandledExceptionFilter(epPtr uintptr) uintptr {
 		)
 		_, _, _ = procCloseHandleDL.Call(hFile)
 	}
-	return exceptionContinueSearch
 }
 
 func describeWinException(code uint32) string {

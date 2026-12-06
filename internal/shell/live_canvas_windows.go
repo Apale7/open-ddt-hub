@@ -3,6 +3,8 @@
 package shell
 
 import (
+	"bufio"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -16,6 +18,7 @@ import (
 	"time"
 	"unsafe"
 
+	"ddt-hub/internal/diaglog"
 	"ddt-hub/internal/flashhost"
 	"ddt-hub/internal/worker"
 )
@@ -24,7 +27,7 @@ const (
 	liveCanvasWindowClass = "DDTHubLiveCanvasWindow"
 	liveCanvasWindowTitle = "直播画布"
 
-	liveCanvasHeaderSize = 512
+	liveCanvasHeaderSize = 1024
 	liveCanvasMaxW       = 1500
 	liveCanvasMaxH       = 900
 	liveCanvasSlotBytes  = liveCanvasMaxW * liveCanvasMaxH * 4
@@ -306,7 +309,7 @@ func (d *liveCursorDrawer) Draw(memDC uintptr, tipX, tipY int, hCursor uintptr, 
 	drawFallbackVectorCursor(memDC, tipX, tipY, scale)
 }
 
-// liveCanvasHeader sits at offset 0 of the cross-process shared memory mapping (<= 512 bytes).
+// liveCanvasHeader sits at offset 0 of the cross-process shared memory mapping (<= 1024 bytes).
 type liveCanvasHeader struct {
 	Shutdown      int32
 	DarkTitlebar  int32
@@ -332,8 +335,26 @@ type liveCanvasHeader struct {
 	FrameSeq      uint64
 	CanvasHWND    uint64
 	CanvasReady   int32
-	StatusLen     int32
-	StatusUTF8    [192]byte
+	StatusLen   int32
+	StatusUTF8  [192]byte
+
+	// Isolated capture target & supervisor control (written by main shell -> read by --live-canvas)
+	TargetHWND        uint64
+	CaptureMode       int32 // 0=wgc_hw, 1=wgc_warp, 2=gdi
+	BackdropWanted    int32
+	TargetSeq         uint32
+	TargetSessionLen  int32
+	TargetSessionUTF8 [48]byte
+
+	// Capture runtime status (written by --live-canvas -> read by main shell)
+	CaptureRunning    int32
+	CaptureBorderless int32
+	CaptureBackend    int32 // 0=none, 1=wgc_hw, 2=wgc_warp, 3=gdi
+	CaptureStateSeq   uint32
+	CaptureErrLen     int32
+	CaptureErrUTF8    [192]byte
+	FrameSessionLen   int32
+	FrameSessionUTF8  [48]byte
 }
 
 // liveCanvasChannel wraps a double-buffered Windows shared memory section transferring
@@ -475,6 +496,163 @@ func (c *liveCanvasChannel) IsCanvasReady() bool {
 	return atomic.LoadInt32(&hdr.CanvasReady) != 0
 }
 
+func (c *liveCanvasChannel) IsShutdownRequested() bool {
+	if c == nil {
+		return true
+	}
+	c.mu.Lock()
+	hdr := c.hdr
+	c.mu.Unlock()
+	if hdr == nil {
+		return true
+	}
+	return atomic.LoadInt32(&hdr.Shutdown) != 0
+}
+
+func (c *liveCanvasChannel) SetCaptureTarget(targetHWND uintptr, sessionID string, mode int32, backdropWanted bool) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	hdr := c.hdr
+	if hdr == nil {
+		c.mu.Unlock()
+		return
+	}
+	var bd int32
+	if backdropWanted {
+		bd = 1
+	}
+	sb := []byte(sessionID)
+	if len(sb) > len(hdr.TargetSessionUTF8) {
+		sb = sb[:len(hdr.TargetSessionUTF8)]
+	}
+	copy(hdr.TargetSessionUTF8[:], sb)
+	atomic.StoreInt32(&hdr.TargetSessionLen, int32(len(sb)))
+	atomic.StoreUint64(&hdr.TargetHWND, uint64(targetHWND))
+	atomic.StoreInt32(&hdr.CaptureMode, mode)
+	atomic.StoreInt32(&hdr.BackdropWanted, bd)
+	atomic.AddUint32(&hdr.TargetSeq, 1)
+	hw := uintptr(atomic.LoadUint64(&hdr.CanvasHWND))
+	c.mu.Unlock()
+
+	if hw != 0 {
+		procPostMessageW.Call(hw, wmLiveCanvasWake, 0, 0)
+	}
+}
+
+func (c *liveCanvasChannel) ReadCaptureTarget() (hwnd uintptr, sessionID string, mode int32, enabled bool) {
+	if c == nil {
+		return 0, "", liveCaptureModeWGCHW, false
+	}
+	c.mu.Lock()
+	hdr := c.hdr
+	if hdr == nil || atomic.LoadInt32(&hdr.Shutdown) != 0 {
+		c.mu.Unlock()
+		return 0, "", liveCaptureModeWGCHW, false
+	}
+	hwnd = uintptr(atomic.LoadUint64(&hdr.TargetHWND))
+	mode = atomic.LoadInt32(&hdr.CaptureMode)
+	n := int(atomic.LoadInt32(&hdr.TargetSessionLen))
+	if n > len(hdr.TargetSessionUTF8) {
+		n = len(hdr.TargetSessionUTF8)
+	}
+	if n > 0 {
+		sessionID = string(hdr.TargetSessionUTF8[:n])
+	}
+	c.mu.Unlock()
+	return hwnd, sessionID, mode, true
+}
+
+func (c *liveCanvasChannel) SetCaptureStatus(running, borderless bool, backend int32, errText string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	hdr := c.hdr
+	if hdr == nil {
+		c.mu.Unlock()
+		return
+	}
+	var run, bl int32
+	if running {
+		run = 1
+	}
+	if borderless {
+		bl = 1
+	}
+	eb := []byte(errText)
+	if len(eb) > len(hdr.CaptureErrUTF8) {
+		eb = eb[:len(hdr.CaptureErrUTF8)]
+	}
+	copy(hdr.CaptureErrUTF8[:], eb)
+	atomic.StoreInt32(&hdr.CaptureErrLen, int32(len(eb)))
+	atomic.StoreInt32(&hdr.CaptureRunning, run)
+	atomic.StoreInt32(&hdr.CaptureBorderless, bl)
+	atomic.StoreInt32(&hdr.CaptureBackend, backend)
+	atomic.AddUint32(&hdr.CaptureStateSeq, 1)
+	c.mu.Unlock()
+}
+
+func (c *liveCanvasChannel) CaptureStatus() (running, borderless bool, backend int32, errText string, seq uint32) {
+	if c == nil {
+		return false, false, liveCaptureBackendNone, "", 0
+	}
+	c.mu.Lock()
+	hdr := c.hdr
+	if hdr == nil {
+		c.mu.Unlock()
+		return false, false, liveCaptureBackendNone, "", 0
+	}
+	seq = atomic.LoadUint32(&hdr.CaptureStateSeq)
+	running = atomic.LoadInt32(&hdr.CaptureRunning) != 0
+	borderless = atomic.LoadInt32(&hdr.CaptureBorderless) != 0
+	backend = atomic.LoadInt32(&hdr.CaptureBackend)
+	n := int(atomic.LoadInt32(&hdr.CaptureErrLen))
+	if n > len(hdr.CaptureErrUTF8) {
+		n = len(hdr.CaptureErrUTF8)
+	}
+	if n > 0 {
+		errText = string(hdr.CaptureErrUTF8[:n])
+	}
+	c.mu.Unlock()
+	return running, borderless, backend, errText, seq
+}
+
+// ReadActiveFrame safely invokes fn with the currently active top-down BGRA frame in shared memory.
+func (c *liveCanvasChannel) ReadActiveFrame(fn func(pixels []byte, fw, fh int, seq uint64, sessionID string)) bool {
+	if c == nil || fn == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	hdr := c.hdr
+	if hdr == nil || c.base == 0 {
+		return false
+	}
+	fw := int(atomic.LoadInt32(&hdr.FrameW))
+	fh := int(atomic.LoadInt32(&hdr.FrameH))
+	if fw <= 0 || fh <= 0 || fw > liveCanvasMaxW || fh > liveCanvasMaxH {
+		return false
+	}
+	slot := atomic.LoadUint32(&hdr.ActiveSlot) & 1
+	seq := atomic.LoadUint64(&hdr.FrameSeq)
+	var sid string
+	if n := int(atomic.LoadInt32(&hdr.FrameSessionLen)); n > 0 {
+		if n > len(hdr.FrameSessionUTF8) {
+			n = len(hdr.FrameSessionUTF8)
+		}
+		sid = string(hdr.FrameSessionUTF8[:n])
+	}
+	pix := c.slotBytes(slot)
+	need := fw * fh * 4
+	if len(pix) < need {
+		return false
+	}
+	fn(pix[:need], fw, fh, seq, sid)
+	return true
+}
+
 func (c *liveCanvasChannel) SetLayoutAndOptions(
 	mainHWND uintptr,
 	mainVisible bool,
@@ -591,6 +769,12 @@ func (c *liveCanvasChannel) SetCursorAndTargetState(cursorEnabled, hasTarget, is
 // PublishBGRA writes a top-down 32bpp BGRA frame into the inactive shared-memory slot
 // (downscaling cleanly if > 1500x900) and atomically swaps ActiveSlot + FrameSeq.
 func (c *liveCanvasChannel) PublishBGRA(src []byte, srcW, srcH int) {
+	c.PublishBGRAForSession(src, srcW, srcH, "")
+}
+
+// PublishBGRAForSession writes a top-down 32bpp BGRA frame tagged with sessionID into the inactive
+// shared-memory slot, wakes the canvas window, and optionally notifies mainHWND when backdrop mirroring is enabled.
+func (c *liveCanvasChannel) PublishBGRAForSession(src []byte, srcW, srcH int, sessionID string) {
 	if c == nil {
 		return
 	}
@@ -603,11 +787,19 @@ func (c *liveCanvasChannel) PublishBGRA(src []byte, srcW, srcH int) {
 	if srcW <= 0 || srcH <= 0 || len(src) < srcW*srcH*4 {
 		atomic.StoreInt32(&hdr.FrameW, 0)
 		atomic.StoreInt32(&hdr.FrameH, 0)
+		atomic.StoreInt32(&hdr.FrameSessionLen, 0)
 		atomic.AddUint64(&hdr.FrameSeq, 1)
 		hw := uintptr(atomic.LoadUint64(&hdr.CanvasHWND))
+		var mainHW uintptr
+		if atomic.LoadInt32(&hdr.BackdropWanted) != 0 {
+			mainHW = uintptr(atomic.LoadUint64(&hdr.MainHWND))
+		}
 		c.mu.Unlock()
 		if hw != 0 {
 			procPostMessageW.Call(hw, wmLiveCanvasWake, 0, 0)
+		}
+		if mainHW != 0 {
+			procPostMessageW.Call(mainHW, wmShellLiveFrame, 0, 0)
 		}
 		return
 	}
@@ -615,15 +807,28 @@ func (c *liveCanvasChannel) PublishBGRA(src []byte, srcW, srcH int) {
 	nextSlot := 1 - (atomic.LoadUint32(&hdr.ActiveSlot) & 1)
 	dst := c.slotBytes(nextSlot)
 	outW, outH := copyFitBGRA(dst, src, srcW, srcH, liveCanvasMaxW, liveCanvasMaxH)
+	sb := []byte(sessionID)
+	if len(sb) > len(hdr.FrameSessionUTF8) {
+		sb = sb[:len(hdr.FrameSessionUTF8)]
+	}
+	copy(hdr.FrameSessionUTF8[:], sb)
+	atomic.StoreInt32(&hdr.FrameSessionLen, int32(len(sb)))
 	atomic.StoreInt32(&hdr.FrameW, int32(outW))
 	atomic.StoreInt32(&hdr.FrameH, int32(outH))
 	atomic.StoreUint32(&hdr.ActiveSlot, nextSlot)
 	atomic.AddUint64(&hdr.FrameSeq, 1)
 	hw := uintptr(atomic.LoadUint64(&hdr.CanvasHWND))
+	var mainHW uintptr
+	if atomic.LoadInt32(&hdr.BackdropWanted) != 0 {
+		mainHW = uintptr(atomic.LoadUint64(&hdr.MainHWND))
+	}
 	c.mu.Unlock()
 
 	if hw != 0 {
 		procPostMessageW.Call(hw, wmLiveCanvasWake, 0, 0)
+	}
+	if mainHW != 0 {
+		procPostMessageW.Call(mainHW, wmShellLiveFrame, 0, 0)
 	}
 }
 
@@ -702,9 +907,10 @@ func hideFromTaskbarViaITaskbarList(hwnd uintptr) {
 }
 
 type liveCanvasApp struct {
-	ch     *liveCanvasChannel
-	hwnd   uintptr
-	cursor *liveCursorDrawer
+	ch      *liveCanvasChannel
+	hwnd    uintptr
+	cursor  *liveCursorDrawer
+	capCtrl *liveMirrorController
 
 	curCanvasW int
 	curCanvasH int
@@ -717,6 +923,7 @@ type liveCanvasApp struct {
 	hasPos     bool
 
 	lastLayoutSeq  uint32
+	lastTargetSeq  uint32
 	lastFrameSeq   uint64
 	lastCurShown   bool
 	lastCurX       int
@@ -846,6 +1053,44 @@ func RunLiveCanvas(shmName string, parentPID int) int {
 		go watchParentPID(parentPID, hwnd, ch)
 	}
 
+	// Run WGC / WARP / GDI capture strictly inside this isolated --live-canvas subprocess so any
+	// OS/driver-level graphics capture fault can never crash the main shell or running game sessions.
+	localFrames := &liveFrameStore{}
+	var capCtrl *liveMirrorController
+	capCtrl = newLiveMirrorController(
+		localFrames,
+		func() liveMirrorTarget {
+			targetHW, targetSID, mode, ok := ch.ReadCaptureTarget()
+			if !ok {
+				return liveMirrorTarget{Enabled: false}
+			}
+			return liveMirrorTarget{
+				Enabled:   true,
+				Mode:      mode,
+				SessionID: targetSID,
+				HWND:      targetHW,
+			}
+		},
+		func() {
+			wrote := localFrames.ReadFrame(func(pix []byte, fw, fh int, _ uint64, sid string) {
+				ch.PublishBGRAForSession(pix, fw, fh, sid)
+			})
+			if !wrote {
+				ch.PublishBGRAForSession(nil, 0, 0, "")
+			}
+		},
+		func() {
+			if capCtrl == nil {
+				return
+			}
+			rt := capCtrl.RuntimeState()
+			ch.SetCaptureStatus(rt.Running, rt.Borderless, rt.Backend, rt.LastError)
+		},
+	)
+	app.capCtrl = capCtrl
+	capCtrl.Start()
+	defer capCtrl.Stop()
+
 	procSetTimerLC.Call(hwnd, liveCanvasTimerID, liveCanvasTimerMS, 0)
 	defer procKillTimerLC.Call(hwnd, liveCanvasTimerID)
 
@@ -868,8 +1113,8 @@ func watchParentPID(pid int, hwnd uintptr, ch *liveCanvasChannel) {
 	}
 	defer procCloseHandleLC.Call(hProc)
 	procWaitForSingleObjLC.Call(hProc, infiniteWaitLC)
-	if ch != nil && ch.hdr != nil {
-		atomic.StoreInt32(&ch.hdr.Shutdown, 1)
+	if ch != nil {
+		ch.RequestShutdown()
 	}
 	if hwnd != 0 {
 		procPostMessageW.Call(hwnd, wmLiveCanvasShutdown, 0, 0)
@@ -1055,6 +1300,13 @@ func (a *liveCanvasApp) tick() {
 		a.syncPlacement(false)
 	}
 
+	if a.capCtrl != nil {
+		if tSeq := atomic.LoadUint32(&hdr.TargetSeq); tSeq != a.lastTargetSeq {
+			a.lastTargetSeq = tSeq
+			a.capCtrl.Nudge()
+		}
+	}
+
 	needPaint := false
 	fSeq := atomic.LoadUint64(&hdr.FrameSeq)
 	if fSeq != a.lastFrameSeq {
@@ -1137,16 +1389,10 @@ func (a *liveCanvasApp) paintToDC(hdc uintptr) {
 	gt := (ch - gh) / 2
 	dstRC := rect{Left: int32(gl), Top: int32(gt), Right: int32(gl + gw), Bottom: int32(gt + gh)}
 
-	hdr := a.ch.hdr
-	slot := atomic.LoadUint32(&hdr.ActiveSlot) & 1
-	fw := int(atomic.LoadInt32(&hdr.FrameW))
-	fh := int(atomic.LoadInt32(&hdr.FrameH))
-
 	painted := false
-	if fw > 0 && fh > 0 && fw <= liveCanvasMaxW && fh <= liveCanvasMaxH {
-		pix := a.ch.slotBytes(slot)
-		painted = paintLiveFrameGDI(memDC, dstRC, pix[:fw*fh*4], fw, fh)
-	}
+	a.ch.ReadActiveFrame(func(pix []byte, fw, fh int, _ uint64, _ string) {
+		painted = paintLiveFrameGDI(memDC, dstRC, pix, fw, fh)
+	})
 
 	if painted {
 		if a.curShowNow {
@@ -1243,13 +1489,121 @@ func liveCanvasWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 	return r
 }
 
-// liveCanvasHost owns the shared-memory channel and isolated --live-canvas subprocess lifecycle.
+type liveCanvasOutputCapture struct {
+	mu       sync.Mutex
+	lastLine string
+	done     chan struct{}
+}
+
+func startLiveCanvasOutputCapture(pid int, outR *os.File) *liveCanvasOutputCapture {
+	done := make(chan struct{})
+	c := &liveCanvasOutputCapture{done: done}
+	if outR == nil {
+		close(done)
+		return c
+	}
+	mirrorStderr := isUsableStdHandle(os.Stderr)
+	go func() {
+		defer close(done)
+		defer outR.Close()
+		sc := bufio.NewScanner(outR)
+		sc.Buffer(make([]byte, 0, 16*1024), 256*1024)
+		for sc.Scan() {
+			raw := sc.Text()
+			if mirrorStderr {
+				_, _ = os.Stderr.WriteString(raw + "\n")
+			}
+			clean := diaglog.SanitizeLine(raw, 300)
+			if clean == "" {
+				continue
+			}
+			diaglog.RecordEvent("[live-canvas pid=%d] %s", pid, clean)
+			c.mu.Lock()
+			if c.lastLine == "" || strings.Contains(strings.ToLower(clean), "exception") ||
+				strings.Contains(strings.ToLower(clean), "panic") ||
+				strings.Contains(strings.ToLower(clean), "fatal") ||
+				strings.Contains(strings.ToLower(clean), "failed") ||
+				!strings.Contains(strings.ToLower(c.lastLine), "exception") {
+				c.lastLine = clean
+			}
+			c.mu.Unlock()
+		}
+	}()
+	return c
+}
+
+func (c *liveCanvasOutputCapture) Wait(timeout time.Duration) {
+	if c == nil || c.done == nil {
+		return
+	}
+	select {
+	case <-c.done:
+	case <-time.After(timeout):
+	}
+}
+
+func (c *liveCanvasOutputCapture) LastLine() string {
+	if c == nil {
+		return ""
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lastLine
+}
+
+func startLiveCanvasCmd(exePath, shmName string) (*exec.Cmd, *os.File, error) {
+	tryStart := func(withPipe bool) (*exec.Cmd, *os.File, error) {
+		cmd := exec.Command(exePath,
+			"--live-canvas",
+			"--shm", shmName,
+			"--parent-pid", strconv.Itoa(os.Getpid()),
+		)
+		cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindowFlag}
+		var outR, outW *os.File
+		if withPipe {
+			if r, w, pErr := os.Pipe(); pErr == nil {
+				outR, outW = r, w
+				cmd.Stdout = outW
+				cmd.Stderr = outW
+			}
+		}
+		err := cmd.Start()
+		if outW != nil {
+			_ = outW.Close()
+		}
+		if err != nil {
+			if outR != nil {
+				_ = outR.Close()
+			}
+			return nil, nil, err
+		}
+		return cmd, outR, nil
+	}
+
+	cmd, outR, err := tryStart(true)
+	if err == nil {
+		return cmd, outR, nil
+	}
+	if errors.Is(err, errInvalidHandle) {
+		return tryStart(false)
+	}
+	return nil, nil, err
+}
+
+// liveCanvasHost owns the shared-memory channel and isolated --live-canvas subprocess lifecycle,
+// capturing its output and automatically downgrading capture backends (wgc_hw -> wgc_warp -> gdi) on crash.
 type liveCanvasHost struct {
 	mu          sync.Mutex
 	seq         uint64
 	ch          *liveCanvasChannel
 	cmd         *exec.Cmd
 	doneCh      chan struct{}
+	wantRunning bool
+	desiredMode atomic.Int32
+	gdiCrashes  int
+	lastExePath string
+	lastJob     *worker.ProcessJob
+	lastInitFn  func(ch *liveCanvasChannel)
 	lastErr     string
 	onStateDiff func()
 }
@@ -1258,8 +1612,44 @@ func newLiveCanvasHost(onStateDiff func()) *liveCanvasHost {
 	return &liveCanvasHost{onStateDiff: onStateDiff}
 }
 
+func (h *liveCanvasHost) DesiredMode() int32 {
+	if h == nil {
+		return liveCaptureModeWGCHW
+	}
+	return h.desiredMode.Load()
+}
+
+// RecordUnexpectedExitLocked updates capture mode/retry policy after an unexpected --live-canvas exit.
+// Returns (shouldRespawn, backoff, nextMode).
+func (h *liveCanvasHost) recordUnexpectedExitLocked(exitedMode int32, exitDesc string) (bool, time.Duration, int32) {
+	curDesired := h.desiredMode.Load()
+	if !h.wantRunning {
+		return false, 0, curDesired
+	}
+	if nextMode, ok := nextFallbackCaptureMode(exitedMode); ok {
+		if nextMode > curDesired {
+			h.desiredMode.Store(nextMode)
+			curDesired = nextMode
+		}
+		h.lastErr = ""
+		return true, 150 * time.Millisecond, curDesired
+	}
+	h.gdiCrashes++
+	if h.gdiCrashes <= 3 {
+		return true, time.Duration(h.gdiCrashes) * time.Second, curDesired
+	}
+	h.lastErr = fmt.Sprintf("直播画布采集进程异常退出（%s）", exitDesc)
+	return false, 0, curDesired
+}
+
 func (h *liveCanvasHost) EnsureRunning(exePath string, job *worker.ProcessJob, initFn func(ch *liveCanvasChannel)) error {
 	h.mu.Lock()
+	h.wantRunning = true
+	h.lastExePath = exePath
+	h.lastJob = job
+	if initFn != nil {
+		h.lastInitFn = initFn
+	}
 	if h.ch != nil {
 		ch := h.ch
 		h.mu.Unlock()
@@ -1277,6 +1667,8 @@ func (h *liveCanvasHost) EnsureRunning(exePath string, job *worker.ProcessJob, i
 		h.mu.Unlock()
 		return err
 	}
+	launchMode := h.desiredMode.Load()
+	atomic.StoreInt32(&ch.hdr.CaptureMode, launchMode)
 	if initFn != nil {
 		initFn(ch)
 	}
@@ -1290,20 +1682,22 @@ func (h *liveCanvasHost) EnsureRunning(exePath string, job *worker.ProcessJob, i
 		return nil
 	}
 
-	cmd := exec.Command(exePath,
-		"--live-canvas",
-		"--shm", shmName,
-		"--parent-pid", strconv.Itoa(os.Getpid()),
-	)
-	if err := cmd.Start(); err != nil {
+	cmd, outR, err := startLiveCanvasCmd(exePath, shmName)
+	if err != nil {
 		ch.Close()
 		h.lastErr = fmt.Sprintf("启动直播画布进程失败: %v", err)
 		h.mu.Unlock()
 		return err
 	}
-	if job != nil && cmd.Process != nil {
-		_ = job.AssignPID(cmd.Process.Pid)
+	pid := 0
+	if cmd.Process != nil {
+		pid = cmd.Process.Pid
 	}
+	if job != nil && pid > 0 {
+		_ = job.AssignPID(pid)
+	}
+	outCap := startLiveCanvasOutputCapture(pid, outR)
+	diaglog.RecordEvent("[live-canvas] spawned pid=%d mode=%s", pid, liveCaptureModeName(launchMode))
 
 	doneCh := make(chan struct{})
 	h.ch = ch
@@ -1313,42 +1707,109 @@ func (h *liveCanvasHost) EnsureRunning(exePath string, job *worker.ProcessJob, i
 	onDiff := h.onStateDiff
 	h.mu.Unlock()
 
-	// Brief readiness poll so UI immediately sees CanvasReady=true right after startup.
+	// Monitor canvas readiness and capture status updates from the isolated subprocess.
 	go func(c *liveCanvasChannel, done chan struct{}) {
-		deadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) {
+		lastReady := false
+		var lastSeq uint32
+		ticker := time.NewTicker(120 * time.Millisecond)
+		defer ticker.Stop()
+		for {
 			select {
 			case <-done:
 				return
-			default:
-			}
-			if c.IsCanvasReady() {
-				if onDiff != nil {
-					onDiff()
+			case <-ticker.C:
+				ready := c.IsCanvasReady()
+				_, _, _, _, stSeq := c.CaptureStatus()
+				if ready != lastReady || stSeq != lastSeq {
+					lastReady = ready
+					lastSeq = stSeq
+					if onDiff != nil {
+						onDiff()
+					}
 				}
-				return
 			}
-			time.Sleep(35 * time.Millisecond)
 		}
 	}(ch, doneCh)
 
-	go func(proc *exec.Cmd, c *liveCanvasChannel, done chan struct{}) {
-		_ = proc.Wait()
+	go func(proc *exec.Cmd, c *liveCanvasChannel, done chan struct{}, capOut *liveCanvasOutputCapture, runMode int32) {
+		waitErr := proc.Wait()
+		if capOut != nil {
+			capOut.Wait(350 * time.Millisecond)
+		}
 		close(done)
+
+		shutdownReq := c.IsShutdownRequested()
+		_, _, lastBackend, _, _ := c.CaptureStatus()
+		effectiveMode := runMode
+		switch lastBackend {
+		case liveCaptureBackendWGCWARP:
+			if effectiveMode < liveCaptureModeWGCWARP {
+				effectiveMode = liveCaptureModeWGCWARP
+			}
+		case liveCaptureBackendGDI:
+			effectiveMode = liveCaptureModeGDI
+		}
+		var respawn bool
+		var delay time.Duration
+		var nextMode int32
+		var respawnExe string
+		var respawnJob *worker.ProcessJob
+		var respawnInit func(ch *liveCanvasChannel)
+
 		h.mu.Lock()
-		if h.cmd == proc {
+		wasCurrent := (h.cmd == proc)
+		if wasCurrent {
 			h.cmd = nil
 			h.doneCh = nil
 			if h.ch == c {
 				h.ch.Close()
 				h.ch = nil
 			}
+			if !shutdownReq && h.wantRunning {
+				exitDesc := formatWorkerExitError(waitErr)
+				tail := ""
+				if capOut != nil {
+					tail = capOut.LastLine()
+				}
+				if tail != "" {
+					diaglog.RecordEvent("[live-canvas] unexpected exit (mode=%s): %s | last=%s", liveCaptureModeName(effectiveMode), exitDesc, tail)
+				} else {
+					diaglog.RecordEvent("[live-canvas] unexpected exit (mode=%s): %s", liveCaptureModeName(effectiveMode), exitDesc)
+				}
+				respawn, delay, nextMode = h.recordUnexpectedExitLocked(effectiveMode, exitDesc)
+				if respawn {
+					respawnExe = h.lastExePath
+					respawnJob = h.lastJob
+					respawnInit = h.lastInitFn
+					if nextMode != effectiveMode {
+						diaglog.RecordEvent("[live-capture] isolated canvas crashed in %s mode, auto-downgrading to %s",
+							liveCaptureModeName(effectiveMode), liveCaptureModeName(nextMode))
+					}
+				}
+			}
 		}
 		h.mu.Unlock()
+
 		if onDiff != nil {
 			onDiff()
 		}
-	}(cmd, ch, doneCh)
+		if respawn && respawnExe != "" {
+			time.AfterFunc(delay, func() {
+				h.mu.Lock()
+				stillWant := h.wantRunning && h.ch == nil
+				h.mu.Unlock()
+				if !stillWant {
+					return
+				}
+				if err := h.EnsureRunning(respawnExe, respawnJob, respawnInit); err != nil {
+					diaglog.RecordEvent("[live-canvas] auto-respawn (mode=%s) failed: %v", liveCaptureModeName(nextMode), err)
+				}
+				if onDiff != nil {
+					onDiff()
+				}
+			})
+		}
+	}(cmd, ch, doneCh, outCap, launchMode)
 
 	return nil
 }
@@ -1358,6 +1819,8 @@ func (h *liveCanvasHost) Stop() {
 		return
 	}
 	h.mu.Lock()
+	h.wantRunning = false
+	h.gdiCrashes = 0
 	ch := h.ch
 	cmd := h.cmd
 	doneCh := h.doneCh
@@ -1398,16 +1861,36 @@ func (h *liveCanvasHost) Channel() *liveCanvasChannel {
 	return ch
 }
 
-func (h *liveCanvasHost) Info() (active, ready bool, lastErr string) {
+type liveCanvasInfo struct {
+	Active            bool
+	Ready             bool
+	CaptureRunning    bool
+	CaptureBorderless bool
+	CaptureBackend    int32
+	LastError         string
+}
+
+func (h *liveCanvasHost) Info() liveCanvasInfo {
 	if h == nil {
-		return false, false, ""
+		return liveCanvasInfo{}
 	}
 	h.mu.Lock()
 	ch := h.ch
-	lastErr = h.lastErr
+	lastErr := h.lastErr
 	h.mu.Unlock()
 	if ch == nil {
-		return false, false, lastErr
+		return liveCanvasInfo{LastError: lastErr}
 	}
-	return true, ch.IsCanvasReady(), lastErr
+	run, bl, backend, capErr, _ := ch.CaptureStatus()
+	if lastErr == "" {
+		lastErr = capErr
+	}
+	return liveCanvasInfo{
+		Active:            true,
+		Ready:             ch.IsCanvasReady(),
+		CaptureRunning:    run,
+		CaptureBorderless: bl,
+		CaptureBackend:    backend,
+		LastError:         lastErr,
+	}
 }

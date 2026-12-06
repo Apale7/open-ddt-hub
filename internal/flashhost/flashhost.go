@@ -485,13 +485,31 @@ func nativePtr(addr uintptr) unsafe.Pointer {
 	return *(*unsafe.Pointer)(unsafe.Pointer(&addr))
 }
 
+//go:uintptrescapes
 func comCall(obj uintptr, slot int, args ...uintptr) uintptr {
+	if obj == 0 {
+		return ePointer
+	}
 	vtbl := *(*uintptr)(nativePtr(obj))
+	if vtbl == 0 {
+		return ePointer
+	}
 	fn := *(*uintptr)(unsafe.Add(nativePtr(vtbl), uintptr(slot)*unsafe.Sizeof(uintptr(0))))
-	all := make([]uintptr, 0, len(args)+1)
-	all = append(all, obj)
-	all = append(all, args...)
-	r, _, _ := syscall.SyscallN(fn, all...)
+	if fn == 0 {
+		return ePointer
+	}
+	var all [12]uintptr
+	n := len(args) + 1
+	if n <= len(all) {
+		all[0] = obj
+		copy(all[1:], args)
+		r, _, _ := syscall.SyscallN(fn, all[:n]...)
+		return r
+	}
+	dyn := make([]uintptr, 0, n)
+	dyn = append(dyn, obj)
+	dyn = append(dyn, args...)
+	r, _, _ := syscall.SyscallN(fn, dyn...)
 	return r
 }
 

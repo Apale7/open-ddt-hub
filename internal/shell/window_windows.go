@@ -1775,14 +1775,14 @@ func (w *Window) paintLightBackdropOnUI() {
 		procSelectObject.Call(memDC, oldF)
 	}
 
-	if st.Preferences.LiveCaptureEnabled && st.Preferences.LiveCaptureBackdrop && activeSess != nil && activeSess.Stage == "online" && w.mgr.LiveFrames() != nil {
+	if st.Preferences.LiveCaptureEnabled && st.Preferences.LiveCaptureBackdrop && activeSess != nil && activeSess.Stage == "online" {
 		lockedID := st.LiveCapture.LockedSessionID
-		w.mgr.LiveFrames().ReadFrame(func(pix []byte, fw, fh int, _ uint64, frameSID string) {
+		w.mgr.ReadLiveCaptureFrame(func(pix []byte, fw, fh int, _ uint64, frameSID string) {
 			if lockedID != "" {
 				if frameSID != lockedID {
 					return
 				}
-			} else if frameSID != activeSess.ID {
+			} else if frameSID != "" && frameSID != activeSess.ID {
 				return
 			}
 			paintLiveFrameGDI(memDC, gameRC, pix, fw, fh)

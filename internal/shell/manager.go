@@ -99,11 +99,12 @@ type AppState struct {
 	ProAppState
 }
 
-// LiveCaptureStatus reports WGC out-of-band live capture capability, fixed-size canvas status, and target state.
+// LiveCaptureStatus reports isolated live capture capability, fixed-size canvas status, and target state.
 type LiveCaptureStatus struct {
 	Supported       bool   `json:"supported"`
 	Borderless      bool   `json:"borderless"`
 	Running         bool   `json:"running"`
+	Backend         string `json:"backend,omitempty"`
 	CanvasReady     bool   `json:"canvas_ready"`
 	CanvasTitle     string `json:"canvas_title,omitempty"`
 	CanvasWidth     int    `json:"canvas_width,omitempty"`
@@ -219,9 +220,7 @@ type Manager struct {
 	activeSessionID            string
 	liveCaptureLockedSessionID string
 	lastStageLayout            StageLayoutInfo
-	liveFrames                 *liveFrameStore
 	liveCanvas                 *liveCanvasHost
-	liveMirror                 *liveMirrorController
 	labyrinthSiteURL           string
 	hooks                      ShellHooks
 
@@ -250,17 +249,9 @@ func NewManager(store *account.Store) (*Manager, error) {
 		rtStatus:          rt,
 		sessions:          make([]*managedSession, 0),
 		launchingAccounts: make(map[string]chan struct{}),
-		liveFrames:        &liveFrameStore{},
 		subscribers:       make(map[chan AppState]struct{}),
 	}
 	m.liveCanvas = newLiveCanvasHost(m.BroadcastState)
-	m.liveMirror = newLiveMirrorController(
-		m.liveFrames,
-		m.resolveLiveMirrorTarget,
-		m.notifyLiveCaptureFrame,
-		m.BroadcastState,
-	)
-	m.liveMirror.Start()
 	m.turnSound = newTurnSoundPlayer(filepath.Join(filepath.Dir(store.Path()), "cache"))
 	themesDir := filepath.Join(filepath.Dir(store.Path()), "themes")
 	m.themeMgr = theme.NewManager(themesDir, store.Preferences().ThemeID, nil, nil)
@@ -351,9 +342,6 @@ func (m *Manager) Close() {
 	hooks := m.hooks
 	m.mu.Unlock()
 
-	if m.liveMirror != nil {
-		m.liveMirror.Stop()
-	}
 	if m.liveCanvas != nil {
 		m.liveCanvas.Stop()
 	}
@@ -2030,8 +2018,43 @@ func (m *Manager) HasAnyCapturableBackgroundSession() bool {
 	return prefs.BackgroundCapture || prefs.LiveCaptureEnabled
 }
 
-func (m *Manager) LiveFrames() *liveFrameStore {
-	return m.liveFrames
+// ReadLiveCaptureFrame reads the latest captured BGRA frame directly from the isolated
+// --live-canvas shared memory channel (used only when optional LiveCaptureBackdrop is enabled).
+func (m *Manager) ReadLiveCaptureFrame(fn func(pixels []byte, fw, fh int, seq uint64, sessionID string)) bool {
+	if m == nil || m.liveCanvas == nil {
+		return false
+	}
+	ch := m.liveCanvas.Channel()
+	if ch == nil {
+		return false
+	}
+	return ch.ReadActiveFrame(fn)
+}
+
+func (m *Manager) applyLiveCanvasStateToChannel(c *liveCanvasChannel) {
+	if c == nil {
+		return
+	}
+	prefs := m.store.Preferences()
+	lay, cw, chPx, dark, curOn, hasTgt, locked, status := m.buildLiveCanvasSnapshot(prefs)
+	c.SetLayoutAndOptions(
+		lay.MainHWND,
+		lay.HostVisible,
+		lay.MainLeft, lay.MainTop, lay.MainRight, lay.MainBottom,
+		lay.StageX, lay.StageY, lay.StageX+lay.StageW, lay.StageY+lay.StageH,
+		cw, chPx,
+		dark,
+		curOn,
+		hasTgt,
+		locked,
+		status,
+	)
+	tgt := m.resolveLiveMirrorTarget()
+	mode := liveCaptureModeWGCHW
+	if m.liveCanvas != nil {
+		mode = m.liveCanvas.DesiredMode()
+	}
+	c.SetCaptureTarget(tgt.HWND, tgt.SessionID, mode, prefs.LiveCaptureBackdrop)
 }
 
 func (m *Manager) buildLiveCanvasSnapshot(prefs account.Preferences) (
@@ -2094,21 +2117,7 @@ func (m *Manager) syncLiveCanvasHost(prefs account.Preferences) error {
 	if err != nil {
 		exePath = m.exePath
 	}
-	lay, cw, ch, dark, curOn, hasTgt, locked, status := m.buildLiveCanvasSnapshot(prefs)
-	return m.liveCanvas.EnsureRunning(exePath, m.job, func(c *liveCanvasChannel) {
-		c.SetLayoutAndOptions(
-			lay.MainHWND,
-			lay.HostVisible,
-			lay.MainLeft, lay.MainTop, lay.MainRight, lay.MainBottom,
-			lay.StageX, lay.StageY, lay.StageX+lay.StageW, lay.StageY+lay.StageH,
-			cw, ch,
-			dark,
-			curOn,
-			hasTgt,
-			locked,
-			status,
-		)
-	})
+	return m.liveCanvas.EnsureRunning(exePath, m.job, m.applyLiveCanvasStateToChannel)
 }
 
 func (m *Manager) pushLiveCanvasMetadata() {
@@ -2119,46 +2128,24 @@ func (m *Manager) pushLiveCanvasMetadata() {
 	if ch == nil {
 		return
 	}
-	prefs := m.store.Preferences()
-	lay, cw, chPx, dark, curOn, hasTgt, locked, status := m.buildLiveCanvasSnapshot(prefs)
-	ch.SetLayoutAndOptions(
-		lay.MainHWND,
-		lay.HostVisible,
-		lay.MainLeft, lay.MainTop, lay.MainRight, lay.MainBottom,
-		lay.StageX, lay.StageY, lay.StageX+lay.StageW, lay.StageY+lay.StageH,
-		cw, chPx,
-		dark,
-		curOn,
-		hasTgt,
-		locked,
-		status,
-	)
+	m.applyLiveCanvasStateToChannel(ch)
 }
 
 func (m *Manager) nudgeLiveCapture() {
-	if m.liveMirror != nil {
-		m.liveMirror.Nudge()
-	}
-}
-
-func (m *Manager) notifyLiveCaptureFrame() {
-	if ch := m.liveCanvas.Channel(); ch != nil && m.liveFrames != nil {
-		wrote := m.liveFrames.ReadFrame(func(pix []byte, fw, fh int, _ uint64, _ string) {
-			ch.PublishBGRA(pix, fw, fh)
-		})
-		if !wrote {
-			ch.PublishBGRA(nil, 0, 0)
-		}
-	}
-	if !m.store.Preferences().LiveCaptureBackdrop {
+	if m.liveCanvas == nil {
 		return
 	}
-	m.mu.RLock()
-	hooks := m.hooks
-	m.mu.RUnlock()
-	if hooks != nil {
-		hooks.OnLiveCaptureFrame()
+	ch := m.liveCanvas.Channel()
+	if ch == nil {
+		return
 	}
+	prefs := m.store.Preferences()
+	if !prefs.LiveCaptureEnabled {
+		ch.SetCaptureTarget(0, "", m.liveCanvas.DesiredMode(), false)
+		return
+	}
+	tgt := m.resolveLiveMirrorTarget()
+	ch.SetCaptureTarget(tgt.HWND, tgt.SessionID, m.liveCanvas.DesiredMode(), prefs.LiveCaptureBackdrop)
 }
 
 func (m *Manager) notifyLiveCaptureConfigChanged() {
@@ -2213,14 +2200,9 @@ func (m *Manager) resolveLiveMirrorTarget() liveMirrorTarget {
 
 func (m *Manager) LiveCaptureState() LiveCaptureStatus {
 	caps := ProbeWGCCapabilities()
-	var rt liveMirrorRuntimeState
-	if m.liveMirror != nil {
-		rt = m.liveMirror.RuntimeState()
-	}
-	var canvasActive, canvasReady bool
-	var canvasErr string
+	var info liveCanvasInfo
 	if m.liveCanvas != nil {
-		canvasActive, canvasReady, canvasErr = m.liveCanvas.Info()
+		info = m.liveCanvas.Info()
 	}
 	prefs := m.store.Preferences()
 	cw, ch := ParseLiveCaptureResolution(prefs.LiveCaptureResolution)
@@ -2228,9 +2210,8 @@ func (m *Manager) LiveCaptureState() LiveCaptureStatus {
 	m.mu.RLock()
 	lockedID := m.liveCaptureLockedSessionID
 	activeID := m.activeSessionID
-	targetID := rt.TargetSessionID
-	targetLabel := rt.TargetLabel
-	if prefs.LiveCaptureEnabled && targetID == "" {
+	var targetID, targetLabel string
+	if prefs.LiveCaptureEnabled {
 		wantID := lockedID
 		if wantID == "" {
 			wantID = activeID
@@ -2249,19 +2230,20 @@ func (m *Manager) LiveCaptureState() LiveCaptureStatus {
 	m.mu.RUnlock()
 
 	borderless := caps.Borderless
-	if rt.Running {
-		borderless = rt.Borderless
+	if info.CaptureRunning || info.CaptureBackend == liveCaptureBackendGDI {
+		borderless = info.CaptureBorderless
 	}
-	lastErr := rt.LastError
-	if lastErr == "" {
-		lastErr = canvasErr
+	backendName := liveCaptureBackendName(info.CaptureBackend)
+	if backendName == "" && prefs.LiveCaptureEnabled && m.liveCanvas != nil {
+		backendName = liveCaptureModeName(m.liveCanvas.DesiredMode())
 	}
 	targetIsActive := targetID != "" && targetID == activeID
 	return LiveCaptureStatus{
 		Supported:       caps.Supported,
 		Borderless:      borderless,
-		Running:         rt.Running,
-		CanvasReady:     canvasActive && canvasReady,
+		Running:         info.Active && info.CaptureRunning,
+		Backend:         backendName,
+		CanvasReady:     info.Active && info.Ready,
 		CanvasTitle:     liveCanvasWindowTitle,
 		CanvasWidth:     cw,
 		CanvasHeight:    ch,
@@ -2269,7 +2251,7 @@ func (m *Manager) LiveCaptureState() LiveCaptureStatus {
 		TargetSessionID: targetID,
 		TargetLabel:     targetLabel,
 		LockedSessionID: lockedID,
-		LastError:       lastErr,
+		LastError:       info.LastError,
 	}
 }
 
