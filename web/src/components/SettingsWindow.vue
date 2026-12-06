@@ -1441,6 +1441,47 @@ async function onExportErrorLog() {
             />
           </label>
         </section>
+
+        <section class="space-y-3 pt-4 border-t border-[var(--ddt-border)]">
+          <div class="flex items-center justify-between">
+            <div>
+              <div class="font-medium text-[var(--ddt-text-primary)]">开启秘境助手浮窗（60 层 Buff 追踪与羁绊图鉴）</div>
+              <div class="text-[11px] text-[var(--ddt-text-muted)]">实时统计强体 / 狂热 / 血战套组数量、总属性与 16 种单选明细；也可从侧栏底部「力度表」旁的叠层按钮一键呼出</div>
+            </div>
+            <input
+              type="checkbox"
+              class="w-4 h-4 accent-[var(--ddt-accent)] cursor-pointer shrink-0 ml-3"
+              :checked="prefs?.labyrinth_enabled ?? false"
+              @change="patchPref({ labyrinth_enabled: ($event.target as HTMLInputElement).checked })"
+            />
+          </div>
+
+          <label class="flex items-center justify-between cursor-pointer">
+            <div>
+              <div class="font-medium text-[var(--ddt-text-primary)]">浮窗始终置顶</div>
+              <div class="text-[11px] text-[var(--ddt-text-muted)]">保持秘境助手悬浮在游戏画面上方，方便边打边核对凑羁绊进度</div>
+            </div>
+            <input
+              type="checkbox"
+              class="w-4 h-4 accent-[var(--ddt-accent)] cursor-pointer shrink-0 ml-3"
+              :checked="prefs?.labyrinth_float_topmost ?? true"
+              @change="patchPref({ labyrinth_float_topmost: ($event.target as HTMLInputElement).checked })"
+            />
+          </label>
+
+          <label class="flex items-center justify-between cursor-pointer">
+            <div>
+              <div class="font-medium text-[var(--ddt-text-primary)]">进入秘境或过关选 Buff 时自动弹出</div>
+              <div class="text-[11px] text-[var(--ddt-text-muted)]">默认关闭，避免日常打扰；开启后检测到打开秘境面板或通关三选一时自动唤出浮窗</div>
+            </div>
+            <input
+              type="checkbox"
+              class="w-4 h-4 accent-[var(--ddt-accent)] cursor-pointer shrink-0 ml-3"
+              :checked="prefs?.labyrinth_auto_open ?? false"
+              @change="patchPref({ labyrinth_auto_open: ($event.target as HTMLInputElement).checked })"
+            />
+          </label>
+        </section>
       </div>
 
       <!-- ==================== 3. 快捷键 ==================== -->

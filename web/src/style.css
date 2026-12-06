@@ -99,6 +99,12 @@
     --ddt-wallpaper: none;
     --ddt-wallpaper-blur: 0px;
     --ddt-wallpaper-dim: 0;
+    --ddt-wallpaper-scrim-rgb: 255, 255, 255;
+    --ddt-wallpaper-halo:
+      0 0 8px rgba(255, 255, 255, 0.98),
+      0 0 4px rgba(255, 255, 255, 0.98),
+      0 1px 2px rgba(255, 255, 255, 0.96),
+      0 -1px 2px rgba(255, 255, 255, 0.96);
   }
 
   :root[data-ddt-mode="dark"] {
@@ -182,6 +188,13 @@
 
     --ddt-shadow-card: 0 2px 8px rgba(0, 0, 0, 0.35);
     --ddt-shadow-menu: 0 10px 28px rgba(0, 0, 0, 0.55);
+
+    --ddt-wallpaper-scrim-rgb: 0, 0, 0;
+    --ddt-wallpaper-halo:
+      0 0 8px rgba(0, 0, 0, 0.98),
+      0 0 4px rgba(0, 0, 0, 0.98),
+      0 1px 2px rgba(0, 0, 0, 0.96),
+      0 -1px 2px rgba(0, 0, 0, 0.96);
   }
 }
 
@@ -258,7 +271,24 @@
   }
 
   .ddt-wallpaper-scrim {
-    background: rgba(0, 0, 0, var(--ddt-wallpaper-dim, 0));
+    background: rgba(var(--ddt-wallpaper-scrim-rgb, 0, 0, 0), var(--ddt-wallpaper-dim, 0));
+  }
+
+  /* Keep transparent-backdrop sidebar & launchpad group text readable across arbitrary custom wallpapers */
+  .has-ddt-wallpaper [data-ddt-part="session-list"],
+  .has-ddt-wallpaper [data-ddt-part="account-tree"],
+  .has-ddt-wallpaper [data-ddt-part="workbench"] [data-ddt-part="group-header"] {
+    text-shadow: var(--ddt-wallpaper-halo);
+  }
+
+  .has-ddt-wallpaper [data-ddt-part="turn-alert"],
+  .has-ddt-wallpaper .ddt-no-halo {
+    text-shadow: none;
+  }
+
+  .has-ddt-wallpaper .ddt-sidebar-muted {
+    color: var(--ddt-text-secondary);
+    opacity: 0.94;
   }
 
   /* Apply crisp glass backdrop blur on leaf surfaces whenever user enables translucent surfaces + wallpaper */

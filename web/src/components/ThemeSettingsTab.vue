@@ -751,7 +751,7 @@ function formatFileSize(bytes?: number): string {
             />
             <div
               class="absolute inset-0"
-              :style="{ background: `rgba(0, 0, 0, ${(localDim / 100).toFixed(2)})` }"
+              :style="{ background: `rgba(var(--ddt-wallpaper-scrim-rgb, 0, 0, 0), ${(localDim / 100).toFixed(2)})` }"
             />
           </div>
           <div
@@ -774,7 +774,7 @@ function formatFileSize(bytes?: number): string {
                 themeState?.wallpaper?.exists
                   ? localScope === 'sidebar'
                     ? '当前在启动台不展示，登录账号切换到左侧边栏时自动透出'
-                    : '调整下方滑块可实时微调背景模糊度、暗角与面板通透度'
+                    : '调整下方滑块可实时微调背景模糊度、遮罩与面板通透度'
                   : '点击右侧选图，或直接把本地图片文件拖进此框'
               }}
             </div>
@@ -832,7 +832,7 @@ function formatFileSize(bytes?: number): string {
 
         <div class="space-y-1">
           <div class="flex items-center justify-between text-[11px]">
-            <span class="text-[var(--ddt-text-secondary)]">暗角遮罩</span>
+            <span class="text-[var(--ddt-text-secondary)]">{{ themeState?.active_mode === 'dark' ? '暗角遮罩' : '柔光遮罩' }}</span>
             <span class="font-mono text-[var(--ddt-accent)]">{{ localDim }}%</span>
           </div>
           <input

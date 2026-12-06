@@ -58,8 +58,9 @@ type WorkerReport struct {
 	TCPKeyReady    bool                `json:"tcp_key_ready,omitempty"`
 	TCPPackets     int64               `json:"tcp_packets,omitempty"`
 	FlashSite      string              `json:"flash_site,omitempty"`
-	MovieHost      string              `json:"movie_host,omitempty"`
-	Room           *protocol.RoomState `json:"room,omitempty"`
+	MovieHost      string                   `json:"movie_host,omitempty"`
+	Room           *protocol.RoomState      `json:"room,omitempty"`
+	Labyrinth      *protocol.LabyrinthState `json:"labyrinth,omitempty"`
 	// Battle turn detection fields (event-driven deadline timestamp avoids per-second IPC traffic)
 	Attention         string `json:"attention,omitempty"`          // "" | "my_turn"
 	AttentionExplicit bool   `json:"attention_explicit,omitempty"` // true when fallback explicitly sets or clears Attention without Room
@@ -222,6 +223,7 @@ func RunWorker(shmName, reportURL, authToken string) int {
 	var tcpKeyReady atomic.Bool
 	var movieSettled atomic.Bool
 	roomTracker := protocol.NewRoomTracker()
+	labyrinthTracker := protocol.NewLabyrinthTracker()
 	extObs := startWorkerExtObserver(bridge, authToken, sendReport)
 	defer extObs.Close()
 	turnFallback := newFlashCallTurnFallback()
@@ -241,6 +243,12 @@ func RunWorker(shmName, reportURL, authToken string) int {
 			now := time.Now()
 			extObs.Observe(ev)
 			roomSt, roomChanged := roomTracker.HandleEvent(ev)
+			labSt, labChanged := labyrinthTracker.HandleEvent(ev)
+			var labPtr *protocol.LabyrinthState
+			if labChanged {
+				cpLab := labSt
+				labPtr = &cpLab
+			}
 			switch ev.Type {
 			case protocol.EventTCPConnected:
 				tcpKeyReady.Store(false)
@@ -264,6 +272,7 @@ func RunWorker(shmName, reportURL, authToken string) int {
 					sendReport(WorkerReport{
 						FlashSite: cfg.FlashSite,
 						MovieHost: movieHost,
+						Labyrinth: labPtr,
 					})
 					continue
 				}
@@ -284,6 +293,7 @@ func RunWorker(shmName, reportURL, authToken string) int {
 						RoleFightPower: p.FightPower,
 						TCPKeyReady:    tcpKeyReady.Load(),
 						Room:           &cpRoom,
+						Labyrinth:      labPtr,
 					}
 					fillReportTurnFields(&rep, cpRoom)
 					sendReport(rep)
@@ -305,21 +315,25 @@ func RunWorker(shmName, reportURL, authToken string) int {
 					RoleFightPower: latestFP.Load(),
 					TCPKeyReady:    true,
 					Room:           &cpRoom,
+					Labyrinth:      labPtr,
 				}
 				fillReportTurnFields(&rep, cpRoom)
 				sendReport(rep)
 				continue
 			}
-			if roomChanged {
-				bgPolicy.UpdateRoom(now, roomSt.InRoom, roomSt.InBattle)
-				nudgeSync()
-				cpRoom := roomSt
+			if roomChanged || labChanged {
 				rep := WorkerReport{
 					Stage:       "online",
 					TCPKeyReady: tcpKeyReady.Load(),
-					Room:        &cpRoom,
+					Labyrinth:   labPtr,
 				}
-				fillReportTurnFields(&rep, cpRoom)
+				if roomChanged {
+					bgPolicy.UpdateRoom(now, roomSt.InRoom, roomSt.InBattle)
+					nudgeSync()
+					cpRoom := roomSt
+					rep.Room = &cpRoom
+					fillReportTurnFields(&rep, cpRoom)
+				}
 				sendReport(rep)
 			}
 		}

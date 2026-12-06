@@ -504,17 +504,17 @@ function channelBadgeClass(ch?: string, opts?: { border?: boolean; sidebar?: boo
   const id = normalizeChannel(ch)
   if (id === 'qqgame_classic') {
     return opts?.border
-      ? 'bg-[var(--ddt-badge-qq-bg)] text-[var(--ddt-badge-qq-text)] border border-[var(--ddt-badge-qq-border)]'
-      : 'bg-[var(--ddt-badge-qq-bg)] text-[var(--ddt-badge-qq-text)]'
+      ? 'ddt-no-halo bg-[var(--ddt-badge-qq-bg)] text-[var(--ddt-badge-qq-text)] border border-[var(--ddt-badge-qq-border)]'
+      : 'ddt-no-halo bg-[var(--ddt-badge-qq-bg)] text-[var(--ddt-badge-qq-text)]'
   }
   if (id === '4399_classic') {
     return opts?.border
-      ? 'bg-[var(--ddt-badge-4399-bg)] text-[var(--ddt-badge-4399-text)] border border-[var(--ddt-badge-4399-border)]'
-      : 'bg-[var(--ddt-badge-4399-bg)] text-[var(--ddt-badge-4399-text)]'
+      ? 'ddt-no-halo bg-[var(--ddt-badge-4399-bg)] text-[var(--ddt-badge-4399-text)] border border-[var(--ddt-badge-4399-border)]'
+      : 'ddt-no-halo bg-[var(--ddt-badge-4399-bg)] text-[var(--ddt-badge-4399-text)]'
   }
   return opts?.border
-    ? 'bg-[var(--ddt-badge-7road-bg)] text-[var(--ddt-badge-7road-text)] border border-[var(--ddt-badge-7road-border)]'
-    : 'bg-[var(--ddt-badge-7road-bg)] text-[var(--ddt-badge-7road-text)]'
+    ? 'ddt-no-halo bg-[var(--ddt-badge-7road-bg)] text-[var(--ddt-badge-7road-text)] border border-[var(--ddt-badge-7road-border)]'
+    : 'ddt-no-halo bg-[var(--ddt-badge-7road-bg)] text-[var(--ddt-badge-7road-text)]'
 }
 
 function channelSelectBtnClass(chId: string, selected: boolean): string {
@@ -1401,6 +1401,30 @@ const powerTableTitle = computed(() => {
     : `力度表：已关闭 · 默认${modeLbl}${hk}（点击开启）`
 })
 
+async function toggleLabyrinth() {
+  try {
+    await api.updatePreferences({ labyrinth_enabled: !prefs.value?.labyrinth_enabled })
+  } catch (e) {
+    notify((e as Error).message, true)
+  }
+}
+
+const activeSessionLabyrinth = computed(() => {
+  const list = state.value?.sessions ?? []
+  const act = list.find((s) => s.id === state.value?.active_session_id) ?? list.find((s) => s.active)
+  return act?.labyrinth ?? null
+})
+
+const labyrinthTitle = computed(() => {
+  const lab = activeSessionLabyrinth.value
+  const summary = lab?.has_buff_data
+    ? ` · ${lab.cur_floor}/60层 强体${lab.suit_counts[0]} 狂热${lab.suit_counts[1]} 血战${lab.suit_counts[2]}`
+    : ''
+  return prefs.value?.labyrinth_enabled
+    ? `秘境助手：已开启${summary}（点击关闭浮窗）`
+    : `秘境助手：实时 Buff 计数与羁绊图鉴${summary}（点击打开独立浮窗）`
+})
+
 // Browser-like middle-click on any logged-in session tab/row closes it directly (suppressing auto-scroll pan)
 function onSessionMiddleDown(ev: MouseEvent) {
   if (ev.button === 1) {
@@ -2185,6 +2209,21 @@ function stageDotClass(s: SessionView): string {
 
           <button
             type="button"
+            class="relative h-[28px] px-2 rounded-[var(--ddt-radius-sm)] border flex items-center gap-1 cursor-pointer transition"
+            :class="
+              prefs?.labyrinth_enabled
+                ? 'border-[var(--ddt-accent)] bg-[var(--ddt-accent-soft)] text-[var(--ddt-text-on-active)] font-medium'
+                : 'border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] text-[var(--ddt-text-secondary)]'
+            "
+            :title="labyrinthTitle"
+            @click="toggleLabyrinth"
+          >
+            <Icon name="layers" :size="13" />
+            <span>秘境</span>
+          </button>
+
+          <button
+            type="button"
             data-ddt-guard="keep"
             class="w-[28px] h-[28px] rounded-[var(--ddt-radius-sm)] border flex items-center justify-center cursor-pointer transition"
             :class="
@@ -2894,6 +2933,24 @@ function stageDotClass(s: SessionView): string {
           </button>
 
           <button
+            type="button"
+            class="relative w-[40px] h-[26px] rounded-[var(--ddt-radius-sm)] border flex items-center justify-center cursor-pointer transition"
+            :class="
+              prefs?.labyrinth_enabled
+                ? 'border-[var(--ddt-accent)] bg-[var(--ddt-accent-soft)] text-[var(--ddt-text-on-active)]'
+                : 'border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] text-[var(--ddt-text-secondary)]'
+            "
+            :title="labyrinthTitle"
+            @click="toggleLabyrinth"
+          >
+            <Icon name="layers" :size="13" />
+            <span
+              v-if="activeSessionLabyrinth?.has_buff_data && !prefs?.labyrinth_enabled"
+              class="absolute top-1 right-1.5 w-[5px] h-[5px] rounded-full bg-[var(--ddt-accent)]"
+            />
+          </button>
+
+          <button
             data-ddt-guard="keep"
             class="w-[40px] h-[26px] rounded-[var(--ddt-radius-sm)] border flex items-center justify-center cursor-pointer transition"
             :class="
@@ -3032,7 +3089,7 @@ function stageDotClass(s: SessionView): string {
         :style="bothPanesOpen ? { height: `${localPaneHeight}px` } : { flex: '1 1 0%', minHeight: 0 }"
         class="relative z-10 overflow-y-auto thin-scroll py-0.5 border-b border-[var(--ddt-border)]"
       >
-        <div v-if="displayedSessions.length === 0" class="px-3 py-3 text-[var(--ddt-text-muted)]">暂无运行中账号</div>
+        <div v-if="displayedSessions.length === 0" class="ddt-sidebar-muted px-3 py-3 text-[var(--ddt-text-muted)]">暂无运行中账号</div>
         <div
           v-for="(s, idx) in displayedSessions"
           :key="s.id"
@@ -3074,14 +3131,14 @@ function stageDotClass(s: SessionView): string {
               }}</span>
               <span
                 v-if="showSubDetail && s.remark"
-                class="font-mono text-[var(--ddt-text-muted)] truncate opacity-75"
+                class="ddt-sidebar-muted font-mono text-[var(--ddt-text-muted)] truncate opacity-75"
               >{{ s.username }}</span>
             </div>
 
             <div class="flex items-center gap-0.5 shrink-0" @mousedown.stop @auxclick.stop>
               <span
                 v-if="isLiveLockedSession(s.id)"
-                class="px-1 rounded-[var(--ddt-radius-sm)] bg-rose-500/15 text-rose-500 text-[10px] leading-[15px] font-medium flex items-center gap-0.5"
+                class="ddt-no-halo px-1 rounded-[var(--ddt-radius-sm)] bg-rose-500/15 text-rose-500 text-[10px] leading-[15px] font-medium flex items-center gap-0.5"
                 title="已锁定为直播输出画面（切到其他账号不会改变直播画面，右键可取消）"
               >
                 <span class="w-1.5 h-1.5 rounded-full bg-rose-500" />
@@ -3089,7 +3146,7 @@ function stageDotClass(s: SessionView): string {
               </span>
               <span
                 v-if="s.speed_enabled && s.effective_speed && s.effective_speed !== 1"
-                class="px-1 rounded-[var(--ddt-radius-sm)] font-mono text-[10px] leading-[15px]"
+                class="ddt-no-halo px-1 rounded-[var(--ddt-radius-sm)] font-mono text-[10px] leading-[15px]"
                 :class="
                   s.effective_speed < 1
                     ? 'bg-[var(--ddt-warn-bg)] text-[var(--ddt-warn-text)]'
@@ -3104,7 +3161,7 @@ function stageDotClass(s: SessionView): string {
               >{{ sessionTurnRemaining(s) }}s</span>
               <span
                 v-else-if="s.stage === 'browser_login'"
-                class="px-1 rounded-[var(--ddt-radius-sm)] text-[10px] font-medium"
+                class="ddt-no-halo px-1 rounded-[var(--ddt-radius-sm)] text-[10px] font-medium"
                 :class="normalizeChannel(s.channel) === '4399_classic' ? 'bg-[var(--ddt-badge-4399-bg)] text-[var(--ddt-badge-4399-text)]' : 'bg-[var(--ddt-badge-qq-bg)] text-[var(--ddt-badge-qq-text)]'"
               >{{ browserStageLabel(s.channel) }}</span>
               <span
@@ -3160,7 +3217,7 @@ function stageDotClass(s: SessionView): string {
 
           <div
             v-if="s.stage === 'error' && s.error"
-            class="pl-6 pr-1.5 py-1 text-[11px] text-[var(--ddt-danger-text)] bg-[var(--ddt-danger-bg)] border-b border-[var(--ddt-danger-border)] flex flex-col gap-1"
+            class="ddt-no-halo pl-6 pr-1.5 py-1 text-[11px] text-[var(--ddt-danger-text)] bg-[var(--ddt-danger-bg)] border-b border-[var(--ddt-danger-border)] flex flex-col gap-1"
             :title="s.error"
           >
             <span class="truncate leading-tight">{{ s.error }}</span>
@@ -3313,7 +3370,7 @@ function stageDotClass(s: SessionView): string {
         @keydown="onExplorerKeydown"
         @scroll="onExplorerScroll"
       >
-        <div v-if="visibleGroups.length === 0" class="px-3 py-4 text-[var(--ddt-text-muted)] flex items-center justify-between gap-2">
+        <div v-if="visibleGroups.length === 0" class="ddt-sidebar-muted px-3 py-4 text-[var(--ddt-text-muted)] flex items-center justify-between gap-2">
           <span>{{ searchQuery.trim() ? '无匹配分组或账号' : channelFilter !== 'all' ? `暂无${channelMeta(channelFilter).short_name}分组` : '暂无分组' }}</span>
           <button
             v-if="!searchQuery.trim()"
@@ -3360,7 +3417,7 @@ function stageDotClass(s: SessionView): string {
                     class="px-1 rounded-[var(--ddt-radius-sm)] shrink-0"
                     :class="channelBadgeClass(groupChannel(row.group), { sidebar: true })"
                   >{{ groupSidebarBadgeText(row.group) }}</span>
-                  <span class="font-mono text-[10px] text-[var(--ddt-text-muted)] shrink-0">{{ row.count }}</span>
+                  <span class="ddt-sidebar-muted font-mono text-[10px] text-[var(--ddt-text-muted)] shrink-0">{{ row.count }}</span>
                 </div>
 
                 <div class="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 shrink-0" @click.stop>
@@ -3431,7 +3488,7 @@ function stageDotClass(s: SessionView): string {
                   }}</span>
                   <span
                     v-if="showSubDetail && row.account.remark"
-                    class="font-mono text-[var(--ddt-text-muted)] truncate opacity-80"
+                    class="ddt-sidebar-muted font-mono text-[var(--ddt-text-muted)] truncate opacity-80"
                   >{{ row.account.username }}</span>
                 </div>
 
@@ -3571,6 +3628,24 @@ function stageDotClass(s: SessionView): string {
             @click="togglePowerTable"
           >
             <Icon name="table" :size="13" />
+          </button>
+
+          <button
+            type="button"
+            class="relative p-1.5 rounded-[var(--ddt-radius-sm)] border shrink-0 cursor-pointer transition"
+            :class="
+              prefs?.labyrinth_enabled
+                ? 'bg-[var(--ddt-accent-soft)] border-[var(--ddt-accent)] text-[var(--ddt-text-on-active)]'
+                : 'bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] border-[var(--ddt-border-strong)] text-[var(--ddt-text-primary)]'
+            "
+            :title="labyrinthTitle"
+            @click="toggleLabyrinth"
+          >
+            <Icon name="layers" :size="13" />
+            <span
+              v-if="activeSessionLabyrinth?.has_buff_data && !prefs?.labyrinth_enabled"
+              class="absolute top-0.5 right-0.5 w-[5px] h-[5px] rounded-full bg-[var(--ddt-accent)]"
+            />
           </button>
 
           <button

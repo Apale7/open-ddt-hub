@@ -287,6 +287,9 @@ type Window struct {
 	powerFloatHWND         uintptr
 	powerFloatCr           *edge.Chromium
 	powerFloatCreating     bool
+	labyrinthFloatHWND     uintptr
+	labyrinthFloatCr       *edge.Chromium
+	labyrinthFloatCreating bool
 	lastFloatLayout        string
 	browserViews           map[string]*channelBrowserView
 	activeBrowserSessionID string
@@ -623,6 +626,7 @@ func (w *Window) layoutChildrenOnUI() {
 		w.syncChannelBrowserVisibilityOnUI()
 		w.hideOverlayOnUI()
 		w.syncPowerFloatOnUI()
+		w.syncLabyrinthFloatOnUI()
 		return
 	}
 
@@ -737,8 +741,10 @@ func (w *Window) syncAnchorOnUI() {
 		w.mgr.SyncLiveCanvasLayout(w.computeStageLayoutOnUI())
 		w.hideOverlayOnUI()
 		w.syncPowerFloatOnUI()
+		w.syncLabyrinthFloatOnUI()
 		w.keepSettingsAboveStageOnUI()
 		w.keepPowerFloatAboveStageOnUI()
+		w.keepLabyrinthFloatAboveStageOnUI()
 		return
 	}
 	lay := w.computeStageLayoutOnUI()
@@ -746,8 +752,10 @@ func (w *Window) syncAnchorOnUI() {
 	w.syncOverlayOnUI(lay)
 	w.syncPowerDockOnUI()
 	w.syncPowerFloatOnUI()
+	w.syncLabyrinthFloatOnUI()
 	w.keepSettingsAboveStageOnUI()
 	w.keepPowerFloatAboveStageOnUI()
+	w.keepLabyrinthFloatAboveStageOnUI()
 }
 
 func isModKeyDown(vk uintptr) bool {
@@ -764,9 +772,10 @@ func (w *Window) prepareShortcutFocusHandoffOnUI() {
 		return
 	}
 	fg, _, _ := procGetForegroundWindow.Call()
-	if fg == w.mainHWND || (w.powerFloatHWND != 0 && fg == w.powerFloatHWND) {
+	isAuxFloat := (w.powerFloatHWND != 0 && fg == w.powerFloatHWND) || (w.labyrinthFloatHWND != 0 && fg == w.labyrinthFloatHWND)
+	if fg == w.mainHWND || isAuxFloat {
 		w.transferringFocus = true
-		if w.powerFloatHWND != 0 && fg == w.powerFloatHWND {
+		if isAuxFloat {
 			procSetForegroundWin.Call(w.mainHWND)
 		}
 		procSetFocus.Call(w.mainHWND)
@@ -897,6 +906,9 @@ func (w *Window) canTransferFocusToStageOnUI(targetHostHWND uintptr) bool {
 	if w.powerFloatHWND != 0 && fg == w.powerFloatHWND {
 		return true
 	}
+	if w.labyrinthFloatHWND != 0 && fg == w.labyrinthFloatHWND {
+		return true
+	}
 	if w.mgr != nil && w.mgr.HasWorkerHostHWND(fg) {
 		return true
 	}
@@ -939,7 +951,8 @@ func (w *Window) tryFocusWorkerOnceOnUI(ch *worker.FrameChannel) bool {
 	// Do NOT touch mainHWND or hide the outgoing worker yet — wake the target worker so it claims foreground
 	// in 1 direct kernel hop via ASFW_ANY, and if target is already visible, also ask the outgoing foreground
 	// worker itself to call SetForegroundWindow(hostHWND) directly!
-	if fg != 0 && fg != w.mainHWND && (w.powerFloatHWND == 0 || fg != w.powerFloatHWND) && w.mgr.HasWorkerHostHWND(fg) {
+	isAuxFloat := (w.powerFloatHWND != 0 && fg == w.powerFloatHWND) || (w.labyrinthFloatHWND != 0 && fg == w.labyrinthFloatHWND)
+	if fg != 0 && fg != w.mainHWND && !isAuxFloat && w.mgr.HasWorkerHostHWND(fg) {
 		ch.BumpFocus()
 		wakeWorkerHost(ch)
 		if isWorkerWindowActivable(hostHWND) {
@@ -948,12 +961,12 @@ func (w *Window) tryFocusWorkerOnceOnUI(ch *worker.FrameChannel) bool {
 		return false
 	}
 
-	// Case 3: Foreground is mainHWND (sidebar WebView2 click / shortcut) or powerFloatHWND or 0.
+	// Case 3: Foreground is mainHWND (sidebar WebView2 click / shortcut) or aux float window or 0.
 	// Reclaim Win32 focus onto mainHWND's UI thread first so gptiForeground belongs to this process,
 	// then grant & activate the target Flash worker!
-	if fg == w.mainHWND || (w.powerFloatHWND != 0 && fg == w.powerFloatHWND) {
+	if fg == w.mainHWND || isAuxFloat {
 		w.transferringFocus = true
-		if w.powerFloatHWND != 0 && fg == w.powerFloatHWND {
+		if isAuxFloat {
 			procSetForegroundWin.Call(w.mainHWND)
 		}
 		procSetFocus.Call(w.mainHWND)
@@ -1237,6 +1250,9 @@ func (w *Window) applyNativeThemeOnUI(nt theme.NativeTheme) {
 	if w.powerFloatHWND != 0 {
 		applyWindowDarkTitlebar(w.powerFloatHWND, nt.DarkTitlebar)
 	}
+	if w.labyrinthFloatHWND != 0 {
+		applyWindowDarkTitlebar(w.labyrinthFloatHWND, nt.DarkTitlebar)
+	}
 
 	if w.sashHWND != 0 {
 		procInvalidateRect.Call(w.sashHWND, 0, 0)
@@ -1469,6 +1485,10 @@ func mainWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 			if w.powerFloatHWND != 0 {
 				procDestroyWindow.Call(w.powerFloatHWND)
 				w.powerFloatHWND = 0
+			}
+			if w.labyrinthFloatHWND != 0 {
+				procDestroyWindow.Call(w.labyrinthFloatHWND)
+				w.labyrinthFloatHWND = 0
 			}
 			if w.powerDockHWND != 0 {
 				procDestroyWindow.Call(w.powerDockHWND)

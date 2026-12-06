@@ -63,9 +63,10 @@ type SessionView struct {
 	Attention       string  `json:"attention,omitempty"`        // "" | "my_turn"
 	TurnCountdown   int     `json:"turn_countdown,omitempty"`   // initial seconds for current turn
 	TurnDeadlineMs  int64   `json:"turn_deadline_ms,omitempty"` // unix ms when current turn expires
-	SpeedEnabled    bool    `json:"speed_enabled"`
-	SpeedMultiplier float64 `json:"speed_multiplier"`
-	EffectiveSpeed  float64 `json:"effective_speed"`
+	SpeedEnabled    bool                     `json:"speed_enabled"`
+	SpeedMultiplier float64                  `json:"speed_multiplier"`
+	EffectiveSpeed  float64                  `json:"effective_speed"`
+	Labyrinth       *protocol.LabyrinthState `json:"labyrinth,omitempty"`
 }
 
 type managedSession struct {
@@ -221,6 +222,7 @@ type Manager struct {
 	liveFrames                 *liveFrameStore
 	liveCanvas                 *liveCanvasHost
 	liveMirror                 *liveMirrorController
+	labyrinthSiteURL           string
 	hooks                      ShellHooks
 
 	subMu       sync.RWMutex
@@ -412,6 +414,10 @@ func (m *Manager) State() AppState {
 	sessViews := make([]SessionView, len(m.sessions))
 	for i, ms := range m.sessions {
 		v := ms.view
+		if ms.view.Labyrinth != nil {
+			cpLab := ms.view.Labyrinth.Clone()
+			v.Labyrinth = &cpLab
+		}
 		v.Active = (v.ID == activeID)
 		if v.Attention == "my_turn" && v.TurnDeadlineMs > 0 && nowMs > v.TurnDeadlineMs+3000 {
 			v.Attention = ""
@@ -1633,11 +1639,43 @@ func (m *Manager) ClearSessionLoginAndRelaunch(sessionID string) error {
 	return m.ClearAccountLoginCache(accID, true)
 }
 
+func (m *Manager) LabyrinthSiteURL() string {
+	m.mu.RLock()
+	site := strings.TrimSpace(m.labyrinthSiteURL)
+	m.mu.RUnlock()
+	if site != "" {
+		return site
+	}
+	return "http://ddts-cdnres.aiykj.com/"
+}
+
+func normalizeLabyrinthSiteFromFlashSite(flashSite string) string {
+	s := strings.TrimSpace(flashSite)
+	if s == "" {
+		return ""
+	}
+	low := strings.ToLower(s)
+	if strings.HasSuffix(low, "/flash/") {
+		return s[:len(s)-len("flash/")]
+	}
+	if strings.HasSuffix(low, "/flash") {
+		return s[:len(s)-len("flash")]
+	}
+	return ""
+}
+
 func (m *Manager) HandleWorkerReport(rep worker.WorkerReport) {
 	if rep.FlashSite != "" {
 		m.WarmTurnAlertSound(rep.FlashSite)
+		if derivedSite := normalizeLabyrinthSiteFromFlashSite(rep.FlashSite); derivedSite != "" {
+			m.mu.Lock()
+			if m.labyrinthSiteURL == "" {
+				m.labyrinthSiteURL = derivedSite
+			}
+			m.mu.Unlock()
+		}
 		if rep.MovieHost == "" && rep.Stage == "" && rep.Error == "" && rep.RoleNick == "" && rep.RoleGrade == 0 &&
-			rep.RoleFightPower == 0 && !rep.TCPKeyReady && rep.Room == nil &&
+			rep.RoleFightPower == 0 && !rep.TCPKeyReady && rep.Room == nil && rep.Labyrinth == nil &&
 			rep.Attention == "" && rep.TurnDeadlineMs == 0 {
 			return
 		}
@@ -1651,6 +1689,7 @@ func (m *Manager) HandleWorkerReport(rep worker.WorkerReport) {
 	becameActiveOnline := false
 	var activeOnlinePID uint32
 	stageOrBattleChanged := false
+	labyrinthAutoOpenTrigger := false
 	bgMutedNewTurn := false
 	bgMovieHost := ""
 	var funnelEvent any
@@ -1668,6 +1707,10 @@ func (m *Manager) HandleWorkerReport(rep worker.WorkerReport) {
 		prevInBattle := found.view.InBattle
 		prevAttention := found.view.Attention
 		prevDeadline := found.view.TurnDeadlineMs
+		var prevLabAutoSeq uint64
+		if found.view.Labyrinth != nil {
+			prevLabAutoSeq = found.view.Labyrinth.AutoOpenSeq
+		}
 
 		isAct = found.view.ID == m.activeSessionID
 		if isAct && rep.Stage == "online" && found.view.Stage != "online" && found.shm != nil {
@@ -1704,6 +1747,18 @@ func (m *Manager) HandleWorkerReport(rep worker.WorkerReport) {
 		}
 		if rep.TCPKeyReady {
 			found.view.TCPKeyReady = true
+		}
+		if rep.Labyrinth != nil {
+			cpLab := rep.Labyrinth.Clone()
+			if cpLab.SiteURL != "" {
+				m.labyrinthSiteURL = cpLab.SiteURL
+			}
+			if cpLab.HasData {
+				found.view.Labyrinth = &cpLab
+				if isAct && cpLab.AutoOpenSeq > prevLabAutoSeq {
+					labyrinthAutoOpenTrigger = true
+				}
+			}
 		}
 		extChanged := found.applyExtReportPro(rep)
 		if rep.Room != nil {
@@ -1745,13 +1800,29 @@ func (m *Manager) HandleWorkerReport(rep worker.WorkerReport) {
 			bgMutedNewTurn = true
 			bgMovieHost = found.movieHost
 		}
-		if extChanged && !stageOrBattleChanged && rep.Stage == "" && rep.Room == nil {
+		if extChanged && !stageOrBattleChanged && rep.Stage == "" && rep.Room == nil && rep.Labyrinth == nil {
 			m.mu.Unlock()
 			m.notifyExtPro()
 			return
 		}
 	}
 	m.mu.Unlock()
+
+	if labyrinthAutoOpenTrigger {
+		prefs := m.store.Preferences()
+		if prefs.LabyrinthAutoOpen && !prefs.LabyrinthEnabled {
+			if _, err := m.store.UpdatePreferences(func(p *account.Preferences) {
+				p.LabyrinthEnabled = true
+			}); err == nil {
+				m.mu.RLock()
+				hooks := m.hooks
+				m.mu.RUnlock()
+				if hooks != nil {
+					hooks.OnVisualPrefsChanged()
+				}
+			}
+		}
+	}
 
 	if activeOnlinePID != 0 {
 		allowForegroundForPID(activeOnlinePID)

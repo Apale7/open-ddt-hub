@@ -93,6 +93,7 @@ func StartServer(mgr *Manager, uiFS fs.FS) (*Server, error) {
 	mux.HandleFunc("/api/theme/wallpaper", s.handleThemeWallpaper)
 	mux.HandleFunc("/api/theme/wallpaper/pick", s.handleThemePickWallpaper)
 	mux.HandleFunc("/api/theme/wallpaper/upload", s.handleThemeUploadWallpaper)
+	mux.HandleFunc("/api/labyrinth/icon/", s.handleLabyrinthIcon)
 	s.registerProRoutes(mux)
 	mux.HandleFunc("/internal/worker/report", s.handleWorkerReport)
 
@@ -811,6 +812,9 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 		PowerTableFloatTopmost *bool     `json:"power_table_float_topmost"`
 		PowerTableFloatLayout  *string   `json:"power_table_float_layout"`
 		HotkeyTogglePowerTable *string   `json:"hotkey_toggle_power_table"`
+		LabyrinthEnabled       *bool     `json:"labyrinth_enabled"`
+		LabyrinthFloatTopmost  *bool     `json:"labyrinth_float_topmost"`
+		LabyrinthAutoOpen      *bool     `json:"labyrinth_auto_open"`
 		SpeedEnabled       *bool      `json:"speed_enabled"`
 		SpeedMultiplier    *float64   `json:"speed_multiplier"`
 		SpeedScope         *string    `json:"speed_scope"`
@@ -992,7 +996,8 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 	visualChanged := req.RulerEnabled != nil || req.GuidesEnabled != nil || req.GuidesShowLabels != nil || req.GuidesColor != nil || req.GuidesOpacity != nil ||
 		req.HeightGuidesEnabled != nil || req.HeightGuidesDivisions != nil ||
 		req.PowerTableEnabled != nil || req.PowerTableMode != nil || req.PowerTableMethods != nil ||
-		req.PowerTableShowNotes != nil || req.PowerTableFloatTopmost != nil || req.PowerTableFloatLayout != nil
+		req.PowerTableShowNotes != nil || req.PowerTableFloatTopmost != nil || req.PowerTableFloatLayout != nil ||
+		req.LabyrinthEnabled != nil || req.LabyrinthFloatTopmost != nil || req.LabyrinthAutoOpen != nil
 	hotkeysChanged := req.HotkeyToggleGuides != nil || req.HotkeyToggleSpeed != nil || req.HotkeyPrevSession != nil || req.HotkeyNextSession != nil || req.HotkeyTogglePowerTable != nil ||
 		req.SpeedPresets != nil || req.SpeedPresetHotkeys != nil
 	miscChanged := req.FlashOCXPath != nil || req.ActivePaneHeight != nil || req.SecActiveOpen != nil || req.SecExplorerOpen != nil ||
@@ -1070,6 +1075,15 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 			}
 			if req.HotkeyTogglePowerTable != nil {
 				p.HotkeyTogglePowerTable = nextHKPower
+			}
+			if req.LabyrinthEnabled != nil {
+				p.LabyrinthEnabled = *req.LabyrinthEnabled
+			}
+			if req.LabyrinthFloatTopmost != nil {
+				p.LabyrinthFloatTopmost = *req.LabyrinthFloatTopmost
+			}
+			if req.LabyrinthAutoOpen != nil {
+				p.LabyrinthAutoOpen = *req.LabyrinthAutoOpen
 			}
 			if req.SpeedPresets != nil {
 				p.SpeedPresets = *req.SpeedPresets

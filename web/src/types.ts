@@ -100,6 +100,9 @@ export interface Preferences extends EditionPreferencesFields {
   power_table_float_topmost: boolean
   power_table_float_layout: PowerTableFloatLayout
   hotkey_toggle_power_table: string
+  labyrinth_enabled: boolean
+  labyrinth_float_topmost: boolean
+  labyrinth_auto_open: boolean
   speed_enabled: boolean
   speed_multiplier: number
   speed_scope: SpeedScope
@@ -218,6 +221,72 @@ export interface SessionView extends EditionSessionViewFields {
   speed_enabled: boolean
   speed_multiplier: number
   effective_speed: number
+  labyrinth?: LabyrinthState
+}
+
+export interface LabyrinthBuffSpec {
+  id: number
+  suit_id: number
+  skill_type: number
+  need_suit_count: number
+  skill_icon: number
+  skill_desc: string
+  tips_desc: string
+}
+
+export interface LabyrinthTotals {
+  attack_flat: number
+  defence_flat?: number
+  agility_flat: number
+  luck_flat: number
+  attack_rate: number
+  defence_rate?: number
+  agility_rate: number
+  luck_rate: number
+  reduce_damage_rate: number
+  damage_flat: number
+  damage_rate: number
+  crit_rate: number
+  crit_damage: number
+  armor_flat: number
+  armor_rate: number
+  hp_flat: number
+  hp_rate: number
+  turn_recover_permille: number
+  vampire_permille: number
+  add_damage_rate: number
+  extra_20?: number
+  extra_21?: number
+}
+
+export interface LabyrinthState {
+  has_data: boolean
+  has_buff_data: boolean
+  site_url?: string
+  open_state?: number
+  in_labyrinth?: boolean
+  cur_floor: number
+  max_floor?: number
+  max_floor_turn_count?: number
+  cur_hp?: number
+  max_hp?: number
+  fight_count?: number
+  continue_used?: number
+  my_rank?: number
+  suit_counts: [number, number, number]
+  suit_count_source?: 'server_select' | 'exact_deduced' | 'estimated' | ''
+  picked_total: number
+  remaining_picks: number
+  active_suit_ids?: number[]
+  single_counts?: Record<string, number>
+  totals: LabyrinthTotals
+  selecting?: boolean
+  offer_buff_ids?: number[]
+  selected_index?: number
+  selected_buff_id?: number
+  catalog_overrides?: LabyrinthBuffSpec[]
+  auto_open_seq?: number
+  updated_at_ms?: number
 }
 
 export interface LiveCaptureStatus {

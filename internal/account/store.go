@@ -127,6 +127,14 @@ type Preferences struct {
 	PowerTableFloatH       int      `json:"power_table_float_h,omitempty"`
 	PowerTableFloatHasPos  bool     `json:"power_table_float_has_pos,omitempty"`
 	HotkeyTogglePowerTable string   `json:"hotkey_toggle_power_table"` // e.g. "Alt+T" or ""
+	LabyrinthEnabled       bool     `json:"labyrinth_enabled"`
+	LabyrinthFloatTopmost  bool     `json:"labyrinth_float_topmost"` // Keep floating labyrinth assistant always on top
+	LabyrinthAutoOpen      bool     `json:"labyrinth_auto_open"`     // Optional: auto-open float window on entering labyrinth / buff selection
+	LabyrinthFloatX        int      `json:"labyrinth_float_x,omitempty"`
+	LabyrinthFloatY        int      `json:"labyrinth_float_y,omitempty"`
+	LabyrinthFloatW        int      `json:"labyrinth_float_w,omitempty"`
+	LabyrinthFloatH        int      `json:"labyrinth_float_h,omitempty"`
+	LabyrinthFloatHasPos   bool     `json:"labyrinth_float_has_pos,omitempty"`
 	SpeedEnabled       bool      `json:"speed_enabled"`        // Master toggle for Flash speed control (starts false on cold launch)
 	SpeedMultiplier    float64   `json:"speed_multiplier"`     // Target multiplier 0.01..256.0 (<1: 0.01 step; >=1: 0.1 step)
 	SpeedScope         string    `json:"speed_scope"`          // "all" (sync all accounts) | "active" (independent per account)
@@ -216,6 +224,9 @@ func DefaultPreferences() Preferences {
 		PowerTableFloatTopmost: true,
 		PowerTableFloatLayout:  "split",
 		HotkeyTogglePowerTable: "Alt+T",
+		LabyrinthEnabled:       false,
+		LabyrinthFloatTopmost:  true,
+		LabyrinthAutoOpen:      false,
 		SpeedEnabled:       false,
 		SpeedMultiplier:    2.0,
 		SpeedScope:         "all",
