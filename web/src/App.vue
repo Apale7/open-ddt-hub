@@ -447,6 +447,8 @@ const accounts = computed(() => catalogAccounts.value)
 const sessions = computed(() => state.value?.sessions || [])
 const activeSessionId = computed(() => state.value?.active_session_id || '')
 const activeSession = computed(() => sessions.value.find((s) => s.id === activeSessionId.value) || null)
+const liveCapture = computed(() => state.value?.live_capture || null)
+const liveCanvasEnabled = computed(() => Boolean(prefs.value?.live_capture_enabled))
 const turnAlertEnabled = computed(() => prefs.value?.turn_alert_enabled ?? true)
 
 // O(1) lookup maps to eliminate linear scans across 1,000+ accounts
@@ -1503,6 +1505,15 @@ async function onToggleLiveCaptureLock(s: SessionView) {
   }
 }
 
+async function onStopLiveCanvas() {
+  try {
+    await api.updatePreferences({ live_capture_enabled: false })
+    notify('已关闭直播画布，后台采集已停止')
+  } catch (e) {
+    notify((e as Error).message, true)
+  }
+}
+
 function openSessionContextMenu(ev: MouseEvent, s: SessionView) {
   ctxMenu.value.visible = false
   footerCtxMenu.value.visible = false
@@ -2365,6 +2376,57 @@ function stageDotClass(s: SessionView): string {
         @open-settings="openSettings"
       />
 
+      <!-- Explicit Live Canvas Running Strip on Launchpad -->
+      <div
+        v-if="liveCanvasEnabled"
+        class="relative z-10 px-4 py-1.5 border-b flex items-center justify-between gap-2 shrink-0 text-[11.5px]"
+        :class="
+          liveCapture?.last_error
+            ? 'bg-[var(--ddt-danger-bg)] border-[var(--ddt-danger-border)] text-[var(--ddt-danger-text)]'
+            : 'bg-emerald-500/10 border-emerald-500/25 text-[var(--ddt-text-primary)]'
+        "
+      >
+        <div class="flex items-center gap-2 min-w-0">
+          <span
+            class="w-2 h-2 rounded-full shrink-0"
+            :class="
+              liveCapture?.last_error
+                ? 'bg-rose-500'
+                : liveCapture?.running
+                  ? 'bg-emerald-500 animate-pulse'
+                  : 'bg-sky-500'
+            "
+          />
+          <span class="truncate">
+            <template v-if="liveCapture?.last_error">
+              直播画布异常：{{ liveCapture.last_error }}
+            </template>
+            <template v-else-if="liveCapture?.running">
+              直播画布运行中（{{ liveCapture.canvas_width || 1000 }}×{{ liveCapture.canvas_height || 600 }} · GPU 显存直出）· 下播后可一键关闭
+            </template>
+            <template v-else>
+              直播画布已在后台待命（{{ liveCapture?.canvas_width || 1000 }}×{{ liveCapture?.canvas_height || 600 }}）· 不开播时建议关闭，或直接用区域采集（零开销）
+            </template>
+          </span>
+        </div>
+        <div class="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            class="px-2 py-0.5 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] text-[var(--ddt-text-secondary)] text-[11px] cursor-pointer transition"
+            @click="openSettings('streaming:capture')"
+          >
+            画布设置
+          </button>
+          <button
+            type="button"
+            class="px-2 py-0.5 rounded-[var(--ddt-radius-sm)] border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 text-rose-600 dark:text-rose-400 font-medium text-[11px] cursor-pointer transition"
+            @click="onStopLiveCanvas"
+          >
+            一键关闭
+          </button>
+        </div>
+      </div>
+
       <!-- Secondary Navigation & Density Bar (Quick Group Jump + Collapse All + Cards/Compact Toggle) -->
       <div
         v-if="groups.length > 0"
@@ -3039,6 +3101,31 @@ function stageDotClass(s: SessionView): string {
           <StreamerSidebarButton :state="state" variant="rail" />
 
           <button
+            v-if="liveCanvasEnabled"
+            type="button"
+            class="relative w-[40px] h-[26px] rounded-[var(--ddt-radius-sm)] border flex items-center justify-center cursor-pointer transition"
+            :class="
+              liveCapture?.last_error
+                ? 'border-[var(--ddt-danger-border)] bg-[var(--ddt-danger-bg)] text-[var(--ddt-danger-text)]'
+                : 'border-emerald-500/40 bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 hover:bg-rose-500/15 hover:border-rose-500/40 hover:text-rose-600 dark:hover:text-rose-400'
+            "
+            :title="
+              liveCapture?.last_error
+                ? `直播画布异常（点击一键关闭）：${liveCapture.last_error}`
+                : liveCapture?.running
+                  ? `直播画布运行中（${liveCapture.canvas_width || 1000}×${liveCapture.canvas_height || 600} · GPU）· 点击一键关闭`
+                  : '直播画布待命中 · 点击一键关闭'
+            "
+            @click="onStopLiveCanvas"
+          >
+            <Icon name="video" :size="13" />
+            <span
+              class="absolute top-1 right-1.5 w-[5px] h-[5px] rounded-full"
+              :class="liveCapture?.last_error ? 'bg-rose-500' : liveCapture?.running ? 'bg-emerald-500 animate-pulse' : 'bg-sky-500'"
+            />
+          </button>
+
+          <button
             data-ddt-guard="keep"
             class="w-[40px] h-[26px] rounded-[var(--ddt-radius-sm)] border flex items-center justify-center cursor-pointer transition"
             :class="
@@ -3675,6 +3762,63 @@ function stageDotClass(s: SessionView): string {
         @open-ext-drawer="openExtDrawer"
         @open-settings="openSettings"
       />
+
+      <!-- Explicit Live Canvas Status Bar (Expanded Sidebar) -->
+      <div
+        v-if="liveCanvasEnabled"
+        class="relative z-10 px-2 py-1.5 border-t shrink-0 flex items-center justify-between gap-1.5 text-[11px]"
+        :class="
+          liveCapture?.last_error
+            ? 'bg-[var(--ddt-danger-bg)] border-[var(--ddt-danger-border)] text-[var(--ddt-danger-text)]'
+            : 'bg-emerald-500/10 border-emerald-500/25 text-[var(--ddt-text-primary)]'
+        "
+      >
+        <button
+          type="button"
+          class="flex items-center gap-1.5 min-w-0 flex-1 text-left cursor-pointer hover:opacity-85 transition"
+          :title="
+            liveCapture?.last_error
+              ? `${liveCapture.last_error}（点击查看直播画布设置）`
+              : liveCapture?.running
+                ? `直播画布运行中 · ${liveCapture.canvas_width || 1000}×${liveCapture.canvas_height || 600}${liveCapture.locked_session_id ? ` · 锁定：${liveCapture.target_label || '指定账号'}` : liveCapture.target_label ? ` · 跟随：${liveCapture.target_label}` : ''}（点击打开设置）`
+                : '直播画布已在后台待命（点击打开设置）'
+          "
+          @click="openSettings('streaming:capture')"
+        >
+          <span
+            class="w-2 h-2 rounded-full shrink-0"
+            :class="
+              liveCapture?.last_error
+                ? 'bg-rose-500'
+                : liveCapture?.running
+                  ? 'bg-emerald-500 animate-pulse'
+                  : liveCapture?.canvas_ready
+                    ? 'bg-sky-500'
+                    : 'bg-amber-500'
+            "
+          />
+          <span class="truncate font-medium">
+            <template v-if="liveCapture?.last_error">直播画布异常</template>
+            <template v-else-if="liveCapture?.running">直播画布运行中</template>
+            <template v-else-if="liveCapture?.canvas_ready">直播画布待命中</template>
+            <template v-else>直播画布启动中</template>
+          </span>
+          <span
+            v-if="!liveCapture?.last_error"
+            class="text-[10px] text-[var(--ddt-text-muted)] truncate shrink-0"
+          >
+            {{ liveCapture?.locked_session_id ? '锁定' : `${liveCapture?.canvas_width || 1000}×${liveCapture?.canvas_height || 600}` }}
+          </span>
+        </button>
+        <button
+          type="button"
+          class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 text-rose-600 dark:text-rose-400 text-[10.5px] font-medium shrink-0 cursor-pointer transition"
+          title="下播后点击一键关闭直播画布，立即停止后台采集"
+          @click="onStopLiveCanvas"
+        >
+          关闭
+        </button>
+      </div>
 
       <!-- Docked Flash Timeline Speed Controller (0.01x ~ 256.0x with magnetic presets & Alt+S) -->
       <div

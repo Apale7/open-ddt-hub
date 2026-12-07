@@ -23,3 +23,20 @@ func TestCompare(t *testing.T) {
 		}
 	}
 }
+
+func TestNormalizeChannel(t *testing.T) {
+	cases := map[string]string{
+		"":           "",
+		"  ":         "",
+		"pro":        "",
+		"Pro":        "",
+		"default":    "",
+		"streamer":   "streamer",
+		" STREAMER ": "streamer",
+	}
+	for in, want := range cases {
+		if got := NormalizeChannel(in); got != want {
+			t.Errorf("NormalizeChannel(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

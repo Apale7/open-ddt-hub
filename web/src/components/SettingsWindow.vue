@@ -1,7 +1,12 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import Icon from './Icon.vue'
-import { StreamerSettingsSection } from '../edition/streamer'
+import {
+  STREAMER_ENABLED,
+  StreamerPlaymodSettingsTab,
+  StreamerSettingsSection,
+  streamerSettingsSearchEntries,
+} from '../edition/streamer'
 import ModulesSettingsTab from './ModulesSettingsTab.vue'
 import ThemeSettingsTab from './ThemeSettingsTab.vue'
 import { api } from '../api'
@@ -9,34 +14,115 @@ import { edition } from '../edition'
 import { syncAppTheme } from '../theme/engine'
 import type { AppState, BackgroundSyncMode, FlashQuality } from '../types'
 import { DEFAULT_POWER_METHODS, POWER_METHODS } from '../utils/powerTable'
+import { buildSettingsSearchIndex, filterSettingsSearch, type SettingsSearchEntry } from '../utils/settingsSearch'
 import { DEFAULT_SPEED_PRESETS, getSpeedPresetHotkeyConflicts } from '../utils/speed'
 
 type SettingsTab = string
+type StreamingSubTab = 'playmod' | 'capture' | 'pvp'
+type NavIcon = 'monitor' | 'grid' | 'palette' | 'ruler' | 'keyboard' | 'crown' | 'folder-open' | 'video'
 
-type NavItem = { key: SettingsTab; label: string; icon: 'monitor' | 'grid' | 'palette' | 'ruler' | 'keyboard' | 'crown' | 'folder-open' }
+interface NavItem {
+  key: SettingsTab
+  label: string
+  icon: NavIcon
+  badge?: string
+}
 
-const NAV_ITEMS = computed<NavItem[]>(() => {
-  const base: NavItem[] = [
-    { key: 'general', label: '常规与画面', icon: 'monitor' },
-    { key: 'modules', label: '功能模块', icon: 'grid' },
-    { key: 'appearance', label: '外观与主题', icon: 'palette' },
-    { key: 'measure', label: '测量辅助', icon: 'ruler' },
-    { key: 'hotkeys', label: '快捷键', icon: 'keyboard' },
-    { key: 'runtime', label: '存储与运维', icon: 'folder-open' },
-  ]
-  for (const extra of edition.extraSettingsTabs) {
-    const idx = extra.insertBefore ? base.findIndex((i) => i.key === extra.insertBefore) : -1
-    const item: NavItem = { key: extra.key, label: extra.label, icon: extra.icon }
-    if (idx >= 0) {
-      base.splice(idx, 0, item)
-    } else {
-      base.push(item)
-    }
+interface NavGroup {
+  title: string
+  items: NavItem[]
+}
+
+const NAV_GROUPS = computed<NavGroup[]>(() => {
+  const streamingItem: NavItem = {
+    key: 'streaming',
+    label: STREAMER_ENABLED ? '直播与玩法' : '直播与录屏',
+    icon: 'video',
+    badge: STREAMER_ENABLED ? '主播' : undefined,
   }
-  return base
+  const extraItems: NavItem[] = edition.extraSettingsTabs.map((t) => ({
+    key: t.key,
+    label: t.label,
+    icon: t.icon,
+  }))
+  return [
+    {
+      title: '游戏与实战',
+      items: [
+        { key: 'general', label: '画面与多开', icon: 'monitor' },
+        { key: 'measure', label: '实战辅助', icon: 'ruler' },
+      ],
+    },
+    {
+      title: '直播与扩展',
+      items: [streamingItem, ...extraItems],
+    },
+    {
+      title: '界面与操作',
+      items: [
+        { key: 'modules', label: '界面与模块', icon: 'grid' },
+        { key: 'appearance', label: '外观与主题', icon: 'palette' },
+        { key: 'hotkeys', label: '快捷键', icon: 'keyboard' },
+      ],
+    },
+    {
+      title: '系统',
+      items: [{ key: 'runtime', label: '系统与运维', icon: 'folder-open' }],
+    },
+  ]
 })
 
-const VALID_TABS = computed(() => NAV_ITEMS.value.map((i) => i.key))
+const VALID_TABS = computed(() => NAV_GROUPS.value.flatMap((g) => g.items.map((i) => i.key)))
+
+const searchQuery = ref('')
+const searchInputRef = ref<HTMLInputElement | null>(null)
+const mainScrollRef = ref<HTMLElement | null>(null)
+const streamingSubTab = ref<StreamingSubTab>(STREAMER_ENABLED ? 'playmod' : 'capture')
+let highlightTimer: number | undefined
+
+const SEARCH_INDEX = computed(() =>
+  buildSettingsSearchIndex({
+    streamer: STREAMER_ENABLED,
+    hasProCapture: Boolean(edition.MeasureExtra),
+    streamerEntries: streamerSettingsSearchEntries,
+    extraEntries: edition.extraSettingsSearchEntries,
+  })
+)
+
+const searchResults = computed(() => filterSettingsSearch(SEARCH_INDEX.value, searchQuery.value))
+
+async function jumpToSearchEntry(entry: SettingsSearchEntry) {
+  searchQuery.value = ''
+  activeTab.value = entry.tab
+  if (entry.tab === 'streaming' && entry.subTab) {
+    streamingSubTab.value = entry.subTab as StreamingSubTab
+  }
+  await nextTick()
+  const targetEl = document.getElementById(entry.id)
+  if (targetEl) {
+    targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    targetEl.classList.remove('settings-search-hit')
+    // Force reflow so rapid repeat clicks replay animation cleanly
+    void targetEl.offsetWidth
+    targetEl.classList.add('settings-search-hit')
+    window.clearTimeout(highlightTimer)
+    highlightTimer = window.setTimeout(() => {
+      targetEl.classList.remove('settings-search-hit')
+    }, 1800)
+  } else if (mainScrollRef.value) {
+    mainScrollRef.value.scrollTop = 0
+  }
+}
+
+function onSearchKeyDown(ev: KeyboardEvent) {
+  if (ev.key === 'Escape') {
+    searchQuery.value = ''
+    searchInputRef.value?.blur()
+  } else if (ev.key === 'Enter' && searchResults.value.length > 0) {
+    ev.preventDefault()
+    void jumpToSearchEntry(searchResults.value[0])
+  }
+}
 
 const FLASH_QUALITIES: { key: FlashQuality; label: string; desc: string }[] = [
   { key: 'low', label: '低', desc: '关闭矢量抗锯齿，CPU 占用最低' },
@@ -129,9 +215,17 @@ function notify(msg: string, isErr = false) {
 }
 
 function selectTab(raw: string) {
-  const t = raw.trim()
-  if (VALID_TABS.value.includes(t)) {
-    activeTab.value = t
+  const trimmed = raw.trim()
+  if (!trimmed) return
+  const [tabPart, subPart] = trimmed.split(':')
+  if (VALID_TABS.value.includes(tabPart)) {
+    searchQuery.value = ''
+    activeTab.value = tabPart
+    if (tabPart === 'streaming' && subPart) {
+      if (subPart === 'playmod' || subPart === 'capture' || subPart === 'pvp') {
+        streamingSubTab.value = STREAMER_ENABLED ? subPart : 'capture'
+      }
+    }
   }
 }
 
@@ -173,6 +267,7 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onGlobalKeyDown, true)
   window.clearTimeout(copiedDiagTimer)
+  window.clearTimeout(highlightTimer)
   es?.close()
 })
 
@@ -340,7 +435,14 @@ function extractKeyToken(ev: KeyboardEvent): string {
 }
 
 function onGlobalKeyDown(ev: KeyboardEvent) {
-  if (!recordingTarget.value) return
+  if (!recordingTarget.value) {
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'k') {
+      ev.preventDefault()
+      searchInputRef.value?.focus()
+      searchInputRef.value?.select()
+    }
+    return
+  }
   ev.preventDefault()
   ev.stopPropagation()
 
@@ -575,42 +677,129 @@ async function onExportErrorLog() {
 
 <template>
   <div class="w-full h-full flex bg-[var(--ddt-bg-card)] text-[var(--ddt-text-primary)] select-none relative overflow-hidden">
-    <!-- Left Category Rail -->
-    <aside class="w-[164px] bg-[var(--ddt-bg-app)] border-r border-[var(--ddt-border)] py-2.5 px-2 flex flex-col justify-between shrink-0">
-      <div class="space-y-0.5">
-        <button
-          v-for="item in NAV_ITEMS"
-          :key="item.key"
-          type="button"
-          class="w-full h-[32px] px-2.5 rounded-[var(--ddt-radius-md)] flex items-center gap-2 text-left transition cursor-pointer"
-          :class="
-            activeTab === item.key
-              ? 'bg-[var(--ddt-bg-active)] text-[var(--ddt-text-on-active)] font-semibold'
-              : 'text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card-hover)]'
-          "
-          @click="selectTab(item.key)"
-        >
-          <Icon :name="item.icon" :size="14" :class="activeTab === item.key ? 'text-[var(--ddt-accent)]' : 'text-[var(--ddt-text-muted)]'" />
-          <span>{{ item.label }}</span>
-        </button>
+    <!-- Left Category Rail + Global Keyword Search -->
+    <aside class="w-[188px] bg-[var(--ddt-bg-app)] border-r border-[var(--ddt-border)] py-2.5 px-2 flex flex-col justify-between shrink-0 gap-2">
+      <div class="flex flex-col min-h-0 flex-1 gap-2">
+        <!-- Keyword Search Box (Ctrl+K) -->
+        <div class="relative shrink-0">
+          <Icon name="search" :size="12" class="absolute left-2 top-1/2 -translate-y-1/2 text-[var(--ddt-text-muted)] pointer-events-none" />
+          <input
+            ref="searchInputRef"
+            v-model="searchQuery"
+            type="text"
+            placeholder="搜索设置 (Ctrl+K)"
+            class="w-full h-[28px] pl-7 pr-6 rounded-[var(--ddt-radius-md)] border border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-card)] text-[11.5px] text-[var(--ddt-text-primary)] placeholder:text-[var(--ddt-text-muted)] outline-none focus:border-[var(--ddt-accent)]"
+            @keydown="onSearchKeyDown"
+          />
+          <button
+            v-if="searchQuery"
+            type="button"
+            class="absolute right-1.5 top-1/2 -translate-y-1/2 w-4 h-4 rounded flex items-center justify-center text-[var(--ddt-text-muted)] hover:text-[var(--ddt-text-primary)] cursor-pointer"
+            title="清空搜索"
+            @click="searchQuery = ''"
+          >
+            <Icon name="close" :size="10" />
+          </button>
+        </div>
+
+        <!-- Grouped Category Rail -->
+        <nav class="flex-1 overflow-y-auto thin-scroll space-y-2.5 pr-0.5">
+          <div v-for="group in NAV_GROUPS" :key="group.title" class="space-y-0.5">
+            <div class="px-2 pb-0.5 text-[10px] font-medium tracking-wider text-[var(--ddt-text-muted)]">
+              {{ group.title }}
+            </div>
+            <button
+              v-for="item in group.items"
+              :key="item.key"
+              type="button"
+              class="w-full h-[30px] px-2.5 rounded-[var(--ddt-radius-md)] flex items-center justify-between gap-1.5 text-left transition cursor-pointer"
+              :class="
+                !searchQuery.trim() && activeTab === item.key
+                  ? 'bg-[var(--ddt-bg-active)] text-[var(--ddt-text-on-active)] font-semibold'
+                  : 'text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card-hover)]'
+              "
+              @click="selectTab(item.key)"
+            >
+              <span class="flex items-center gap-2 min-w-0">
+                <Icon
+                  :name="item.icon"
+                  :size="14"
+                  :class="!searchQuery.trim() && activeTab === item.key ? 'text-[var(--ddt-accent)]' : 'text-[var(--ddt-text-muted)]'"
+                />
+                <span class="truncate">{{ item.label }}</span>
+              </span>
+              <span
+                v-if="item.badge"
+                class="px-1 py-0.2 rounded text-[9.5px] font-medium bg-rose-500/15 text-rose-500 border border-rose-500/30 shrink-0"
+              >
+                {{ item.badge }}
+              </span>
+            </button>
+          </div>
+        </nav>
       </div>
 
-      <div class="px-2 pt-2 border-t border-[var(--ddt-border)] text-[11px] text-[var(--ddt-text-muted)]">
+      <div class="px-2 pt-2 border-t border-[var(--ddt-border)] text-[11px] text-[var(--ddt-text-muted)] shrink-0">
         {{ edition.appName }} 设置中心
       </div>
     </aside>
 
     <!-- Right Configuration Content -->
-    <main class="flex-1 min-w-0 h-full overflow-y-auto thin-scroll p-5">
-      <!-- ==================== 1. 常规与画面 ==================== -->
-      <div v-if="activeTab === 'general'" class="max-w-[480px] space-y-5">
+    <main ref="mainScrollRef" class="flex-1 min-w-0 h-full overflow-y-auto thin-scroll p-5">
+      <!-- ==================== Keyword Search Results View ==================== -->
+      <div v-if="searchQuery.trim()" class="max-w-[540px] space-y-3">
+        <div class="flex items-center justify-between gap-2">
+          <div>
+            <h2 class="text-[14px] font-semibold text-[var(--ddt-text-primary)]">
+              搜索「{{ searchQuery.trim() }}」
+            </h2>
+            <p class="text-[11px] text-[var(--ddt-text-muted)] mt-0.5">
+              {{
+                searchResults.length > 0
+                  ? `共命中 ${searchResults.length} 项设置，点击直接跳转定位（按 Enter 直达首项）`
+                  : STREAMER_ENABLED
+                    ? '未找到匹配的设置项，试试搜索：直播、海克斯、上帝视角、防降帧、字体、辅助线、力度、快捷键、日志'
+                    : '未找到匹配的设置项，试试搜索：直播、防降帧、字体、辅助线、力度、快捷键、日志'
+              }}
+            </p>
+          </div>
+          <button
+            type="button"
+            class="h-[26px] px-2.5 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-subtle)] hover:bg-[var(--ddt-bg-card-hover)] text-[11px] text-[var(--ddt-text-secondary)] cursor-pointer shrink-0"
+            @click="searchQuery = ''"
+          >
+            返回设置
+          </button>
+        </div>
+
+        <div v-if="searchResults.length > 0" class="space-y-2">
+          <button
+            v-for="entry in searchResults"
+            :key="entry.id"
+            type="button"
+            class="w-full p-3 rounded-[var(--ddt-radius-md)] border border-[var(--ddt-border)] hover:border-[var(--ddt-accent)] bg-[var(--ddt-bg-subtle)] hover:bg-[var(--ddt-bg-card-hover)] text-left transition cursor-pointer space-y-1"
+            @click="jumpToSearchEntry(entry)"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-semibold text-[12.5px] text-[var(--ddt-text-primary)]">{{ entry.title }}</span>
+              <span class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] bg-[var(--ddt-bg-card)] border border-[var(--ddt-border)] text-[10px] text-[var(--ddt-accent)] shrink-0">
+                {{ entry.tabLabel }}{{ entry.subTabLabel ? ` › ${entry.subTabLabel}` : '' }}
+              </span>
+            </div>
+            <div class="text-[11px] text-[var(--ddt-text-muted)] leading-relaxed">{{ entry.desc }}</div>
+          </button>
+        </div>
+      </div>
+
+      <!-- ==================== 1. 画面与多开 ==================== -->
+      <div v-else-if="activeTab === 'general'" class="max-w-[520px] space-y-5">
         <div>
-          <h2 class="text-[14px] font-semibold text-[var(--ddt-text-primary)]">常规与画面</h2>
-          <p class="text-[11px] text-[var(--ddt-text-muted)] mt-0.5">调整游戏渲染画质、字体清晰度与默认窗口布局</p>
+          <h2 class="text-[14px] font-semibold text-[var(--ddt-text-primary)]">画面与多开</h2>
+          <p class="text-[11px] text-[var(--ddt-text-muted)] mt-0.5">调整游戏渲染画质、字体清晰度、后台性能、声音与多开出手提醒</p>
         </div>
 
         <!-- Flash Quality -->
-        <section class="space-y-2 pb-4 border-b border-[var(--ddt-border)]">
+        <section id="sec-flash-quality" class="space-y-2 pb-4 border-b border-[var(--ddt-border)]">
           <div class="flex items-center justify-between">
             <span class="font-medium text-[var(--ddt-text-primary)]">Flash 矢量画质</span>
             <span class="text-[11px] text-[var(--ddt-accent)]">实时热切生效</span>
@@ -643,7 +832,7 @@ async function onExportErrorLog() {
         </section>
 
         <!-- Background Sync Mode -->
-        <section class="space-y-2 pb-4 border-b border-[var(--ddt-border)]">
+        <section id="sec-bg-sync" class="space-y-2 pb-4 border-b border-[var(--ddt-border)]">
           <div class="flex items-center justify-between">
             <span class="font-medium text-[var(--ddt-text-primary)]">后台同步（防后台降帧）</span>
             <span class="text-[11px] text-[var(--ddt-accent)]">
@@ -682,7 +871,7 @@ async function onExportErrorLog() {
         </section>
 
         <!-- Background Capture / Keep-Alive (Live Hot-Switch) -->
-        <section class="space-y-2 pb-4 border-b border-[var(--ddt-border)]">
+        <section id="sec-bg-capture" class="space-y-2 pb-4 border-b border-[var(--ddt-border)]">
           <label
             class="flex items-center justify-between gap-3 cursor-pointer"
             title="开启后后台与最小化账号会持续渲染画面，将增加 CPU/GPU 性能损耗与功耗，如无必要请勿开启。"
@@ -716,15 +905,320 @@ async function onExportErrorLog() {
           </label>
         </section>
 
-        <!-- Live Stream Window Capture (Douyin Live Companion / OBS) -->
-        <section class="space-y-2.5 pb-4 border-b border-[var(--ddt-border)]">
+        <!-- Font Enhance -->
+        <section id="sec-font-enhance" class="space-y-2 pb-4 border-b border-[var(--ddt-border)]">
+          <div class="font-medium text-[var(--ddt-text-primary)]">游戏字体渲染</div>
+          <div class="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              class="p-2.5 rounded-[var(--ddt-radius-md)] border text-left transition cursor-pointer"
+              :class="
+                (prefs?.font_enhance ?? true)
+                  ? 'bg-[var(--ddt-accent-soft)] border-[var(--ddt-accent)] text-[var(--ddt-text-on-active)]'
+                  : 'bg-[var(--ddt-bg-subtle)] border-[var(--ddt-border)] text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card)]'
+              "
+              @click="setFontEnhance(true)"
+            >
+              <div class="font-medium flex items-center justify-between">
+                <span>优化字体（推荐）</span>
+                <Icon v-if="prefs?.font_enhance ?? true" name="check" :size="13" class="text-[var(--ddt-accent)]" />
+              </div>
+              <div class="text-[11px] text-[var(--ddt-text-muted)] mt-0.5">微软雅黑 UI 平滑抗锯齿，文字清晰</div>
+            </button>
+
+            <button
+              type="button"
+              class="p-2.5 rounded-[var(--ddt-radius-md)] border text-left transition cursor-pointer"
+              :class="
+                !(prefs?.font_enhance ?? true)
+                  ? 'bg-[var(--ddt-accent-soft)] border-[var(--ddt-accent)] text-[var(--ddt-text-on-active)]'
+                  : 'bg-[var(--ddt-bg-subtle)] border-[var(--ddt-border)] text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card)]'
+              "
+              @click="setFontEnhance(false)"
+            >
+              <div class="font-medium flex items-center justify-between">
+                <span>原生字体</span>
+                <Icon v-if="!(prefs?.font_enhance ?? true)" name="check" :size="13" class="text-[var(--ddt-accent)]" />
+              </div>
+              <div class="text-[11px] text-[var(--ddt-text-muted)] mt-0.5">保持原始点阵宋体，兼容图色脚本</div>
+            </button>
+          </div>
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-[11px] text-[var(--ddt-text-muted)]">切换字体后对新登录或重启后的账号生效。</span>
+            <button
+              v-if="fontChangedWhileOnline && activeSessionId"
+              type="button"
+              class="px-2.5 py-1 bg-[var(--ddt-accent)] hover:bg-[var(--ddt-accent-hover)] text-[var(--ddt-text-on-accent)] rounded-[var(--ddt-radius-sm)] text-[11px] shrink-0 cursor-pointer"
+              @click="onRestartActiveSession"
+            >
+              立即重启当前账号
+            </button>
+          </div>
+        </section>
+
+        <!-- Window Preset & Audio Follow -->
+        <section id="sec-window-preset" class="space-y-3">
+          <div class="flex items-center justify-between">
+            <div>
+              <div class="font-medium text-[var(--ddt-text-primary)]">窗口尺寸快捷预设</div>
+              <div class="text-[11px] text-[var(--ddt-text-muted)]">支持自由拖拽外框缩放；点击预设可一键吸附消除留白</div>
+            </div>
+            <span v-if="prefs?.window_preset === 'custom'" class="px-1.5 py-0.5 bg-[var(--ddt-bg-subtle)] text-[var(--ddt-text-secondary)] text-[11px] rounded-[var(--ddt-radius-sm)]">
+              当前：自由缩放
+            </span>
+          </div>
+          <div class="grid grid-cols-4 gap-1.5">
+            <button
+              v-for="wp in WINDOW_PRESETS"
+              :key="wp.key"
+              type="button"
+              class="py-1.5 px-1.5 rounded-[var(--ddt-radius-md)] border text-center transition cursor-pointer"
+              :class="
+                prefs?.window_preset === wp.key
+                  ? 'bg-[var(--ddt-accent-soft)] border-[var(--ddt-accent)] text-[var(--ddt-text-on-active)] font-semibold'
+                  : 'bg-[var(--ddt-bg-subtle)] border-[var(--ddt-border)] text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card)]'
+              "
+              @click="onApplyPreset(wp.key)"
+            >
+              <div class="text-[12px]">{{ wp.label }}</div>
+              <div class="text-[10px] text-[var(--ddt-text-muted)] font-normal">{{ wp.sub }}</div>
+            </button>
+          </div>
+
+          <div id="sec-audio-control" class="pt-3 border-t border-[var(--ddt-border)] space-y-3">
+            <label class="flex items-center justify-between cursor-pointer">
+              <div>
+                <div class="font-medium text-[var(--ddt-text-primary)] flex items-center gap-1.5">
+                  <span>全局静音</span>
+                  <span
+                    v-if="prefs?.global_mute"
+                    class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] text-[10px] font-normal bg-[var(--ddt-danger-bg)] text-[var(--ddt-danger-text)] border border-[var(--ddt-danger-border)]"
+                  >
+                    已生效
+                  </span>
+                </div>
+                <div class="text-[11px] text-[var(--ddt-text-muted)]">
+                  最高优先级：静音全部前台与后台游戏画面并暂停出手提示音，解除后自动恢复原声音状态
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                class="w-4 h-4 accent-[var(--ddt-accent)] cursor-pointer shrink-0 ml-3"
+                :checked="prefs?.global_mute ?? false"
+                @change="patchPref({ global_mute: ($event.target as HTMLInputElement).checked })"
+              />
+            </label>
+
+            <label class="flex items-center justify-between cursor-pointer" :class="prefs?.global_mute ? 'opacity-65' : ''">
+              <div>
+                <div class="font-medium text-[var(--ddt-text-primary)] flex items-center gap-1.5">
+                  <span>声音自动跟随当前账号</span>
+                  <span
+                    v-if="prefs?.global_mute"
+                    class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] text-[10px] font-normal bg-[var(--ddt-bg-subtle)] text-[var(--ddt-text-secondary)] border border-[var(--ddt-border)]"
+                  >
+                    被全局静音覆盖
+                  </span>
+                </div>
+                <div class="text-[11px] text-[var(--ddt-text-muted)]">开启后仅前台活跃账号发声，后台多开账号自动静音</div>
+              </div>
+              <input
+                type="checkbox"
+                class="w-4 h-4 accent-[var(--ddt-accent)] cursor-pointer shrink-0 ml-3"
+                :checked="prefs?.audio_follow ?? true"
+                @change="patchPref({ audio_follow: ($event.target as HTMLInputElement).checked })"
+              />
+            </label>
+          </div>
+        </section>
+
+        <!-- Multi-Account Battle Turn Alert -->
+        <section id="sec-turn-alert" class="space-y-3 pt-4 border-t border-[var(--ddt-border)]">
+          <div class="font-medium text-[var(--ddt-text-primary)]">多开战斗出手提醒</div>
+
+          <label class="flex items-center justify-between cursor-pointer">
+            <div>
+              <div class="font-medium text-[var(--ddt-text-primary)]">后台账号轮到出手时高亮脉冲与倒计时</div>
+              <div class="text-[11px] text-[var(--ddt-text-muted)]">侧栏（展开或收起状态）均会同步橙色提示并实时倒数，开炮或跳过后立即消退</div>
+            </div>
+            <input
+              type="checkbox"
+              class="w-4 h-4 accent-[var(--ddt-accent)] cursor-pointer shrink-0 ml-3"
+              :checked="prefs?.turn_alert_enabled ?? true"
+              @change="patchPref({ turn_alert_enabled: ($event.target as HTMLInputElement).checked })"
+            />
+          </label>
+
+          <div class="flex items-center justify-between gap-3">
+            <label
+              class="flex-1 flex items-center justify-between cursor-pointer"
+              :class="(prefs?.turn_alert_enabled ?? true) ? '' : 'opacity-50 pointer-events-none'"
+            >
+              <div>
+                <div class="font-medium text-[var(--ddt-text-primary)] flex items-center gap-1.5">
+                  <span>后台轮到出手时播放游戏原版提示音</span>
+                  <span
+                    v-if="prefs?.global_mute"
+                    class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] text-[10px] font-normal bg-[var(--ddt-danger-bg)] text-[var(--ddt-danger-text)] border border-[var(--ddt-danger-border)]"
+                  >
+                    全局静音已暂停
+                  </span>
+                  <span
+                    v-else-if="!(prefs?.audio_follow ?? true)"
+                    class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] text-[10px] font-normal bg-[var(--ddt-warn-bg)] text-[var(--ddt-warn-text)] border border-[var(--ddt-warn-border)]"
+                  >
+                    需开启声音跟随
+                  </span>
+                </div>
+                <div
+                  class="text-[11px]"
+                  :class="
+                    prefs?.global_mute
+                      ? 'text-[var(--ddt-danger-text)]'
+                      : !(prefs?.audio_follow ?? true)
+                        ? 'text-[var(--ddt-warn-text)]'
+                        : 'text-[var(--ddt-text-muted)]'
+                  "
+                >
+                  {{
+                    prefs?.global_mute
+                      ? '当前全局静音已开启，游戏声音与出手提示音均已暂停'
+                      : !(prefs?.audio_follow ?? true)
+                        ? '当前为独立静音模式，后台账号由游戏自身发声；仅在开启「声音跟随」静音后台时生效，避免声音重复'
+                        : '仅在「声音跟随」静音后台游戏时触发，自动复用经典服原版出手音效并同步游戏内音效音量'
+                  }}
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                class="w-4 h-4 accent-[var(--ddt-accent)] cursor-pointer shrink-0 ml-3"
+                :checked="prefs?.turn_alert_sound ?? true"
+                @change="patchPref({ turn_alert_sound: ($event.target as HTMLInputElement).checked })"
+              />
+            </label>
+            <button
+              type="button"
+              class="h-[26px] px-2.5 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-subtle)] hover:bg-[var(--ddt-bg-card)] text-[11px] text-[var(--ddt-text-primary)] shrink-0 cursor-pointer"
+              title="试听经典服原版轮到出手提示音"
+              @click="onTestTurnSound"
+            >
+              试听
+            </button>
+          </div>
+        </section>
+      </div>
+
+      <!-- ==================== 2. 直播与玩法 / 直播与录屏 ==================== -->
+      <div v-else-if="activeTab === 'streaming'" class="max-w-[560px] space-y-4">
+        <div class="flex items-start justify-between gap-3 flex-wrap">
+          <div>
+            <h2 class="text-[14px] font-semibold text-[var(--ddt-text-primary)]">
+              {{ STREAMER_ENABLED ? '直播与玩法' : '直播与录屏' }}
+            </h2>
+            <p class="text-[11px] text-[var(--ddt-text-muted)] mt-0.5">
+              {{
+                STREAMER_ENABLED
+                  ? '集中管理单机海克斯与 AI 玩法、抖音伴侣 / OBS 直播画布采集及 PVP 赛事战报 HUD'
+                  : '在后台维护固定 5:3 纯净「直播画布」窗口，稳定对接抖音直播伴侣与 OBS 窗口采集'
+              }}
+            </p>
+          </div>
+        </div>
+
+        <!-- Sub-Tab Bar (Streamer Edition only) -->
+        <div
+          v-if="STREAMER_ENABLED"
+          class="inline-flex p-1 rounded-[var(--ddt-radius-md)] bg-[var(--ddt-bg-subtle)] border border-[var(--ddt-border)] gap-1"
+        >
+          <button
+            type="button"
+            class="px-3 py-1 rounded-[var(--ddt-radius-sm)] text-[11.5px] transition cursor-pointer"
+            :class="
+              streamingSubTab === 'playmod'
+                ? 'bg-[var(--ddt-bg-card)] text-[var(--ddt-text-primary)] font-semibold shadow-xs border border-[var(--ddt-border)]'
+                : 'text-[var(--ddt-text-secondary)] hover:text-[var(--ddt-text-primary)]'
+            "
+            @click="streamingSubTab = 'playmod'"
+          >
+            海克斯与 AI 玩法
+          </button>
+          <button
+            type="button"
+            class="px-3 py-1 rounded-[var(--ddt-radius-sm)] text-[11.5px] transition cursor-pointer"
+            :class="
+              streamingSubTab === 'capture'
+                ? 'bg-[var(--ddt-bg-card)] text-[var(--ddt-text-primary)] font-semibold shadow-xs border border-[var(--ddt-border)]'
+                : 'text-[var(--ddt-text-secondary)] hover:text-[var(--ddt-text-primary)]'
+            "
+            @click="streamingSubTab = 'capture'"
+          >
+            直播画布采集
+          </button>
+          <button
+            type="button"
+            class="px-3 py-1 rounded-[var(--ddt-radius-sm)] text-[11.5px] transition cursor-pointer"
+            :class="
+              streamingSubTab === 'pvp'
+                ? 'bg-[var(--ddt-bg-card)] text-[var(--ddt-text-primary)] font-semibold shadow-xs border border-[var(--ddt-border)]'
+                : 'text-[var(--ddt-text-secondary)] hover:text-[var(--ddt-text-primary)]'
+            "
+            @click="streamingSubTab = 'pvp'"
+          >
+            PVP 战报与画内 HUD
+          </button>
+        </div>
+
+        <!-- Sub-Tab 1: Hextech & AI Playmod Workshop -->
+        <StreamerPlaymodSettingsTab
+          v-if="STREAMER_ENABLED && streamingSubTab === 'playmod'"
+          :state="state"
+          @patch="patchPref"
+          @notify="notify"
+        />
+
+        <!-- Sub-Tab 2: Douyin Live Companion / OBS Window Capture -->
+        <section
+          v-else-if="!STREAMER_ENABLED || streamingSubTab === 'capture'"
+          id="sec-live-capture"
+          class="space-y-3"
+        >
+          <!-- Dual-Track Live Streaming Guide (Zero-Overhead Region Capture vs Pure-GPU Live Canvas) -->
+          <div class="rounded-[var(--ddt-radius-md)] bg-[var(--ddt-bg-subtle)] border border-[var(--ddt-border)] p-3 space-y-2 text-[11px]">
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-semibold text-[var(--ddt-text-primary)]">两种采集方案说明（按需选择）</span>
+              <span class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] text-[10px] bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 font-medium">
+                推荐先用方案 A
+              </span>
+            </div>
+            <div class="grid grid-cols-1 gap-2">
+              <div class="rounded-[var(--ddt-radius-sm)] bg-[var(--ddt-bg-card)] border border-emerald-500/30 p-2.5 space-y-1">
+                <div class="flex items-center gap-1.5 font-medium text-[var(--ddt-text-primary)]">
+                  <span class="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" />
+                  <span>方案 A · 直接用抖音伴侣 / OBS「区域采集」（零开销模式）</span>
+                </div>
+                <p class="text-[var(--ddt-text-secondary)] leading-relaxed">
+                  <span class="font-medium text-[var(--ddt-text-primary)]">无需开启下方「直播画布」</span>，直接在抖音直播伴侣/OBS 中用显示器/区域采集框选游戏画面即可。<span class="font-medium text-[var(--ddt-text-primary)]">同样自动支持上帝视角 / 第一视角切换与隐藏辅助线（防穿帮）</span>，不启动任何额外采集进程，性能开销为零。
+                </p>
+              </div>
+              <div class="rounded-[var(--ddt-radius-sm)] bg-[var(--ddt-bg-card)] border border-[var(--ddt-border)] p-2.5 space-y-1">
+                <div class="flex items-center gap-1.5 font-medium text-[var(--ddt-text-primary)]">
+                  <span class="w-1.5 h-1.5 rounded-full bg-sky-500 shrink-0" />
+                  <span>方案 B · 开启独立「直播画布」窗口（纯 GPU 零读回 · 按需开启）</span>
+                </div>
+                <p class="text-[var(--ddt-text-secondary)] leading-relaxed">
+                  仅在需要「自由缩放/最大化主窗口而不改变直播画幅」或「锁定单个大号、同时切小号不被观众看到」时开启；采用 WGC + D3D11 显存直出（事件驱动、静止零渲染）。<span class="text-[var(--ddt-text-primary)]">下播后建议在主界面侧栏一键关闭</span>，避免后台空转。
+                </p>
+              </div>
+            </div>
+          </div>
+
           <label
             class="flex items-center justify-between gap-3"
             :class="liveCapture && !liveCapture.supported ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'"
           >
             <div>
               <div class="flex items-center gap-1.5 flex-wrap">
-                <span class="font-medium text-[var(--ddt-text-primary)]">直播 / 录屏窗口采集（抖音伴侣 / OBS）</span>
+                <span class="font-medium text-[var(--ddt-text-primary)]">独立「直播画布」窗口采集（抖音伴侣 / OBS）</span>
                 <span
                   v-if="liveCapture && !liveCapture.supported"
                   class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] text-[10px] font-normal bg-[var(--ddt-bg-subtle)] text-[var(--ddt-text-muted)]"
@@ -732,21 +1226,27 @@ async function onExportErrorLog() {
                   系统不支持
                 </span>
                 <span
+                  v-else-if="prefs?.live_capture_enabled && liveCapture?.last_error"
+                  class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] text-[10px] font-normal bg-[var(--ddt-danger-bg)] text-[var(--ddt-danger-text)]"
+                >
+                  硬件采集异常
+                </span>
+                <span
                   v-else-if="prefs?.live_capture_enabled && liveCapture?.running"
                   class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] text-[10px] font-normal bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
                 >
-                  实时输出中
+                  GPU 显存直出中
                 </span>
                 <span
                   v-else-if="prefs?.live_capture_enabled"
                   class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] text-[10px] font-normal bg-[var(--ddt-accent-soft)] text-[var(--ddt-accent)]"
                 >
-                  画布就绪
+                  画布待命中
                 </span>
-                <span v-else class="text-[11px] text-[var(--ddt-accent)] font-normal">贴背隐身 · 固定画幅 · 带鼠标</span>
+                <span v-else class="text-[11px] text-[var(--ddt-accent)] font-normal">纯 GPU 零读回 · 固定画幅 · 可锁单号</span>
               </div>
               <p class="text-[11px] text-[var(--ddt-text-muted)] mt-0.5 leading-relaxed">
-                在后台独立进程维护固定 5:3 纯净窗口「直播画布」（自动藏在主窗口正后方不打扰），缩放主窗口不影响采集大小，自带鼠标且不介入游戏输入。
+                在后台独立进程维护固定 5:3 纯净窗口「直播画布」（自动藏在主窗口正后方不打扰），缩放主窗口不影响采集大小，支持锁定单账号与独立鼠标层。
               </p>
             </div>
             <input
@@ -766,9 +1266,9 @@ async function onExportErrorLog() {
 
           <p
             v-if="liveCapture && !liveCapture.supported"
-            class="text-[11px] text-[var(--ddt-warn-text)] bg-[var(--ddt-warn-bg)] border border-[var(--ddt-warn-border)] rounded-[var(--ddt-radius-md)] px-2.5 py-1.5"
+            class="text-[11px] text-[var(--ddt-warn-text)] bg-[var(--ddt-warn-bg)] border border-[var(--ddt-warn-border)] rounded-[var(--ddt-radius-md)] px-2.5 py-1.5 leading-relaxed"
           >
-            当前 Windows 版本不支持 Windows Graphics Capture，需升级至 Windows 10 1903 及以上版本。
+            当前 Windows 版本不支持硬件 Windows Graphics Capture（需 Win10 1903+）。请直接使用上方的「方案 A · 抖音伴侣 / OBS 区域采集」（零开销，同样支持上帝视角/第一视角与隐藏辅助线）。
           </p>
 
           <div
@@ -809,12 +1309,19 @@ async function onExportErrorLog() {
             >
               当前 Win10 版本低于 21H1，采集时系统可能在游戏窗周围显示黄色边框（Win10 21H1+ / Win11 自动隐藏）。
             </p>
-            <p
+            <div
               v-if="liveCapture?.last_error"
-              class="text-[11px] text-[var(--ddt-danger-text)] bg-[var(--ddt-danger-bg)] border border-[var(--ddt-danger-border)] rounded-[var(--ddt-radius-sm)] px-2 py-1 break-all"
+              class="text-[11px] text-[var(--ddt-danger-text)] bg-[var(--ddt-danger-bg)] border border-[var(--ddt-danger-border)] rounded-[var(--ddt-radius-sm)] px-2.5 py-2 space-y-1.5"
             >
-              {{ liveCapture.last_error }}
-            </p>
+              <div class="leading-relaxed break-all">{{ liveCapture.last_error }}</div>
+              <button
+                type="button"
+                class="px-2 py-0.5 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-danger-border)] bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] text-[var(--ddt-danger-text)] font-medium text-[11px] cursor-pointer transition"
+                @click="patchPref({ live_capture_enabled: false }, '已关闭直播画布，可直接使用区域采集（零开销）')"
+              >
+                关闭画布，改用区域采集（零开销）
+              </button>
+            </div>
 
             <!-- Usage Guide for Douyin Live Companion & OBS -->
             <div class="rounded-[var(--ddt-radius-sm)] bg-[var(--ddt-bg-card)] border border-[var(--ddt-border)] p-2.5 space-y-1 text-[11px]">
@@ -920,7 +1427,7 @@ async function onExportErrorLog() {
               </p>
             </div>
 
-            <!-- Cursor & Main-Window Fallback Options -->
+            <!-- Cursor Overlay Option -->
             <div class="pt-2 border-t border-[var(--ddt-border)] space-y-2.5">
               <label class="flex items-center justify-between gap-3 cursor-pointer">
                 <div>
@@ -928,7 +1435,7 @@ async function onExportErrorLog() {
                     在直播画布中绘制鼠标指针
                   </div>
                   <p class="text-[10.5px] text-[var(--ddt-text-muted)] mt-0.5 leading-relaxed">
-                    以 60Hz 同步绘制游戏内鼠标指针（自动跟随缩放坐标，锁定大号切去玩小号时自动隐藏防止串光）。
+                    以 GPU 精灵层硬件合成游戏内鼠标指针（仅在鼠标移动时更新，锁定大号切去玩小号时自动隐藏防止串光）。
                   </p>
                 </div>
                 <input
@@ -943,281 +1450,19 @@ async function onExportErrorLog() {
                   "
                 />
               </label>
-
-              <label class="flex items-center justify-between gap-3 cursor-pointer">
-                <div>
-                  <div class="text-[12px] font-medium text-[var(--ddt-text-primary)]">
-                    同时同步到主窗口底板（备用）
-                  </div>
-                  <p class="text-[10.5px] text-[var(--ddt-text-muted)] mt-0.5 leading-relaxed">
-                    额外向 DDT Hub 主窗口底板同步画面；使用「直播画布」时建议保持关闭以省资源。
-                  </p>
-                </div>
-                <input
-                  type="checkbox"
-                  class="w-4 h-4 accent-[var(--ddt-accent)] cursor-pointer shrink-0"
-                  :checked="prefs?.live_capture_backdrop ?? false"
-                  @change="
-                    patchPref(
-                      { live_capture_backdrop: ($event.target as HTMLInputElement).checked },
-                      ($event.target as HTMLInputElement).checked ? '已开启主窗口底板备用同步' : '已关闭主窗口底板备用同步'
-                    )
-                  "
-                />
-              </label>
             </div>
           </div>
         </section>
 
-        <!-- Font Enhance -->
-        <section class="space-y-2 pb-4 border-b border-[var(--ddt-border)]">
-          <div class="font-medium text-[var(--ddt-text-primary)]">游戏字体渲染</div>
-          <div class="grid grid-cols-2 gap-2">
-            <button
-              type="button"
-              class="p-2.5 rounded-[var(--ddt-radius-md)] border text-left transition cursor-pointer"
-              :class="
-                (prefs?.font_enhance ?? true)
-                  ? 'bg-[var(--ddt-accent-soft)] border-[var(--ddt-accent)] text-[var(--ddt-text-on-active)]'
-                  : 'bg-[var(--ddt-bg-subtle)] border-[var(--ddt-border)] text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card)]'
-              "
-              @click="setFontEnhance(true)"
-            >
-              <div class="font-medium flex items-center justify-between">
-                <span>优化字体（推荐）</span>
-                <Icon v-if="prefs?.font_enhance ?? true" name="check" :size="13" class="text-[var(--ddt-accent)]" />
-              </div>
-              <div class="text-[11px] text-[var(--ddt-text-muted)] mt-0.5">微软雅黑 UI 平滑抗锯齿，文字清晰</div>
-            </button>
-
-            <button
-              type="button"
-              class="p-2.5 rounded-[var(--ddt-radius-md)] border text-left transition cursor-pointer"
-              :class="
-                !(prefs?.font_enhance ?? true)
-                  ? 'bg-[var(--ddt-accent-soft)] border-[var(--ddt-accent)] text-[var(--ddt-text-on-active)]'
-                  : 'bg-[var(--ddt-bg-subtle)] border-[var(--ddt-border)] text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card)]'
-              "
-              @click="setFontEnhance(false)"
-            >
-              <div class="font-medium flex items-center justify-between">
-                <span>原生字体</span>
-                <Icon v-if="!(prefs?.font_enhance ?? true)" name="check" :size="13" class="text-[var(--ddt-accent)]" />
-              </div>
-              <div class="text-[11px] text-[var(--ddt-text-muted)] mt-0.5">保持原始点阵宋体，兼容图色脚本</div>
-            </button>
-          </div>
-          <div class="flex items-center justify-between gap-2">
-            <span class="text-[11px] text-[var(--ddt-text-muted)]">切换字体后对新登录或重启后的账号生效。</span>
-            <button
-              v-if="fontChangedWhileOnline && activeSessionId"
-              type="button"
-              class="px-2.5 py-1 bg-[var(--ddt-accent)] hover:bg-[var(--ddt-accent-hover)] text-[var(--ddt-text-on-accent)] rounded-[var(--ddt-radius-sm)] text-[11px] shrink-0 cursor-pointer"
-              @click="onRestartActiveSession"
-            >
-              立即重启当前账号
-            </button>
-          </div>
-        </section>
-
-        <!-- Window Preset & Audio Follow -->
-        <section class="space-y-3">
-          <div class="flex items-center justify-between">
-            <div>
-              <div class="font-medium text-[var(--ddt-text-primary)]">窗口尺寸快捷预设</div>
-              <div class="text-[11px] text-[var(--ddt-text-muted)]">支持自由拖拽外框缩放；点击预设可一键吸附消除留白</div>
-            </div>
-            <span v-if="prefs?.window_preset === 'custom'" class="px-1.5 py-0.5 bg-[var(--ddt-bg-subtle)] text-[var(--ddt-text-secondary)] text-[11px] rounded-[var(--ddt-radius-sm)]">
-              当前：自由缩放
-            </span>
-          </div>
-          <div class="grid grid-cols-4 gap-1.5">
-            <button
-              v-for="wp in WINDOW_PRESETS"
-              :key="wp.key"
-              type="button"
-              class="py-1.5 px-1.5 rounded-[var(--ddt-radius-md)] border text-center transition cursor-pointer"
-              :class="
-                prefs?.window_preset === wp.key
-                  ? 'bg-[var(--ddt-accent-soft)] border-[var(--ddt-accent)] text-[var(--ddt-text-on-active)] font-semibold'
-                  : 'bg-[var(--ddt-bg-subtle)] border-[var(--ddt-border)] text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card)]'
-              "
-              @click="onApplyPreset(wp.key)"
-            >
-              <div class="text-[12px]">{{ wp.label }}</div>
-              <div class="text-[10px] text-[var(--ddt-text-muted)] font-normal">{{ wp.sub }}</div>
-            </button>
-          </div>
-
-          <div class="pt-3 border-t border-[var(--ddt-border)] space-y-2">
-            <div class="flex items-center justify-between">
-              <div>
-                <div class="font-medium text-[var(--ddt-text-primary)]">未登录账号时的主页样式</div>
-                <div class="text-[11px] text-[var(--ddt-text-muted)]">决定启动软件或关闭全部已登录账号后主窗口的展示形态</div>
-              </div>
-              <span class="text-[11px] text-[var(--ddt-accent)] shrink-0">实时热切生效</span>
-            </div>
-            <div class="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                class="p-2.5 rounded-[var(--ddt-radius-md)] border text-left transition cursor-pointer"
-                :class="
-                  (prefs?.home_layout || 'launchpad') === 'launchpad'
-                    ? 'bg-[var(--ddt-accent-soft)] border-[var(--ddt-accent)] text-[var(--ddt-text-on-active)]'
-                    : 'bg-[var(--ddt-bg-subtle)] border-[var(--ddt-border)] text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card)]'
-                "
-                @click="patchPref({ home_layout: 'launchpad' }, '已切换为「网格主页」')"
-              >
-                <div class="font-medium flex items-center justify-between">
-                  <span>网格主页（默认）</span>
-                  <Icon v-if="(prefs?.home_layout || 'launchpad') === 'launchpad'" name="check" :size="13" class="text-[var(--ddt-accent)]" />
-                </div>
-                <div class="text-[11px] text-[var(--ddt-text-muted)] mt-0.5">全窗口卡片网格展示全部分组，便于多号检索与批量操作</div>
-              </button>
-
-              <button
-                type="button"
-                class="p-2.5 rounded-[var(--ddt-radius-md)] border text-left transition cursor-pointer"
-                :class="
-                  prefs?.home_layout === 'sidebar'
-                    ? 'bg-[var(--ddt-accent-soft)] border-[var(--ddt-accent)] text-[var(--ddt-text-on-active)]'
-                    : 'bg-[var(--ddt-bg-subtle)] border-[var(--ddt-border)] text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card)]'
-                "
-                @click="patchPref({ home_layout: 'sidebar' }, '已切换为「经典侧栏列表」')"
-              >
-                <div class="font-medium flex items-center justify-between">
-                  <span>经典侧栏列表</span>
-                  <Icon v-if="prefs?.home_layout === 'sidebar'" name="check" :size="13" class="text-[var(--ddt-accent)]" />
-                </div>
-                <div class="text-[11px] text-[var(--ddt-text-muted)] mt-0.5">始终保持左侧账号列表，未登录时右侧为空白画布（无 Flash 窗口）</div>
-              </button>
-            </div>
-          </div>
-
-          <div class="pt-2 border-t border-[var(--ddt-border)] space-y-3">
-            <label class="flex items-center justify-between cursor-pointer">
-              <div>
-                <div class="font-medium text-[var(--ddt-text-primary)] flex items-center gap-1.5">
-                  <span>全局静音</span>
-                  <span
-                    v-if="prefs?.global_mute"
-                    class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] text-[10px] font-normal bg-[var(--ddt-danger-bg)] text-[var(--ddt-danger-text)] border border-[var(--ddt-danger-border)]"
-                  >
-                    已生效
-                  </span>
-                </div>
-                <div class="text-[11px] text-[var(--ddt-text-muted)]">
-                  最高优先级：静音全部前台与后台游戏画面并暂停出手提示音，解除后自动恢复原声音状态
-                </div>
-              </div>
-              <input
-                type="checkbox"
-                class="w-4 h-4 accent-[var(--ddt-accent)] cursor-pointer shrink-0 ml-3"
-                :checked="prefs?.global_mute ?? false"
-                @change="patchPref({ global_mute: ($event.target as HTMLInputElement).checked })"
-              />
-            </label>
-
-            <label class="flex items-center justify-between cursor-pointer" :class="prefs?.global_mute ? 'opacity-65' : ''">
-              <div>
-                <div class="font-medium text-[var(--ddt-text-primary)] flex items-center gap-1.5">
-                  <span>声音自动跟随当前账号</span>
-                  <span
-                    v-if="prefs?.global_mute"
-                    class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] text-[10px] font-normal bg-[var(--ddt-bg-subtle)] text-[var(--ddt-text-secondary)] border border-[var(--ddt-border)]"
-                  >
-                    被全局静音覆盖
-                  </span>
-                </div>
-                <div class="text-[11px] text-[var(--ddt-text-muted)]">开启后仅前台活跃账号发声，后台多开账号自动静音</div>
-              </div>
-              <input
-                type="checkbox"
-                class="w-4 h-4 accent-[var(--ddt-accent)] cursor-pointer shrink-0 ml-3"
-                :checked="prefs?.audio_follow ?? true"
-                @change="patchPref({ audio_follow: ($event.target as HTMLInputElement).checked })"
-              />
-            </label>
-          </div>
-        </section>
-
-        <!-- Multi-Account Battle Turn Alert -->
-        <section class="space-y-3 pt-4 border-t border-[var(--ddt-border)]">
-          <div class="font-medium text-[var(--ddt-text-primary)]">多开战斗出手提醒</div>
-
-          <label class="flex items-center justify-between cursor-pointer">
-            <div>
-              <div class="font-medium text-[var(--ddt-text-primary)]">后台账号轮到出手时高亮脉冲与倒计时</div>
-              <div class="text-[11px] text-[var(--ddt-text-muted)]">侧栏（展开或收起状态）均会同步橙色提示并实时倒数，开炮或跳过后立即消退</div>
-            </div>
-            <input
-              type="checkbox"
-              class="w-4 h-4 accent-[var(--ddt-accent)] cursor-pointer shrink-0 ml-3"
-              :checked="prefs?.turn_alert_enabled ?? true"
-              @change="patchPref({ turn_alert_enabled: ($event.target as HTMLInputElement).checked })"
-            />
-          </label>
-
-          <div class="flex items-center justify-between gap-3">
-            <label
-              class="flex-1 flex items-center justify-between cursor-pointer"
-              :class="(prefs?.turn_alert_enabled ?? true) ? '' : 'opacity-50 pointer-events-none'"
-            >
-              <div>
-                <div class="font-medium text-[var(--ddt-text-primary)] flex items-center gap-1.5">
-                  <span>后台轮到出手时播放游戏原版提示音</span>
-                  <span
-                    v-if="prefs?.global_mute"
-                    class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] text-[10px] font-normal bg-[var(--ddt-danger-bg)] text-[var(--ddt-danger-text)] border border-[var(--ddt-danger-border)]"
-                  >
-                    全局静音已暂停
-                  </span>
-                  <span
-                    v-else-if="!(prefs?.audio_follow ?? true)"
-                    class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] text-[10px] font-normal bg-[var(--ddt-warn-bg)] text-[var(--ddt-warn-text)] border border-[var(--ddt-warn-border)]"
-                  >
-                    需开启声音跟随
-                  </span>
-                </div>
-                <div
-                  class="text-[11px]"
-                  :class="
-                    prefs?.global_mute
-                      ? 'text-[var(--ddt-danger-text)]'
-                      : !(prefs?.audio_follow ?? true)
-                        ? 'text-[var(--ddt-warn-text)]'
-                        : 'text-[var(--ddt-text-muted)]'
-                  "
-                >
-                  {{
-                    prefs?.global_mute
-                      ? '当前全局静音已开启，游戏声音与出手提示音均已暂停'
-                      : !(prefs?.audio_follow ?? true)
-                        ? '当前为独立静音模式，后台账号由游戏自身发声；仅在开启「声音跟随」静音后台时生效，避免声音重复'
-                        : '仅在「声音跟随」静音后台游戏时触发，自动复用经典服原版出手音效并同步游戏内音效音量'
-                  }}
-                </div>
-              </div>
-              <input
-                type="checkbox"
-                class="w-4 h-4 accent-[var(--ddt-accent)] cursor-pointer shrink-0 ml-3"
-                :checked="prefs?.turn_alert_sound ?? true"
-                @change="patchPref({ turn_alert_sound: ($event.target as HTMLInputElement).checked })"
-              />
-            </label>
-            <button
-              type="button"
-              class="h-[26px] px-2.5 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-subtle)] hover:bg-[var(--ddt-bg-card)] text-[11px] text-[var(--ddt-text-primary)] shrink-0 cursor-pointer"
-              title="试听经典服原版轮到出手提示音"
-              @click="onTestTurnSound"
-            >
-              试听
-            </button>
-          </div>
-        </section>
+        <!-- Sub-Tab 3: PVP Match Report & Public HUD (Streamer Edition only) -->
+        <StreamerSettingsSection
+          v-else-if="STREAMER_ENABLED && streamingSubTab === 'pvp'"
+          :state="state"
+          @patch="patchPref"
+        />
       </div>
 
-      <!-- ==================== 1a. 功能模块 ==================== -->
+      <!-- ==================== 1a. 界面与模块 ==================== -->
       <ModulesSettingsTab
         v-else-if="activeTab === 'modules'"
         :state="state"
@@ -1228,14 +1473,14 @@ async function onExportErrorLog() {
       <!-- ==================== 1b. 外观与主题 ==================== -->
       <ThemeSettingsTab v-else-if="activeTab === 'appearance'" :state="state" @notify="notify" />
 
-      <!-- ==================== 2. 测量辅助 ==================== -->
-      <div v-else-if="activeTab === 'measure'" class="max-w-[480px] space-y-5">
+      <!-- ==================== 2. 实战辅助 ==================== -->
+      <div v-else-if="activeTab === 'measure'" class="max-w-[520px] space-y-5">
         <div>
-          <h2 class="text-[14px] font-semibold text-[var(--ddt-text-primary)]">测量辅助（屏距标尺与辅助线）</h2>
-          <p class="text-[11px] text-[var(--ddt-text-muted)] mt-0.5">严格对齐游戏实际 5:3 渲染区域，辅助高抛/半抛/65度精确测距与高差判定</p>
+          <h2 class="text-[14px] font-semibold text-[var(--ddt-text-primary)]">实战辅助（标尺、力度表与秘境）</h2>
+          <p class="text-[11px] text-[var(--ddt-text-muted)] mt-0.5">严格对齐游戏实际 5:3 渲染区域，辅助高抛/半抛/65度精确测距、力度速查与秘境羁绊追踪</p>
         </div>
 
-        <section class="space-y-3.5 pb-4 border-b border-[var(--ddt-border)]">
+        <section id="sec-measure-guides" class="space-y-3.5 pb-4 border-b border-[var(--ddt-border)]">
           <label class="flex items-center justify-between cursor-pointer">
             <div>
               <div class="font-medium text-[var(--ddt-text-primary)]">底部 0–10 屏距刻度尺</div>
@@ -1401,7 +1646,7 @@ async function onExportErrorLog() {
         </section>
 
         <!-- Power Reference Table (Dock + Floating Window) -->
-        <section class="space-y-3.5 pt-4 border-t border-[var(--ddt-border)]">
+        <section id="sec-power-table" class="space-y-3.5 pt-4 border-t border-[var(--ddt-border)]">
           <div class="flex items-center justify-between">
             <div>
               <div class="font-medium text-[var(--ddt-text-primary)]">平地力度速查表（1–20 距常用打法）</div>
@@ -1498,7 +1743,7 @@ async function onExportErrorLog() {
           </label>
         </section>
 
-        <section class="space-y-3 pt-4 border-t border-[var(--ddt-border)]">
+        <section id="sec-labyrinth" class="space-y-3 pt-4 border-t border-[var(--ddt-border)]">
           <div class="flex items-center justify-between">
             <div>
               <div class="font-medium text-[var(--ddt-text-primary)]">开启秘境助手浮窗（60 层 Buff 追踪与羁绊图鉴）</div>
@@ -1538,12 +1783,10 @@ async function onExportErrorLog() {
             />
           </label>
         </section>
-
-        <StreamerSettingsSection :state="state" @patch="patchPref" />
       </div>
 
       <!-- ==================== 3. 快捷键 ==================== -->
-      <div v-else-if="activeTab === 'hotkeys'" class="max-w-[490px] space-y-5">
+      <div v-else-if="activeTab === 'hotkeys'" id="sec-hotkeys-custom" class="max-w-[520px] space-y-5">
         <div>
           <h2 class="text-[14px] font-semibold text-[var(--ddt-text-primary)]">快捷键与快捷交互</h2>
           <p class="text-[11px] text-[var(--ddt-text-muted)] mt-0.5">在主窗口侧栏或游戏画面内均可直接响应，不会全局劫持其他桌面软件</p>
@@ -1800,28 +2043,39 @@ async function onExportErrorLog() {
                 Ctrl+Alt+Shift+R
               </span>
             </div>
+
+            <div v-if="STREAMER_ENABLED" class="flex items-center justify-between gap-3 text-[11px]">
+              <span class="text-[var(--ddt-text-secondary)]">一键紧急清空全部海克斯/玩法效果（不可被玩法屏蔽）</span>
+              <span class="px-2 py-0.5 bg-[var(--ddt-bg-subtle)] border border-[var(--ddt-border)] rounded-[var(--ddt-radius-sm)] font-mono text-[var(--ddt-text-primary)] shrink-0">
+                Ctrl+Shift+F12
+              </span>
+            </div>
           </div>
         </div>
       </div>
 
       <!-- ==================== Extra Settings Tab ==================== -->
-      <component
-        :is="edition.SettingsExtraTab"
+      <div
         v-else-if="edition.SettingsExtraTab && edition.extraSettingsTabs.some((t) => t.key === activeTab)"
-        :state="state"
-        :active="true"
-        @notify="notify"
-      />
+        :id="`sec-extra-${activeTab}`"
+      >
+        <component
+          :is="edition.SettingsExtraTab"
+          :state="state"
+          :active="true"
+          @notify="notify"
+        />
+      </div>
 
-      <!-- ==================== 存储与运维 ==================== -->
-      <div v-else-if="activeTab === 'runtime'" class="max-w-[480px] space-y-5">
+      <!-- ==================== 系统与运维 ==================== -->
+      <div v-else-if="activeTab === 'runtime'" class="max-w-[520px] space-y-5">
         <div>
-          <h2 class="text-[14px] font-semibold text-[var(--ddt-text-primary)]">存储与运维</h2>
+          <h2 class="text-[14px] font-semibold text-[var(--ddt-text-primary)]">系统与运维</h2>
           <p class="text-[11px] text-[var(--ddt-text-muted)] mt-0.5">{{ edition.runtimeSubtitle }}</p>
         </div>
 
         <!-- Troubleshooting & Environment Diagnostics -->
-        <section class="p-3.5 rounded-[var(--ddt-radius-md)] border border-[var(--ddt-border)] bg-[var(--ddt-bg-subtle)] space-y-2.5">
+        <section id="sec-diagnostics" class="p-3.5 rounded-[var(--ddt-radius-md)] border border-[var(--ddt-border)] bg-[var(--ddt-bg-subtle)] space-y-2.5">
           <div class="space-y-2">
             <div>
               <div class="font-medium text-[var(--ddt-text-primary)]">问题排查与错误日志</div>
@@ -1871,6 +2125,7 @@ async function onExportErrorLog() {
         </section>
 
         <!-- Version Card -->
+        <div id="sec-version-update" class="space-y-5">
         <component :is="edition.SettingsVersionCard" v-if="edition.SettingsVersionCard" :state="state" @notify="notify" />
         <section v-else class="p-3.5 rounded-[var(--ddt-radius-md)] border border-[var(--ddt-border)] bg-[var(--ddt-bg-subtle)] flex items-center justify-between gap-2">
           <div class="flex items-center gap-2">
@@ -1912,8 +2167,10 @@ async function onExportErrorLog() {
             提示：在程序同级目录新建 <span class="font-mono">ddthub-data</span> 文件夹或 <span class="font-mono">.portable</span> 文件即可启用便携模式。
           </div>
         </section>
+        </div>
 
         <!-- Flash Cache -->
+        <div id="sec-flash-runtime" class="space-y-5">
         <section class="p-3.5 rounded-[var(--ddt-radius-md)] border border-[var(--ddt-border)] bg-[var(--ddt-bg-subtle)] flex items-center justify-between gap-3">
           <div>
             <div class="font-medium text-[var(--ddt-text-primary)]">清理 Flash 本地缓存</div>
@@ -2048,6 +2305,7 @@ async function onExportErrorLog() {
             </button>
           </form>
         </section>
+        </div>
 
         <!-- Runtime Footer Extension -->
         <component :is="edition.RuntimeFooterSection" v-if="edition.RuntimeFooterSection" :state="state" @notify="notify" />
@@ -2064,3 +2322,21 @@ async function onExportErrorLog() {
     </div>
   </div>
 </template>
+
+<style scoped>
+:deep(.settings-search-hit),
+.settings-search-hit {
+  animation: ddtSettingsPulse 1.6s ease-out;
+  border-radius: 6px;
+}
+
+@keyframes ddtSettingsPulse {
+  0% {
+    box-shadow: 0 0 0 2px var(--ddt-accent);
+    background-color: var(--ddt-accent-soft);
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+</style>

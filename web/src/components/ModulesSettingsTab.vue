@@ -121,7 +121,7 @@ async function onResetDefaults() {
     </div>
 
     <!-- Home Layout Style (0-Session View) -->
-    <div class="px-3 py-2 rounded-[var(--ddt-radius-md)] border border-[var(--ddt-border)] bg-[var(--ddt-bg-subtle)] flex items-center justify-between gap-3">
+    <div id="sec-home-layout" class="px-3 py-2 rounded-[var(--ddt-radius-md)] border border-[var(--ddt-border)] bg-[var(--ddt-bg-subtle)] flex items-center justify-between gap-3">
       <div class="min-w-0">
         <div class="font-medium text-[12px] text-[var(--ddt-text-primary)]">未登录时的主页样式</div>
         <div class="text-[10.5px] text-[var(--ddt-text-muted)] mt-0.5">
@@ -161,7 +161,7 @@ async function onResetDefaults() {
     </div>
 
     <!-- Quick Batch Bar -->
-    <div class="px-3 py-2 rounded-[var(--ddt-radius-md)] border border-[var(--ddt-border)] bg-[var(--ddt-bg-subtle)] flex items-center justify-between gap-2">
+    <div id="sec-workbench-modules" class="px-3 py-2 rounded-[var(--ddt-radius-md)] border border-[var(--ddt-border)] bg-[var(--ddt-bg-subtle)] flex items-center justify-between gap-2">
       <span class="text-[11px] text-[var(--ddt-text-secondary)]">一键切换方案（实时同步主窗口）</span>
       <div class="flex items-center gap-1.5 shrink-0">
         <button

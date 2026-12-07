@@ -4,7 +4,7 @@ import App from './App.vue'
 import SettingsWindow from './components/SettingsWindow.vue'
 import PowerTable from './components/PowerTable.vue'
 import LabyrinthPanel from './components/LabyrinthPanel.vue'
-import { STREAMER_ENABLED, StreamerPvpPanel } from './edition/streamer'
+import { STREAMER_ENABLED, StreamerPlaymodChoiceWindow, StreamerPvpPanel } from './edition/streamer'
 
 const params = new URLSearchParams(window.location.search)
 const view = params.get('view')
@@ -17,6 +17,8 @@ const RootComponent =
         ? LabyrinthPanel
         : view === 'pvp' && STREAMER_ENABLED
           ? StreamerPvpPanel
-          : App
+          : view === 'playmod-choice' && STREAMER_ENABLED
+            ? StreamerPlaymodChoiceWindow
+            : App
 
 createApp(RootComponent).mount('#app')

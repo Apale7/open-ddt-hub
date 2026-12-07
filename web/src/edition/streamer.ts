@@ -1,4 +1,5 @@
 import { defineComponent } from 'vue'
+import type { SettingsSearchEntry } from '../utils/settingsSearch'
 import type { WorkbenchModuleDef } from '../utils/workbenchModules'
 
 // Default no-op stub for standard and open-source builds.
@@ -13,5 +14,8 @@ export const EmptyStreamerStub = defineComponent({
 export const StreamerPvpPanel = EmptyStreamerStub
 export const StreamerSidebarButton = EmptyStreamerStub
 export const StreamerSettingsSection = EmptyStreamerStub
+export const StreamerPlaymodSettingsTab = EmptyStreamerStub
+export const StreamerPlaymodChoiceWindow = EmptyStreamerStub
 export const StreamerVersionBadge = EmptyStreamerStub
 export const streamerWorkbenchModules: WorkbenchModuleDef[] = []
+export const streamerSettingsSearchEntries: SettingsSearchEntry[] = []

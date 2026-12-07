@@ -6,7 +6,7 @@ import (
 )
 
 // Build-time injectable release variables (-ldflags "-X ddt-hub/internal/version.Version=0.1.0 ...").
-var Version = "0.11.0"
+var Version = "0.12.0"
 
 // Current returns the normalized semantic version without a leading "v" (e.g. "0.1.0").
 func Current() string {
@@ -28,6 +28,25 @@ func DisplayWithChannel() string {
 		return Display() + " · 主播版"
 	}
 	return Display()
+}
+
+// EditionName returns the stable edition identifier ("streamer" or "pro").
+func EditionName() string {
+	if StreamerEdition {
+		return "streamer"
+	}
+	return "pro"
+}
+
+// NormalizeChannel canonicalizes release channel names.
+// Empty string, "pro", or "default" maps to "" (the standard Pro channel).
+func NormalizeChannel(raw string) string {
+	switch s := strings.ToLower(strings.TrimSpace(raw)); s {
+	case "", "pro", "default":
+		return ""
+	default:
+		return s
+	}
 }
 
 // Normalize strips surrounding whitespace and an optional leading "v"/"V".

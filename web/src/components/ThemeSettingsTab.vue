@@ -526,7 +526,7 @@ function formatFileSize(bytes?: number): string {
     </div>
 
     <!-- 1. Built-in Baseline Themes + Custom Single-File CSS Themes -->
-    <section class="space-y-2.5 pb-4 border-b border-[var(--ddt-border)]">
+    <section id="sec-theme-gallery" class="space-y-2.5 pb-4 border-b border-[var(--ddt-border)]">
       <div class="flex items-center justify-between">
         <span class="font-medium text-[var(--ddt-text-primary)]">内置基准主题</span>
         <span class="text-[11px] text-[var(--ddt-text-muted)]">急救恢复快捷键：Ctrl+Alt+Shift+R</span>
@@ -866,6 +866,7 @@ function formatFileSize(bytes?: number): string {
 
     <!-- 3. AI Single-File CSS Theme Generator & Importer -->
     <section
+      id="sec-theme-ai"
       class="space-y-3"
       @dragover.prevent="dragOverCSS = true"
       @dragleave.prevent="dragOverCSS = false"

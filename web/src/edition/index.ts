@@ -1,5 +1,6 @@
 import type { Component } from 'vue'
 import type { AppState, ChannelOption, ClassicServerOption } from '../types'
+import type { SettingsSearchEntry } from '../utils/settingsSearch'
 import type { WorkbenchModuleDef } from '../utils/workbenchModules'
 
 export interface EditionConfig {
@@ -9,6 +10,7 @@ export interface EditionConfig {
   runtimeAutoOptionLabel: string
   extraDrawerTitle: string
   extraSettingsTabs: Array<{ key: string; label: string; icon: 'monitor' | 'grid' | 'ruler' | 'keyboard' | 'crown' | 'folder-open'; insertBefore?: string }>
+  extraSettingsSearchEntries: SettingsSearchEntry[]
   extraWorkbenchModules: WorkbenchModuleDef[]
   buildFallbackChannels: (servers4399: ClassicServerOption[]) => ChannelOption[]
   trackPV: (view: string) => void
@@ -34,6 +36,7 @@ export const edition: EditionConfig = {
   runtimeAutoOptionLabel: '自动选择（优先本地导入，默认复用系统 Flash）',
   extraDrawerTitle: '',
   extraSettingsTabs: [],
+  extraSettingsSearchEntries: [],
   extraWorkbenchModules: [],
   buildFallbackChannels: (servers4399: ClassicServerOption[]) => [
     {

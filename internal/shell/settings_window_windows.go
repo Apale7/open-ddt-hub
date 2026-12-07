@@ -33,10 +33,10 @@ const (
 	wsMaximizeBox = 0x00010000
 	wsMinimizeBox = 0x00020000
 
-	settingsDefaultWDIP = 700
-	settingsDefaultHDIP = 500
-	settingsMinWDIP     = 600
-	settingsMinHDIP     = 420
+	settingsDefaultWDIP = 780
+	settingsDefaultHDIP = 560
+	settingsMinWDIP     = 640
+	settingsMinHDIP     = 460
 
 	ofnOverwritePrompt = 0x00000002
 	ofnPathMustExist   = 0x00000800
