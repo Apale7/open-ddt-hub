@@ -308,6 +308,20 @@ func pickLabAttr(m map[string]string, key string) string {
 }
 
 func (t *LabyrinthTracker) applyTCPPacketLocked(pkt TCPPacket, now time.Time) bool {
+	if pkt.Code == ddtCodeSceneLogin && pkt.Direction == "C->S" {
+		if t.state.InLabyrinth || t.state.Selecting {
+			t.state.InLabyrinth = false
+			t.state.Selecting = false
+			t.selectionApplied = false
+			return true
+		}
+		return false
+	}
+	if pkt.Code != ddtCodeGameRoom &&
+		!(pkt.Code == ddtCodeGameCmd && pkt.Direction == "S->C") &&
+		pkt.Code != ddtCodeLabyrinth {
+		return false
+	}
 	if pkt.PayloadB64 == "" {
 		return false
 	}
@@ -322,18 +336,6 @@ func (t *LabyrinthTracker) applyTCPPacketLocked(pkt TCPPacket, now time.Time) bo
 	}
 	if pkt.Code == ddtCodeGameCmd && pkt.Direction == "S->C" {
 		return t.applyGameCmdLocked(raw)
-	}
-	if pkt.Code == ddtCodeSceneLogin && pkt.Direction == "C->S" {
-		if t.state.InLabyrinth || t.state.Selecting {
-			t.state.InLabyrinth = false
-			t.state.Selecting = false
-			t.selectionApplied = false
-			return true
-		}
-		return false
-	}
-	if pkt.Code != ddtCodeLabyrinth {
-		return false
 	}
 
 	sub := raw[0]

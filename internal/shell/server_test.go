@@ -2089,14 +2089,14 @@ func TestLiveCaptureAPIAndSelectiveBackgroundKeepAlive(t *testing.T) {
 		t.Fatalf("expected CursorEnabled=0 when live_capture_cursor=false")
 	}
 
-	// 6. Optional main-window backdrop fallback persists cleanly.
+	// 6. Legacy live_capture_backdrop field is deprecated under pure GPU zero-readback canvas and stays false.
 	bdResp, err := http.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"live_capture_backdrop":true}`))
 	if err != nil || bdResp.StatusCode != http.StatusOK {
 		t.Fatalf("POST /api/preferences (live_capture_backdrop=true) failed: err=%v resp=%v", err, bdResp)
 	}
 	_ = bdResp.Body.Close()
-	if !store.Preferences().LiveCaptureBackdrop {
-		t.Fatalf("expected live_capture_backdrop=true")
+	if store.Preferences().LiveCaptureBackdrop {
+		t.Fatalf("expected deprecated live_capture_backdrop to remain false")
 	}
 
 	// 7. Disabling live_capture_enabled tears down canvas channel, clears lock, backdrop, and keep-alive flags.

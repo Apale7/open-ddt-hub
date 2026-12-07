@@ -14,6 +14,6 @@ func (w *Window) destroyStreamerWindowsOnUI()                {}
 
 type liveCanvasPVPState struct{}
 
-func (a *liveCanvasApp) pollPVPOverlay() bool                       { return false }
-func (a *liveCanvasApp) drawPVPOverlay(dstDC uintptr, dstRC rect)   {}
-func (a *liveCanvasApp) closePVPOverlay()                           {}
+func (a *liveCanvasApp) pollPVPOverlay() bool                     { return false }
+func (a *liveCanvasApp) snapshotPVPOverlayBGRA(w, h int) gpuOverlayFrame { return gpuOverlayFrame{} }
+func (a *liveCanvasApp) closePVPOverlay()                         {}

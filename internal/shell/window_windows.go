@@ -179,9 +179,8 @@ const (
 	wmMouseLeave    = 0x02A3
 	wmDpiChanged    = 0x02E0
 	wmApp           = 0x8000
-	wmShellRunUI     = wmApp + 301
-	wmShellRender    = wmApp + 302
-	wmShellLiveFrame = wmApp + 303
+	wmShellRunUI  = wmApp + 301
+	wmShellRender = wmApp + 302
 
 	sashDIPWidth       = 5
 	collapsedRailDIP   = 54
@@ -311,9 +310,6 @@ type Window struct {
 	lastOverlayY         int32
 	streamerWindowFields
 	playmodWindowFields
-
-	// Coalesced frame redraw flag for optional main-window backdrop live mirror
-	liveFramePending atomic.Bool
 
 	// Outer border resize throttling state (UI thread only)
 	inSizeMove        bool
@@ -1240,17 +1236,7 @@ func (w *Window) OnThemeChanged(st theme.State) {
 	})
 }
 
-func (w *Window) OnLiveCaptureFrame() {
-	if w.mainHWND == 0 || w.closingMain {
-		return
-	}
-	if w.liveFramePending.CompareAndSwap(false, true) {
-		r, _, _ := procPostMessageW.Call(w.mainHWND, wmShellLiveFrame, 0, 0)
-		if r == 0 {
-			w.liveFramePending.Store(false)
-		}
-	}
-}
+func (w *Window) OnLiveCaptureFrame() {}
 
 func (w *Window) OnLiveCaptureConfigChanged() {
 	w.runOnUI(func() {
@@ -1458,31 +1444,6 @@ func mainWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 		if fn, ok := gRunFns.LoadAndDelete(wParam); ok {
 			fn.(func())()
 			return 1
-		}
-		return 0
-
-	case wmShellLiveFrame:
-		if w != nil {
-			w.liveFramePending.Store(false)
-			if !w.closingMain && w.mgr != nil {
-				prefs := w.mgr.EffectivePreferencesForActive()
-				if !w.launchpadMode && prefs.LiveCaptureEnabled && prefs.LiveCaptureBackdrop {
-					if iconic, _, _ := procIsIconic.Call(hwnd); iconic == 0 {
-						w.layoutMu.RLock()
-						sx, sw, sh := w.stageX, w.stageW, w.stageH
-						w.layoutMu.RUnlock()
-						dpi := getDPI(hwnd)
-						gameRC, _, _ := ComputeStageAndRulerInWorkspace(sw, sh, dpi, prefs.RulerEnabled)
-						invRC := rect{
-							Left:   int32(sx) + gameRC.Left,
-							Top:    gameRC.Top,
-							Right:  int32(sx) + gameRC.Right,
-							Bottom: gameRC.Bottom,
-						}
-						procInvalidateRect.Call(hwnd, uintptr(unsafe.Pointer(&invRC)), 0)
-					}
-				}
-			}
 		}
 		return 0
 
@@ -1832,20 +1793,6 @@ func (w *Window) paintLightBackdropOnUI() {
 		hRC := rect{Left: int32(boxLeft), Top: int32(curY), Right: int32(boxRight), Bottom: int32(curY + hintBlockH)}
 		procDrawTextW.Call(memDC, uintptr(unsafe.Pointer(hintPtr)), ^uintptr(0), uintptr(unsafe.Pointer(&hRC)), multiLineFlags)
 		procSelectObject.Call(memDC, oldF)
-	}
-
-	if st.Preferences.LiveCaptureEnabled && st.Preferences.LiveCaptureBackdrop && activeSess != nil && activeSess.Stage == "online" {
-		lockedID := st.LiveCapture.LockedSessionID
-		w.mgr.ReadLiveCaptureFrame(func(pix []byte, fw, fh int, _ uint64, frameSID string) {
-			if lockedID != "" {
-				if frameSID != lockedID {
-					return
-				}
-			} else if frameSID != "" && frameSID != activeSess.ID {
-				return
-			}
-			paintLiveFrameGDI(memDC, gameRC, pix, fw, fh)
-		})
 	}
 
 	if hasRuler {

@@ -279,8 +279,8 @@ func (m *Manager) BuildDiagnosticsText() string {
 	speedDesc := fmt.Sprintf("%s(%.2gx/%s)", boolCN(p.SpeedEnabled), p.SpeedMultiplier, p.SpeedScope)
 
 	b.WriteString("[DDT Hub 诊断信息]\n")
-	fmt.Fprintf(&b, "版本: v%s | 模式: %s | 安装ID: %s | 时间: %s\n",
-		version.Current(), modeText, installShort, time.Now().Format("2006-01-02 15:04:05"))
+	fmt.Fprintf(&b, "版本: %s | 模式: %s | 安装ID: %s | 时间: %s\n",
+		version.DisplayWithChannel(), modeText, installShort, time.Now().Format("2006-01-02 15:04:05"))
 	fmt.Fprintf(&b, "系统: %s (%s/%s) | 屏幕: %s | DPI: %d (%d%%) | 显示器: %d台\n",
 		osDesc, runtime.GOOS, runtime.GOARCH, screenText, env.DPI, dpiPct, monCount)
 	fmt.Fprintf(&b, "组件: WebView2 %s | Flash OCX: %s(%s, %s) | 数据目录: %s\n",
@@ -298,9 +298,9 @@ func (m *Manager) BuildDiagnosticsText() string {
 	if liveBackend == "" {
 		liveBackend = "-"
 	}
-	fmt.Fprintf(&b, "窗口: preset=%s (%dx%d, 最大化=%s) | 侧栏: %s | 画质: %s | 后台同步: %s | 后台保活: %s | 直播采集: %s(画布=%s/%dx%d, 后端=%s, 光标=%s, 主窗兜底=%s, WGC=%s/无黄框=%s) | 字体增强: %s\n",
+	fmt.Fprintf(&b, "窗口: preset=%s (%dx%d, 最大化=%s) | 侧栏: %s | 画质: %s | 后台同步: %s | 后台保活: %s | 直播采集: %s(画布=%s/%dx%d, 管线=gpu_zero_copy, 后端=%s, 光标=%s, WGC=%s/无黄框=%s) | 字体增强: %s\n",
 		p.WindowPreset, p.WindowWidth, p.WindowHeight, boolCN(p.WindowMaximized), sidebarState, p.FlashQuality, p.BackgroundSyncMode, boolCN(p.BackgroundCapture),
-		boolCN(p.LiveCaptureEnabled), boolCN(st.LiveCapture.CanvasReady), st.LiveCapture.CanvasWidth, st.LiveCapture.CanvasHeight, liveBackend, boolCN(p.LiveCaptureCursor), boolCN(p.LiveCaptureBackdrop), boolCN(st.LiveCapture.Supported), boolCN(st.LiveCapture.Borderless), boolCN(p.FontEnhance))
+		boolCN(p.LiveCaptureEnabled), boolCN(st.LiveCapture.CanvasReady), st.LiveCapture.CanvasWidth, st.LiveCapture.CanvasHeight, liveBackend, boolCN(p.LiveCaptureCursor), boolCN(st.LiveCapture.Supported), boolCN(st.LiveCapture.Borderless), boolCN(p.FontEnhance))
 	fmt.Fprintf(&b, "辅助: 变速=%s | 标尺=%s | 辅助线=%s | 高度线=%s | 力度表=%s | 静音=%s/跟随=%s/出手=%s\n",
 		speedDesc, boolCN(p.RulerEnabled), boolCN(p.GuidesEnabled), heightGuideDesc, powerTableDesc,
 		boolCN(p.GlobalMute), boolCN(p.AudioFollow), boolCN(p.TurnAlertEnabled))

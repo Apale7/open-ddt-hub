@@ -217,6 +217,7 @@ type Manager struct {
 	turnSound *turnSoundPlayer
 	themeMgr  *theme.Manager
 	proManagerFields
+	playmodManagerFields
 
 	mu                  sync.RWMutex
 	reportURL           string
@@ -276,6 +277,7 @@ func NewManager(store *account.Store) (*Manager, error) {
 		m.notifyThemeChanged()
 	})
 	m.initPro(rt)
+	m.initPlaymodManager()
 	return m, nil
 }
 
@@ -340,6 +342,7 @@ func (m *Manager) RefreshRuntime() appruntime.Status {
 
 // Close shuts down all worker processes cleanly and releases shared memory & Job Object.
 func (m *Manager) Close() {
+	m.closePlaymodManager()
 	m.mu.Lock()
 	list := append([]*managedSession(nil), m.sessions...)
 	m.sessions = nil
@@ -2054,19 +2057,6 @@ func (m *Manager) HasAnyCapturableBackgroundSession() bool {
 	return prefs.BackgroundCapture || prefs.LiveCaptureEnabled
 }
 
-// ReadLiveCaptureFrame reads the latest captured BGRA frame directly from the isolated
-// --live-canvas shared memory channel (used only when optional LiveCaptureBackdrop is enabled).
-func (m *Manager) ReadLiveCaptureFrame(fn func(pixels []byte, fw, fh int, seq uint64, sessionID string)) bool {
-	if m == nil || m.liveCanvas == nil {
-		return false
-	}
-	ch := m.liveCanvas.Channel()
-	if ch == nil {
-		return false
-	}
-	return ch.ReadActiveFrame(fn)
-}
-
 func (m *Manager) applyLiveCanvasStateToChannel(c *liveCanvasChannel) {
 	if c == nil {
 		return
@@ -2090,8 +2080,9 @@ func (m *Manager) applyLiveCanvasStateToChannel(c *liveCanvasChannel) {
 	if m.liveCanvas != nil {
 		mode = m.liveCanvas.DesiredMode()
 	}
-	c.SetCaptureTarget(tgt.HWND, tgt.SessionID, mode, prefs.LiveCaptureBackdrop)
+	c.SetCaptureTarget(tgt.HWND, tgt.SessionID, mode)
 	m.syncLiveCanvasPVPHUDToChannel(c)
+	m.syncLiveCanvasPlaymodToChannel(c)
 }
 
 func (m *Manager) buildLiveCanvasSnapshot(prefs account.Preferences) (
@@ -2178,11 +2169,11 @@ func (m *Manager) nudgeLiveCapture() {
 	}
 	prefs := m.store.Preferences()
 	if !prefs.LiveCaptureEnabled {
-		ch.SetCaptureTarget(0, "", m.liveCanvas.DesiredMode(), false)
+		ch.SetCaptureTarget(0, "", m.liveCanvas.DesiredMode())
 		return
 	}
 	tgt := m.resolveLiveMirrorTarget()
-	ch.SetCaptureTarget(tgt.HWND, tgt.SessionID, m.liveCanvas.DesiredMode(), prefs.LiveCaptureBackdrop)
+	ch.SetCaptureTarget(tgt.HWND, tgt.SessionID, m.liveCanvas.DesiredMode())
 }
 
 func (m *Manager) notifyLiveCaptureConfigChanged() {
@@ -2267,7 +2258,7 @@ func (m *Manager) LiveCaptureState() LiveCaptureStatus {
 	m.mu.RUnlock()
 
 	borderless := caps.Borderless
-	if info.CaptureRunning || info.CaptureBackend == liveCaptureBackendGDI {
+	if info.CaptureRunning {
 		borderless = info.CaptureBorderless
 	}
 	backendName := liveCaptureBackendName(info.CaptureBackend)
@@ -2344,28 +2335,15 @@ func (m *Manager) SetLiveCaptureResolution(preset string) (account.Preferences, 
 	return p, nil
 }
 
-// SetLiveCaptureBackdrop toggles mirroring captured frames onto mainHWND's right-side backdrop as a fallback.
-func (m *Manager) SetLiveCaptureBackdrop(enabled bool) (account.Preferences, error) {
-	if enabled && !ProbeWGCCapabilities().Supported {
-		return m.store.Preferences(), errors.New("当前 Windows 版本不支持窗口采集（需要 Windows 10 1903 及以上版本）")
-	}
+// SetLiveCaptureBackdrop is retained only for API backward compatibility; live canvas now uses a
+// pure GPU zero-readback SwapChain pipeline and never copies full frames back into SHM/mainHWND.
+func (m *Manager) SetLiveCaptureBackdrop(_ bool) (account.Preferences, error) {
 	p, err := m.store.UpdatePreferences(func(pref *account.Preferences) {
-		pref.LiveCaptureBackdrop = enabled
-		if enabled {
-			pref.LiveCaptureEnabled = true
-		}
+		pref.LiveCaptureBackdrop = false
 	})
 	if err != nil {
 		return p, err
 	}
-
-	m.mu.RLock()
-	m.syncWorkersBackgroundCaptureLocked(p)
-	m.mu.RUnlock()
-
-	_ = m.syncLiveCanvasHost(p)
-	m.nudgeLiveCapture()
-	m.notifyLiveCaptureConfigChanged()
 	m.BroadcastState()
 	return p, nil
 }
@@ -2784,6 +2762,7 @@ func (m *Manager) NotifyVisualPrefsChanged() {
 	if hooks != nil {
 		hooks.OnVisualPrefsChanged()
 	}
+	m.syncLiveCanvasPlaymod()
 }
 
 func (m *Manager) SyncWorkerHotkeys() {

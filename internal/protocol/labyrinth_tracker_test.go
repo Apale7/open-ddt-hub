@@ -195,3 +195,37 @@ func TestLabyrinthDeduceBlood25AndMaxTiers(t *testing.T) {
 		t.Fatalf("Case B failed: exact=%v b25=%v cnts=%v singles=%v", exactB, b25B, cntsB, singlesB)
 	}
 }
+
+func TestLabyrinthTrackerOpcodePreFilterAndSceneLogin(t *testing.T) {
+	tr := NewLabyrinthTracker()
+	tr.mu.Lock()
+	tr.state.InLabyrinth = true
+	tr.state.Selecting = true
+	tr.mu.Unlock()
+
+	// Unrelated TCP opcodes return false before base64 decoding.
+	if _, changed := tr.HandleEvent(StreamEvent{
+		Source: "tcp",
+		Type:   EventTCPPacket,
+		Payload: TCPPacket{
+			Direction:  "S->C",
+			Code:       12345,
+			PayloadB64: "!!!not-valid-base64!!!",
+		},
+	}); changed {
+		t.Fatalf("expected ignored opcode to return changed=false")
+	}
+
+	// C->S SCENE_LOGIN resets InLabyrinth/Selecting without requiring PayloadB64 decoding.
+	st, changed := tr.HandleEvent(StreamEvent{
+		Source: "tcp",
+		Type:   EventTCPPacket,
+		Payload: TCPPacket{
+			Direction: "C->S",
+			Code:      ddtCodeSceneLogin,
+		},
+	})
+	if !changed || st.InLabyrinth || st.Selecting {
+		t.Fatalf("expected SCENE_LOGIN reset: changed=%v state=%+v", changed, st)
+	}
+}

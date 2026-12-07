@@ -30,7 +30,9 @@ var (
 	procCreateDirect3D11DeviceFromDXGIDevice = modD3D11.NewProc("CreateDirect3D11DeviceFromDXGIDevice")
 	procRtlGetVersion                        = modNtdll.NewProc("RtlGetVersion")
 	procIsWindowWGC                          = modUser32.NewProc("IsWindow")
-	procPrintWindowWGC                       = modUser32.NewProc("PrintWindow")
+	procGetProcessHeapWGC                    = modKernel32.NewProc("GetProcessHeap")
+	procHeapAllocWGC                         = modKernel32.NewProc("HeapAlloc")
+	procHeapFreeWGC                          = modKernel32.NewProc("HeapFree")
 )
 
 type comGUID struct {
@@ -41,7 +43,9 @@ type comGUID struct {
 }
 
 var (
-	// Standard DXGI / D3D11 / WinRT IIDs verified against Windows SDK 10.0.26100.0 headers.
+	// Standard COM / DXGI / D3D11 / WinRT IIDs verified against Windows SDK 10.0.26100.0 headers.
+	iidIUnknownWGC                        = comGUID{0x00000000, 0x0000, 0x0000, [8]byte{0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}}
+	iidIAgileObjectWGC                    = comGUID{0x94EA2B94, 0xE9CC, 0x49E0, [8]byte{0xC0, 0xFF, 0xEE, 0x64, 0xCA, 0x8F, 0x5B, 0x90}}
 	iidIDXGIDevice                        = comGUID{0x54EC77FA, 0x1377, 0x44E6, [8]byte{0x8C, 0x32, 0x88, 0xFD, 0x5F, 0x44, 0xC8, 0x4C}}
 	iidID3D10Multithread                  = comGUID{0x9B7E4E00, 0x342C, 0x4106, [8]byte{0xA1, 0x9F, 0x4F, 0x27, 0x04, 0xF6, 0x89, 0xF0}}
 	iidID3D11Texture2D                    = comGUID{0x6F15AAF2, 0xD208, 0x4E89, [8]byte{0x9A, 0xB4, 0x48, 0x95, 0x35, 0xD3, 0x4F, 0x9C}}
@@ -54,76 +58,55 @@ var (
 	iidIGraphicsCaptureSessionStatics     = comGUID{0x2224A540, 0x5974, 0x49AA, [8]byte{0xB2, 0x32, 0x08, 0x82, 0x53, 0x6F, 0x4C, 0xB5}}
 	iidIGraphicsCaptureSession2           = comGUID{0x2C39AE40, 0x7D2E, 0x5044, [8]byte{0x80, 0x4E, 0x8B, 0x67, 0x99, 0xD4, 0xCF, 0x9E}}
 	iidIGraphicsCaptureSession3           = comGUID{0xF2CDD966, 0x22AE, 0x5EA1, [8]byte{0x95, 0x96, 0x3A, 0x28, 0x93, 0x44, 0xC3, 0xBE}}
+	// ITypedEventHandler<Windows.Graphics.Capture.Direct3D11CaptureFramePool*, IInspectable*>
+	iidWGCFrameArrivedHandler = comGUID{0x51A947F7, 0x79CF, 0x5A3E, [8]byte{0xA3, 0xA5, 0x12, 0x89, 0xCF, 0xA6, 0xDF, 0xE8}}
 )
 
 const (
 	roInitMultithreaded = 1
 	rpcEChangedModeHR   = 0x80010106
 	eInvalidArgHR       = 0x80070057
+	ePointerHR          = 0x80004003
+	eNoInterfaceHR      = 0x80004002
+	heapZeroMemoryWGC   = 0x00000008
 
-	d3dDriverTypeHardware    = 1
-	d3dDriverTypeWarp        = 5
-	d3d11CreateDevBGRA       = 0x20
-	d3d11SDKVersion          = 7
-	d3dFeatureLevel110       = 0xB000
-	d3dFeatureLevel101       = 0xA100
-	d3dFeatureLevel100       = 0xA000
-	dxgiFormatB8G8R8A8Unorm  = 87
-	d3d11UsageStaging        = 3
-	d3d11CPUAccessRead       = 0x20000
-	d3d11MapRead             = 1
-	wgcFramePoolBuffers        = 2
-	wgcCapturePollInterval     = 33 * time.Millisecond // ~30Hz for backdrop-only / GDI fallback
-	wgcCapturePollHighInterval = 16 * time.Millisecond // ~60Hz for smooth Browser Source mouse cursor & frames
-	wgcTargetRetryInterval     = 200 * time.Millisecond
-	wgcMaxCaptureDim           = 8192
-	wgcMaxConsecutiveFailures  = 3
+	d3dDriverTypeHardware   = 1
+	d3dDriverTypeWarp       = 5
+	d3d11CreateDevBGRA      = 0x20
+	d3d11SDKVersion         = 7
+	d3dFeatureLevel110      = 0xB000
+	d3dFeatureLevel101      = 0xA100
+	d3dFeatureLevel100      = 0xA000
+	dxgiFormatB8G8R8A8Unorm = 87
+	wgcFramePoolBuffers     = 2
+	wgcMaxCaptureDim        = 8192
 
-	pwClientOnly        = 0x00000001
-	pwRenderFullContent = 0x00000002
+	wgcIdleHealthCheckInterval = 500 * time.Millisecond
+	wgcFallbackPollInterval    = 33 * time.Millisecond // Used ONLY if OS rejects add_FrameArrived
+	wgcTargetRetryInitial      = 250 * time.Millisecond
+	wgcTargetRetryMax          = 4 * time.Second
+	wgcMaxHardwareInitRetries  = 3
+	wgcStartHintThreshold      = 3
 
-	liveCaptureModeWGCHW   int32 = 0 // WGC + D3D11 Hardware (auto-fallback to WARP/GDI on failure)
-	liveCaptureModeWGCWARP int32 = 1 // WGC + D3D11 WARP software device (bypasses faulty GPU drivers/hooks)
-	liveCaptureModeGDI     int32 = 2 // Pure Win32 PrintWindow(PW_RENDERFULLCONTENT) / BitBlt (zero D3D11/WinRT)
+	liveCaptureModeWGCHW int32 = 0 // Pure GPU hardware WGC + D3D11 SwapChain zero-readback pipeline
 
-	liveCaptureBackendNone    int32 = 0
-	liveCaptureBackendWGCHW   int32 = 1
-	liveCaptureBackendWGCWARP int32 = 2
-	liveCaptureBackendGDI     int32 = 3
+	liveCaptureBackendNone  int32 = 0
+	liveCaptureBackendWGCHW int32 = 1
+
+	liveCaptureHardwareUnsupportedHint = "当前显卡驱动或系统不支持硬件加速直播画布，请关闭画布并改用抖音伴侣/OBS「区域采集」（零开销，同样支持视角与隐藏辅助线）"
+	liveCaptureTargetStartHint         = "目标窗口暂无法建立硬件采集（持续重试中）；若一直无画面请关闭画布改用抖音伴侣/OBS「区域采集」（零开销）"
 )
 
 func liveCaptureModeName(mode int32) string {
-	switch mode {
-	case liveCaptureModeWGCWARP:
-		return "wgc_warp"
-	case liveCaptureModeGDI:
-		return "gdi"
-	default:
-		return "wgc_hw"
-	}
+	return "wgc_hw"
 }
 
 func liveCaptureBackendName(b int32) string {
 	switch b {
 	case liveCaptureBackendWGCHW:
 		return "wgc_hw"
-	case liveCaptureBackendWGCWARP:
-		return "wgc_warp"
-	case liveCaptureBackendGDI:
-		return "gdi"
 	default:
 		return ""
-	}
-}
-
-func nextFallbackCaptureMode(cur int32) (int32, bool) {
-	switch cur {
-	case liveCaptureModeWGCHW:
-		return liveCaptureModeWGCWARP, true
-	case liveCaptureModeWGCWARP:
-		return liveCaptureModeGDI, true
-	default:
-		return liveCaptureModeGDI, false
 	}
 }
 
@@ -148,12 +131,6 @@ type d3d11Texture2DDesc struct {
 	BindFlags      uint32
 	CPUAccessFlags uint32
 	MiscFlags      uint32
-}
-
-type d3d11MappedSubresource struct {
-	PData      uintptr
-	RowPitch   uint32
-	DepthPitch uint32
 }
 
 type osVersionInfoExW struct {
@@ -189,15 +166,15 @@ func wgcNativePtr(addr uintptr) unsafe.Pointer {
 //go:uintptrescapes
 func wgcComCall(obj uintptr, slot int, args ...uintptr) uintptr {
 	if obj == 0 {
-		return 0x80004003 // E_POINTER
+		return ePointerHR
 	}
 	vtbl := *(*uintptr)(wgcNativePtr(obj))
 	if vtbl == 0 {
-		return 0x80004003 // E_POINTER
+		return ePointerHR
 	}
 	fn := *(*uintptr)(unsafe.Add(wgcNativePtr(vtbl), uintptr(slot)*unsafe.Sizeof(uintptr(0))))
 	if fn == 0 {
-		return 0x80004003 // E_POINTER
+		return ePointerHR
 	}
 	var all [12]uintptr
 	n := len(args) + 1
@@ -321,7 +298,6 @@ func ProbeWGCCapabilities() WGCCapabilities {
 				done <- res
 				return
 			}
-			// Verify GraphicsCaptureSession.IsSupported() and CreateFreeThreaded factory availability.
 			sessStatics, err := wgcGetActivationFactory("Windows.Graphics.Capture.GraphicsCaptureSession", &iidIGraphicsCaptureSessionStatics)
 			if err != nil {
 				done <- res
@@ -349,90 +325,236 @@ func ProbeWGCCapabilities() WGCCapabilities {
 	return wgcCapsCached
 }
 
-// liveFrameStore holds the latest top-down 32bpp BGRA frame captured by WGC.
-// Writers swap buffers under a short mutex lock; UI readers paint directly without allocating.
-type liveFrameStore struct {
-	mu              sync.RWMutex
-	pixels          []byte
-	scratch         []byte
-	width           int
-	height          int
-	seq             uint64
-	targetSessionID string
+// --- WinRT ITypedEventHandler<Direct3D11CaptureFramePool*, IInspectable*> COM Bridge ---
+
+type wgcFrameArrivedVtbl struct {
+	QueryInterface uintptr
+	AddRef         uintptr
+	Release        uintptr
+	Invoke         uintptr
 }
 
-func (s *liveFrameStore) Publish(w, h int, targetSessionID string, fill func(dst []byte) bool) uint64 {
-	if s == nil || w <= 0 || h <= 0 || w > wgcMaxCaptureDim || h > wgcMaxCaptureDim {
+type wgcFrameArrivedNative struct {
+	vtbl     uintptr
+	refCount int32
+	_        int32
+	id       uintptr
+}
+
+var (
+	gWGCFrameVtblOnce sync.Once
+	gWGCFrameVtbl     wgcFrameArrivedVtbl
+	gWGCFrameIDSeq    atomic.Uintptr
+	gWGCFrameHandlers sync.Map // uintptr -> chan struct{}
+)
+
+func initWGCFrameArrivedVtbl() {
+	gWGCFrameVtblOnce.Do(func() {
+		gWGCFrameVtbl = wgcFrameArrivedVtbl{
+			QueryInterface: syscall.NewCallback(wgcFrameArrivedQI),
+			AddRef:         syscall.NewCallback(wgcFrameArrivedAddRef),
+			Release:        syscall.NewCallback(wgcFrameArrivedRelease),
+			Invoke:         syscall.NewCallback(wgcFrameArrivedInvoke),
+		}
+	})
+}
+
+func wgcFrameArrivedQI(this, riid, ppv uintptr) uintptr {
+	if ppv == 0 {
+		return ePointerHR
+	}
+	*(*uintptr)(wgcNativePtr(ppv)) = 0
+	if this == 0 || riid == 0 {
+		return eInvalidArgHR
+	}
+	g := *(*comGUID)(wgcNativePtr(riid))
+	if g == iidIUnknownWGC || g == iidIAgileObjectWGC || g == iidWGCFrameArrivedHandler {
+		*(*uintptr)(wgcNativePtr(ppv)) = this
+		wgcFrameArrivedAddRef(this)
 		return 0
 	}
-	need := w * h * 4
-	if cap(s.scratch) < need {
-		s.scratch = make([]byte, need)
-	}
-	buf := s.scratch[:need]
-	if !fill(buf) {
+	return eNoInterfaceHR
+}
+
+func wgcFrameArrivedAddRef(this uintptr) uintptr {
+	if this == 0 {
 		return 0
 	}
-	s.mu.Lock()
-	old := s.pixels
-	s.pixels = buf
-	s.scratch = old
-	s.width = w
-	s.height = h
-	s.targetSessionID = targetSessionID
-	s.seq++
-	seq := s.seq
-	s.mu.Unlock()
-	return seq
+	obj := (*wgcFrameArrivedNative)(wgcNativePtr(this))
+	return uintptr(atomic.AddInt32(&obj.refCount, 1))
 }
 
-func (s *liveFrameStore) Clear() {
-	if s == nil {
-		return
+func wgcFrameArrivedRelease(this uintptr) uintptr {
+	if this == 0 {
+		return 0
 	}
-	s.mu.Lock()
-	s.width = 0
-	s.height = 0
-	s.targetSessionID = ""
-	s.seq++
-	s.mu.Unlock()
+	obj := (*wgcFrameArrivedNative)(wgcNativePtr(this))
+	n := atomic.AddInt32(&obj.refCount, -1)
+	if n <= 0 {
+		gWGCFrameHandlers.Delete(obj.id)
+		if heap, _, _ := procGetProcessHeapWGC.Call(); heap != 0 {
+			procHeapFreeWGC.Call(heap, 0, this)
+		}
+		return 0
+	}
+	return uintptr(n)
 }
 
-func (s *liveFrameStore) ReadFrame(fn func(pixels []byte, w, h int, seq uint64, targetSessionID string)) bool {
-	if s == nil {
-		return false
+func wgcFrameArrivedInvoke(this, sender, args uintptr) uintptr {
+	if this == 0 {
+		return 0
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.width <= 0 || s.height <= 0 || len(s.pixels) < s.width*s.height*4 {
-		return false
+	obj := (*wgcFrameArrivedNative)(wgcNativePtr(this))
+	if v, ok := gWGCFrameHandlers.Load(obj.id); ok {
+		ch := v.(chan struct{})
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
 	}
-	fn(s.pixels[:s.width*s.height*4], s.width, s.height, s.seq, s.targetSessionID)
-	return true
+	return 0
 }
+
+func newWGCFrameArrivedHandler(notifyCh chan struct{}) (ptr uintptr, id uintptr) {
+	if notifyCh == nil {
+		return 0, 0
+	}
+	initWGCFrameArrivedVtbl()
+	heap, _, _ := procGetProcessHeapWGC.Call()
+	if heap == 0 {
+		return 0, 0
+	}
+	mem, _, _ := procHeapAllocWGC.Call(heap, heapZeroMemoryWGC, unsafe.Sizeof(wgcFrameArrivedNative{}))
+	if mem == 0 {
+		return 0, 0
+	}
+	id = gWGCFrameIDSeq.Add(1)
+	gWGCFrameHandlers.Store(id, notifyCh)
+	obj := (*wgcFrameArrivedNative)(wgcNativePtr(mem))
+	obj.vtbl = uintptr(unsafe.Pointer(&gWGCFrameVtbl))
+	obj.refCount = 1
+	obj.id = id
+	return mem, id
+}
+
+// --- Per-HWND Isolated Transient Retry State Machine (Zero Silent GDI Degradation) ---
+
+// liveCaptureRetryPolicy isolates transient CreateForWindow / capture retries strictly per target HWND
+// and never silently degrades to synchronous GDI PrintWindow. Genuine hardware D3D11/WGC init failures
+// surface an explicit user-facing error recommending zero-overhead region capture instead.
+type liveCaptureRetryPolicy struct {
+	failedStartHWND uintptr
+	startFailures   int
+	pollFailures    int
+	initFailures    int
+	fatalHWError    bool
+}
+
+func boundedExpBackoff(attempt int, initial, ceiling time.Duration) time.Duration {
+	if attempt <= 1 {
+		return initial
+	}
+	d := initial
+	for i := 1; i < attempt; i++ {
+		d *= 2
+		if d >= ceiling {
+			return ceiling
+		}
+	}
+	return d
+}
+
+func (p *liveCaptureRetryPolicy) Reset() {
+	*p = liveCaptureRetryPolicy{}
+}
+
+func (p *liveCaptureRetryPolicy) FatalUnsupported() bool {
+	return p.fatalHWError
+}
+
+func (p *liveCaptureRetryPolicy) SyncTarget(targetHWND uintptr) {
+	if targetHWND == 0 || targetHWND != p.failedStartHWND {
+		p.failedStartHWND = targetHWND
+		p.startFailures = 0
+	}
+}
+
+func (p *liveCaptureRetryPolicy) RecordInitSuccess() {
+	p.initFailures = 0
+	p.fatalHWError = false
+}
+
+func (p *liveCaptureRetryPolicy) RecordInitFailure() (attempt int, fatalUnsupported bool, retryAfter time.Duration) {
+	p.initFailures++
+	attempt = p.initFailures
+	if p.initFailures >= wgcMaxHardwareInitRetries {
+		p.fatalHWError = true
+		return attempt, true, 0
+	}
+	return attempt, false, boundedExpBackoff(attempt, time.Second, wgcTargetRetryMax)
+}
+
+func (p *liveCaptureRetryPolicy) RecordStartSuccess(targetHWND uintptr) {
+	p.failedStartHWND = targetHWND
+	p.startFailures = 0
+	p.pollFailures = 0
+	p.initFailures = 0
+	p.fatalHWError = false
+}
+
+func (p *liveCaptureRetryPolicy) RecordStartFailure(targetHWND uintptr, targetStillUsable bool) (attempt int, retryAfter time.Duration, showHint bool) {
+	// Window hid/closed mid-switch: transient race, never count toward error hints.
+	if targetHWND == 0 || !targetStillUsable {
+		p.startFailures = 0
+		return 0, wgcTargetRetryInitial, false
+	}
+	if targetHWND != p.failedStartHWND {
+		p.failedStartHWND = targetHWND
+		p.startFailures = 0
+	}
+	p.startFailures++
+	attempt = p.startFailures
+	retryAfter = boundedExpBackoff(attempt, wgcTargetRetryInitial, wgcTargetRetryMax)
+	return attempt, retryAfter, attempt >= wgcStartHintThreshold
+}
+
+func (p *liveCaptureRetryPolicy) RecordPollSuccess() {
+	p.pollFailures = 0
+	p.initFailures = 0
+}
+
+func (p *liveCaptureRetryPolicy) RecordPollFailure() (attempt int, retryAfter time.Duration) {
+	p.pollFailures++
+	attempt = p.pollFailures
+	return attempt, boundedExpBackoff(attempt, wgcTargetRetryInitial, wgcTargetRetryMax)
+}
+
+// --- Pure Hardware WGC Engine (Event-Driven FrameArrived + Direct VRAM Texture Access) ---
 
 // wgcEngine manages the D3D11 device + WinRT Graphics Capture session strictly on one locked MTA OS thread.
 type wgcEngine struct {
-	roInit          bool
-	usedWarp        bool
-	everStarted     bool
-	d3dDevice       uintptr
-	d3dCtx          uintptr
-	winrtD3DDevice  uintptr
-	itemInterop     uintptr
-	poolStatics2    uintptr
-	targetHWND      uintptr
-	item            uintptr
-	pool            uintptr
-	session         uintptr
-	session2        uintptr
-	poolW           int32
-	poolH           int32
-	stagingTex      uintptr
-	stagingW        uint32
-	stagingH        uint32
-	borderless      bool
-	cursorEnabled   bool
+	roInit         bool
+	usedWarp       bool
+	everStarted    bool
+	d3dDevice      uintptr
+	d3dCtx         uintptr
+	winrtD3DDevice uintptr
+	itemInterop    uintptr
+	poolStatics2   uintptr
+	targetHWND     uintptr
+	item           uintptr
+	pool           uintptr
+	session        uintptr
+	poolW          int32
+	poolH          int32
+	borderless     bool
+
+	frameArrivedCh chan struct{}
+	frameHandler   uintptr
+	frameHandlerID uintptr
+	frameToken     int64
+	hasFrameToken  bool
+	eventDriven    bool
 }
 
 func newWGCEngineOnMTA() (*wgcEngine, error) {
@@ -443,7 +565,9 @@ func newWGCEngineOnMTAWithDriver(preferWarp bool) (*wgcEngine, error) {
 	if procRoInitialize.Find() != nil || procD3D11CreateDevice.Find() != nil || procCreateDirect3D11DeviceFromDXGIDevice.Find() != nil {
 		return nil, errors.New("当前系统不支持 Windows Graphics Capture（需 Windows 10 1903 及以上）")
 	}
-	e := &wgcEngine{}
+	e := &wgcEngine{
+		frameArrivedCh: make(chan struct{}, 1),
+	}
 	diaglog.SetBreadcrumb("wgc:ro_init")
 	hr, _, _ := procRoInitialize.Call(roInitMultithreaded)
 	if wgcHRSucceeded(hr) {
@@ -464,43 +588,33 @@ func (e *wgcEngine) initDeviceAndFactories(preferWarp bool) error {
 	levels := [3]uint32{d3dFeatureLevel110, d3dFeatureLevel101, d3dFeatureLevel100}
 	var gotLevel uint32
 	var dev, ctx uintptr
-	var drivers []uintptr
+	drv := uintptr(d3dDriverTypeHardware)
 	if preferWarp {
-		drivers = []uintptr{d3dDriverTypeWarp}
-	} else {
-		drivers = []uintptr{d3dDriverTypeHardware, d3dDriverTypeWarp}
+		drv = d3dDriverTypeWarp
 	}
-	var lastHR uintptr
-	for _, drv := range drivers {
-		hr, _, _ := procD3D11CreateDevice.Call(
-			0,
-			drv,
-			0,
-			d3d11CreateDevBGRA,
-			uintptr(unsafe.Pointer(&levels[0])),
-			uintptr(len(levels)),
-			d3d11SDKVersion,
-			uintptr(unsafe.Pointer(&dev)),
-			uintptr(unsafe.Pointer(&gotLevel)),
-			uintptr(unsafe.Pointer(&ctx)),
-		)
-		lastHR = hr
-		if wgcHRSucceeded(hr) && dev != 0 && ctx != 0 {
-			e.usedWarp = (drv == d3dDriverTypeWarp)
-			break
-		}
+	hr, _, _ := procD3D11CreateDevice.Call(
+		0,
+		drv,
+		0,
+		d3d11CreateDevBGRA,
+		uintptr(unsafe.Pointer(&levels[0])),
+		uintptr(len(levels)),
+		d3d11SDKVersion,
+		uintptr(unsafe.Pointer(&dev)),
+		uintptr(unsafe.Pointer(&gotLevel)),
+		uintptr(unsafe.Pointer(&ctx)),
+	)
+	if !wgcHRSucceeded(hr) || dev == 0 || ctx == 0 {
 		wgcRelease(ctx)
 		wgcRelease(dev)
-		dev, ctx = 0, 0
+		return fmt.Errorf("D3D11CreateDevice(hw=%v) failed: 0x%08X", !preferWarp, uint32(hr))
 	}
-	if dev == 0 || ctx == 0 {
-		return fmt.Errorf("D3D11CreateDevice failed: 0x%08X", uint32(lastHR))
-	}
+	e.usedWarp = preferWarp
 	e.d3dDevice = dev
 	e.d3dCtx = ctx
 
 	// Enable D3D11 multithread protection: CreateFreeThreaded accesses the D3D11 device/context from
-	// an internal WinRT worker thread concurrently with our polling thread (critical on Win10 2004 / WDDM 2.7).
+	// an internal WinRT worker thread concurrently with our render thread.
 	diaglog.SetBreadcrumb("wgc:d3d11_multithread")
 	var mt uintptr
 	if wgcHRSucceeded(wgcComCall(e.d3dDevice, 0, uintptr(unsafe.Pointer(&iidID3D10Multithread)), uintptr(unsafe.Pointer(&mt)))) && mt != 0 {
@@ -510,7 +624,7 @@ func (e *wgcEngine) initDeviceAndFactories(preferWarp bool) error {
 
 	diaglog.SetBreadcrumb("wgc:dxgi_interop")
 	var dxgiDev uintptr
-	hr := wgcComCall(e.d3dDevice, 0, uintptr(unsafe.Pointer(&iidIDXGIDevice)), uintptr(unsafe.Pointer(&dxgiDev)))
+	hr = wgcComCall(e.d3dDevice, 0, uintptr(unsafe.Pointer(&iidIDXGIDevice)), uintptr(unsafe.Pointer(&dxgiDev)))
 	if !wgcHRSucceeded(hr) || dxgiDev == 0 {
 		return fmt.Errorf("QI(IDXGIDevice) failed: 0x%08X", uint32(hr))
 	}
@@ -544,18 +658,36 @@ func (e *wgcEngine) initDeviceAndFactories(preferWarp bool) error {
 	return nil
 }
 
-func (e *wgcEngine) StopTarget() {
-	if e.session2 != 0 {
-		wgcRelease(e.session2)
-		e.session2 = 0
+func (e *wgcEngine) FrameArrived() <-chan struct{} {
+	if e == nil {
+		return nil
 	}
+	return e.frameArrivedCh
+}
+
+func (e *wgcEngine) EventDriven() bool {
+	return e != nil && e.eventDriven
+}
+
+func (e *wgcEngine) StopTarget() {
 	if e.session != 0 {
 		wgcCloseAndRelease(e.session)
 		e.session = 0
 	}
 	if e.pool != 0 {
+		if e.hasFrameToken {
+			wgcComCall(e.pool, 9, uintptr(e.frameToken)) // IDirect3D11CaptureFramePool::remove_FrameArrived
+			e.hasFrameToken = false
+			e.frameToken = 0
+		}
 		wgcCloseAndRelease(e.pool)
 		e.pool = 0
+	}
+	if e.frameHandler != 0 {
+		gWGCFrameHandlers.Delete(e.frameHandlerID)
+		wgcRelease(e.frameHandler)
+		e.frameHandler = 0
+		e.frameHandlerID = 0
 	}
 	if e.item != 0 {
 		wgcRelease(e.item)
@@ -564,21 +696,16 @@ func (e *wgcEngine) StopTarget() {
 	e.targetHWND = 0
 	e.poolW = 0
 	e.poolH = 0
-	e.cursorEnabled = false
-}
-
-func (e *wgcEngine) releaseStaging() {
-	if e.stagingTex != 0 {
-		wgcRelease(e.stagingTex)
-		e.stagingTex = 0
+	e.eventDriven = false
+	// Drain any stale FrameArrived signal from the previous target.
+	select {
+	case <-e.frameArrivedCh:
+	default:
 	}
-	e.stagingW = 0
-	e.stagingH = 0
 }
 
 func (e *wgcEngine) Close() {
 	e.StopTarget()
-	e.releaseStaging()
 	if e.poolStatics2 != 0 {
 		wgcRelease(e.poolStatics2)
 		e.poolStatics2 = 0
@@ -601,8 +728,6 @@ func (e *wgcEngine) Close() {
 	}
 	if e.roInit {
 		if e.everStarted {
-			// Give GraphicsCapture.dll internal background threads a brief window to finish
-			// unwinding before tearing down COM/WinRT on older Windows 10 (19041) builds.
 			time.Sleep(20 * time.Millisecond)
 		}
 		procRoUninitialize.Call()
@@ -611,6 +736,9 @@ func (e *wgcEngine) Close() {
 }
 
 func (e *wgcEngine) createItemForWindow(hwnd uintptr) (uintptr, uintptr) {
+	if !isHWNDUsableForWGC(hwnd) {
+		return 0, eInvalidArgHR
+	}
 	var item uintptr
 	hr := wgcComCall(
 		e.itemInterop,
@@ -678,20 +806,7 @@ func (e *wgcEngine) createItemForWindow(hwnd uintptr) (uintptr, uintptr) {
 	return 0, hr
 }
 
-func (e *wgcEngine) SetCursorEnabled(want bool) {
-	if e == nil || e.session2 == 0 || e.cursorEnabled == want {
-		return
-	}
-	var flag uintptr
-	if want {
-		flag = 1
-	}
-	if wgcHRSucceeded(wgcComCall(e.session2, 7, flag)) {
-		e.cursorEnabled = want
-	}
-}
-
-func (e *wgcEngine) startWithItem(hwnd, item uintptr, wantCursor bool) error {
+func (e *wgcEngine) startWithItem(hwnd, item uintptr) error {
 	diaglog.SetBreadcrumb("wgc:get_size")
 	var sz sizeInt32
 	hr := wgcComCall(item, 7, uintptr(unsafe.Pointer(&sz))) // IGraphicsCaptureItem::get_Size
@@ -716,18 +831,40 @@ func (e *wgcEngine) startWithItem(hwnd, item uintptr, wantCursor bool) error {
 		return fmt.Errorf("CreateFreeThreaded(%dx%d) failed: 0x%08X", sz.Width, sz.Height, uint32(hr))
 	}
 
+	// Register FrameArrived callback before StartCapture so zero-poll event-driven rendering catches frame #1.
+	var handlerPtr, handlerID uintptr
+	var frameToken int64
+	hasToken := false
+	if hPtr, hID := newWGCFrameArrivedHandler(e.frameArrivedCh); hPtr != 0 {
+		hrEvt := wgcComCall(pool, 8, hPtr, uintptr(unsafe.Pointer(&frameToken))) // IDirect3D11CaptureFramePool::add_FrameArrived
+		if wgcHRSucceeded(hrEvt) {
+			handlerPtr = hPtr
+			handlerID = hID
+			hasToken = true
+		} else {
+			gWGCFrameHandlers.Delete(hID)
+			wgcRelease(hPtr)
+			log.Printf("[live-capture] WGC add_FrameArrived warn hr=0x%08X (falling back to GPU-only poll)", uint32(hrEvt))
+		}
+	}
+
 	diaglog.SetBreadcrumb("wgc:create_session")
 	var sess uintptr
 	hr = wgcComCall(pool, 10, item, uintptr(unsafe.Pointer(&sess))) // IDirect3D11CaptureFramePool::CreateCaptureSession
 	if !wgcHRSucceeded(hr) || sess == 0 {
+		if hasToken {
+			wgcComCall(pool, 9, uintptr(frameToken))
+		}
+		if handlerPtr != 0 {
+			gWGCFrameHandlers.Delete(handlerID)
+			wgcRelease(handlerPtr)
+		}
 		wgcCloseAndRelease(pool)
 		wgcRelease(item)
 		return fmt.Errorf("CreateCaptureSession failed: 0x%08X", uint32(hr))
 	}
 
-	// Always keep WGC's built-in cursor disabled; cursor compositing is handled deterministically
-	// in --live-canvas via GetCursorInfo + DrawIconEx (with vector fallback), avoiding both missing
-	// cursors on WS_EX_TOOLWINDOW ActiveX windows and double-cursor ghosting on mainHWND backdrop.
+	// Always keep WGC's built-in cursor disabled; cursor compositing is handled as a GPU sprite layer.
 	diaglog.SetBreadcrumb("wgc:session_opts")
 	var sess2 uintptr
 	if wgcHRSucceeded(wgcComCall(sess, 0, uintptr(unsafe.Pointer(&iidIGraphicsCaptureSession2)), uintptr(unsafe.Pointer(&sess2)))) && sess2 != 0 {
@@ -736,7 +873,6 @@ func (e *wgcEngine) startWithItem(hwnd, item uintptr, wantCursor bool) error {
 	}
 
 	// Suppress the OS yellow capture border on Windows 10 21H1+ (Build 19043+) / Windows 11.
-	// Skip QI(IGraphicsCaptureSession3) completely on older Win10 builds (e.g. 2004 Build 19041).
 	e.borderless = false
 	if getWindowsBuildNumber() >= 19043 {
 		var sess3 uintptr
@@ -753,6 +889,13 @@ func (e *wgcEngine) startWithItem(hwnd, item uintptr, wantCursor bool) error {
 	hr = wgcComCall(sess, 6) // IGraphicsCaptureSession::StartCapture
 	if !wgcHRSucceeded(hr) {
 		wgcCloseAndRelease(sess)
+		if hasToken {
+			wgcComCall(pool, 9, uintptr(frameToken))
+		}
+		if handlerPtr != 0 {
+			gWGCFrameHandlers.Delete(handlerID)
+			wgcRelease(handlerPtr)
+		}
 		wgcCloseAndRelease(pool)
 		wgcRelease(item)
 		return fmt.Errorf("StartCapture failed: 0x%08X", uint32(hr))
@@ -764,12 +907,17 @@ func (e *wgcEngine) startWithItem(hwnd, item uintptr, wantCursor bool) error {
 	e.session = sess
 	e.poolW = sz.Width
 	e.poolH = sz.Height
+	e.frameHandler = handlerPtr
+	e.frameHandlerID = handlerID
+	e.frameToken = frameToken
+	e.hasFrameToken = hasToken
+	e.eventDriven = hasToken
 	e.everStarted = true
 	diaglog.SetBreadcrumb("wgc:running")
 	return nil
 }
 
-func (e *wgcEngine) StartTarget(hwnd uintptr, wantCursor bool) error {
+func (e *wgcEngine) StartTarget(hwnd uintptr) error {
 	e.StopTarget()
 	if hwnd == 0 {
 		return errors.New("empty target HWND")
@@ -782,7 +930,7 @@ func (e *wgcEngine) StartTarget(hwnd uintptr, wantCursor bool) error {
 	if !wgcHRSucceeded(hr) || item == 0 {
 		return fmt.Errorf("CreateForWindow(0x%X) failed: 0x%08X", hwnd, uint32(hr))
 	}
-	return e.startWithItem(hwnd, item, wantCursor)
+	return e.startWithItem(hwnd, item)
 }
 
 func (e *wgcEngine) startMonitorForTest(hMon uintptr) error {
@@ -801,46 +949,12 @@ func (e *wgcEngine) startMonitorForTest(hMon uintptr) error {
 	if !wgcHRSucceeded(hr) || item == 0 {
 		return fmt.Errorf("CreateForMonitor(0x%X) failed: 0x%08X", hMon, uint32(hr))
 	}
-	return e.startWithItem(hMon, item, true)
+	return e.startWithItem(hMon, item)
 }
 
-func (e *wgcEngine) ensureStaging(w, h uint32) error {
-	if e.stagingTex != 0 && e.stagingW == w && e.stagingH == h {
-		return nil
-	}
-	e.releaseStaging()
-	desc := d3d11Texture2DDesc{
-		Width:          w,
-		Height:         h,
-		MipLevels:      1,
-		ArraySize:      1,
-		Format:         dxgiFormatB8G8R8A8Unorm,
-		SampleDesc:     dxgiSampleDesc{Count: 1, Quality: 0},
-		Usage:          d3d11UsageStaging,
-		BindFlags:      0,
-		CPUAccessFlags: d3d11CPUAccessRead,
-		MiscFlags:      0,
-	}
-	var tex uintptr
-	hr := wgcComCall(
-		e.d3dDevice,
-		5, // ID3D11Device::CreateTexture2D
-		uintptr(unsafe.Pointer(&desc)),
-		0,
-		uintptr(unsafe.Pointer(&tex)),
-	)
-	if !wgcHRSucceeded(hr) || tex == 0 {
-		return fmt.Errorf("CreateTexture2D(staging %dx%d) failed: 0x%08X", w, h, uint32(hr))
-	}
-	e.stagingTex = tex
-	e.stagingW = w
-	e.stagingH = h
-	return nil
-}
-
-// PollLatest drains queued frames from the pool and copies only the newest frame into store.
-// Returns (gotFrame, err). A non-nil err indicates the capture session or device needs recovery.
-func (e *wgcEngine) PollLatest(store *liveFrameStore, targetSessionID string) (bool, error) {
+// PollLatestTexture drains queued WGC frames and delivers the newest GPU-resident ID3D11Texture2D
+// directly to onTexture with ZERO CPU staging textures and ZERO GPU->CPU Map readbacks.
+func (e *wgcEngine) PollLatestTexture(onTexture func(srcTex uintptr, texW, texH uint32, contentW, contentH int) error) (bool, error) {
 	if e.pool == 0 {
 		return false, errors.New("capture pool not started")
 	}
@@ -873,8 +987,6 @@ func (e *wgcEngine) PollLatest(store *liveFrameStore, targetSessionID string) (b
 	if !wgcHRSucceeded(hrSz) || contentSz.Width <= 0 || contentSz.Height <= 0 {
 		return false, nil
 	}
-
-	// If window size changed, recreate pool right after grabbing this frame so subsequent frames match.
 	needRecreate := contentSz.Width != e.poolW || contentSz.Height != e.poolH
 
 	var surface uintptr
@@ -904,26 +1016,6 @@ func (e *wgcEngine) PollLatest(store *liveFrameStore, targetSessionID string) (b
 		return false, nil
 	}
 
-	if err := e.ensureStaging(texDesc.Width, texDesc.Height); err != nil {
-		return false, err
-	}
-
-	wgcComCall(e.d3dCtx, 47, e.stagingTex, srcTex) // ID3D11DeviceContext::CopyResource
-
-	var mapped d3d11MappedSubresource
-	hr = wgcComCall(
-		e.d3dCtx,
-		14, // ID3D11DeviceContext::Map
-		e.stagingTex,
-		0,
-		d3d11MapRead,
-		0,
-		uintptr(unsafe.Pointer(&mapped)),
-	)
-	if !wgcHRSucceeded(hr) || mapped.PData == 0 {
-		return false, fmt.Errorf("ID3D11DeviceContext::Map failed: 0x%08X", uint32(hr))
-	}
-
 	copyW := int(contentSz.Width)
 	copyH := int(contentSz.Height)
 	if copyW > int(texDesc.Width) {
@@ -932,28 +1024,12 @@ func (e *wgcEngine) PollLatest(store *liveFrameStore, targetSessionID string) (b
 	if copyH > int(texDesc.Height) {
 		copyH = int(texDesc.Height)
 	}
-	rowBytes := copyW * 4
-	pitch := int(mapped.RowPitch)
 
-	published := false
-	if copyW > 0 && copyH > 0 && pitch >= rowBytes {
-		seq := store.Publish(copyW, copyH, targetSessionID, func(dst []byte) bool {
-			srcBase := wgcNativePtr(mapped.PData)
-			if pitch == rowBytes {
-				src := unsafe.Slice((*byte)(srcBase), rowBytes*copyH)
-				copy(dst, src)
-				return true
-			}
-			for y := 0; y < copyH; y++ {
-				rowPtr := unsafe.Add(srcBase, uintptr(y*pitch))
-				srcRow := unsafe.Slice((*byte)(rowPtr), rowBytes)
-				copy(dst[y*rowBytes:(y+1)*rowBytes], srcRow)
-			}
-			return true
-		})
-		published = seq != 0
+	if onTexture != nil && copyW > 0 && copyH > 0 {
+		if err := onTexture(srcTex, texDesc.Width, texDesc.Height, copyW, copyH); err != nil {
+			return false, err
+		}
 	}
-	wgcComCall(e.d3dCtx, 15, e.stagingTex, 0) // ID3D11DeviceContext::Unmap
 
 	if needRecreate && contentSz.Width > 0 && contentSz.Height > 0 {
 		hrRec := wgcComCall(
@@ -967,245 +1043,36 @@ func (e *wgcEngine) PollLatest(store *liveFrameStore, targetSessionID string) (b
 		if wgcHRSucceeded(hrRec) {
 			e.poolW = contentSz.Width
 			e.poolH = contentSz.Height
-		} else {
-			return published, fmt.Errorf("pool.Recreate(%dx%d) failed: 0x%08X", contentSz.Width, contentSz.Height, uint32(hrRec))
 		}
 	}
-	return published, nil
+	return true, nil
 }
 
-// gdiWindowCapturer captures a visible Win32 window directly into a reusable 32bpp top-down BGRA DIB
-// via PrintWindow(PW_CLIENTONLY|PW_RENDERFULLCONTENT) (with BitBlt fallback), requiring zero D3D11 or WinRT.
-type gdiWindowCapturer struct {
-	memDC  uintptr
-	dib    uintptr
-	oldBmp uintptr
-	bits   unsafe.Pointer
-	w      int
-	h      int
-}
+// --- Target / Runtime Types & Pure-GPU Event-Driven Controller ---
 
-func (g *gdiWindowCapturer) Close() {
-	if g == nil {
-		return
-	}
-	if g.memDC != 0 {
-		if g.oldBmp != 0 {
-			procSelectObject.Call(g.memDC, g.oldBmp)
-		}
-		if g.dib != 0 {
-			procDeleteObject.Call(g.dib)
-		}
-		procDeleteDC.Call(g.memDC)
-	} else if g.dib != 0 {
-		procDeleteObject.Call(g.dib)
-	}
-	g.memDC = 0
-	g.dib = 0
-	g.oldBmp = 0
-	g.bits = nil
-	g.w = 0
-	g.h = 0
-}
-
-func (g *gdiWindowCapturer) ensureSurface(w, h int) bool {
-	if w <= 0 || h <= 0 || w > wgcMaxCaptureDim || h > wgcMaxCaptureDim {
-		return false
-	}
-	if g.memDC != 0 && g.dib != 0 && g.bits != nil && g.w == w && g.h == h {
-		return true
-	}
-	g.Close()
-	hdcScreen, _, _ := procGetDC.Call(0)
-	memDC, _, _ := procCreateCompatibleDC.Call(hdcScreen)
-	if hdcScreen != 0 {
-		procReleaseDC.Call(0, hdcScreen)
-	}
-	if memDC == 0 {
-		return false
-	}
-	var bmi bitmapInfo
-	bmi.BmiHeader.BiSize = uint32(unsafe.Sizeof(bmi.BmiHeader))
-	bmi.BmiHeader.BiWidth = int32(w)
-	bmi.BmiHeader.BiHeight = -int32(h) // top-down 32bpp BGRA
-	bmi.BmiHeader.BiPlanes = 1
-	bmi.BmiHeader.BiBitCount = 32
-	bmi.BmiHeader.BiCompression = biRGB
-	var bits unsafe.Pointer
-	dib, _, _ := procCreateDIBSection.Call(
-		memDC,
-		uintptr(unsafe.Pointer(&bmi)),
-		dibRGBColors,
-		uintptr(unsafe.Pointer(&bits)),
-		0,
-		0,
-	)
-	if dib == 0 || bits == nil {
-		procDeleteDC.Call(memDC)
-		return false
-	}
-	oldBmp, _, _ := procSelectObject.Call(memDC, dib)
-	g.memDC = memDC
-	g.dib = dib
-	g.oldBmp = oldBmp
-	g.bits = bits
-	g.w = w
-	g.h = h
-	return true
-}
-
-func (g *gdiWindowCapturer) Capture(hwnd uintptr, store *liveFrameStore, targetSessionID string) (bool, error) {
-	if !isHWNDUsableForWGC(hwnd) {
-		return false, nil
-	}
-	var rc rect
-	if ok, _, _ := procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&rc))); ok == 0 {
-		return false, nil
-	}
-	w := int(rc.Right - rc.Left)
-	h := int(rc.Bottom - rc.Top)
-	if w <= 8 || h <= 8 || w > wgcMaxCaptureDim || h > wgcMaxCaptureDim {
-		return false, nil
-	}
-	if !g.ensureSurface(w, h) {
-		return false, fmt.Errorf("GDI CreateDIBSection(%dx%d) failed", w, h)
-	}
-
-	ok := false
-	if procPrintWindowWGC.Find() == nil {
-		if r, _, _ := procPrintWindowWGC.Call(hwnd, g.memDC, uintptr(pwClientOnly|pwRenderFullContent)); r != 0 {
-			ok = true
-		} else if r, _, _ := procPrintWindowWGC.Call(hwnd, g.memDC, uintptr(pwRenderFullContent)); r != 0 {
-			ok = true
-		}
-	}
-	if !ok {
-		srcDC, _, _ := procGetDC.Call(hwnd)
-		if srcDC != 0 {
-			if r, _, _ := procBitBlt.Call(g.memDC, 0, 0, uintptr(w), uintptr(h), srcDC, 0, 0, srcCopy); r != 0 {
-				ok = true
-			}
-			procReleaseDC.Call(hwnd, srcDC)
-		}
-	}
-	if !ok {
-		return false, fmt.Errorf("GDI PrintWindow/BitBlt(0x%X) failed", hwnd)
-	}
-
-	need := w * h * 4
-	src := unsafe.Slice((*byte)(g.bits), need)
-	seq := store.Publish(w, h, targetSessionID, func(dst []byte) bool {
-		copy(dst, src)
-		return true
-	})
-	return seq != 0, nil
-}
-
-// liveMirrorTarget describes the current desired capture target resolved by the controller.
 type liveMirrorTarget struct {
-	Enabled    bool
-	WantCursor bool
-	HighRate   bool
-	Mode       int32
-	SessionID  string
-	Label      string
-	HWND       uintptr
+	Enabled   bool
+	SessionID string
+	Label     string
+	HWND      uintptr
 }
 
 type liveMirrorRuntimeState struct {
 	Running         bool
 	Borderless      bool
-	CursorActive    bool
 	Backend         int32
 	TargetSessionID string
 	TargetLabel     string
 	LastError       string
 }
 
-// liveMirrorController runs capture strictly on an isolated background MTA OS thread,
-// supporting automatic WGC HW -> WGC WARP -> GDI PrintWindow fallback.
-type liveMirrorController struct {
-	store       *liveFrameStore
-	resolveFn   func() liveMirrorTarget
-	onFrame     func()
-	onStateDiff func()
-
-	mu         sync.RWMutex
-	rt         liveMirrorRuntimeState
-	started    bool
-	nudgeCh    chan struct{}
-	stopCh     chan struct{}
-	doneCh     chan struct{}
-	closedOnce sync.Once
-	stopping   atomic.Bool
-}
-
-func newLiveMirrorController(store *liveFrameStore, resolveFn func() liveMirrorTarget, onFrame func(), onStateDiff func()) *liveMirrorController {
-	return &liveMirrorController{
-		store:       store,
-		resolveFn:   resolveFn,
-		onFrame:     onFrame,
-		onStateDiff: onStateDiff,
-		nudgeCh:     make(chan struct{}, 1),
-		stopCh:      make(chan struct{}),
-		doneCh:      make(chan struct{}),
-	}
-}
-
-func (c *liveMirrorController) Start() {
-	c.mu.Lock()
-	if c.started {
-		c.mu.Unlock()
-		return
-	}
-	c.started = true
-	c.mu.Unlock()
-	go c.loop()
-}
-
-func (c *liveMirrorController) Nudge() {
-	if c == nil || c.stopping.Load() {
-		return
-	}
-	select {
-	case c.nudgeCh <- struct{}{}:
-	default:
-	}
-}
-
-func (c *liveMirrorController) Stop() {
-	if c == nil {
-		return
-	}
-	c.closedOnce.Do(func() {
-		c.stopping.Store(true)
-		close(c.stopCh)
-	})
-	c.mu.RLock()
-	started := c.started
-	c.mu.RUnlock()
-	if started {
-		<-c.doneCh
-	}
-}
-
-func (c *liveMirrorController) RuntimeState() liveMirrorRuntimeState {
-	if c == nil {
-		return liveMirrorRuntimeState{}
-	}
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.rt
-}
-
-func (c *liveMirrorController) setRuntimeState(next liveMirrorRuntimeState) {
-	c.mu.Lock()
-	changed := c.rt != next
-	c.rt = next
-	c.mu.Unlock()
-	if changed && c.onStateDiff != nil {
-		c.onStateDiff()
-	}
+type liveCanvasRenderSnapshot struct {
+	CanvasW    int
+	CanvasH    int
+	StatusText string
+	Cursor     gpuCursorState
+	Playmod    gpuOverlayFrame
+	PVP        gpuOverlayFrame
 }
 
 func isHWNDUsableForWGC(hwnd uintptr) bool {
@@ -1226,311 +1093,476 @@ func isHWNDUsableForWGC(hwnd uintptr) bool {
 	return (rc.Right-rc.Left) > 8 && (rc.Bottom-rc.Top) > 8
 }
 
-func (c *liveMirrorController) loop() {
+// liveGPUCanvasController runs WGC hardware capture + D3D11 SwapChain presentation strictly on one
+// isolated MTA OS thread inside --live-canvas. Rendering is driven by WGC FrameArrived events and
+// UI-side cursor/overlay/resize wakeups (zero rendering when static, zero CPU readback, zero GDI fallback).
+type liveGPUCanvasController struct {
+	hwnd             uintptr
+	resolveTarget    func() liveMirrorTarget
+	readRenderState  func() liveCanvasRenderSnapshot
+	onStateDiff      func(liveMirrorRuntimeState)
+	onGPUStateChange func(gpuActive bool, gpuErrText string)
+
+	mu         sync.RWMutex
+	rt         liveMirrorRuntimeState
+	started    bool
+	nudgeCh    chan struct{}
+	renderCh   chan struct{}
+	stopCh     chan struct{}
+	doneCh     chan struct{}
+	closedOnce sync.Once
+	stopping   atomic.Bool
+}
+
+func newLiveGPUCanvasController(
+	hwnd uintptr,
+	resolveTarget func() liveMirrorTarget,
+	readRenderState func() liveCanvasRenderSnapshot,
+	onStateDiff func(liveMirrorRuntimeState),
+	onGPUStateChange func(gpuActive bool, gpuErrText string),
+) *liveGPUCanvasController {
+	return &liveGPUCanvasController{
+		hwnd:             hwnd,
+		resolveTarget:    resolveTarget,
+		readRenderState:  readRenderState,
+		onStateDiff:      onStateDiff,
+		onGPUStateChange: onGPUStateChange,
+		nudgeCh:          make(chan struct{}, 1),
+		renderCh:         make(chan struct{}, 1),
+		stopCh:           make(chan struct{}),
+		doneCh:           make(chan struct{}),
+	}
+}
+
+func (c *liveGPUCanvasController) Start() {
+	c.mu.Lock()
+	if c.started {
+		c.mu.Unlock()
+		return
+	}
+	c.started = true
+	c.mu.Unlock()
+	go c.loop()
+}
+
+func (c *liveGPUCanvasController) NudgeTarget() {
+	if c == nil || c.stopping.Load() {
+		return
+	}
+	select {
+	case c.nudgeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (c *liveGPUCanvasController) RequestRender() {
+	if c == nil || c.stopping.Load() {
+		return
+	}
+	select {
+	case c.renderCh <- struct{}{}:
+	default:
+	}
+}
+
+func (c *liveGPUCanvasController) Stop() {
+	if c == nil {
+		return
+	}
+	c.closedOnce.Do(func() {
+		c.stopping.Store(true)
+		close(c.stopCh)
+	})
+	c.mu.RLock()
+	started := c.started
+	c.mu.RUnlock()
+	if started {
+		<-c.doneCh
+	}
+}
+
+func (c *liveGPUCanvasController) RuntimeState() liveMirrorRuntimeState {
+	if c == nil {
+		return liveMirrorRuntimeState{}
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.rt
+}
+
+func (c *liveGPUCanvasController) setRuntimeState(next liveMirrorRuntimeState) {
+	c.mu.Lock()
+	changed := c.rt != next
+	c.rt = next
+	c.mu.Unlock()
+	if changed && c.onStateDiff != nil {
+		c.onStateDiff(next)
+	}
+}
+
+func (c *liveGPUCanvasController) loop() {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	defer close(c.doneCh)
 
 	var eng *wgcEngine
-	var gdiCap gdiWindowCapturer
-	defer func() {
-		if eng != nil {
-			eng.Close()
-		}
-		gdiCap.Close()
-	}()
-
+	var renderer *d3d11CanvasRenderer
+	drawer := newLiveCursorDrawer()
+	var policy liveCaptureRetryPolicy
 	var activeHWND uintptr
 	var activeSessID string
-	var activeMode int32
-	var modeInitialized bool
-	var consecutiveWGCStarts int
-	var consecutiveWGCPolls int
-	var gdiLoggedHWND uintptr
 	var lastErrText string
 	var retryAfter time.Time
-	var ticker *time.Ticker
-	var tickCh <-chan time.Time
-	var tickDur time.Duration
+	var gpuReady bool
+	var frameCh <-chan struct{}
 
-	setTickRate := func(d time.Duration) {
-		if d == tickDur {
-			return
+	var timer *time.Timer
+	var timerCh <-chan time.Time
+	armTimer := func(d time.Duration) {
+		if timer != nil {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer = nil
+			timerCh = nil
 		}
-		if ticker != nil {
-			ticker.Stop()
-			ticker = nil
-			tickCh = nil
-		}
-		tickDur = d
 		if d > 0 {
-			ticker = time.NewTicker(d)
-			tickCh = ticker.C
+			timer = time.NewTimer(d)
+			timerCh = timer.C
 		}
 	}
-	defer setTickRate(0)
+	defer armTimer(0)
 
-	resetEngine := func(clearStore bool) {
-		if eng != nil {
-			eng.Close()
-			eng = nil
-		}
-		gdiCap.Close()
-		activeHWND = 0
-		activeSessID = ""
-		gdiLoggedHWND = 0
-		if clearStore {
-			c.store.Clear()
-			if c.onFrame != nil {
-				c.onFrame()
+	notifyGPU := func(active bool, errText string) {
+		if active != gpuReady || errText != "" {
+			gpuReady = active
+			if c.onGPUStateChange != nil {
+				c.onGPUStateChange(active, errText)
 			}
 		}
 	}
 
-	step := func() {
+	teardownGPU := func(clearFatal bool) {
+		if renderer != nil {
+			renderer.Close()
+			renderer = nil
+		}
+		if eng != nil {
+			eng.Close()
+			eng = nil
+		}
+		frameCh = nil
+		activeHWND = 0
+		activeSessID = ""
+		if clearFatal {
+			policy.Reset()
+		}
+		notifyGPU(false, "")
+	}
+	defer teardownGPU(true)
+
+	ensureGPU := func() bool {
+		if eng != nil && renderer != nil {
+			return true
+		}
+		if policy.FatalUnsupported() {
+			return false
+		}
+		snap := liveCanvasRenderSnapshot{CanvasW: 1000, CanvasH: 600}
+		if c.readRenderState != nil {
+			snap = c.readRenderState()
+		}
+		var err error
+		if eng == nil {
+			eng, err = newWGCEngineOnMTA()
+			if err != nil {
+				attempt, fatal, wait := policy.RecordInitFailure()
+				log.Printf("[live-capture] hardware WGC init failed (attempt=%d fatal=%v): %v", attempt, fatal, err)
+				if fatal {
+					lastErrText = liveCaptureHardwareUnsupportedHint
+					notifyGPU(false, lastErrText)
+				} else {
+					lastErrText = err.Error()
+					retryAfter = time.Now().Add(wait)
+					armTimer(wait)
+				}
+				return false
+			}
+		}
+		if renderer == nil {
+			renderer, err = newD3D11CanvasRenderer(eng.d3dDevice, eng.d3dCtx, c.hwnd, snap.CanvasW, snap.CanvasH)
+			if err != nil {
+				attempt, fatal, wait := policy.RecordInitFailure()
+				log.Printf("[live-capture] D3D11 SwapChain init failed (attempt=%d fatal=%v): %v", attempt, fatal, err)
+				eng.Close()
+				eng = nil
+				if fatal {
+					lastErrText = liveCaptureHardwareUnsupportedHint
+					notifyGPU(false, lastErrText)
+				} else {
+					lastErrText = err.Error()
+					retryAfter = time.Now().Add(wait)
+					armTimer(wait)
+				}
+				return false
+			}
+		}
+		policy.RecordInitSuccess()
+		frameCh = eng.FrameArrived()
+		notifyGPU(true, "")
+		return true
+	}
+
+	presentNow := func() {
+		if renderer == nil {
+			return
+		}
+		snap := liveCanvasRenderSnapshot{CanvasW: 1000, CanvasH: 600}
+		if c.readRenderState != nil {
+			snap = c.readRenderState()
+		}
+		status := snap.StatusText
+		if lastErrText != "" && !renderer.hasGameFrame {
+			status = lastErrText
+		}
+		if err := renderer.RenderAndPresent(snap.CanvasW, snap.CanvasH, status, snap.Playmod, snap.PVP, snap.Cursor, drawer); err != nil {
+			attempt, wait := policy.RecordPollFailure()
+			log.Printf("[live-capture] D3D11 Present failed (attempt=%d, rebuilding GPU pipeline): %v", attempt, err)
+			lastErrText = err.Error()
+			teardownGPU(false)
+			retryAfter = time.Now().Add(wait)
+			armTimer(wait)
+		}
+	}
+
+	syncTarget := func() {
+		now := time.Now()
 		target := liveMirrorTarget{}
-		if c.resolveFn != nil {
-			target = c.resolveFn()
+		if c.resolveTarget != nil {
+			target = c.resolveTarget()
 		}
 		if !target.Enabled {
-			setTickRate(0) // Zero wakeups while disabled
-			if eng != nil || activeHWND != 0 || lastErrText != "" || gdiCap.memDC != 0 {
-				resetEngine(true)
+			armTimer(0)
+			if eng != nil || renderer != nil || activeHWND != 0 || lastErrText != "" {
+				teardownGPU(true)
 				lastErrText = ""
 			}
 			c.setRuntimeState(liveMirrorRuntimeState{})
 			return
 		}
 
-		if !modeInitialized || target.Mode > activeMode {
-			if modeInitialized && target.Mode != activeMode {
-				resetEngine(false)
-			}
-			activeMode = target.Mode
-			modeInitialized = true
-			consecutiveWGCStarts = 0
-			consecutiveWGCPolls = 0
+		if policy.FatalUnsupported() {
+			armTimer(0)
+			c.setRuntimeState(liveMirrorRuntimeState{
+				Running:         false,
+				Borderless:      false,
+				Backend:         liveCaptureBackendNone,
+				TargetSessionID: target.SessionID,
+				TargetLabel:     target.Label,
+				LastError:       liveCaptureHardwareUnsupportedHint,
+			})
+			return
 		}
 
-		// Target window is temporarily unavailable (e.g. launching, switching, or minimized).
+		if !ensureGPU() {
+			if policy.FatalUnsupported() {
+				armTimer(0)
+				c.setRuntimeState(liveMirrorRuntimeState{
+					Running:         false,
+					Backend:         liveCaptureBackendNone,
+					TargetSessionID: target.SessionID,
+					TargetLabel:     target.Label,
+					LastError:       liveCaptureHardwareUnsupportedHint,
+				})
+			} else {
+				c.setRuntimeState(liveMirrorRuntimeState{
+					Running:         false,
+					Backend:         liveCaptureBackendNone,
+					TargetSessionID: target.SessionID,
+					TargetLabel:     target.Label,
+					LastError:       lastErrText,
+				})
+			}
+			return
+		}
+
+		// Target window temporarily unavailable (no logged-in session, launching, switching, or minimized).
 		if target.HWND == 0 || !isHWNDUsableForWGC(target.HWND) {
-			setTickRate(250 * time.Millisecond)
+			policy.SyncTarget(0)
 			if eng != nil && activeHWND != 0 {
 				eng.StopTarget()
 				activeHWND = 0
 			}
-			gdiLoggedHWND = 0
-			if target.SessionID == "" {
-				if activeSessID != "" {
-					activeSessID = ""
-					c.store.Clear()
-					if c.onFrame != nil {
-						c.onFrame()
-					}
+			cleared := false
+			if target.SessionID == "" && (activeSessID != "" || (renderer != nil && renderer.hasGameFrame)) {
+				activeSessID = ""
+				if renderer != nil {
+					renderer.ClearGameFrame()
 				}
+				cleared = true
+			}
+			// Always show waiting status card once if no frame is currently displayed.
+			if cleared || (renderer != nil && !renderer.hasGameFrame) {
+				presentNow()
 			}
 			c.setRuntimeState(liveMirrorRuntimeState{
 				Running:         false,
-				Borderless:      activeMode == liveCaptureModeGDI || (eng != nil && eng.borderless),
+				Borderless:      eng != nil && eng.borderless,
+				Backend:         liveCaptureBackendWGCHW,
 				TargetSessionID: target.SessionID,
 				TargetLabel:     target.Label,
 				LastError:       lastErrText,
 			})
-			return
-		}
-
-		// Tier 2: Pure GDI PrintWindow(PW_RENDERFULLCONTENT) / BitBlt capture (zero D3D11/WinRT).
-		if activeMode == liveCaptureModeGDI {
-			if eng != nil {
-				eng.Close()
-				eng = nil
-			}
-			if target.HighRate {
-				setTickRate(wgcCapturePollInterval)
+			if target.SessionID != "" {
+				// Waiting for a session's Flash HWND to finish appearing.
+				armTimer(250 * time.Millisecond)
 			} else {
-				setTickRate(wgcCapturePollInterval)
-			}
-			diaglog.SetBreadcrumb("gdi:capture")
-			got, err := gdiCap.Capture(target.HWND, c.store, target.SessionID)
-			if err != nil {
-				lastErrText = err.Error()
-				c.setRuntimeState(liveMirrorRuntimeState{
-					Running:         false,
-					Borderless:      true,
-					Backend:         liveCaptureBackendGDI,
-					TargetSessionID: target.SessionID,
-					TargetLabel:     target.Label,
-					LastError:       lastErrText,
-				})
-				return
-			}
-			if gdiLoggedHWND != target.HWND {
-				gdiLoggedHWND = target.HWND
-				log.Printf("[live-capture] GDI PrintWindow started hwnd=0x%X sess=%s", target.HWND, target.SessionID)
-			}
-			activeHWND = target.HWND
-			activeSessID = target.SessionID
-			lastErrText = ""
-			c.setRuntimeState(liveMirrorRuntimeState{
-				Running:         true,
-				Borderless:      true,
-				Backend:         liveCaptureBackendGDI,
-				TargetSessionID: target.SessionID,
-				TargetLabel:     target.Label,
-			})
-			if got && c.onFrame != nil {
-				c.onFrame()
+				// Zero logged-in sessions: sleep completely idle until nudgeCh arrives!
+				armTimer(0)
 			}
 			return
 		}
 
-		// Tier 0 / Tier 1: WGC Hardware or WARP capture.
-		if eng == nil || activeHWND != target.HWND {
-			setTickRate(250 * time.Millisecond)
-			if time.Now().Before(retryAfter) && activeHWND == 0 {
+		policy.SyncTarget(target.HWND)
+
+		if activeHWND != target.HWND {
+			if now.Before(retryAfter) && activeHWND == 0 {
+				armTimer(time.Until(retryAfter))
 				return
 			}
-			if eng == nil {
-				preferWarp := activeMode == liveCaptureModeWGCWARP
-				var err error
-				eng, err = newWGCEngineOnMTAWithDriver(preferWarp)
-				if err != nil {
+			if err := eng.StartTarget(target.HWND); err != nil {
+				stillUsable := isHWNDUsableForWGC(target.HWND)
+				attempt, wait, showHint := policy.RecordStartFailure(target.HWND, stillUsable)
+				if stillUsable {
+					log.Printf("[live-capture] WGC StartTarget(0x%X, attempt=%d) failed: %v", target.HWND, attempt, err)
+				}
+				if showHint {
+					lastErrText = liveCaptureTargetStartHint
+				} else if stillUsable {
 					lastErrText = err.Error()
-					log.Printf("[live-capture] WGC init failed (mode=%s): %v", liveCaptureModeName(activeMode), err)
-					if nextMode, ok := nextFallbackCaptureMode(activeMode); ok {
-						log.Printf("[live-capture] auto-downgrading capture mode %s -> %s", liveCaptureModeName(activeMode), liveCaptureModeName(nextMode))
-						activeMode = nextMode
-						consecutiveWGCStarts = 0
-						retryAfter = time.Time{}
-						c.Nudge()
-						return
-					}
-					retryAfter = time.Now().Add(2 * time.Second)
-					c.setRuntimeState(liveMirrorRuntimeState{
-						Running:         false,
-						TargetSessionID: target.SessionID,
-						TargetLabel:     target.Label,
-						LastError:       lastErrText,
-					})
-					return
 				}
-			}
-			if err := eng.StartTarget(target.HWND, target.WantCursor); err != nil {
-				lastErrText = err.Error()
-				consecutiveWGCStarts++
-				log.Printf("[live-capture] WGC StartTarget(0x%X, mode=%s, attempt=%d) failed: %v", target.HWND, liveCaptureModeName(activeMode), consecutiveWGCStarts, err)
-				if consecutiveWGCStarts >= wgcMaxConsecutiveFailures {
-					log.Printf("[live-capture] WGC StartTarget failed %d times, switching to GDI PrintWindow fallback", consecutiveWGCStarts)
-					resetEngine(false)
-					activeMode = liveCaptureModeGDI
-					consecutiveWGCStarts = 0
-					retryAfter = time.Time{}
-					c.Nudge()
-					return
+				retryAfter = now.Add(wait)
+				armTimer(wait)
+				if renderer != nil && !renderer.hasGameFrame {
+					presentNow()
 				}
-				retryAfter = time.Now().Add(wgcTargetRetryInterval)
 				c.setRuntimeState(liveMirrorRuntimeState{
 					Running:         false,
 					Borderless:      eng.borderless,
+					Backend:         liveCaptureBackendWGCHW,
 					TargetSessionID: target.SessionID,
 					TargetLabel:     target.Label,
 					LastError:       lastErrText,
 				})
 				return
 			}
-			consecutiveWGCStarts = 0
+			policy.RecordStartSuccess(target.HWND)
 			activeHWND = target.HWND
 			activeSessID = target.SessionID
 			lastErrText = ""
-			backend := liveCaptureBackendWGCHW
-			if eng.usedWarp {
-				backend = liveCaptureBackendWGCWARP
-			}
-			log.Printf("[live-capture] WGC started backend=%s hwnd=0x%X sess=%s borderless=%v cursor=%v",
-				liveCaptureBackendName(backend), activeHWND, activeSessID, eng.borderless, eng.cursorEnabled)
+			log.Printf("[live-capture] WGC GPU zero-readback started hwnd=0x%X sess=%s borderless=%v eventDriven=%v",
+				activeHWND, activeSessID, eng.borderless, eng.EventDriven())
 			c.setRuntimeState(liveMirrorRuntimeState{
 				Running:         true,
 				Borderless:      eng.borderless,
-				CursorActive:    eng.cursorEnabled,
-				Backend:         backend,
+				Backend:         liveCaptureBackendWGCHW,
 				TargetSessionID: target.SessionID,
 				TargetLabel:     target.Label,
 			})
-		} else {
-			prevCursor := eng.cursorEnabled
-			eng.SetCursorEnabled(target.WantCursor)
-			backend := liveCaptureBackendWGCHW
-			if eng.usedWarp {
-				backend = liveCaptureBackendWGCWARP
-			}
-			if activeSessID != target.SessionID || prevCursor != eng.cursorEnabled {
-				activeSessID = target.SessionID
-				c.setRuntimeState(liveMirrorRuntimeState{
-					Running:         true,
-					Borderless:      eng.borderless,
-					CursorActive:    eng.cursorEnabled,
-					Backend:         backend,
-					TargetSessionID: target.SessionID,
-					TargetLabel:     target.Label,
-				})
-			}
-		}
-
-		if target.HighRate {
-			setTickRate(wgcCapturePollHighInterval)
-		} else {
-			setTickRate(wgcCapturePollInterval)
-		}
-		diaglog.SetBreadcrumb("wgc:poll")
-		got, err := eng.PollLatest(c.store, target.SessionID)
-		if err != nil {
-			consecutiveWGCPolls++
-			log.Printf("[live-capture] WGC poll error (mode=%s, attempt=%d, rebuilding): %v", liveCaptureModeName(activeMode), consecutiveWGCPolls, err)
-			lastErrText = err.Error()
-			resetEngine(false)
-			if consecutiveWGCPolls >= wgcMaxConsecutiveFailures {
-				if nextMode, ok := nextFallbackCaptureMode(activeMode); ok {
-					log.Printf("[live-capture] WGC poll failed %d times in %s mode, auto-downgrading to %s",
-						consecutiveWGCPolls, liveCaptureModeName(activeMode), liveCaptureModeName(nextMode))
-					activeMode = nextMode
-					consecutiveWGCStarts = 0
-					consecutiveWGCPolls = 0
-					retryAfter = time.Time{}
-					c.Nudge()
-					return
-				}
-			}
-			setTickRate(250 * time.Millisecond)
-			retryAfter = time.Now().Add(wgcTargetRetryInterval)
+		} else if activeSessID != target.SessionID {
+			activeSessID = target.SessionID
 			c.setRuntimeState(liveMirrorRuntimeState{
-				Running:         false,
+				Running:         true,
+				Borderless:      eng.borderless,
+				Backend:         liveCaptureBackendWGCHW,
 				TargetSessionID: target.SessionID,
 				TargetLabel:     target.Label,
+			})
+		}
+
+		if eng.EventDriven() {
+			armTimer(wgcIdleHealthCheckInterval)
+		} else {
+			armTimer(wgcFallbackPollInterval)
+		}
+	}
+
+	handleIncomingFrame := func() {
+		if eng == nil || renderer == nil || activeHWND == 0 {
+			return
+		}
+		diaglog.SetBreadcrumb("wgc:gpu_frame")
+		got, err := eng.PollLatestTexture(func(srcTex uintptr, texW, texH uint32, contentW, contentH int) error {
+			return renderer.UpdateGameTexture(srcTex, texW, texH, contentW, contentH)
+		})
+		if err != nil {
+			attempt, wait := policy.RecordPollFailure()
+			log.Printf("[live-capture] WGC frame error (attempt=%d, rebuilding session): %v", attempt, err)
+			lastErrText = err.Error()
+			eng.StopTarget()
+			activeHWND = 0
+			retryAfter = time.Now().Add(wait)
+			armTimer(wait)
+			c.setRuntimeState(liveMirrorRuntimeState{
+				Running:         false,
+				Borderless:      eng.borderless,
+				Backend:         liveCaptureBackendWGCHW,
+				TargetSessionID: activeSessID,
 				LastError:       lastErrText,
 			})
 			return
 		}
 		if got {
-			consecutiveWGCPolls = 0
-			if c.onFrame != nil {
-				c.onFrame()
+			policy.RecordPollSuccess()
+			if lastErrText != "" {
+				lastErrText = ""
 			}
+			presentNow()
 		}
 	}
 
-	// Run initial check so persisted live_capture_enabled=true activates promptly on startup.
-	step()
+	// Initial bring-up so the SwapChain presents the ready screen immediately without waiting.
+	syncTarget()
 
 	for {
 		select {
 		case <-c.stopCh:
-			resetEngine(true)
+			teardownGPU(true)
 			c.setRuntimeState(liveMirrorRuntimeState{})
 			return
+
+		case <-frameCh:
+			handleIncomingFrame()
+
+		case <-c.renderCh:
+			if renderer != nil {
+				presentNow()
+			} else if !policy.FatalUnsupported() {
+				syncTarget()
+			}
+
 		case <-c.nudgeCh:
-			step()
-		case <-tickCh:
-			step()
+			syncTarget()
+
+		case <-timerCh:
+			if eng != nil && activeHWND != 0 {
+				if !isHWNDUsableForWGC(activeHWND) {
+					syncTarget()
+					continue
+				}
+				if !eng.EventDriven() {
+					handleIncomingFrame()
+					armTimer(wgcFallbackPollInterval)
+				} else {
+					// Idle health tick: ZERO rendering when no FrameArrived arrived!
+					armTimer(wgcIdleHealthCheckInterval)
+				}
+			} else {
+				syncTarget()
+			}
 		}
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -142,7 +143,51 @@ func createSolidTestWindow(t *testing.T, clsSuffix string, style, exStyle, owner
 	}
 }
 
-func TestWGCPipelineEndToEnd(t *testing.T) {
+// testReadTextureCenterRGB performs a test-only 1-frame staging readback to verify actual VRAM pixels
+// without keeping any staging/Map readback code in production paths.
+func testReadTextureCenterRGB(d3dDevice, d3dCtx, srcTex uintptr, texW, texH uint32, contentW, contentH int) (r, g, b byte, err error) {
+	const (
+		usageStaging  = 3
+		cpuAccessRead = 0x20000
+		mapRead       = 1
+	)
+	type mappedSub struct {
+		PData      uintptr
+		RowPitch   uint32
+		DepthPitch uint32
+	}
+	desc := d3d11Texture2DDesc{
+		Width:          texW,
+		Height:         texH,
+		MipLevels:      1,
+		ArraySize:      1,
+		Format:         dxgiFormatB8G8R8A8Unorm,
+		SampleDesc:     dxgiSampleDesc{Count: 1, Quality: 0},
+		Usage:          usageStaging,
+		CPUAccessFlags: cpuAccessRead,
+	}
+	var stg uintptr
+	hr := wgcComCall(d3dDevice, 5, uintptr(unsafe.Pointer(&desc)), 0, uintptr(unsafe.Pointer(&stg)))
+	if !wgcHRSucceeded(hr) || stg == 0 {
+		return 0, 0, 0, fmt.Errorf("test staging texture failed: 0x%08X", uint32(hr))
+	}
+	defer wgcRelease(stg)
+
+	wgcComCall(d3dCtx, 47, stg, srcTex) // CopyResource
+	var mapped mappedSub
+	hr = wgcComCall(d3dCtx, 14, stg, 0, mapRead, 0, uintptr(unsafe.Pointer(&mapped)))
+	if !wgcHRSucceeded(hr) || mapped.PData == 0 {
+		return 0, 0, 0, fmt.Errorf("test Map failed: 0x%08X", uint32(hr))
+	}
+	defer wgcComCall(d3dCtx, 15, stg, 0)
+
+	cx, cy := contentW/2, contentH/2
+	rowPtr := unsafe.Add(wgcNativePtr(mapped.PData), uintptr(cy)*uintptr(mapped.RowPitch))
+	pix := unsafe.Slice((*byte)(rowPtr), contentW*4)
+	return pix[cx*4+2], pix[cx*4+1], pix[cx*4+0], nil
+}
+
+func TestWGCPipelineEndToEndGPUZeroReadback(t *testing.T) {
 	caps := ProbeWGCCapabilities()
 	t.Logf("WGC capabilities: supported=%v borderless=%v build=%d inputDesktop=%v",
 		caps.Supported, caps.Borderless, caps.Build, isRunningOnInputDesktop())
@@ -150,10 +195,9 @@ func TestWGCPipelineEndToEnd(t *testing.T) {
 		t.Skip("WGC not supported on this OS")
 	}
 
-	// Verify full D3D11 + WinRT WGC pipeline (CreateFreeThreaded -> CreateCaptureSession ->
-	// put_IsCursorCaptureEnabled(0) -> put_IsBorderRequired(0) -> StartCapture -> TryGetNextFrame ->
-	// CopyResource -> Staging Map/Unmap -> liveFrameStore.Publish/ReadFrame -> Close).
-	store := &liveFrameStore{}
+	canvasHW, cleanupCanvas := createSolidTestWindow(t, "GPUCanvas", wsPopupShell|wsVisible, wsExToolWindowShell|wsExNoActivateShell, 0, -2400, -2400, 320, 192, 0)
+	defer cleanupCanvas()
+
 	done := make(chan error, 1)
 	go func() {
 		runtime.LockOSThread()
@@ -166,48 +210,82 @@ func TestWGCPipelineEndToEnd(t *testing.T) {
 		}
 		defer eng.Close()
 
+		renderer, err := newD3D11CanvasRenderer(eng.d3dDevice, eng.d3dCtx, canvasHW, 320, 192)
+		if err != nil {
+			done <- err
+			return
+		}
+		defer renderer.Close()
+
 		hMon, _, _ := procMonitorFromPoint.Call(0, monitorDefaultPrim)
 		if err := eng.startMonitorForTest(hMon); err != nil {
 			done <- err
 			return
 		}
-		t.Logf("WGC monitor session started: pool=%dx%d borderless=%v", eng.poolW, eng.poolH, eng.borderless)
+		t.Logf("WGC monitor session started: pool=%dx%d borderless=%v eventDriven=%v", eng.poolW, eng.poolH, eng.borderless, eng.EventDriven())
+		if !eng.EventDriven() {
+			t.Errorf("expected add_FrameArrived to register event-driven callback")
+		}
 		if caps.Borderless && !eng.borderless {
 			t.Errorf("expected borderless=true on build %d", caps.Build)
 		}
 
-		deadline := time.Now().Add(2 * time.Second)
+		// Build a tiny static premultiplied BGRA overlay to exercise GPU AlphaBlend + cursor sprite + Resize.
+		ovPix := make([]byte, 320*192*4)
+		for i := 0; i < len(ovPix); i += 4 {
+			ovPix[i+0] = 0
+			ovPix[i+1] = 64
+			ovPix[i+2] = 0
+			ovPix[i+3] = 128
+		}
+		ov := gpuOverlayFrame{Visible: true, Seq: 1, W: 320, H: 192, BGRA: ovPix}
+		hArrow, _, _ := procLoadCursorW.Call(0, idcArrow)
+		cur := gpuCursorState{Shown: true, TipX: 160, TipY: 96, HCursor: hArrow, Scale: 1.0}
+		drawer := newLiveCursorDrawer()
+
+		// Render status screen before first frame arrives.
+		if err := renderer.RenderAndPresent(320, 192, "等待游戏画面", gpuOverlayFrame{}, gpuOverlayFrame{}, gpuCursorState{}, drawer); err != nil {
+			done <- err
+			return
+		}
+
+		deadline := time.NewTimer(2 * time.Second)
+		defer deadline.Stop()
 		gotAny := false
-		for time.Now().Before(deadline) {
-			got, err := eng.PollLatest(store, "mon_test")
-			if err != nil {
-				done <- err
+		for !gotAny {
+			select {
+			case <-eng.FrameArrived():
+				got, err := eng.PollLatestTexture(func(srcTex uintptr, texW, texH uint32, contentW, contentH int) error {
+					return renderer.UpdateGameTexture(srcTex, texW, texH, contentW, contentH)
+				})
+				if err != nil {
+					done <- err
+					return
+				}
+				if got {
+					gotAny = true
+					if err := renderer.RenderAndPresent(320, 192, "", ov, gpuOverlayFrame{}, cur, drawer); err != nil {
+						done <- err
+						return
+					}
+					// Verify dynamic SwapChain Resize + cached VRAM re-present (cursor moved, no WGC poll).
+					cur.TipX = 200
+					if err := renderer.RenderAndPresent(400, 240, "", ov, gpuOverlayFrame{}, cur, drawer); err != nil {
+						done <- err
+						return
+					}
+					t.Logf("WGC FrameArrived -> VRAM CopyResource -> D3D11 SwapChain Present succeeded (%dx%d -> 400x240)", renderer.gameContentW, renderer.gameContentH)
+				}
+			case <-deadline.C:
+				t.Logf("no monitor FrameArrived within 2s (expected on non-input/headless desktop)")
+				done <- nil
 				return
 			}
-			if got {
-				gotAny = true
-				var fw, fh int
-				var seq uint64
-				var sid string
-				ok := store.ReadFrame(func(pix []byte, w, h int, s uint64, target string) {
-					fw, fh, seq, sid = w, h, s, target
-				})
-				if !ok || fw <= 0 || fh <= 0 || seq == 0 || sid != "mon_test" {
-					t.Errorf("unexpected frame metadata: ok=%v %dx%d seq=%d sid=%q", ok, fw, fh, seq, sid)
-				} else {
-					t.Logf("WGC monitor frame captured successfully: %dx%d seq=%d", fw, fh, seq)
-				}
-				break
-			}
-			time.Sleep(25 * time.Millisecond)
-		}
-		if !gotAny {
-			t.Logf("no monitor frame delivered within 2s (expected if running on non-input/headless desktop)")
 		}
 		done <- nil
 	}()
 	if err := <-done; err != nil {
-		t.Fatalf("WGC pipeline failed: %v", err)
+		t.Fatalf("WGC GPU zero-readback pipeline failed: %v", err)
 	}
 }
 
@@ -236,7 +314,6 @@ func TestWGCCaptureAndOccludedBackdrop(t *testing.T) {
 
 	time.Sleep(150 * time.Millisecond)
 
-	store := &liveFrameStore{}
 	done := make(chan error, 1)
 	go func() {
 		runtime.LockOSThread()
@@ -250,32 +327,37 @@ func TestWGCCaptureAndOccludedBackdrop(t *testing.T) {
 		defer eng.Close()
 
 		expectCenterRGB := func(label string, target uintptr, wantR, wantG, wantB byte) error {
-			store.Clear()
-			if err := eng.StartTarget(target, true); err != nil {
+			if err := eng.StartTarget(target); err != nil {
 				return err
 			}
 			deadline := time.Now().Add(2 * time.Second)
 			for time.Now().Before(deadline) {
-				got, err := eng.PollLatest(store, label)
+				var matched bool
+				var gotR, gotG, gotB byte
+				got, err := eng.PollLatestTexture(func(srcTex uintptr, texW, texH uint32, contentW, contentH int) error {
+					r, g, b, rErr := testReadTextureCenterRGB(eng.d3dDevice, eng.d3dCtx, srcTex, texW, texH, contentW, contentH)
+					if rErr != nil {
+						return rErr
+					}
+					gotR, gotG, gotB = r, g, b
+					matched = (r == wantR && g == wantG && b == wantB)
+					return nil
+				})
 				if err != nil {
 					return err
 				}
-				if got {
-					var gotR, gotG, gotB byte
-					ok := store.ReadFrame(func(pix []byte, w, h int, _ uint64, _ string) {
-						cx, cy := w/2, h/2
-						off := (cy*w + cx) * 4
-						gotB = pix[off+0]
-						gotG = pix[off+1]
-						gotR = pix[off+2]
-					})
-					if ok && gotR == wantR && gotG == wantG && gotB == wantB {
-						return nil
-					}
+				if got && matched {
+					return nil
 				}
-				time.Sleep(25 * time.Millisecond)
+				_ = gotR
+				_ = gotG
+				_ = gotB
+				select {
+				case <-eng.FrameArrived():
+				case <-time.After(25 * time.Millisecond):
+				}
 			}
-			return syscall.Errno(1460)
+			return fmt.Errorf("%s timed out waiting for RGB(%d,%d,%d)", label, wantR, wantG, wantB)
 		}
 
 		if err := expectCenterRGB("foreground_worker", workerGreenHW, 0, 255, 0); err != nil {
@@ -297,39 +379,7 @@ func TestWGCCaptureAndOccludedBackdrop(t *testing.T) {
 	}
 }
 
-func TestLiveFrameStoreBufferSwap(t *testing.T) {
-	store := &liveFrameStore{}
-	if store.ReadFrame(func([]byte, int, int, uint64, string) {}) {
-		t.Fatalf("expected empty store before Publish")
-	}
-	seq1 := store.Publish(4, 2, "sess_a", func(dst []byte) bool {
-		for i := 0; i < len(dst); i += 4 {
-			dst[i+0] = 0x10
-			dst[i+1] = 0x20
-			dst[i+2] = 0x30
-			dst[i+3] = 0xFF
-		}
-		return true
-	})
-	if seq1 != 1 {
-		t.Fatalf("expected seq=1, got %d", seq1)
-	}
-	var gotW, gotH int
-	var gotSID string
-	var gotR byte
-	ok := store.ReadFrame(func(pix []byte, w, h int, seq uint64, sid string) {
-		gotW, gotH, gotSID, gotR = w, h, sid, pix[2]
-	})
-	if !ok || gotW != 4 || gotH != 2 || gotSID != "sess_a" || gotR != 0x30 {
-		t.Fatalf("unexpected ReadFrame result: ok=%v %dx%d sid=%q r=0x%X", ok, gotW, gotH, gotSID, gotR)
-	}
-	store.Clear()
-	if store.ReadFrame(func([]byte, int, int, uint64, string) {}) {
-		t.Fatalf("expected empty store after Clear")
-	}
-}
-
-func TestLiveCanvasSharedMemoryAndCursorDraw(t *testing.T) {
+func TestLiveCanvasMetadataSHMAndCursorRaster(t *testing.T) {
 	if unsafe.Sizeof(cursorInfo{}) != 24 {
 		t.Fatalf("unexpected sizeof(cursorInfo)=%d, want 24", unsafe.Sizeof(cursorInfo{}))
 	}
@@ -338,6 +388,10 @@ func TestLiveCanvasSharedMemoryAndCursorDraw(t *testing.T) {
 	}
 	if unsafe.Sizeof(liveCanvasHeader{}) > liveCanvasHeaderSize {
 		t.Fatalf("liveCanvasHeader (%d bytes) exceeds reserved %d bytes", unsafe.Sizeof(liveCanvasHeader{}), liveCanvasHeaderSize)
+	}
+	// Verify cross-process SHM has NO multi-megabyte BGRA pixel slots (metadata-only ~65 KB).
+	if liveCanvasTotalSize > 128*1024 {
+		t.Fatalf("expected lightweight metadata-only SHM (<=128KB), got %d bytes", liveCanvasTotalSize)
 	}
 
 	shmName := fmt.Sprintf("Local\\DDTHubTestLiveCanvas_%d", time.Now().UnixNano())
@@ -363,86 +417,39 @@ func TestLiveCanvasSharedMemoryAndCursorDraw(t *testing.T) {
 		t.Fatalf("shared memory layout sync mismatch: %+v", *reader.hdr)
 	}
 
-	// 2. Publish 4x2 BGRA frame and verify reader sees exact pixels on ActiveSlot
-	pix := make([]byte, 4*2*4)
-	for i := 0; i < len(pix); i += 4 {
-		pix[i+0] = 0x11
-		pix[i+1] = 0x22
-		pix[i+2] = 0x33
-		pix[i+3] = 0xFF
+	// 2. Target HWND + status round-trip across metadata-only SHM
+	writer.SetCaptureTarget(0x12345, "sess_target_1", liveCaptureModeWGCHW)
+	gotHW, gotSID, gotMode, enabled := reader.ReadCaptureTarget()
+	if !enabled || gotHW != 0x12345 || gotSID != "sess_target_1" || gotMode != liveCaptureModeWGCHW {
+		t.Fatalf("unexpected ReadCaptureTarget: enabled=%v hw=0x%X sid=%q mode=%d", enabled, gotHW, gotSID, gotMode)
 	}
-	writer.PublishBGRA(pix, 4, 2)
-	slot := atomic.LoadUint32(&reader.hdr.ActiveSlot) & 1
-	gotPix := reader.slotBytes(slot)
-	if atomic.LoadInt32(&reader.hdr.FrameW) != 4 || atomic.LoadInt32(&reader.hdr.FrameH) != 2 ||
-		gotPix[0] != 0x11 || gotPix[1] != 0x22 || gotPix[2] != 0x33 {
-		t.Fatalf("unexpected frame in shared memory: %dx%d bgra=%02X%02X%02X",
-			atomic.LoadInt32(&reader.hdr.FrameW), atomic.LoadInt32(&reader.hdr.FrameH),
-			gotPix[0], gotPix[1], gotPix[2])
+	reader.SetCaptureStatus(true, true, liveCaptureBackendWGCHW, "")
+	run, bl, backend, errTxt, seq := writer.CaptureStatus()
+	if !run || !bl || backend != liveCaptureBackendWGCHW || errTxt != "" || seq == 0 {
+		t.Fatalf("unexpected CaptureStatus: run=%v bl=%v backend=%d err=%q seq=%d", run, bl, backend, errTxt, seq)
 	}
 
-	// 3. Oversized 4K frame (2000x1200) cleanly fits into 1500x900 keeping exact 5:3 ratio
-	big := make([]byte, 2000*1200*4)
-	big[0], big[1], big[2], big[3] = 0x44, 0x55, 0x66, 0xFF
-	writer.PublishBGRA(big, 2000, 1200)
-	if atomic.LoadInt32(&reader.hdr.FrameW) != 1500 || atomic.LoadInt32(&reader.hdr.FrameH) != 900 {
-		t.Fatalf("expected 1500x900 capped frame, got %dx%d",
-			atomic.LoadInt32(&reader.hdr.FrameW), atomic.LoadInt32(&reader.hdr.FrameH))
-	}
-
-	// 4. Verify liveCursorDrawer (both real IDC_ARROW via DrawIconEx and vector fallback) actually paints pixels onto a 32bpp DIB
-	hdcScreen, _, _ := procGetDC.Call(0)
-	defer procReleaseDC.Call(0, hdcScreen)
-	memDC, _, _ := procCreateCompatibleDC.Call(hdcScreen)
-	if memDC == 0 {
-		t.Fatalf("CreateCompatibleDC failed")
-	}
-	defer procDeleteDC.Call(memDC)
-
-	const testW, testH = 64, 64
-	var bmi bitmapInfo
-	bmi.BmiHeader.BiSize = uint32(unsafe.Sizeof(bmi.BmiHeader))
-	bmi.BmiHeader.BiWidth = testW
-	bmi.BmiHeader.BiHeight = -testH
-	bmi.BmiHeader.BiPlanes = 1
-	bmi.BmiHeader.BiBitCount = 32
-	bmi.BmiHeader.BiCompression = biRGB
-	var bitsPtr uintptr
-	dib, _, _ := procCreateDIBSection.Call(memDC, uintptr(unsafe.Pointer(&bmi)), dibRGBColors, uintptr(unsafe.Pointer(&bitsPtr)), 0, 0)
-	if dib == 0 || bitsPtr == 0 {
-		t.Fatalf("CreateDIBSection failed")
-	}
-	defer procDeleteObject.Call(dib)
-	oldBmp, _, _ := procSelectObject.Call(memDC, dib)
-	defer procSelectObject.Call(memDC, oldBmp)
-
-	buf := unsafe.Slice((*byte)(wgcNativePtr(bitsPtr)), testW*testH*4)
-	countNonZero := func() int {
+	// 3. Verify premultiplied cursor rasterizer for both fallback vector arrow & real OS IDC_ARROW
+	countOpaque := func(pix []byte) int {
 		n := 0
-		for i := 0; i < len(buf); i += 4 {
-			if buf[i] != 0 || buf[i+1] != 0 || buf[i+2] != 0 {
+		for i := 3; i < len(pix); i += 4 {
+			if pix[i] > 0 {
 				n++
 			}
 		}
 		return n
 	}
-
-	drawer := newLiveCursorDrawer()
-	// 4a. Vector fallback (hCursor=0)
-	clear(buf)
-	drawer.Draw(memDC, 16, 16, 0, 1.0)
-	if n := countNonZero(); n < 30 {
-		t.Fatalf("expected vector fallback cursor to paint visible pixels, got %d pixels", n)
+	vecPix := rasterizeCursorPremulBGRA(0, 32, 32, 1.0)
+	if n := countOpaque(vecPix); n < 30 {
+		t.Fatalf("expected vector fallback cursor premul pixels >=30, got %d", n)
 	}
-	// 4b. Real system arrow cursor (IDC_ARROW)
-	clear(buf)
 	hArrow, _, _ := procLoadCursorW.Call(0, idcArrow)
-	drawer.Draw(memDC, 16, 16, hArrow, 1.0)
-	if n := countNonZero(); n < 20 {
-		t.Fatalf("expected DrawIconEx(IDC_ARROW) to paint visible pixels, got %d pixels", n)
+	sysPix := rasterizeCursorPremulBGRA(hArrow, 32, 32, 1.0)
+	if n := countOpaque(sysPix); n < 20 {
+		t.Fatalf("expected OS IDC_ARROW premul pixels >=20, got %d", n)
 	}
 
-	// 5. Resolution preset parser
+	// 4. Resolution preset parser
 	if w, h := ParseLiveCaptureResolution("1250x750"); w != 1250 || h != 750 {
 		t.Fatalf("ParseLiveCaptureResolution(1250x750) = %dx%d", w, h)
 	}
@@ -451,92 +458,80 @@ func TestLiveCanvasSharedMemoryAndCursorDraw(t *testing.T) {
 	}
 }
 
-func TestGDIWindowCapturerFallback(t *testing.T) {
-	const greenBGR = 0x0000FF00 // R=0, G=255, B=0
-	hw, cleanup := createSolidTestWindow(t, "GDIFallback", wsPopupShell|wsVisible, wsExToolWindowShell|wsExNoActivateShell, 0, 80, 80, 240, 144, greenBGR)
-	defer cleanup()
-	time.Sleep(80 * time.Millisecond)
+func TestLiveCaptureRetryPolicyPerTargetAndNoGDIFallback(t *testing.T) {
+	var p liveCaptureRetryPolicy
+	const hwndA uintptr = 0xC078E
+	const hwndB uintptr = 0xF0C76
 
-	var cap gdiWindowCapturer
-	defer cap.Close()
-	store := &liveFrameStore{}
-	got, err := cap.Capture(hw, store, "sess_gdi")
-	if err != nil || !got {
-		t.Fatalf("gdiWindowCapturer.Capture failed: got=%v err=%v", got, err)
+	// 1. Per-HWND isolation: 2 failures on HWND A + 1 failure on HWND B stays at attempt=1 without hint.
+	p.SyncTarget(hwndA)
+	if attempt, _, hint := p.RecordStartFailure(hwndA, true); attempt != 1 || hint {
+		t.Fatalf("HWND A fail #1: attempt=%d hint=%v", attempt, hint)
 	}
-	var fw, fh int
-	var sid string
-	var r, g, b byte
-	ok := store.ReadFrame(func(pix []byte, w, h int, _ uint64, target string) {
-		fw, fh, sid = w, h, target
-		off := ((h/2)*w + (w / 2)) * 4
-		b, g, r = pix[off+0], pix[off+1], pix[off+2]
-	})
-	if !ok || fw != 240 || fh != 144 || sid != "sess_gdi" || r != 0 || g != 255 || b != 0 {
-		t.Fatalf("unexpected GDI captured frame: ok=%v %dx%d sid=%q rgb=(%d,%d,%d)", ok, fw, fh, sid, r, g, b)
+	if attempt, _, hint := p.RecordStartFailure(hwndA, true); attempt != 2 || hint {
+		t.Fatalf("HWND A fail #2: attempt=%d hint=%v", attempt, hint)
 	}
-}
-
-func TestLiveCanvasCaptureTargetStatusAndDowngradeLadder(t *testing.T) {
-	shmName := fmt.Sprintf("Local\\DDTHubTestLiveCapIPC_%d", time.Now().UnixNano())
-	writer, err := createLiveCanvasChannel(shmName)
-	if err != nil {
-		t.Fatalf("createLiveCanvasChannel: %v", err)
-	}
-	defer writer.Close()
-	reader, err := openLiveCanvasChannel(shmName)
-	if err != nil {
-		t.Fatalf("openLiveCanvasChannel: %v", err)
-	}
-	defer reader.Close()
-
-	// 1. Target HWND + mode + sessionID round-trip across SHM
-	writer.SetCaptureTarget(0x12345, "sess_target_1", liveCaptureModeWGCWARP, true)
-	gotHW, gotSID, gotMode, enabled := reader.ReadCaptureTarget()
-	if !enabled || gotHW != 0x12345 || gotSID != "sess_target_1" || gotMode != liveCaptureModeWGCWARP {
-		t.Fatalf("unexpected ReadCaptureTarget: enabled=%v hw=0x%X sid=%q mode=%d", enabled, gotHW, gotSID, gotMode)
+	p.SyncTarget(hwndB)
+	if attempt, _, hint := p.RecordStartFailure(hwndB, true); attempt != 1 || hint {
+		t.Fatalf("HWND B fail #1 must not inherit HWND A streak: attempt=%d hint=%v", attempt, hint)
 	}
 
-	// 2. Capture status + session-tagged frame round-trip across SHM
-	reader.SetCaptureStatus(true, true, liveCaptureBackendGDI, "")
-	run, bl, backend, errTxt, seq := writer.CaptureStatus()
-	if !run || !bl || backend != liveCaptureBackendGDI || errTxt != "" || seq == 0 {
-		t.Fatalf("unexpected CaptureStatus: run=%v bl=%v backend=%d err=%q seq=%d", run, bl, backend, errTxt, seq)
-	}
-	pix := make([]byte, 8*4*4)
-	pix[0], pix[1], pix[2], pix[3] = 0xAA, 0xBB, 0xCC, 0xFF
-	reader.PublishBGRAForSession(pix, 8, 4, "sess_target_1")
-	var gotW, gotH int
-	var gotFrameSID string
-	var gotB, gotG, gotR byte
-	ok := writer.ReadActiveFrame(func(p []byte, w, h int, _ uint64, sid string) {
-		gotW, gotH, gotFrameSID = w, h, sid
-		gotB, gotG, gotR = p[0], p[1], p[2]
-	})
-	if !ok || gotW != 8 || gotH != 4 || gotFrameSID != "sess_target_1" || gotB != 0xAA || gotG != 0xBB || gotR != 0xCC {
-		t.Fatalf("unexpected ReadActiveFrame: ok=%v %dx%d sid=%q bgr=%02X%02X%02X", ok, gotW, gotH, gotFrameSID, gotB, gotG, gotR)
+	// 2. Transient target-disappeared failure (!targetStillUsable) resets cleanly without penalty.
+	if attempt, _, hint := p.RecordStartFailure(hwndB, false); attempt != 0 || hint {
+		t.Fatalf("unusable HWND fail should reset cleanly: attempt=%d hint=%v", attempt, hint)
 	}
 
-	// 3. Supervisor crash downgrade ladder: wgc_hw -> wgc_warp -> gdi -> max 3 GDI retries -> stop
-	host := newLiveCanvasHost(nil)
-	host.wantRunning = true
-	respawn, _, next := host.recordUnexpectedExitLocked(liveCaptureModeWGCHW, "exit code 2")
-	if !respawn || next != liveCaptureModeWGCWARP {
-		t.Fatalf("expected downgrade wgc_hw -> wgc_warp, got respawn=%v next=%d", respawn, next)
-	}
-	respawn, _, next = host.recordUnexpectedExitLocked(liveCaptureModeWGCWARP, "exit code 2")
-	if !respawn || next != liveCaptureModeGDI {
-		t.Fatalf("expected downgrade wgc_warp -> gdi, got respawn=%v next=%d", respawn, next)
-	}
+	// 3. 3 failures on same stable HWND B raises region-capture hint with exponential backoff (never GDI).
+	var lastWait time.Duration
 	for i := 1; i <= 3; i++ {
-		respawn, _, next = host.recordUnexpectedExitLocked(liveCaptureModeGDI, "exit code 2")
-		if !respawn || next != liveCaptureModeGDI {
-			t.Fatalf("expected GDI retry %d, got respawn=%v next=%d", i, respawn, next)
+		attempt, wait, hint := p.RecordStartFailure(hwndB, true)
+		if attempt != i || (i < 3 && hint) || (i == 3 && !hint) {
+			t.Fatalf("HWND B fail #%d: attempt=%d wait=%v hint=%v", i, attempt, wait, hint)
+		}
+		if i > 1 && wait <= lastWait {
+			t.Fatalf("expected exponential retry backoff, prev=%v cur=%v", lastWait, wait)
+		}
+		lastWait = wait
+	}
+
+	// 4. Poll failures retry with bounded backoff and NEVER lock permanently; success resets cleanly.
+	for i := 1; i <= 5; i++ {
+		attempt, wait := p.RecordPollFailure()
+		if attempt != i || wait <= 0 || wait > wgcTargetRetryMax {
+			t.Fatalf("poll fail #%d: attempt=%d wait=%v", i, attempt, wait)
 		}
 	}
-	respawn, _, _ = host.recordUnexpectedExitLocked(liveCaptureModeGDI, "exit code 2")
-	if respawn || host.lastErr == "" {
-		t.Fatalf("expected GDI retries exhausted with error, got respawn=%v lastErr=%q", respawn, host.lastErr)
+	if p.FatalUnsupported() {
+		t.Fatalf("transient poll failures must NOT mark hardware permanently unsupported")
+	}
+	p.RecordPollSuccess()
+	if attempt, _ := p.RecordPollFailure(); attempt != 1 {
+		t.Fatalf("expected RecordPollSuccess to reset poll failure streak, got %d", attempt)
+	}
+
+	// 5. Consecutive hardware D3D11/WGC init failures explicitly report FatalUnsupported().
+	for i := 1; i < wgcMaxHardwareInitRetries; i++ {
+		_, fatal, wait := p.RecordInitFailure()
+		if fatal || wait <= 0 {
+			t.Fatalf("init fail #%d should retry before fatal: fatal=%v wait=%v", i, fatal, wait)
+		}
+	}
+	if _, fatal, _ := p.RecordInitFailure(); !fatal || !p.FatalUnsupported() {
+		t.Fatalf("expected FatalUnsupported after %d hardware init failures", wgcMaxHardwareInitRetries)
+	}
+
+	// 6. Supervisor unexpected-exit retries wgc_hw briefly and then stops with explicit region-capture advice (no GDI downgrade).
+	host := newLiveCanvasHost(nil)
+	host.wantRunning = true
+	for i := 1; i <= liveCanvasMaxUnexpectedRetries; i++ {
+		respawn, delay, next := host.recordUnexpectedExitLocked("exit code 2")
+		if !respawn || delay <= 0 || next != liveCaptureModeWGCHW {
+			t.Fatalf("expected wgc_hw retry #%d, got respawn=%v delay=%v next=%d", i, respawn, delay, next)
+		}
+	}
+	respawn, _, _ := host.recordUnexpectedExitLocked("exit code 2")
+	if respawn || !strings.Contains(host.lastErr, "区域采集") {
+		t.Fatalf("expected supervisor to stop with region-capture guidance, got respawn=%v lastErr=%q", respawn, host.lastErr)
 	}
 }
 
