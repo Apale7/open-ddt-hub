@@ -24,6 +24,7 @@ type ServerConfig struct {
 	ResourceSite string `json:"resource_site,omitempty"`
 	RequestPath  string `json:"request_path"`
 	LoginPath    string `json:"login_path,omitempty"`
+	FillPath     string `json:"fill_path,omitempty"`
 	Language     string `json:"language,omitempty"`
 	UseMD5       bool   `json:"use_md5"`
 }
@@ -204,6 +205,8 @@ func ParseServerConfigXML(configURL string, raw []byte) (*ServerConfig, error) {
 			cfg.RequestPath = ensureTrailingSlash(val)
 		case "LOGIN_PATH":
 			cfg.LoginPath = val
+		case "FILL_PATH":
+			cfg.FillPath = strings.TrimSpace(val)
 		case "LANGUAGE":
 			cfg.Language = val
 		case "USE_MD5":

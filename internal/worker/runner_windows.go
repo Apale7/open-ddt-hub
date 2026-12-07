@@ -52,6 +52,7 @@ type WorkerReport struct {
 	Stage          string              `json:"stage"` // "logging_in" | "resolving" | "loading" | "online" | "error" | "closed"
 	Error          string              `json:"error,omitempty"`
 	ErrorCode      string              `json:"error_code,omitempty"`
+	RoleID         string              `json:"role_id,omitempty"`
 	RoleNick       string              `json:"role_nick,omitempty"`
 	RoleGrade      int                 `json:"role_grade,omitempty"`
 	RoleFightPower int64               `json:"role_fight_power,omitempty"`
@@ -68,6 +69,7 @@ type WorkerReport struct {
 	TurnDeadlineMs    int64  `json:"turn_deadline_ms,omitempty"`   // unix ms deadline for local UI countdown
 	ProWorkerReport
 	StreamerWorkerReport
+	PlaymodWorkerReport
 }
 
 func fillReportTurnFields(rep *WorkerReport, r protocol.RoomState) {
@@ -157,6 +159,7 @@ func RunWorker(shmName, reportURL, authToken string) int {
 	var launch *protocol.GameLaunchParams
 	var bridgeCookies map[string]string
 	var bridgeReferer string
+	var directWebCookies []protocol.SessionCookie
 
 	if payload.PreResolvedLaunch != nil && strings.TrimSpace(payload.PreResolvedLaunch.MovieURL) != "" {
 		// Pre-resolved browser-login channel (e.g. qqgame_classic): skip 7road direct login completely.
@@ -176,9 +179,79 @@ func RunWorker(shmName, reportURL, authToken string) int {
 		log.Printf("[worker] pre-resolved launch cookies synced count=%d", len(payload.CookieMap))
 	} else {
 		var ok bool
-		launch, ok = resolveDirectWorkerLaunch(&payload, sendReport)
+		launch, directWebCookies, ok = resolveDirectWorkerLaunch(&payload, sendReport)
 		if !ok {
 			return 1
+		}
+	}
+
+	navigateURL := ""
+	if reportURL != "" {
+		if strings.HasSuffix(reportURL, "/internal/worker/report") {
+			navigateURL = strings.TrimSuffix(reportURL, "/internal/worker/report") + "/internal/worker/navigate"
+		} else if u, uErr := url.Parse(reportURL); uErr == nil && u.Host != "" {
+			u.Path = "/internal/worker/navigate"
+			u.RawQuery = ""
+			navigateURL = u.String()
+		}
+	}
+	navDebounce := newNavDebouncer(700 * time.Millisecond)
+	var latestFillPath atomic.Value
+	sendNavigate := func(targetURL, targetFrame, source string, isRecharge bool) {
+		targetURL = strings.TrimSpace(targetURL)
+		if navigateURL == "" || !isValidHTTPNavURL(targetURL) {
+			return
+		}
+		if !navDebounce.Allow(targetURL, time.Now()) {
+			return
+		}
+		fillPath, _ := latestFillPath.Load().(string)
+		if !isRecharge {
+			if protocol.IsSevenRoadPayURL(targetURL) {
+				isRecharge = true
+			} else if fillPath != "" && strings.EqualFold(strings.TrimRight(targetURL, "/"), strings.TrimRight(fillPath, "/")) {
+				isRecharge = true
+			}
+		}
+		ev := WorkerNavigateEvent{
+			SessionID:  payload.SessionID,
+			AccountID:  payload.AccountID,
+			URL:        targetURL,
+			Target:     targetFrame,
+			Source:     source,
+			IsRecharge: isRecharge,
+		}
+		// Only transmit in-memory wan.com portal cookies over authenticated localhost IPC for 7road recharge URLs.
+		if len(directWebCookies) > 0 && protocol.NormalizeChannelID(payload.Channel) == protocol.Channel7RoadClassic &&
+			(isRecharge || protocol.IsSevenRoadPayURL(targetURL)) {
+			ev.Cookies = directWebCookies
+		}
+		raw, err := json.Marshal(ev)
+		if err != nil {
+			return
+		}
+		req, err := http.NewRequest(http.MethodPost, navigateURL, bytes.NewReader(raw))
+		if err != nil {
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if authToken != "" {
+			req.Header.Set("X-DDTHub-Token", authToken)
+		}
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			log.Printf("[worker] sendNavigate POST failed (src=%s): %v", source, err)
+			return
+		}
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		// Wipe serialized payload buffer containing transient cookies ASAP.
+		for i := range raw {
+			raw[i] = 0
+		}
+		if u, uErr := url.Parse(targetURL); uErr == nil {
+			log.Printf("[worker] navigate forwarded src=%s recharge=%v dest=%s://%s%s", source, isRecharge, u.Scheme, u.Host, u.Path)
 		}
 	}
 
@@ -227,6 +300,8 @@ func RunWorker(shmName, reportURL, authToken string) int {
 	labyrinthTracker := protocol.NewLabyrinthTracker()
 	pvpBridge := startWorkerPVPBridge(sendReport)
 	defer pvpBridge.Close()
+	pmBridge := startWorkerPlaymodBridge(payload.SessionID, authToken, sendReport)
+	defer pmBridge.Close()
 	extObs := startWorkerExtObserver(bridge, authToken, sendReport)
 	defer extObs.Close()
 	turnFallback := newFlashCallTurnFallback()
@@ -246,6 +321,7 @@ func RunWorker(shmName, reportURL, authToken string) int {
 			now := time.Now()
 			extObs.Observe(ev)
 			pvpBridge.Observe(ev)
+			pmBridge.ObserveProtocol(ev)
 			roomSt, roomChanged := roomTracker.HandleEvent(ev)
 			labSt, labChanged := labyrinthTracker.HandleEvent(ev)
 			var labPtr *protocol.LabyrinthState
@@ -272,13 +348,18 @@ func RunWorker(shmName, reportURL, authToken string) int {
 					turnFallback.ObserveTCPPacket(pktPtr.ChecksumOK)
 				}
 			case protocol.EventConfigLoaded:
-				if cfg, ok := ev.Payload.(*protocol.ServerConfig); ok && cfg != nil && cfg.FlashSite != "" {
-					sendReport(WorkerReport{
-						FlashSite: cfg.FlashSite,
-						MovieHost: movieHost,
-						Labyrinth: labPtr,
-					})
-					continue
+				if cfg, ok := ev.Payload.(*protocol.ServerConfig); ok && cfg != nil {
+					if cfg.FillPath != "" {
+						latestFillPath.Store(cfg.FillPath)
+					}
+					if cfg.FlashSite != "" {
+						sendReport(WorkerReport{
+							FlashSite: cfg.FlashSite,
+							MovieHost: movieHost,
+							Labyrinth: labPtr,
+						})
+						continue
+					}
 				}
 			case protocol.EventPlayerProfile:
 				if p, ok := ev.Payload.(*protocol.PlayerProfile); ok && p != nil {
@@ -292,6 +373,7 @@ func RunWorker(shmName, reportURL, authToken string) int {
 					cpRoom := roomSt
 					rep := WorkerReport{
 						Stage:          "online",
+						RoleID:         p.ID,
 						RoleNick:       p.NickName,
 						RoleGrade:      p.Grade,
 						RoleFightPower: p.FightPower,
@@ -381,11 +463,18 @@ func RunWorker(shmName, reportURL, authToken string) int {
 		InitialMuted:    payload.InitialMuted,
 		RegFreeStrict:   false,
 		OnEvent: func(h *flashhost.Host, ev flashhost.Event) {
-			if ev.Type == flashhost.EventFlashCall {
+			switch ev.Type {
+			case flashhost.EventNavigateURL:
+				go sendNavigate(ev.Arg1, ev.Arg2, "navigate_to_url", false)
+			case flashhost.EventFlashCall:
 				if strings.Contains(ev.Arg1, `name="isSafeFlash"`) {
 					_ = h.SetReturnValue(`<true/>`)
 				} else {
 					_ = h.SetReturnValue(`<undefined/>`)
+				}
+				fillPath, _ := latestFillPath.Load().(string)
+				if navTarget, isRec := parseFlashCallNavigateURL(ev.Arg1, fillPath); navTarget != "" {
+					go sendNavigate(navTarget, "_blank", "flash_call", isRec)
 				}
 				now := time.Now()
 				if emit, att, cd, dl := turnFallback.HandleFlashCall(ev.Arg1, now); emit {
@@ -415,6 +504,7 @@ func RunWorker(shmName, reportURL, authToken string) int {
 	log.Printf("[worker] flashhost started ok")
 
 	host.SetSyncLayoutHandler(nudgeSync)
+	pmBridge.AttachHost(host)
 
 	childHWND := host.FlashChildHWND()
 	fc.SetWorkerHandles(uint32(os.Getpid()), host.HWND(), childHWND)
@@ -599,8 +689,9 @@ func RunWorker(shmName, reportURL, authToken string) int {
 	// Present DirectNative Flash window cleanly above mainHWND BEFORE clearing the shell's loading placeholder.
 	syncState()
 	sendReport(WorkerReport{
-		Stage:           "online",
-		ProWorkerReport: extObs.OnlineReport(),
+		Stage:               "online",
+		ProWorkerReport:     extObs.OnlineReport(),
+		PlaymodWorkerReport: pmBridge.OnlineReport(),
 	})
 
 	ticker := time.NewTicker(100 * time.Millisecond)

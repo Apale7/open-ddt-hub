@@ -454,7 +454,7 @@ func (w *Window) syncOverlayOnUI(lay StageLayoutInfo) {
 		w.hideOverlayOnUI()
 		return
 	}
-	prefs := w.mgr.Store().Preferences()
+	prefs := w.mgr.EffectivePreferencesForActive()
 	if (!prefs.GuidesEnabled && !prefs.HeightGuidesEnabled) || !lay.HostVisible || lay.StageW <= 20 || lay.StageH <= 20 {
 		w.hideOverlayOnUI()
 		return
@@ -549,6 +549,7 @@ func (w *Window) syncOverlayOnUI(lay StageLayoutInfo) {
 		w.overlayVisible = true
 	}
 	w.keepSettingsAboveStageOnUI()
+	w.keepRechargeWindowsAboveStageOnUI()
 	w.keepPowerFloatAboveStageOnUI()
 }
 

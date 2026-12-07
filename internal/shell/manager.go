@@ -72,6 +72,7 @@ type SessionView struct {
 
 type managedSession struct {
 	view         SessionView
+	roleID       string
 	manualMuted  bool // preserved per-session mute preference when GlobalMute overrides audio
 	speedEnabled bool
 	speedTarget  float64
@@ -81,6 +82,7 @@ type managedSession struct {
 	cmd          *exec.Cmd
 	proSessionFields
 	streamerSessionFields
+	playmodSessionFields
 }
 
 // AppState is the single unified state payload pushed over SSE and returned by GET /api/state.
@@ -194,6 +196,7 @@ type ShellHooks interface {
 	ReloadChannelBrowser(sessionID, entryURL string)
 	CloseChannelBrowser(sessionID string)
 	CloseChannelBrowserSync(sessionID string, clearCookies bool)
+	OpenRechargeWindow(req RechargeWindowRequest)
 }
 
 func wakeWorkerHost(ch *worker.FrameChannel) {
@@ -1240,6 +1243,9 @@ func (m *Manager) syncActiveAndAudioLocked(globalMute bool, audioFollow bool, bu
 			// Independent per-session mode restores each session's saved manualMuted flag.
 			effectiveMuted = ms.manualMuted
 		}
+		if ov := ms.playmodMuteOverrideLocked(); ov != nil {
+			effectiveMuted = *ov
+		}
 		ms.view.Muted = effectiveMuted
 		if ms.shm != nil {
 			ms.shm.SetMuted(effectiveMuted)
@@ -1393,6 +1399,9 @@ func (m *Manager) SetSessionMuted(sessionID string, muted bool) error {
 			eff := ms.manualMuted
 			if p.GlobalMute {
 				eff = true
+			}
+			if ov := ms.playmodMuteOverrideLocked(); ov != nil {
+				eff = *ov
 			}
 			ms.view.Muted = eff
 			if ms.shm != nil {
@@ -1700,6 +1709,18 @@ func (m *Manager) HandleWorkerReport(rep worker.WorkerReport) {
 		}
 	}
 	if found != nil {
+		onlyPlaymod, pmPushURL, pmPushInput := m.ingestPlaymodWorkerReportLocked(found, rep)
+		if onlyPlaymod {
+			m.mu.Unlock()
+			if pmPushURL != "" && pmPushInput != nil {
+				go m.pushPlaymodInputToWorker(pmPushURL, *pmPushInput)
+			}
+			return
+		}
+		if pmPushURL != "" && pmPushInput != nil {
+			go m.pushPlaymodInputToWorker(pmPushURL, *pmPushInput)
+		}
+
 		prevStage := found.view.Stage
 		prevErr := found.view.Error
 		prevInBattle := found.view.InBattle
@@ -1733,6 +1754,9 @@ func (m *Manager) HandleWorkerReport(rep worker.WorkerReport) {
 		}
 		if rep.Stage == "error" && (prevStage != "error" || prevErr != found.view.Error) {
 			recordDiagEvent("[worker] error [%s/%s] code=%s err=%s", found.view.Channel, found.view.ServerKey, rep.ErrorCode, found.view.Error)
+		}
+		if rep.RoleID != "" {
+			found.roleID = rep.RoleID
 		}
 		if rep.RoleNick != "" {
 			found.view.RoleNick = rep.RoleNick
@@ -2540,6 +2564,9 @@ func applySessionSpeedLocked(ms *managedSession) {
 	if ms.speedEnabled {
 		eff = ms.speedTarget
 	}
+	if ov, ok := ms.playmodSpeedOverrideLocked(); ok {
+		eff = ov
+	}
 	ms.view.SpeedEnabled = ms.speedEnabled
 	ms.view.SpeedMultiplier = ms.speedTarget
 	ms.view.EffectiveSpeed = eff
@@ -2626,6 +2653,9 @@ func (m *Manager) UpdateSpeedState(enabled *bool, multiplier *float64, scope *st
 }
 
 func (m *Manager) ToggleSpeedHotkey() {
+	if m.isActiveManualSpeedLockedOff() {
+		return
+	}
 	prefs := m.store.Preferences()
 	m.mu.RLock()
 	var curEnabled bool
@@ -2659,6 +2689,9 @@ func (m *Manager) ToggleSpeedHotkey() {
 //   - If speed is already enabled at the same target multiplier, turn speed OFF (back to 1.0x) while remembering target;
 //   - Otherwise, switch immediately to target multiplier and enable speed (or turn OFF when target is 1.0x).
 func (m *Manager) ToggleSpeedPresetValue(mult float64) (account.Preferences, bool, error) {
+	if m.isActiveManualSpeedLockedOff() {
+		return m.store.Preferences(), false, nil
+	}
 	target := account.NormalizeSpeedValue(mult)
 	if target == 1.0 {
 		off := false
@@ -2853,6 +2886,97 @@ func (m *Manager) OpenExternalURL(rawURL string) error {
 		return errors.New("仅支持打开合法的 http/https 链接")
 	}
 	return exec.Command("rundll32", "url.dll,FileProtocolHandler", u.String()).Start()
+}
+
+// HandleWorkerNavigate routes an http/https navigation intercepted from a running Flash worker.
+// Phase 1: 7road Classic recharge links open in an isolated per-account WebView2 window with
+// reused login session and automatic server/role/20-CNY pre-selection; all other external links
+// open cleanly in the system default browser.
+func (m *Manager) HandleWorkerNavigate(ev worker.WorkerNavigateEvent) {
+	rawURL := strings.TrimSpace(ev.URL)
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Host == "" || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) {
+		return
+	}
+
+	m.mu.RLock()
+	var sess *managedSession
+	for _, ms := range m.sessions {
+		if (ev.SessionID != "" && ms.view.ID == ev.SessionID) || (ev.SessionID == "" && ev.AccountID != "" && ms.view.AccountID == ev.AccountID) {
+			sess = ms
+			break
+		}
+	}
+	var (
+		sessID      string
+		accID       string
+		channel     string
+		serverKey   string
+		serverName  string
+		serverShort string
+		username    string
+		roleID      string
+		roleNick    string
+	)
+	if sess != nil {
+		sessID = sess.view.ID
+		accID = sess.view.AccountID
+		channel = sess.view.Channel
+		serverKey = sess.view.ServerKey
+		serverName = sess.view.ServerName
+		serverShort = sess.view.ServerShort
+		username = sess.view.Username
+		roleID = sess.roleID
+		roleNick = sess.view.RoleNick
+	}
+	hooks := m.hooks
+	m.mu.RUnlock()
+
+	if sess == nil {
+		_ = m.OpenExternalURL(rawURL)
+		return
+	}
+
+	isSevenRoadRecharge := protocol.NormalizeChannelID(channel) == protocol.Channel7RoadClassic &&
+		(ev.IsRecharge || protocol.IsSevenRoadPayURL(rawURL))
+
+	if !isSevenRoadRecharge || hooks == nil {
+		_ = m.OpenExternalURL(rawURL)
+		return
+	}
+
+	targetURL := protocol.NormalizeSevenRoadPayURL(rawURL)
+	dataDir := filepath.Dir(m.store.Path())
+	profileDir := ChannelProfileDir(dataDir, accID)
+	incomingCookies := append([]protocol.SessionCookie(nil), ev.Cookies...)
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+
+		cookies, prefillUser, prefillPwd := m.prepareSevenRoadRechargeSessionPro(ctx, sessID, accID, incomingCookies)
+		if prefillUser == "" {
+			prefillUser = username
+		}
+		req := RechargeWindowRequest{
+			SessionID:        sessID,
+			AccountID:        accID,
+			Channel:          channel,
+			ServerKey:        serverKey,
+			ServerName:       serverName,
+			ServerShort:      serverShort,
+			Username:         prefillUser,
+			Password:         prefillPwd,
+			RoleID:           roleID,
+			RoleNick:         roleNick,
+			TargetURL:        targetURL,
+			ProfileDir:       profileDir,
+			DefaultAmount:    20,
+			Cookies:          cookies,
+			ServerCandidates: protocol.SevenRoadPayServerCandidates(serverKey),
+		}
+		hooks.OpenRechargeWindow(req)
+	}()
 }
 
 // StartChannelRefresh asynchronously refreshes dynamic channel server lists (e.g. 4399 ddts)

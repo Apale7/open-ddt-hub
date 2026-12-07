@@ -3,6 +3,7 @@
 package shell
 
 import (
+	"context"
 	"errors"
 
 	"ddt-hub/internal/account"
@@ -72,3 +73,14 @@ func (m *Manager) syncEditionSessionContext() {}
 func (ms *managedSession) applyExtReportPro(rep worker.WorkerReport) bool { return false }
 
 func (m *Manager) notifyExtPro() {}
+
+func (m *Manager) prepareSevenRoadRechargeSessionPro(
+	_ context.Context,
+	_, accountID string,
+	_ []protocol.SessionCookie,
+) ([]protocol.SessionCookie, string, string) {
+	if resolved, err := m.store.ResolveLaunchCredentials(accountID); err == nil {
+		return nil, resolved.Account.Username, resolved.Password
+	}
+	return nil, "", ""
+}

@@ -230,7 +230,7 @@ func (w *Window) syncPowerFloatOnUI() {
 	if w.mainHWND == 0 || w.mgr == nil || w.closingMain || w.powerFloatCreating {
 		return
 	}
-	prefs := w.mgr.Store().Preferences()
+	prefs := w.mgr.EffectivePreferencesForActive()
 	iconic, _, _ := procIsIconic.Call(w.mainHWND)
 	wantVisible := prefs.PowerTableEnabled && prefs.PowerTableMode == "float" && iconic == 0
 

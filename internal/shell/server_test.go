@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -195,6 +196,7 @@ func TestShellServerAPIEndToEnd(t *testing.T) {
 }
 
 type countingHooks struct {
+	mu                  sync.Mutex
 	sessionUpdatedCount int
 	focusStageCount     int
 	visualChangedCount  int
@@ -202,6 +204,8 @@ type countingHooks struct {
 	reloadedBrowsers    []string
 	closedBrowsers      []string
 	syncClosedBrowsers  []string
+	openedRecharges     []RechargeWindowRequest
+	rechargeCh          chan RechargeWindowRequest
 	saveLogPath         string
 }
 
@@ -236,6 +240,18 @@ func (h *countingHooks) CloseChannelBrowser(sessionID string) {
 }
 func (h *countingHooks) CloseChannelBrowserSync(sessionID string, _ bool) {
 	h.syncClosedBrowsers = append(h.syncClosedBrowsers, sessionID)
+}
+func (h *countingHooks) OpenRechargeWindow(req RechargeWindowRequest) {
+	h.mu.Lock()
+	h.openedRecharges = append(h.openedRecharges, req)
+	ch := h.rechargeCh
+	h.mu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- req:
+		default:
+		}
+	}
 }
 
 func TestManagerTurnAlertReportPreservationAndExpiry(t *testing.T) {

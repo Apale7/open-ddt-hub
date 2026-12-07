@@ -15,8 +15,9 @@ const (
 	HotkeyActionToggleSpeed      uintptr = 2
 	HotkeyActionPrevSession      uintptr = 3
 	HotkeyActionNextSession      uintptr = 4
-	HotkeyActionTogglePowerTable uintptr = 5
-	HotkeyActionSpeedPreset      uintptr = 6
+	HotkeyActionTogglePowerTable      uintptr = 5
+	HotkeyActionSpeedPreset           uintptr = 6
+	HotkeyActionPlaymodEmergencyReset uintptr = 7
 
 	CycleSessionNext uintptr = 1
 	CycleSessionPrev uintptr = 2

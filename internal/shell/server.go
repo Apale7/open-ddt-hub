@@ -97,6 +97,7 @@ func StartServer(mgr *Manager, uiFS fs.FS) (*Server, error) {
 	s.registerProRoutes(mux)
 	s.registerStreamerRoutes(mux)
 	mux.HandleFunc("/internal/worker/report", s.handleWorkerReport)
+	mux.HandleFunc("/internal/worker/navigate", s.handleWorkerNavigate)
 
 	if uiFS != nil {
 		fileSrv := http.FileServer(http.FS(uiFS))
@@ -1246,6 +1247,24 @@ func (s *Server) handleWorkerReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mgr.HandleWorkerReport(rep)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleWorkerNavigate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	if r.Header.Get("X-DDTHub-Token") != s.mgr.AuthToken() {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	var ev worker.WorkerNavigateEvent
+	if err := json.NewDecoder(r.Body).Decode(&ev); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.mgr.HandleWorkerNavigate(ev)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

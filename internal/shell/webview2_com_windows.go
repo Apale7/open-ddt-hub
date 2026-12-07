@@ -15,6 +15,8 @@ import (
 
 	"github.com/jchv/go-webview2/pkg/edge"
 	"golang.org/x/sys/windows"
+
+	"ddt-hub/internal/protocol"
 )
 
 // Verified Microsoft WebView2 COM interface IDs and vtable slot offsets (matching WebView2.h ABI).
@@ -59,18 +61,23 @@ const (
 	vtblStreamRead = 3
 
 	// ICoreWebView2CookieManager
-	vtblCookieMgrGetCookies       = 5
-	vtblCookieMgrDeleteAllCookies = 10
+	vtblCookieMgrCreateCookie      = 3
+	vtblCookieMgrGetCookies        = 5
+	vtblCookieMgrAddOrUpdateCookie = 6
+	vtblCookieMgrDeleteCookies     = 8
+	vtblCookieMgrDeleteAllCookies  = 10
 
 	// ICoreWebView2CookieList
 	vtblCookieListGetCount        = 3
 	vtblCookieListGetValueAtIndex = 4
 
 	// ICoreWebView2Cookie
-	vtblCookieGetName   = 3
-	vtblCookieGetValue  = 4
-	vtblCookieGetDomain = 6
-	vtblCookieGetPath   = 7
+	vtblCookieGetName        = 3
+	vtblCookieGetValue       = 4
+	vtblCookieGetDomain      = 6
+	vtblCookieGetPath        = 7
+	vtblCookiePutIsHttpOnly  = 11
+	vtblCookiePutIsSecure    = 15
 )
 
 var iidICoreWebView2_2 = edge.NewGUID("{9E8F0CF8-E670-4B5E-B2BC-73E061E3184C}")
@@ -524,6 +531,87 @@ func wv2DeleteAllCookies(wv2 uintptr) {
 	}
 	defer comRelease(mgr)
 	_, _, _ = syscall.SyscallN(comVtblFn(mgr, vtblCookieMgrDeleteAllCookies), mgr)
+}
+
+// wv2SetCookies synchronously injects structured SessionCookies into this WebView2's isolated
+// ICoreWebView2CookieManager before navigation, preserving real HttpOnly/Secure flags and clearing
+// any stale cookies with the same name on deleteURI to avoid .wan.com vs www.wan.com shadowing.
+// Note: put_Expires is intentionally not called (its double arg uses XMM1 on x64 ABI), so injected
+// cookies cleanly act as session cookies for the lifetime of the WebView2 instance.
+func wv2SetCookies(wv2 uintptr, deleteURI string, cookies []protocol.SessionCookie) int {
+	if wv2 == 0 || len(cookies) == 0 {
+		return 0
+	}
+	var mgr uintptr
+	hr, _, _ := syscall.SyscallN(comVtblFn(wv2, vtblWebView2GetCookieManager), wv2, uintptr(unsafe.Pointer(&mgr)))
+	if int32(hr) < 0 || mgr == 0 {
+		return 0
+	}
+	defer comRelease(mgr)
+
+	var delURIPtr *uint16
+	if strings.TrimSpace(deleteURI) != "" {
+		delURIPtr, _ = windows.UTF16PtrFromString(strings.TrimSpace(deleteURI))
+	}
+	cleared := make(map[string]bool, len(cookies))
+	written := 0
+	for _, ck := range cookies {
+		name := strings.TrimSpace(ck.Name)
+		val := ck.Value
+		dom := strings.TrimSpace(ck.Domain)
+		pth := strings.TrimSpace(ck.Path)
+		if name == "" || val == "" || dom == "" {
+			continue
+		}
+		if pth == "" {
+			pth = "/"
+		}
+		namePtr, err1 := windows.UTF16PtrFromString(name)
+		valPtr, err2 := windows.UTF16PtrFromString(val)
+		domPtr, err3 := windows.UTF16PtrFromString(dom)
+		pathPtr, err4 := windows.UTF16PtrFromString(pth)
+		if err1 != nil || err2 != nil || err3 != nil || err4 != nil {
+			continue
+		}
+		if delURIPtr != nil && !cleared[name] {
+			cleared[name] = true
+			_, _, _ = syscall.SyscallN(
+				comVtblFn(mgr, vtblCookieMgrDeleteCookies),
+				mgr,
+				uintptr(unsafe.Pointer(namePtr)),
+				uintptr(unsafe.Pointer(delURIPtr)),
+			)
+		}
+		var cookieObj uintptr
+		hr2, _, _ := syscall.SyscallN(
+			comVtblFn(mgr, vtblCookieMgrCreateCookie),
+			mgr,
+			uintptr(unsafe.Pointer(namePtr)),
+			uintptr(unsafe.Pointer(valPtr)),
+			uintptr(unsafe.Pointer(domPtr)),
+			uintptr(unsafe.Pointer(pathPtr)),
+			uintptr(unsafe.Pointer(&cookieObj)),
+		)
+		if int32(hr2) < 0 || cookieObj == 0 {
+			continue
+		}
+		httpOnlyFlag := uintptr(0)
+		if ck.HttpOnly {
+			httpOnlyFlag = 1
+		}
+		secureFlag := uintptr(0)
+		if ck.Secure {
+			secureFlag = 1
+		}
+		_, _, _ = syscall.SyscallN(comVtblFn(cookieObj, vtblCookiePutIsHttpOnly), cookieObj, httpOnlyFlag)
+		_, _, _ = syscall.SyscallN(comVtblFn(cookieObj, vtblCookiePutIsSecure), cookieObj, secureFlag)
+		hrAdd, _, _ := syscall.SyscallN(comVtblFn(mgr, vtblCookieMgrAddOrUpdateCookie), mgr, cookieObj)
+		comRelease(cookieObj)
+		if int32(hrAdd) >= 0 {
+			written++
+		}
+	}
+	return written
 }
 
 // buildCookieMapFromEntries constructs a URL/domain -> "k1=v1; k2=v2" map matching the target game launch URLs

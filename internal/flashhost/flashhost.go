@@ -59,11 +59,12 @@ func PresetLogicalSize(p ScalePreset) (w, h int, ok bool) {
 type EventType int
 
 const (
-	EventReadyState EventType = 1
-	EventProgress   EventType = 2
-	EventFSCommand  EventType = 3
-	EventFlashCall  EventType = 4
-	EventClosed     EventType = 5
+	EventReadyState  EventType = 1
+	EventProgress    EventType = 2
+	EventFSCommand   EventType = 3
+	EventFlashCall   EventType = 4
+	EventClosed      EventType = 5
+	EventNavigateURL EventType = 6
 )
 
 type Event struct {
@@ -1043,6 +1044,7 @@ type Host struct {
 	hotkeyNextTab         atomic.Uint32
 	hotkeyPowerTable      atomic.Uint32
 	hotkeySpeedPresetMask atomic.Uint32
+	inputFilter           *inputFilterEngine
 
 	// Persistent zero-allocation BGRA capture surface for real-time GPU upscaling
 	capDC   uintptr
@@ -1422,6 +1424,9 @@ func flashHostWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 			case timerIDScaleHeal:
 				h.stepScaleHealOnUI()
 				return 0
+			case timerIDInputHold:
+				h.tickInputHoldTimerOnUI()
+				return 0
 			}
 		}
 
@@ -1675,6 +1680,7 @@ func Start(cfg Config) (*Host, error) {
 		proportionalScale: proportional,
 		offscreen:         cfg.Offscreen,
 		hiddenOwned:       cfg.StartHidden && cfg.BorderlessPopup,
+		inputFilter:       newInputFilterEngine(),
 	}
 	gHosts.Store(h.id, h)
 
@@ -1764,6 +1770,9 @@ func Start(cfg Config) (*Host, error) {
 					}
 					continue
 				}
+			}
+			if h.filterMessageOnUI(&m) {
+				continue
 			}
 			if h.site != nil && h.site.activeObj != 0 {
 				if comCall(h.site.activeObj, 5, uintptr(unsafe.Pointer(&m))) == sOK {
@@ -1948,6 +1957,12 @@ func (h *Host) initOnUIThread(absOCX string, cfg Config) error {
 		log.Printf("[flashhost] bgsync IAT hook warn (patched=%d): %v", nBg, errBg)
 	} else {
 		log.Printf("[flashhost] bgsync IAT hook ok (patched=%d)", nBg)
+	}
+	diaglog.SetBreadcrumb("flash:iat_nav")
+	if nNav, errNav := InstallFlashNavIATHook(hOcx); errNav != nil {
+		log.Printf("[flashhost] nav IAT hook warn (patched=%d): %v", nNav, errNav)
+	} else {
+		log.Printf("[flashhost] nav IAT hook ok (patched=%d)", nNav)
 	}
 	if cfg.InitialBgSync {
 		h.SetBackgroundSyncActive(true)

@@ -54,6 +54,7 @@ func (h *themeTestHooks) OpenChannelBrowser(ChannelBrowserRequest)   {}
 func (h *themeTestHooks) ReloadChannelBrowser(string, string)        {}
 func (h *themeTestHooks) CloseChannelBrowser(string)                 {}
 func (h *themeTestHooks) CloseChannelBrowserSync(string, bool)       {}
+func (h *themeTestHooks) OpenRechargeWindow(RechargeWindowRequest)   {}
 
 func startThemeTestServer(t *testing.T) (*account.Store, *Manager, *Server, *themeTestHooks) {
 	t.Helper()

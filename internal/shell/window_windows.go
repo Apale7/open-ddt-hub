@@ -293,6 +293,7 @@ type Window struct {
 	lastFloatLayout        string
 	browserViews           map[string]*channelBrowserView
 	activeBrowserSessionID string
+	rechargeWindows        map[string]*rechargeWindow
 	closingMain            bool
 
 	sidebarDIP         int
@@ -309,6 +310,7 @@ type Window struct {
 	lastOverlayX         int32
 	lastOverlayY         int32
 	streamerWindowFields
+	playmodWindowFields
 
 	// Coalesced frame redraw flag for optional main-window backdrop live mirror
 	liveFramePending atomic.Bool
@@ -588,7 +590,7 @@ func (w *Window) layoutChildrenOnUI() {
 
 	dockPx := 0
 	if !wantLaunchpad && w.mgr != nil {
-		prefs := w.mgr.Store().Preferences()
+		prefs := w.mgr.EffectivePreferencesForActive()
 		dockDIP := PowerTableDockHeightDIP(prefs)
 		if dockDIP > 0 {
 			dockPx = scaleDIP(dockDIP, dpi)
@@ -736,7 +738,7 @@ func (w *Window) computeStageLayoutOnUI() StageLayoutInfo {
 	dpi := getDPI(w.mainHWND)
 	rulerOn := false
 	if w.mgr != nil {
-		rulerOn = w.mgr.Store().Preferences().RulerEnabled
+		rulerOn = w.mgr.EffectivePreferencesForActive().RulerEnabled
 	}
 	gameRC, _, _ := ComputeStageAndRulerInWorkspace(stageW, stageH, dpi, rulerOn)
 	return StageLayoutInfo{
@@ -760,11 +762,13 @@ func (w *Window) syncAnchorOnUI() {
 	if w.launchpadMode {
 		w.mgr.SyncLiveCanvasLayout(w.computeStageLayoutOnUI())
 		w.hideOverlayOnUI()
+		w.hidePlaymodOverlayOnUI()
 		w.hidePVPOverlayOnUI()
 		w.syncPowerFloatOnUI()
 		w.syncLabyrinthFloatOnUI()
 		w.syncPVPFloatOnUI()
 		w.keepSettingsAboveStageOnUI()
+		w.keepRechargeWindowsAboveStageOnUI()
 		w.keepPowerFloatAboveStageOnUI()
 		w.keepLabyrinthFloatAboveStageOnUI()
 		w.keepPVPFloatAboveStageOnUI()
@@ -773,12 +777,14 @@ func (w *Window) syncAnchorOnUI() {
 	lay := w.computeStageLayoutOnUI()
 	w.mgr.SyncStageLayout(lay)
 	w.syncOverlayOnUI(lay)
+	w.syncPlaymodOverlayOnUI(lay)
 	w.syncPVPOverlayOnUI(lay)
 	w.syncPowerDockOnUI()
 	w.syncPowerFloatOnUI()
 	w.syncLabyrinthFloatOnUI()
 	w.syncPVPFloatOnUI()
 	w.keepSettingsAboveStageOnUI()
+	w.keepRechargeWindowsAboveStageOnUI()
 	w.keepPowerFloatAboveStageOnUI()
 	w.keepLabyrinthFloatAboveStageOnUI()
 	w.keepPVPFloatAboveStageOnUI()
@@ -823,6 +829,11 @@ func (w *Window) handleAppAcceleratorKey(vk uint) bool {
 	// Emergency theme recovery hotkey (works even if WebView2 CSS makes UI unreadable)
 	if ctrlDown && altDown && shiftDown && vk == 'R' {
 		go w.mgr.EmergencyResetTheme()
+		return true
+	}
+	// Emergency playmod reset hotkey (un-blockable kill switch: Ctrl+Shift+F12 or Ctrl+Alt+Shift+Backspace)
+	if (ctrlDown && shiftDown && !altDown && vk == 0x7B) || (ctrlDown && altDown && shiftDown && vk == 0x08) {
+		go w.mgr.EmergencyResetAllPlaymod()
 		return true
 	}
 
@@ -926,6 +937,9 @@ func (w *Window) canTransferFocusToStageOnUI(targetHostHWND uintptr) bool {
 	if w.isSettingsVisibleOnUI() && fg == w.settingsHWND {
 		return false
 	}
+	if w.isRechargeWindowForegroundOnUI(fg) {
+		return false
+	}
 	if fg == 0 || fg == w.mainHWND || (targetHostHWND != 0 && fg == targetHostHWND) {
 		return true
 	}
@@ -942,7 +956,7 @@ func (w *Window) canTransferFocusToStageOnUI(targetHostHWND uintptr) bool {
 		return true
 	}
 	fgOwner, _, _ := procGetWindowShell.Call(fg, gwOwnerShell)
-	return fgOwner == w.mainHWND && fg != w.settingsHWND
+	return fgOwner == w.mainHWND && fg != w.settingsHWND && !w.isRechargeWindowHWNDOnUI(fg)
 }
 
 func isWorkerWindowActivable(hwnd uintptr) bool {
@@ -1129,7 +1143,7 @@ func (w *Window) applyWindowPresetOnUI(preset string) {
 	}
 	extraBottomDIP := 0
 	if w.mgr != nil {
-		extraBottomDIP = computeBottomExtraDIP(w.mgr.Store().Preferences())
+		extraBottomDIP = computeBottomExtraDIP(w.mgr.EffectivePreferencesForActive())
 	}
 	sideAndSashPx := scaleDIP(sideDIP+sashDIPWidth, dpi)
 	extraBottomPx := scaleDIP(extraBottomDIP, dpi)
@@ -1164,7 +1178,7 @@ func (w *Window) OnVisualPrefsChanged() {
 		if w.mainHWND == 0 || w.mgr == nil {
 			return
 		}
-		prefs := w.mgr.Store().Preferences()
+		prefs := w.mgr.EffectivePreferencesForActive()
 		if w.overlayHWND != 0 {
 			configureOverlayWindowAffinity(w.overlayHWND, prefs)
 		}
@@ -1290,6 +1304,7 @@ func (w *Window) applyNativeThemeOnUI(nt theme.NativeTheme) {
 	if w.labyrinthFloatHWND != 0 {
 		applyWindowDarkTitlebar(w.labyrinthFloatHWND, nt.DarkTitlebar)
 	}
+	w.applyRechargeDarkTitlebarOnUI(nt.DarkTitlebar)
 	w.applyStreamerDarkTitlebarOnUI(nt.DarkTitlebar)
 
 	if w.sashHWND != 0 {
@@ -1334,7 +1349,7 @@ func mainWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 			style, _, _ := procGetWindowLongW.Call(hwnd, gwlStyle)
 			exStyle, _, _ := procGetWindowLongW.Call(hwnd, gwlExStyle)
 			minHDIP := minOuterClientHDIP
-			if w != nil && w.mgr != nil && w.mgr.Store().Preferences().RulerEnabled {
+			if w != nil && w.mgr != nil && w.mgr.EffectivePreferencesForActive().RulerEnabled {
 				minHDIP += rulerDIPHeight
 			}
 			rc := rect{
@@ -1450,7 +1465,7 @@ func mainWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 		if w != nil {
 			w.liveFramePending.Store(false)
 			if !w.closingMain && w.mgr != nil {
-				prefs := w.mgr.Store().Preferences()
+				prefs := w.mgr.EffectivePreferencesForActive()
 				if !w.launchpadMode && prefs.LiveCaptureEnabled && prefs.LiveCaptureBackdrop {
 					if iconic, _, _ := procIsIconic.Call(hwnd); iconic == 0 {
 						w.layoutMu.RLock()
@@ -1503,6 +1518,8 @@ func mainWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 				go w.mgr.TogglePowerTableHotkey()
 			case flashhost.HotkeyActionSpeedPreset:
 				go w.mgr.ToggleSpeedPresetByIndex(int(lParam))
+			case flashhost.HotkeyActionPlaymodEmergencyReset:
+				go w.mgr.EmergencyResetAllPlaymod()
 			}
 		}
 		return 0
@@ -1512,10 +1529,12 @@ func mainWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 			w.closingMain = true
 			w.persistWindowBoundsOnClose()
 			w.closeAllChannelBrowsersOnUI()
+			w.closeAllRechargeWindowsOnUI()
 			if w.overlayHWND != 0 {
 				procDestroyWindow.Call(w.overlayHWND)
 				w.overlayHWND = 0
 			}
+			w.destroyPlaymodOverlayOnUI()
 			if w.settingsHWND != 0 {
 				procDestroyWindow.Call(w.settingsHWND)
 				w.settingsHWND = 0
@@ -1670,7 +1689,8 @@ func (w *Window) paintLightBackdropOnUI() {
 	}
 
 	dpi := getDPI(w.mainHWND)
-	showRuler := st.Preferences.RulerEnabled && (activeSess == nil || activeSess.Stage != "browser_login")
+	effPrefs := w.mgr.EffectivePreferencesForActive()
+	showRuler := effPrefs.RulerEnabled && (activeSess == nil || activeSess.Stage != "browser_login")
 	gameRC, rulerRC, hasRuler := ComputeStageAndRulerInWorkspace(rw, paintH, dpi, showRuler)
 	cy := int(gameRC.Top+gameRC.Bottom) / 2
 	if cy <= 0 {
@@ -1849,7 +1869,7 @@ func (w *Window) syncCustomWindowPresetAfterManualResize() {
 		return
 	}
 	dpi := getDPI(w.mainHWND)
-	prefs := w.mgr.Store().Preferences()
+	prefs := w.mgr.EffectivePreferencesForActive()
 	extraH := 0
 	if prefs.RulerEnabled {
 		extraH = rulerDIPHeight
