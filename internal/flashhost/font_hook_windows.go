@@ -205,6 +205,34 @@ func InstallFlashFontIATHook(ocxModuleHandle uintptr) (int, error) {
 	return count, nil
 }
 
+// RestoreFlashFontIATHook reverts the GDI32 font IAT entries patched on ocxModuleHandle.
+func RestoreFlashFontIATHook(ocxModuleHandle uintptr) int {
+	if ocxModuleHandle == 0 {
+		return 0
+	}
+	return restoreModuleIAT(ocxModuleHandle, "gdi32.dll", map[string]struct {
+		hook uintptr
+		orig *uintptr
+	}{
+		"CreateFontIndirectA": {hook: cbCreateFontIndirectA, orig: &origCreateFontIndirectA},
+		"CreateFontIndirectW": {hook: cbCreateFontIndirectW, orig: &origCreateFontIndirectW},
+	})
+}
+
+// RestoreAllFlashIATHooks reverts every in-process IAT hook installed on Flash OCX before unload
+// or process exit so DllMain(DLL_PROCESS_DETACH) cannot jump back into Go syscall callbacks.
+func RestoreAllFlashIATHooks(ocxModuleHandle uintptr) int {
+	if ocxModuleHandle == 0 {
+		return 0
+	}
+	total := 0
+	total += RestoreFlashFontIATHook(ocxModuleHandle)
+	total += RestoreFlashNavIATHook(ocxModuleHandle)
+	total += RestoreFlashBgSyncIATHook(ocxModuleHandle)
+	total += RestoreFlashSpeedIATHook(ocxModuleHandle)
+	return total
+}
+
 // --- Pure Go PE64 In-Memory Import Table Parser & IAT Patcher ---
 
 type imageImportDescriptor struct {
@@ -321,4 +349,90 @@ func patchModuleIAT(base uintptr, targetDLL string, replacements map[string]stru
 		}
 	}
 	return patched, nil
+}
+
+func restoreModuleIAT(base uintptr, targetDLL string, replacements map[string]struct {
+	hook uintptr
+	orig *uintptr
+}) int {
+	if base == 0 || *(*uint16)(nativePtr(base)) != 0x5A4D {
+		return 0
+	}
+	eLfanew := *(*int32)(nativePtr(base + 0x3C))
+	if eLfanew <= 0 || eLfanew > 0x100000 {
+		return 0
+	}
+	ntHdr := base + uintptr(eLfanew)
+	if *(*uint32)(nativePtr(ntHdr)) != 0x00004550 {
+		return 0
+	}
+	optHdr := ntHdr + 24
+	if *(*uint16)(nativePtr(optHdr)) != 0x20B {
+		return 0
+	}
+	sizeOfImage := uintptr(*(*uint32)(nativePtr(optHdr + 56)))
+	if sizeOfImage < 0x1000 {
+		return 0
+	}
+	importRVA := uintptr(*(*uint32)(nativePtr(optHdr + 120)))
+	importSize := uintptr(*(*uint32)(nativePtr(optHdr + 124)))
+	if importRVA == 0 || importSize == 0 || importRVA >= sizeOfImage {
+		return 0
+	}
+
+	restored := 0
+	descSize := unsafe.Sizeof(imageImportDescriptor{})
+	for off := uintptr(0); off+descSize <= importSize && importRVA+off+descSize <= sizeOfImage; off += descSize {
+		desc := (*imageImportDescriptor)(nativePtr(base + importRVA + off))
+		if desc.Name == 0 || desc.FirstThunk == 0 {
+			break
+		}
+		if uintptr(desc.Name) >= sizeOfImage || uintptr(desc.FirstThunk) >= sizeOfImage {
+			continue
+		}
+		dllName := readCStringAt(base+uintptr(desc.Name), 256)
+		if !strings.EqualFold(dllName, targetDLL) {
+			continue
+		}
+
+		origThunkRVA := uintptr(desc.OriginalFirstThunk)
+		if origThunkRVA == 0 || origThunkRVA >= sizeOfImage {
+			continue
+		}
+		firstThunkRVA := uintptr(desc.FirstThunk)
+
+		for idx := uintptr(0); origThunkRVA+idx+8 <= sizeOfImage && firstThunkRVA+idx+8 <= sizeOfImage; idx += 8 {
+			intVal := *(*uint64)(nativePtr(base + origThunkRVA + idx))
+			iatSlot := base + firstThunkRVA + idx
+			if intVal == 0 {
+				break
+			}
+			if (intVal & (1 << 63)) != 0 {
+				continue
+			}
+			if intVal+2 >= uint64(sizeOfImage) {
+				continue
+			}
+			fnName := readCStringAt(base+uintptr(intVal)+2, 256)
+			rep, ok := replacements[fnName]
+			if !ok || rep.hook == 0 || rep.orig == nil || *rep.orig == 0 {
+				continue
+			}
+
+			currentFn := *(*uintptr)(nativePtr(iatSlot))
+			if currentFn != rep.hook {
+				continue
+			}
+			var oldProt uint32
+			r, _, _ := procVirtualProtect.Call(iatSlot, 8, pageReadWrite, uintptr(unsafe.Pointer(&oldProt)))
+			if r == 0 {
+				continue
+			}
+			*(*uintptr)(nativePtr(iatSlot)) = *rep.orig
+			var dummy uint32
+			procVirtualProtect.Call(iatSlot, 8, uintptr(oldProt), uintptr(unsafe.Pointer(&dummy)))
+			restored++
+		}
+	}
+	return restored
 }

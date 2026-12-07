@@ -177,6 +177,27 @@ func InstallFlashBgSyncIATHook(ocxModuleHandle uintptr) (int, error) {
 	return n1 + n2, err2
 }
 
+// RestoreFlashBgSyncIATHook reverts the USER32/GDI32 background-sync IAT entries patched on ocxModuleHandle.
+func RestoreFlashBgSyncIATHook(ocxModuleHandle uintptr) int {
+	if ocxModuleHandle == 0 {
+		return 0
+	}
+	n1 := restoreModuleIAT(ocxModuleHandle, "USER32.dll", map[string]struct {
+		hook uintptr
+		orig *uintptr
+	}{
+		"IsWindowVisible": {hook: cbBgIsWindowVisible, orig: &origBgIsWindowVisible},
+		"IsIconic":        {hook: cbBgIsIconic, orig: &origBgIsIconic},
+	})
+	n2 := restoreModuleIAT(ocxModuleHandle, "GDI32.dll", map[string]struct {
+		hook uintptr
+		orig *uintptr
+	}{
+		"RectVisible": {hook: cbBgRectVisible, orig: &origBgRectVisible},
+	})
+	return n1 + n2
+}
+
 // SetProcessPowerThrottlingDisabled opts the current worker process out of Windows 10/11 EcoQoS
 // CPU downclocking and Win11 timer-resolution throttling when disable=true (foreground or active
 // background sync), and restores OS-managed automatic power throttling when disable=false.

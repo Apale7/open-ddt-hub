@@ -852,3 +852,43 @@ func InstallFlashNavIATHook(ocxModuleHandle uintptr) (int, error) {
 	log.Printf("[flashhost] nav IAT hook detail: urlmon=%d shell32=%d mms=%d", urlmonCount, shellCount, mmsCount)
 	return total, nil
 }
+
+// RestoreFlashNavIATHook reverts the urlmon/shell32/kernel32/file API-set IAT entries patched on ocxModuleHandle.
+func RestoreFlashNavIATHook(ocxModuleHandle uintptr) int {
+	if ocxModuleHandle == 0 {
+		return 0
+	}
+	total := 0
+	total += restoreModuleIAT(ocxModuleHandle, "urlmon.dll", map[string]struct {
+		hook uintptr
+		orig *uintptr
+	}{
+		"HlinkSimpleNavigateToMoniker": {hook: cbHlinkSimpleNavigateToMoniker, orig: &origHlinkSimpleNavigateToMoniker},
+		"HlinkSimpleNavigateToString":  {hook: cbHlinkSimpleNavigateToString, orig: &origHlinkSimpleNavigateToString},
+		"HlinkNavigateString":          {hook: cbHlinkNavigateString, orig: &origHlinkNavigateString},
+	})
+	total += restoreModuleIAT(ocxModuleHandle, "shell32.dll", map[string]struct {
+		hook uintptr
+		orig *uintptr
+	}{
+		"ShellExecuteW":   {hook: cbShellExecuteW, orig: &origShellExecuteW},
+		"ShellExecuteA":   {hook: cbShellExecuteA, orig: &origShellExecuteA},
+		"ShellExecuteExW": {hook: cbShellExecuteExW, orig: &origShellExecuteExW},
+		"ShellExecuteExA": {hook: cbShellExecuteExA, orig: &origShellExecuteExA},
+	})
+	fileReplacements := map[string]struct {
+		hook uintptr
+		orig *uintptr
+	}{
+		"CreateFileW":          {hook: cbNavCreateFileW, orig: &origNavCreateFileW},
+		"CreateFileA":          {hook: cbNavCreateFileA, orig: &origNavCreateFileA},
+		"GetFileAttributesW":   {hook: cbNavGetFileAttributesW, orig: &origNavGetFileAttributesW},
+		"GetFileAttributesA":   {hook: cbNavGetFileAttributesA, orig: &origNavGetFileAttributesA},
+		"GetFileAttributesExW": {hook: cbNavGetFileAttributesExW, orig: &origNavGetFileAttributesExW},
+		"GetFileAttributesExA": {hook: cbNavGetFileAttributesExA, orig: &origNavGetFileAttributesExA},
+	}
+	for _, dll := range []string{"kernel32.dll", "api-ms-win-core-file-l1-1-0.dll", "api-ms-win-core-file-l1-2-0.dll"} {
+		total += restoreModuleIAT(ocxModuleHandle, dll, fileReplacements)
+	}
+	return total
+}

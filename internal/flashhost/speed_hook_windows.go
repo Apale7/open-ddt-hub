@@ -492,3 +492,33 @@ func InstallFlashSpeedIATHook(ocxModuleHandle uintptr) (int, error) {
 	}
 	return total, nil
 }
+
+// RestoreFlashSpeedIATHook reverts the KERNEL32/WINMM/USER32 speed IAT entries patched on ocxModuleHandle.
+func RestoreFlashSpeedIATHook(ocxModuleHandle uintptr) int {
+	if ocxModuleHandle == 0 {
+		return 0
+	}
+	total := 0
+	total += restoreModuleIAT(ocxModuleHandle, "KERNEL32.dll", map[string]struct {
+		hook uintptr
+		orig *uintptr
+	}{
+		"QueryPerformanceCounter": {hook: cbSpeedQPC, orig: &origSpeedQPC},
+		"GetTickCount":            {hook: cbSpeedGetTickCount, orig: &origSpeedGetTickCount},
+		"SetWaitableTimer":        {hook: cbSpeedSetWaitableTimer, orig: &origSpeedSetWaitableTimer},
+		"GetProcAddress":          {hook: cbSpeedGetProcAddress, orig: &origSpeedGetProcAddress},
+	})
+	total += restoreModuleIAT(ocxModuleHandle, "WINMM.dll", map[string]struct {
+		hook uintptr
+		orig *uintptr
+	}{
+		"timeGetTime": {hook: cbSpeedTimeGetTime, orig: &origSpeedTimeGetTime},
+	})
+	total += restoreModuleIAT(ocxModuleHandle, "USER32.dll", map[string]struct {
+		hook uintptr
+		orig *uintptr
+	}{
+		"SetTimer": {hook: cbSpeedSetTimer, orig: &origSpeedSetTimer},
+	})
+	return total
+}

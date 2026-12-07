@@ -123,6 +123,7 @@ var (
 	procGetProcAddress      = modKernel32.NewProc("GetProcAddress")
 	procGetCurrentProcess   = modKernel32.NewProc("GetCurrentProcess")
 	procGetCurrentProcessId = modKernel32.NewProc("GetCurrentProcessId")
+	procGetCurrentThreadId  = modKernel32.NewProc("GetCurrentThreadId")
 	procGetProcessHeap      = modKernel32.NewProc("GetProcessHeap")
 	procHeapAlloc           = modKernel32.NewProc("HeapAlloc")
 	procHeapFree            = modKernel32.NewProc("HeapFree")
@@ -488,7 +489,33 @@ var (
 	gHwndHost sync.Map // hwnd (uintptr) -> *Host
 	gUICallID atomic.Uintptr
 	gUICalls  sync.Map // callID (uintptr) -> func()
+	gOcxRefMu sync.Mutex
+	gOcxRefs  = make(map[uintptr]int)
 )
+
+func ocxAddRef(hOcx uintptr) {
+	if hOcx == 0 {
+		return
+	}
+	gOcxRefMu.Lock()
+	gOcxRefs[hOcx]++
+	gOcxRefMu.Unlock()
+}
+
+func ocxReleaseIsLast(hOcx uintptr) bool {
+	if hOcx == 0 {
+		return false
+	}
+	gOcxRefMu.Lock()
+	defer gOcxRefMu.Unlock()
+	if n := gOcxRefs[hOcx]; n <= 1 {
+		delete(gOcxRefs, hOcx)
+		return true
+	} else {
+		gOcxRefs[hOcx] = n - 1
+		return false
+	}
+}
 
 // nativePtr converts an unmanaged Win32/COM address received via syscall or callback into unsafe.Pointer.
 // Only ever use with unmanaged OS/COM heap or stack pointers (never Go heap pointers).
@@ -1004,9 +1031,12 @@ func clampClientToWorkArea(hwnd, style, exStyle uintptr, reqW, reqH, designW, de
 type Host struct {
 	id           uintptr
 	hwnd         uintptr
+	hwndAtomic   atomic.Uintptr
 	parent       uintptr
 	ownerHWND    uintptr
+	ocxMu        sync.Mutex
 	hOcx         uintptr
+	uiThreadID   atomic.Uint32
 	oleObj       uintptr
 	inPlace      uintptr
 	flash        uintptr
@@ -1055,6 +1085,7 @@ type Host struct {
 	capH    int
 
 	oleInit           bool
+	quitPosted        bool
 	regOverrideActive bool
 	hVolatileKey      uintptr
 }
@@ -1465,7 +1496,14 @@ func flashHostWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		return 0
 
 	case wmDDTClose:
-		procDestroyWindow.Call(hwnd)
+		// Exit the message loop first so cleanupOnUIThread runs ActiveX InPlaceDeactivate /
+		// IOleObject::Close / DestroyWindow / RestoreAllFlashIATHooks / FreeLibrary in order.
+		if h == nil || !h.quitPosted {
+			if h != nil {
+				h.quitPosted = true
+			}
+			procPostQuitMessage.Call(0)
+		}
 		return 0
 
 	case wmContextMenu, wmRButtonDown, wmRButtonUp, wmRButtonDblClk:
@@ -1495,7 +1533,12 @@ func flashHostWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 				h.onEvent(h, Event{Type: EventClosed})
 			}
 		}
-		procPostQuitMessage.Call(0)
+		if h == nil || !h.quitPosted {
+			if h != nil {
+				h.quitPosted = true
+			}
+			procPostQuitMessage.Call(0)
+		}
 		return 0
 	}
 
@@ -1689,8 +1732,12 @@ func Start(cfg Config) (*Host, error) {
 	go func() {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
+		if tid, _, _ := procGetCurrentThreadId.Call(); tid != 0 {
+			h.uiThreadID.Store(uint32(tid))
+		}
 		defer close(h.closed)
 		defer gHosts.Delete(h.id)
+		defer h.cleanupOnUIThread()
 
 		if err := h.initOnUIThread(absOCX, cfg); err != nil {
 			h.cleanupOnUIThread()
@@ -1782,8 +1829,6 @@ func Start(cfg Config) (*Host, error) {
 			procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
 			procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
 		}
-
-		h.cleanupOnUIThread()
 	}()
 
 	if err := <-initDone; err != nil {
@@ -1928,6 +1973,7 @@ func (h *Host) initOnUIThread(absOCX string, cfg Config) error {
 		return fmt.Errorf("CreateWindowExW failed: %v", lastErr)
 	}
 	h.hwnd = hwnd
+	h.hwndAtomic.Store(hwnd)
 	gHwndHost.Store(hwnd, h)
 
 	// Load local Flash OCX directly via LoadLibraryW + DllGetClassObject (100% Reg-Free)
@@ -1938,7 +1984,10 @@ func (h *Host) initOnUIThread(absOCX string, cfg Config) error {
 	if hOcx == 0 {
 		return fmt.Errorf("LoadLibraryW(%s) failed: %v", absOCX, lastErr)
 	}
+	h.ocxMu.Lock()
 	h.hOcx = hOcx
+	ocxAddRef(hOcx)
+	h.ocxMu.Unlock()
 	log.Printf("[flashhost] LoadLibraryW ok handle=0x%X", hOcx)
 	// Install in-process Flash 19 timeline/timer speed controller IAT hooks (0ms overhead at 1.0x)
 	initSpeed := 1.0
@@ -2144,8 +2193,10 @@ func (h *Host) releaseCaptureSurfaceOnUI() {
 }
 
 func (h *Host) cleanupOnUIThread() {
+	h.quitPosted = true
 	h.SetBackgroundSyncActive(false)
 	h.releaseCaptureSurfaceOnUI()
+	h.restoreFlashRightClickSubclassOnUI()
 	if h.connPt != 0 {
 		if h.cookie != 0 {
 			comCall(h.connPt, 6, uintptr(h.cookie))
@@ -2174,15 +2225,25 @@ func (h *Host) cleanupOnUIThread() {
 		h.site = nil
 	}
 	if h.hwnd != 0 {
-		gHwndHost.Delete(h.hwnd)
-		if isW, _, _ := procIsWindow.Call(h.hwnd); isW != 0 {
-			procDestroyWindow.Call(h.hwnd)
+		hwnd := h.hwnd
+		if isW, _, _ := procIsWindow.Call(hwnd); isW != 0 {
+			procDestroyWindow.Call(hwnd)
 		}
+		gHwndHost.Delete(hwnd)
 		h.hwnd = 0
+		h.hwndAtomic.Store(0)
 	}
-	if h.hOcx != 0 {
-		procFreeLibrary.Call(h.hOcx)
+	h.ocxMu.Lock()
+	hOcx := h.hOcx
+	if hOcx != 0 {
+		if ocxReleaseIsLast(hOcx) {
+			RestoreAllFlashIATHooks(hOcx)
+		}
 		h.hOcx = 0
+	}
+	h.ocxMu.Unlock()
+	if hOcx != 0 {
+		procFreeLibrary.Call(hOcx)
 	}
 	if h.regOverrideActive {
 		procRegOverridePredefKey.Call(hkeyClassesRoot, 0)
@@ -2205,8 +2266,39 @@ func (h *Host) Wait() {
 }
 
 func (h *Host) Close() {
-	if h.hwnd != 0 {
-		procPostMessageW.Call(h.hwnd, wmDDTClose, 0, 0)
+	if h == nil {
+		return
+	}
+	if h.closed != nil {
+		select {
+		case <-h.closed:
+			return
+		default:
+		}
+	}
+	if hwnd := h.hwndAtomic.Load(); hwnd != 0 {
+		procPostMessageW.Call(hwnd, wmDDTClose, 0, 0)
+	}
+	if h.closed == nil {
+		return
+	}
+	// Avoid deadlocking if Close() is called from the UI thread itself.
+	if curTID, _, _ := procGetCurrentThreadId.Call(); curTID != 0 && uint32(curTID) == h.uiThreadID.Load() {
+		return
+	}
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-h.closed:
+		return
+	case <-timer.C:
+		// If Flash's UI thread hung past teardown timeout, still revert IAT hooks before
+		// returning so ExitProcess/DllMain detach won't re-enter Go syscall callbacks.
+		h.ocxMu.Lock()
+		if h.hOcx != 0 {
+			RestoreAllFlashIATHooks(h.hOcx)
+		}
+		h.ocxMu.Unlock()
 	}
 }
 
@@ -2260,7 +2352,10 @@ func (h *Host) LoadMovie(movie, flashVars, baseURL string) error {
 }
 
 func (h *Host) HWND() uintptr {
-	return h.hwnd
+	if h == nil {
+		return 0
+	}
+	return h.hwndAtomic.Load()
 }
 
 // DockBehind tucks an offscreen 1000x600 Flash host window directly behind the opaque foreground viewer HWND
@@ -2320,6 +2415,30 @@ func (h *Host) installFlashRightClickBlockOnUI() {
 	prev, _, _ := procSetWindowLongPtrW.Call(child, gwlpWndProc, gFlashChildCB)
 	if prev != 0 && prev != gFlashChildCB {
 		gFlashChildOrig.Store(child, prev)
+	}
+}
+
+func (h *Host) restoreFlashRightClickSubclassOnUI() {
+	if h == nil || h.hwnd == 0 {
+		return
+	}
+	var child uintptr
+	if h.inPlace != 0 {
+		comCall(h.inPlace, 3, uintptr(unsafe.Pointer(&child))) // IOleWindow::GetWindow
+	}
+	if child == 0 {
+		child, _, _ = procGetWindow.Call(h.hwnd, gwChild)
+	}
+	if child == 0 || child == h.hwnd {
+		return
+	}
+	if raw, ok := gFlashChildOrig.LoadAndDelete(child); ok {
+		orig := raw.(uintptr)
+		if orig != 0 {
+			if isW, _, _ := procIsWindow.Call(child); isW != 0 {
+				procSetWindowLongPtrW.Call(child, gwlpWndProc, orig)
+			}
+		}
 	}
 }
 
