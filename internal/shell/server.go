@@ -95,6 +95,7 @@ func StartServer(mgr *Manager, uiFS fs.FS) (*Server, error) {
 	mux.HandleFunc("/api/theme/wallpaper/upload", s.handleThemeUploadWallpaper)
 	mux.HandleFunc("/api/labyrinth/icon/", s.handleLabyrinthIcon)
 	s.registerProRoutes(mux)
+	s.registerStreamerRoutes(mux)
 	mux.HandleFunc("/internal/worker/report", s.handleWorkerReport)
 
 	if uiFS != nil {
@@ -790,6 +791,7 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 		FontEnhance        *bool   `json:"font_enhance"`
 		SidebarWidth       *int    `json:"sidebar_width"`
 		SidebarCollapsed   *bool   `json:"sidebar_collapsed"`
+		HomeLayout         *string `json:"home_layout"`
 		ActivePaneHeight   *int    `json:"active_pane_height"`
 		SecActiveOpen      *bool   `json:"sec_active_open"`
 		SecExplorerOpen    *bool   `json:"sec_explorer_open"`
@@ -826,9 +828,11 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 		HotkeyNextSession  *string    `json:"hotkey_next_session"`
 		ThemeWallpaperScope *string `json:"theme_wallpaper_scope"`
 		ThemeWallpaperBlur  *int    `json:"theme_wallpaper_blur"`
-		ThemeWallpaperDim   *int    `json:"theme_wallpaper_dim"`
-		ThemeSurfaceOpacity *int    `json:"theme_surface_opacity"`
+		ThemeWallpaperDim   *int             `json:"theme_wallpaper_dim"`
+		ThemeSurfaceOpacity *int             `json:"theme_surface_opacity"`
+		SidebarModules      *map[string]bool `json:"sidebar_modules"`
 		proPreferencesPatch
+		streamerPreferencesPatch
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -840,6 +844,14 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 		case 3, 4, 5, 6:
 		default:
 			writeErr(w, http.StatusBadRequest, "高差辅助线分割模式仅支持 3、4、5、6 等分")
+			return
+		}
+	}
+	if req.HomeLayout != nil {
+		switch strings.ToLower(strings.TrimSpace(*req.HomeLayout)) {
+		case "launchpad", "sidebar":
+		default:
+			writeErr(w, http.StatusBadRequest, "主页样式仅支持 launchpad（网格主页）或 sidebar（经典侧栏）")
 			return
 		}
 	}
@@ -993,19 +1005,23 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	visualChanged := req.RulerEnabled != nil || req.GuidesEnabled != nil || req.GuidesShowLabels != nil || req.GuidesColor != nil || req.GuidesOpacity != nil ||
+	visualChanged := req.HomeLayout != nil ||
+		req.RulerEnabled != nil || req.GuidesEnabled != nil || req.GuidesShowLabels != nil || req.GuidesColor != nil || req.GuidesOpacity != nil ||
 		req.HeightGuidesEnabled != nil || req.HeightGuidesDivisions != nil ||
 		req.PowerTableEnabled != nil || req.PowerTableMode != nil || req.PowerTableMethods != nil ||
 		req.PowerTableShowNotes != nil || req.PowerTableFloatTopmost != nil || req.PowerTableFloatLayout != nil ||
-		req.LabyrinthEnabled != nil || req.LabyrinthFloatTopmost != nil || req.LabyrinthAutoOpen != nil
+		req.LabyrinthEnabled != nil || req.LabyrinthFloatTopmost != nil || req.LabyrinthAutoOpen != nil ||
+		isStreamerVisualPatch(req.streamerPreferencesPatch)
 	hotkeysChanged := req.HotkeyToggleGuides != nil || req.HotkeyToggleSpeed != nil || req.HotkeyPrevSession != nil || req.HotkeyNextSession != nil || req.HotkeyTogglePowerTable != nil ||
 		req.SpeedPresets != nil || req.SpeedPresetHotkeys != nil
 	miscChanged := req.FlashOCXPath != nil || req.ActivePaneHeight != nil || req.SecActiveOpen != nil || req.SecExplorerOpen != nil ||
 		req.TurnAlertEnabled != nil || req.TurnAlertSound != nil ||
 		req.SpeedPresets != nil || req.SpeedPresetHotkeys != nil || req.SecSpeedOpen != nil ||
 		req.ThemeWallpaperScope != nil || req.ThemeWallpaperBlur != nil || req.ThemeWallpaperDim != nil || req.ThemeSurfaceOpacity != nil ||
+		req.SidebarModules != nil ||
 		visualChanged || hotkeysChanged ||
-		hasProPreferencesPatch(req.proPreferencesPatch)
+		hasProPreferencesPatch(req.proPreferencesPatch) ||
+		hasStreamerPreferencesPatch(req.streamerPreferencesPatch)
 
 	if miscChanged {
 		_, err := s.mgr.Store().UpdatePreferences(func(p *account.Preferences) {
@@ -1018,6 +1034,9 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 			}
 			if req.ActivePaneHeight != nil {
 				p.ActivePaneHeight = *req.ActivePaneHeight
+			}
+			if req.HomeLayout != nil {
+				p.HomeLayout = account.NormalizeHomeLayout(*req.HomeLayout)
 			}
 			if req.SecActiveOpen != nil {
 				p.SecActiveOpen = *req.SecActiveOpen
@@ -1115,7 +1134,16 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 			if req.ThemeSurfaceOpacity != nil {
 				p.ThemeSurfaceOpacity = *req.ThemeSurfaceOpacity
 			}
+			if req.SidebarModules != nil {
+				if p.SidebarModules == nil {
+					p.SidebarModules = make(map[string]bool, len(*req.SidebarModules))
+				}
+				for k, v := range *req.SidebarModules {
+					p.SidebarModules[k] = v
+				}
+			}
 			applyProPreferencesPatch(p, req.proPreferencesPatch)
+			applyStreamerPreferencesPatch(p, req.streamerPreferencesPatch)
 		})
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
@@ -1128,6 +1156,7 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 			s.mgr.NotifyVisualPrefsChanged()
 		}
 		afterProPreferencesUpdate(s.mgr, cur, req.proPreferencesPatch)
+		afterStreamerPreferencesUpdate(s.mgr, req.streamerPreferencesPatch)
 		if req.FlashOCXPath != nil {
 			s.mgr.RefreshRuntime()
 		} else {

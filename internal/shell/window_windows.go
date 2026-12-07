@@ -308,6 +308,7 @@ type Window struct {
 	lastOverlayKey overlayRenderKey
 	lastOverlayX         int32
 	lastOverlayY         int32
+	streamerWindowFields
 
 	// Coalesced frame redraw flag for optional main-window backdrop live mirror
 	liveFramePending atomic.Bool
@@ -479,9 +480,15 @@ func (w *Window) createWindowsOnUI(prefs account.Preferences) error {
 	gWindows.Store(mainHWND, w)
 	applyWindowDarkTitlebar(mainHWND, w.nativeTheme.DarkTitlebar)
 
-	initLaunchpad := w.mgr == nil || w.mgr.SessionCount() == 0
+	initLaunchpad := w.shouldUseLaunchpad()
 	w.launchpadMode = initLaunchpad
-	initSideW := 240
+	initSideW := scaleDIP(w.sidebarDIP, dpi)
+	if w.collapsed {
+		initSideW = scaleDIP(collapsedRailDIP, dpi)
+	}
+	if initSideW < 36 {
+		initSideW = 36
+	}
 	if initLaunchpad {
 		initSideW = initW
 	}
@@ -501,9 +508,10 @@ func (w *Window) createWindowsOnUI(prefs account.Preferences) error {
 	if !initLaunchpad {
 		sashStyle |= wsVisible
 	}
+	initSashPx := max(4, scaleDIP(sashDIPWidth, dpi))
 	sashHWND, _, errSash := procCreateWindowExW.Call(
 		0, uintptr(unsafe.Pointer(clsSash)), 0, sashStyle,
-		240, 0, 5, uintptr(initH), mainHWND, 0, hInst, 0,
+		uintptr(initSideW), 0, uintptr(initSashPx), uintptr(initH), mainHWND, 0, hInst, 0,
 	)
 	if sashHWND == 0 {
 		return fmt.Errorf("CreateWindowExW(sash) failed: %v", errSash)
@@ -574,7 +582,7 @@ func (w *Window) layoutChildrenOnUI() {
 	if stageW < 100 {
 		stageW = 100
 	}
-	wantLaunchpad := w.mgr == nil || w.mgr.SessionCount() == 0
+	wantLaunchpad := w.shouldUseLaunchpad()
 	modeChanged := wantLaunchpad != w.launchpadMode
 	w.launchpadMode = wantLaunchpad
 
@@ -625,8 +633,10 @@ func (w *Window) layoutChildrenOnUI() {
 		}
 		w.syncChannelBrowserVisibilityOnUI()
 		w.hideOverlayOnUI()
+		w.hidePVPOverlayOnUI()
 		w.syncPowerFloatOnUI()
 		w.syncLabyrinthFloatOnUI()
+		w.syncPVPFloatOnUI()
 		return
 	}
 
@@ -675,11 +685,21 @@ func (w *Window) layoutChildrenOnUI() {
 	}
 }
 
+func (w *Window) shouldUseLaunchpad() bool {
+	if w.mgr == nil {
+		return true
+	}
+	if w.mgr.SessionCount() > 0 {
+		return false
+	}
+	return w.mgr.Store().Preferences().HomeLayout != "sidebar"
+}
+
 func (w *Window) syncSessionLayoutModeOnUI() bool {
 	if w.mainHWND == 0 {
 		return false
 	}
-	wantLaunchpad := w.mgr == nil || w.mgr.SessionCount() == 0
+	wantLaunchpad := w.shouldUseLaunchpad()
 	if wantLaunchpad != w.launchpadMode {
 		if !wantLaunchpad && w.mgr != nil {
 			prefs := w.mgr.Store().Preferences()
@@ -740,22 +760,28 @@ func (w *Window) syncAnchorOnUI() {
 	if w.launchpadMode {
 		w.mgr.SyncLiveCanvasLayout(w.computeStageLayoutOnUI())
 		w.hideOverlayOnUI()
+		w.hidePVPOverlayOnUI()
 		w.syncPowerFloatOnUI()
 		w.syncLabyrinthFloatOnUI()
+		w.syncPVPFloatOnUI()
 		w.keepSettingsAboveStageOnUI()
 		w.keepPowerFloatAboveStageOnUI()
 		w.keepLabyrinthFloatAboveStageOnUI()
+		w.keepPVPFloatAboveStageOnUI()
 		return
 	}
 	lay := w.computeStageLayoutOnUI()
 	w.mgr.SyncStageLayout(lay)
 	w.syncOverlayOnUI(lay)
+	w.syncPVPOverlayOnUI(lay)
 	w.syncPowerDockOnUI()
 	w.syncPowerFloatOnUI()
 	w.syncLabyrinthFloatOnUI()
+	w.syncPVPFloatOnUI()
 	w.keepSettingsAboveStageOnUI()
 	w.keepPowerFloatAboveStageOnUI()
 	w.keepLabyrinthFloatAboveStageOnUI()
+	w.keepPVPFloatAboveStageOnUI()
 }
 
 func isModKeyDown(vk uintptr) bool {
@@ -772,7 +798,7 @@ func (w *Window) prepareShortcutFocusHandoffOnUI() {
 		return
 	}
 	fg, _, _ := procGetForegroundWindow.Call()
-	isAuxFloat := (w.powerFloatHWND != 0 && fg == w.powerFloatHWND) || (w.labyrinthFloatHWND != 0 && fg == w.labyrinthFloatHWND)
+	isAuxFloat := (w.powerFloatHWND != 0 && fg == w.powerFloatHWND) || (w.labyrinthFloatHWND != 0 && fg == w.labyrinthFloatHWND) || w.isStreamerAuxFloatHWND(fg)
 	if fg == w.mainHWND || isAuxFloat {
 		w.transferringFocus = true
 		if isAuxFloat {
@@ -909,6 +935,9 @@ func (w *Window) canTransferFocusToStageOnUI(targetHostHWND uintptr) bool {
 	if w.labyrinthFloatHWND != 0 && fg == w.labyrinthFloatHWND {
 		return true
 	}
+	if w.isStreamerAuxFloatHWND(fg) {
+		return true
+	}
 	if w.mgr != nil && w.mgr.HasWorkerHostHWND(fg) {
 		return true
 	}
@@ -951,7 +980,7 @@ func (w *Window) tryFocusWorkerOnceOnUI(ch *worker.FrameChannel) bool {
 	// Do NOT touch mainHWND or hide the outgoing worker yet — wake the target worker so it claims foreground
 	// in 1 direct kernel hop via ASFW_ANY, and if target is already visible, also ask the outgoing foreground
 	// worker itself to call SetForegroundWindow(hostHWND) directly!
-	isAuxFloat := (w.powerFloatHWND != 0 && fg == w.powerFloatHWND) || (w.labyrinthFloatHWND != 0 && fg == w.labyrinthFloatHWND)
+	isAuxFloat := (w.powerFloatHWND != 0 && fg == w.powerFloatHWND) || (w.labyrinthFloatHWND != 0 && fg == w.labyrinthFloatHWND) || w.isStreamerAuxFloatHWND(fg)
 	if fg != 0 && fg != w.mainHWND && !isAuxFloat && w.mgr.HasWorkerHostHWND(fg) {
 		ch.BumpFocus()
 		wakeWorkerHost(ch)
@@ -1144,6 +1173,14 @@ func (w *Window) OnVisualPrefsChanged() {
 		w.lastRulerEnabled = prefs.RulerEnabled
 		w.lastBottomExtraDIP = nextExtraDIP
 
+		// Switching home_layout while 0 sessions are running toggles immediately between
+		// full-window launchpad and classic sidebar + empty stage layout.
+		if w.syncSessionLayoutModeOnUI() {
+			w.syncChannelBrowserVisibilityOnUI()
+			w.syncAnchorOnUI()
+			return
+		}
+
 		// When toggling bottom ruler or bottom power-table dock on a windowed preset,
 		// expand/contract outer height so the 5:3 game stage maintains its exact resolution without shrinking!
 		if nextExtraDIP != prevExtraDIP && !w.launchpadMode {
@@ -1253,6 +1290,7 @@ func (w *Window) applyNativeThemeOnUI(nt theme.NativeTheme) {
 	if w.labyrinthFloatHWND != 0 {
 		applyWindowDarkTitlebar(w.labyrinthFloatHWND, nt.DarkTitlebar)
 	}
+	w.applyStreamerDarkTitlebarOnUI(nt.DarkTitlebar)
 
 	if w.sashHWND != 0 {
 		procInvalidateRect.Call(w.sashHWND, 0, 0)
@@ -1494,6 +1532,7 @@ func mainWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 				procDestroyWindow.Call(w.powerDockHWND)
 				w.powerDockHWND = 0
 			}
+			w.destroyStreamerWindowsOnUI()
 		}
 		procDestroyWindow.Call(hwnd)
 		return 0

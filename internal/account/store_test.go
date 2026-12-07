@@ -806,3 +806,93 @@ func TestSecondaryPasswordStorageAndSecurity(t *testing.T) {
 		t.Fatalf("expected error resolving cleared secondary password")
 	}
 }
+
+func TestStoreSidebarModulesNormalizationAndPersistence(t *testing.T) {
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "store.json")
+	st, err := OpenStore(storePath)
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+
+	if got := st.Preferences().SidebarModules; got != nil {
+		t.Fatalf("expected default SidebarModules nil, got %+v", got)
+	}
+
+	updated, err := st.UpdatePreferences(func(p *Preferences) {
+		p.SidebarModules = map[string]bool{
+			" Speed ":     false,
+			"labyrinth":   false,
+			"power_table": true,
+			"invalid key": false,
+			"":            false,
+			"bad/path":    false,
+		}
+	})
+	if err != nil {
+		t.Fatalf("UpdatePreferences: %v", err)
+	}
+	if len(updated.SidebarModules) != 3 {
+		t.Fatalf("expected 3 valid module keys, got %+v", updated.SidebarModules)
+	}
+	if updated.SidebarModules["speed"] != false || updated.SidebarModules["labyrinth"] != false || !updated.SidebarModules["power_table"] {
+		t.Fatalf("unexpected normalized SidebarModules: %+v", updated.SidebarModules)
+	}
+
+	// Mutating returned copy must not affect internal store state.
+	updated.SidebarModules["speed"] = true
+	if st.Preferences().SidebarModules["speed"] != false {
+		t.Fatalf("returned SidebarModules map leaked internal reference")
+	}
+
+	// Re-open from disk and verify persistence.
+	st2, err := OpenStore(storePath)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	reloaded := st2.Preferences().SidebarModules
+	if len(reloaded) != 3 || reloaded["speed"] != false || reloaded["labyrinth"] != false || !reloaded["power_table"] {
+		t.Fatalf("reloaded SidebarModules mismatch: %+v", reloaded)
+	}
+}
+
+func TestStoreHomeLayoutPersistenceAndNormalization(t *testing.T) {
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "store.json")
+	st, err := OpenStore(storePath)
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+
+	if got := st.Preferences().HomeLayout; got != "launchpad" {
+		t.Fatalf("expected default HomeLayout=launchpad, got %q", got)
+	}
+
+	updated, err := st.UpdatePreferences(func(p *Preferences) {
+		p.HomeLayout = " SIDEBAR "
+	})
+	if err != nil {
+		t.Fatalf("UpdatePreferences sidebar: %v", err)
+	}
+	if updated.HomeLayout != "sidebar" {
+		t.Fatalf("expected normalized HomeLayout=sidebar, got %q", updated.HomeLayout)
+	}
+
+	st2, err := OpenStore(storePath)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	if got := st2.Preferences().HomeLayout; got != "sidebar" {
+		t.Fatalf("expected persisted HomeLayout=sidebar, got %q", got)
+	}
+
+	fallback, err := st2.UpdatePreferences(func(p *Preferences) {
+		p.HomeLayout = "unknown_mode"
+	})
+	if err != nil {
+		t.Fatalf("UpdatePreferences fallback: %v", err)
+	}
+	if fallback.HomeLayout != "launchpad" {
+		t.Fatalf("expected invalid HomeLayout to normalize to launchpad, got %q", fallback.HomeLayout)
+	}
+}

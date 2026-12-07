@@ -46,6 +46,8 @@ defineProps<{
     | 'layers'
     | 'key'
     | 'video'
+    | 'maximize'
+    | 'swords'
   size?: number
 }>()
 </script>
@@ -275,6 +277,19 @@ defineProps<{
     <template v-else-if="name === 'video'">
       <polygon points="23 7 16 12 23 17 23 7" />
       <rect x="1" y="5" width="15" height="14" rx="2" ry="2" />
+    </template>
+    <template v-else-if="name === 'maximize'">
+      <polyline points="15 3 21 3 21 9" />
+      <polyline points="9 21 3 21 3 15" />
+      <line x1="21" y1="3" x2="14" y2="10" />
+      <line x1="3" y1="21" x2="10" y2="14" />
+    </template>
+    <template v-else-if="name === 'swords'">
+      <path d="M14.5 17.5 3 6V3h3l11.5 11.5" />
+      <path d="M13 19l6-6" />
+      <path d="M16 16l4 4" />
+      <path d="M19 21l2-2" />
+      <path d="M9.5 6.5 21 18v3h-3L6.5 9.5" />
     </template>
   </svg>
 </template>

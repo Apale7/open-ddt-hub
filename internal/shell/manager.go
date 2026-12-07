@@ -60,6 +60,7 @@ type SessionView struct {
 	Difficulty      string  `json:"difficulty,omitempty"`
 	RoomStarted     bool    `json:"room_started,omitempty"`
 	ProSessionView
+	StreamerSessionView
 	Attention       string  `json:"attention,omitempty"`        // "" | "my_turn"
 	TurnCountdown   int     `json:"turn_countdown,omitempty"`   // initial seconds for current turn
 	TurnDeadlineMs  int64   `json:"turn_deadline_ms,omitempty"` // unix ms when current turn expires
@@ -79,6 +80,7 @@ type managedSession struct {
 	shm          *worker.FrameChannel
 	cmd          *exec.Cmd
 	proSessionFields
+	streamerSessionFields
 }
 
 // AppState is the single unified state payload pushed over SSE and returned by GET /api/state.
@@ -97,6 +99,7 @@ type AppState struct {
 	Theme                  theme.State                    `json:"theme"`
 	LiveCapture            LiveCaptureStatus              `json:"live_capture"`
 	ProAppState
+	StreamerAppState
 }
 
 // LiveCaptureStatus reports isolated live capture capability, fixed-size canvas status, and target state.
@@ -132,6 +135,7 @@ type AppStateLite struct {
 	Theme                  theme.State                    `json:"theme"`
 	LiveCapture            LiveCaptureStatus              `json:"live_capture"`
 	ProAppState
+	StreamerAppState
 }
 
 // Lite returns a compact copy of AppState without Groups and Accounts for high-frequency SSE updates.
@@ -150,6 +154,7 @@ func (st AppState) Lite() AppStateLite {
 		Theme:                  st.Theme,
 		LiveCapture:            st.LiveCapture,
 		ProAppState:            st.ProAppState,
+		StreamerAppState:       st.StreamerAppState,
 	}
 }
 
@@ -406,6 +411,7 @@ func (m *Manager) State() AppState {
 			cpLab := ms.view.Labyrinth.Clone()
 			v.Labyrinth = &cpLab
 		}
+		cloneStreamerSessionView(&ms.view, &v)
 		v.Active = (v.ID == activeID)
 		if v.Attention == "my_turn" && v.TurnDeadlineMs > 0 && nowMs > v.TurnDeadlineMs+3000 {
 			v.Attention = ""
@@ -432,6 +438,7 @@ func (m *Manager) State() AppState {
 		LiveCapture:            m.LiveCaptureState(),
 	}
 	m.fillProAppState(&st)
+	m.fillStreamerAppState(&st)
 	return st
 }
 
@@ -1664,6 +1671,7 @@ func (m *Manager) HandleWorkerReport(rep worker.WorkerReport) {
 		}
 		if rep.MovieHost == "" && rep.Stage == "" && rep.Error == "" && rep.RoleNick == "" && rep.RoleGrade == 0 &&
 			rep.RoleFightPower == 0 && !rep.TCPKeyReady && rep.Room == nil && rep.Labyrinth == nil &&
+			!hasStreamerWorkerReport(rep) &&
 			rep.Attention == "" && rep.TurnDeadlineMs == 0 {
 			return
 		}
@@ -1678,6 +1686,8 @@ func (m *Manager) HandleWorkerReport(rep worker.WorkerReport) {
 	var activeOnlinePID uint32
 	stageOrBattleChanged := false
 	labyrinthAutoOpenTrigger := false
+	pvpChanged := false
+	pvpAutoOpenTrigger := false
 	bgMutedNewTurn := false
 	bgMovieHost := ""
 	var funnelEvent any
@@ -1748,6 +1758,7 @@ func (m *Manager) HandleWorkerReport(rep worker.WorkerReport) {
 				}
 			}
 		}
+		pvpChanged, pvpAutoOpenTrigger = found.applyStreamerReportLocked(rep, isAct)
 		extChanged := found.applyExtReportPro(rep)
 		if rep.Room != nil {
 			found.room = *rep.Room
@@ -1788,7 +1799,7 @@ func (m *Manager) HandleWorkerReport(rep worker.WorkerReport) {
 			bgMutedNewTurn = true
 			bgMovieHost = found.movieHost
 		}
-		if extChanged && !stageOrBattleChanged && rep.Stage == "" && rep.Room == nil && rep.Labyrinth == nil {
+		if extChanged && !stageOrBattleChanged && !pvpChanged && rep.Stage == "" && rep.Room == nil && rep.Labyrinth == nil {
 			m.mu.Unlock()
 			m.notifyExtPro()
 			return
@@ -1811,6 +1822,7 @@ func (m *Manager) HandleWorkerReport(rep worker.WorkerReport) {
 			}
 		}
 	}
+	m.handleStreamerPostReport(pvpChanged, isAct, pvpAutoOpenTrigger)
 
 	if activeOnlinePID != 0 {
 		allowForegroundForPID(activeOnlinePID)
@@ -2055,6 +2067,7 @@ func (m *Manager) applyLiveCanvasStateToChannel(c *liveCanvasChannel) {
 		mode = m.liveCanvas.DesiredMode()
 	}
 	c.SetCaptureTarget(tgt.HWND, tgt.SessionID, mode, prefs.LiveCaptureBackdrop)
+	m.syncLiveCanvasPVPHUDToChannel(c)
 }
 
 func (m *Manager) buildLiveCanvasSnapshot(prefs account.Preferences) (

@@ -100,6 +100,7 @@ type Preferences struct {
 	WindowMaximized    bool   `json:"window_maximized"`
 	SidebarWidth       int    `json:"sidebar_width"`        // Logical DIP (175..380)
 	SidebarCollapsed   bool   `json:"sidebar_collapsed"`    // True = 54 DIP 2x2 stamp rail
+	HomeLayout         string `json:"home_layout"`          // "launchpad" (default full-window grid when 0 sessions) | "sidebar" (classic sidebar + empty stage)
 	ActivePaneHeight   int    `json:"active_pane_height"`
 	SecActiveOpen      bool   `json:"sec_active_open"`
 	SecExplorerOpen    bool   `json:"sec_explorer_open"`
@@ -147,9 +148,11 @@ type Preferences struct {
 	ThemeID             string `json:"theme_id"`              // "light" (default) | "dark" | "custom:<slug>"
 	ThemeWallpaperScope string `json:"theme_wallpaper_scope"` // "global" | "sidebar"
 	ThemeWallpaperBlur  int    `json:"theme_wallpaper_blur"`  // 0..24 px
-	ThemeWallpaperDim   int    `json:"theme_wallpaper_dim"`   // 0..85 %
-	ThemeSurfaceOpacity int    `json:"theme_surface_opacity"` // 35..100 % (when wallpaper is active)
+	ThemeWallpaperDim   int             `json:"theme_wallpaper_dim"`       // 0..85 %
+	ThemeSurfaceOpacity int             `json:"theme_surface_opacity"`     // 35..100 % (when wallpaper is active)
+	SidebarModules      map[string]bool `json:"sidebar_modules,omitempty"` // Per-module visibility overrides for optional sidebar/toolbar modules
 	ProPreferences
+	StreamerPreferences
 }
 
 func DefaultSpeedPresets() []float64 {
@@ -202,6 +205,7 @@ func DefaultPreferences() Preferences {
 		WindowMaximized:    false,
 		SidebarWidth:       244,
 		SidebarCollapsed:   false,
+		HomeLayout:         "launchpad",
 		ActivePaneHeight:   164,
 		SecActiveOpen:      true,
 		SecExplorerOpen:    true,
@@ -241,7 +245,8 @@ func DefaultPreferences() Preferences {
 		ThemeWallpaperBlur:  0,
 		ThemeWallpaperDim:   25,
 		ThemeSurfaceOpacity: 86,
-		ProPreferences:     defaultProPreferences(),
+		ProPreferences:      defaultProPreferences(),
+		StreamerPreferences: defaultStreamerPreferences(),
 	}
 }
 
@@ -723,6 +728,7 @@ func normalizePreferences(p Preferences) Preferences {
 	if p.SidebarWidth < 175 || p.SidebarWidth > 420 {
 		p.SidebarWidth = def.SidebarWidth
 	}
+	p.HomeLayout = NormalizeHomeLayout(p.HomeLayout)
 	if p.ActivePaneHeight < 60 || p.ActivePaneHeight > 600 {
 		p.ActivePaneHeight = def.ActivePaneHeight
 	}
@@ -787,7 +793,79 @@ func normalizePreferences(p Preferences) Preferences {
 	} else if p.ThemeSurfaceOpacity > 100 {
 		p.ThemeSurfaceOpacity = 100
 	}
-	return normalizeProPreferences(p)
+	p.SidebarModules = NormalizeSidebarModules(p.SidebarModules)
+	return normalizeStreamerPreferences(normalizeProPreferences(p))
+}
+
+// NormalizeSidebarModules cleans and bounds the optional workbench module visibility map.
+// Only lowercase ASCII identifier keys ([a-z0-9_-], max 40 chars, up to 64 entries) are kept.
+func NormalizeSidebarModules(in map[string]bool) map[string]bool {
+	if len(in) == 0 {
+		return nil
+	}
+	const maxEntries = 64
+	keys := make([]string, 0, len(in))
+	cleaned := make(map[string]bool, len(in))
+	for rawKey, val := range in {
+		k := strings.ToLower(strings.TrimSpace(rawKey))
+		if !isValidSidebarModuleKey(k) {
+			continue
+		}
+		if _, dup := cleaned[k]; !dup {
+			keys = append(keys, k)
+		}
+		cleaned[k] = val
+	}
+	if len(cleaned) == 0 {
+		return nil
+	}
+	if len(keys) <= maxEntries {
+		return cleaned
+	}
+	sort.Strings(keys)
+	bounded := make(map[string]bool, maxEntries)
+	for _, k := range keys[:maxEntries] {
+		bounded[k] = cleaned[k]
+	}
+	return bounded
+}
+
+func isValidSidebarModuleKey(k string) bool {
+	if len(k) == 0 || len(k) > 40 {
+		return false
+	}
+	for i := 0; i < len(k); i++ {
+		c := k[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func clonePreferences(p Preferences) Preferences {
+	p.SpeedPresets = append([]float64(nil), p.SpeedPresets...)
+	p.PowerTableMethods = append([]string(nil), p.PowerTableMethods...)
+	if len(p.SidebarModules) > 0 {
+		cp := make(map[string]bool, len(p.SidebarModules))
+		for k, v := range p.SidebarModules {
+			cp[k] = v
+		}
+		p.SidebarModules = cp
+	} else {
+		p.SidebarModules = nil
+	}
+	return cloneStreamerPreferences(p)
+}
+
+// NormalizeHomeLayout normalizes the 0-session home layout mode ("launchpad" | "sidebar").
+func NormalizeHomeLayout(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "sidebar":
+		return "sidebar"
+	default:
+		return "launchpad"
+	}
 }
 
 // NormalizeBackgroundSyncMode normalizes the 3-tier background sync mode ("off" | "smart" | "always").
@@ -958,9 +1036,7 @@ func (s *Store) Snapshot() Snapshot {
 		return accs[i].SortOrder < accs[j].SortOrder
 	})
 
-	prefsCopy := s.data.Preferences
-	prefsCopy.SpeedPresets = append([]float64(nil), s.data.Preferences.SpeedPresets...)
-	prefsCopy.PowerTableMethods = append([]string(nil), s.data.Preferences.PowerTableMethods...)
+	prefsCopy := clonePreferences(s.data.Preferences)
 
 	return Snapshot{
 		CatalogRev:  s.catalogRev,
@@ -975,10 +1051,7 @@ func (s *Store) Snapshot() Snapshot {
 func (s *Store) Preferences() Preferences {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	p := s.data.Preferences
-	p.SpeedPresets = append([]float64(nil), s.data.Preferences.SpeedPresets...)
-	p.PowerTableMethods = append([]string(nil), s.data.Preferences.PowerTableMethods...)
-	return p
+	return clonePreferences(s.data.Preferences)
 }
 
 func guideMask(p Preferences) int {
@@ -995,7 +1068,7 @@ func guideMask(p Preferences) int {
 func (s *Store) UpdatePreferences(fn func(p *Preferences)) (Preferences, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	p := s.data.Preferences
+	p := clonePreferences(s.data.Preferences)
 	fn(&p)
 	p = normalizePreferences(p)
 	s.data.Preferences = p
@@ -1003,9 +1076,9 @@ func (s *Store) UpdatePreferences(fn func(p *Preferences)) (Preferences, error) 
 		s.data.GuidesHotkeyMask = mask
 	}
 	if err := s.saveLocked(); err != nil {
-		return p, err
+		return clonePreferences(p), err
 	}
-	return p, nil
+	return clonePreferences(p), nil
 }
 
 // ToggleGuidesByHotkey acts as a master switch for all battle guide overlays (horizontal distance and/or
@@ -1014,7 +1087,7 @@ func (s *Store) UpdatePreferences(fn func(p *Preferences)) (Preferences, error) 
 func (s *Store) ToggleGuidesByHotkey() (Preferences, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	p := s.data.Preferences
+	p := clonePreferences(s.data.Preferences)
 	if mask := guideMask(p); mask != 0 {
 		s.data.GuidesHotkeyMask = mask
 		p.GuidesEnabled = false
@@ -1030,9 +1103,9 @@ func (s *Store) ToggleGuidesByHotkey() (Preferences, error) {
 	p = normalizePreferences(p)
 	s.data.Preferences = p
 	if err := s.saveLocked(); err != nil {
-		return p, err
+		return clonePreferences(p), err
 	}
-	return p, nil
+	return clonePreferences(p), nil
 }
 
 func normalizeGroupServerKey(chOpt protocol.ChannelOption, serverKey string) (string, error) {

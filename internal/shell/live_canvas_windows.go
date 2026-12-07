@@ -27,11 +27,12 @@ const (
 	liveCanvasWindowClass = "DDTHubLiveCanvasWindow"
 	liveCanvasWindowTitle = "直播画布"
 
-	liveCanvasHeaderSize = 1024
-	liveCanvasMaxW       = 1500
-	liveCanvasMaxH       = 900
-	liveCanvasSlotBytes  = liveCanvasMaxW * liveCanvasMaxH * 4
-	liveCanvasTotalSize  = liveCanvasHeaderSize + liveCanvasSlotBytes*2
+	liveCanvasHeaderSize  = 1024
+	liveCanvasMaxW        = 1500
+	liveCanvasMaxH        = 900
+	liveCanvasSlotBytes   = liveCanvasMaxW * liveCanvasMaxH * 4
+	liveCanvasOverlaySize = 32768
+	liveCanvasTotalSize   = liveCanvasHeaderSize + liveCanvasSlotBytes*2 + liveCanvasOverlaySize
 
 	liveCanvasPageRW      = 0x04
 	liveCanvasMapAllAcc   = 0x000F001F
@@ -335,8 +336,10 @@ type liveCanvasHeader struct {
 	FrameSeq      uint64
 	CanvasHWND    uint64
 	CanvasReady   int32
-	StatusLen   int32
-	StatusUTF8  [192]byte
+	StatusLen     int32
+	StatusUTF8    [192]byte
+	PVPOverlaySeq uint64
+	PVPOverlayLen int32
 
 	// Isolated capture target & supervisor control (written by main shell -> read by --live-canvas)
 	TargetHWND        uint64
@@ -450,6 +453,20 @@ func (c *liveCanvasChannel) Close() {
 func (c *liveCanvasChannel) slotBytes(slot uint32) []byte {
 	off := uintptr(liveCanvasHeaderSize) + uintptr(slot&1)*uintptr(liveCanvasSlotBytes)
 	return unsafe.Slice((*byte)(unsafe.Add(wgcNativePtr(c.base), off)), liveCanvasSlotBytes)
+}
+
+func (c *liveCanvasChannel) pvpOverlayBytes() []byte {
+	off := uintptr(liveCanvasHeaderSize) + uintptr(liveCanvasSlotBytes*2)
+	return unsafe.Slice((*byte)(unsafe.Add(wgcNativePtr(c.base), off)), liveCanvasOverlaySize)
+}
+
+func (c *liveCanvasChannel) wakeLocked() {
+	if c.hdr == nil {
+		return
+	}
+	if hw := uintptr(atomic.LoadUint64(&c.hdr.CanvasHWND)); hw != 0 {
+		procPostMessageW.Call(hw, wmLiveCanvasWake, 0, 0)
+	}
 }
 
 func (c *liveCanvasChannel) RequestShutdown() {
@@ -937,6 +954,7 @@ type liveCanvasApp struct {
 	curHandleNow   uintptr
 	curScaleNow    float64
 	lastStatusText string
+	pvp            liveCanvasPVPState
 }
 
 var gLiveCanvasApp *liveCanvasApp
@@ -1093,6 +1111,7 @@ func RunLiveCanvas(shmName string, parentPID int) int {
 
 	procSetTimerLC.Call(hwnd, liveCanvasTimerID, liveCanvasTimerMS, 0)
 	defer procKillTimerLC.Call(hwnd, liveCanvasTimerID)
+	defer app.closePVPOverlay()
 
 	var m msg
 	for {
@@ -1313,6 +1332,9 @@ func (a *liveCanvasApp) tick() {
 		a.lastFrameSeq = fSeq
 		needPaint = true
 	}
+	if a.pollPVPOverlay() {
+		needPaint = true
+	}
 
 	shown, tx, ty, hCur, sc := a.sampleCursorState()
 	a.curShowNow = shown
@@ -1395,6 +1417,7 @@ func (a *liveCanvasApp) paintToDC(hdc uintptr) {
 	})
 
 	if painted {
+		a.drawPVPOverlay(memDC, dstRC)
 		if a.curShowNow {
 			a.cursor.Draw(memDC, int(dstRC.Left)+a.curTipX, int(dstRC.Top)+a.curTipY, a.curHandleNow, a.curScaleNow)
 		}

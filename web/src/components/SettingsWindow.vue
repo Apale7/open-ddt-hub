@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import Icon from './Icon.vue'
+import { StreamerSettingsSection } from '../edition/streamer'
+import ModulesSettingsTab from './ModulesSettingsTab.vue'
 import ThemeSettingsTab from './ThemeSettingsTab.vue'
 import { api } from '../api'
 import { edition } from '../edition'
@@ -11,11 +13,12 @@ import { DEFAULT_SPEED_PRESETS, getSpeedPresetHotkeyConflicts } from '../utils/s
 
 type SettingsTab = string
 
-type NavItem = { key: SettingsTab; label: string; icon: 'monitor' | 'palette' | 'ruler' | 'keyboard' | 'crown' | 'folder-open' }
+type NavItem = { key: SettingsTab; label: string; icon: 'monitor' | 'grid' | 'palette' | 'ruler' | 'keyboard' | 'crown' | 'folder-open' }
 
 const NAV_ITEMS = computed<NavItem[]>(() => {
   const base: NavItem[] = [
     { key: 'general', label: '常规与画面', icon: 'monitor' },
+    { key: 'modules', label: '功能模块', icon: 'grid' },
     { key: 'appearance', label: '外观与主题', icon: 'palette' },
     { key: 'measure', label: '测量辅助', icon: 'ruler' },
     { key: 'hotkeys', label: '快捷键', icon: 'keyboard' },
@@ -1046,6 +1049,51 @@ async function onExportErrorLog() {
             </button>
           </div>
 
+          <div class="pt-3 border-t border-[var(--ddt-border)] space-y-2">
+            <div class="flex items-center justify-between">
+              <div>
+                <div class="font-medium text-[var(--ddt-text-primary)]">未登录账号时的主页样式</div>
+                <div class="text-[11px] text-[var(--ddt-text-muted)]">决定启动软件或关闭全部已登录账号后主窗口的展示形态</div>
+              </div>
+              <span class="text-[11px] text-[var(--ddt-accent)] shrink-0">实时热切生效</span>
+            </div>
+            <div class="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                class="p-2.5 rounded-[var(--ddt-radius-md)] border text-left transition cursor-pointer"
+                :class="
+                  (prefs?.home_layout || 'launchpad') === 'launchpad'
+                    ? 'bg-[var(--ddt-accent-soft)] border-[var(--ddt-accent)] text-[var(--ddt-text-on-active)]'
+                    : 'bg-[var(--ddt-bg-subtle)] border-[var(--ddt-border)] text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card)]'
+                "
+                @click="patchPref({ home_layout: 'launchpad' }, '已切换为「网格主页」')"
+              >
+                <div class="font-medium flex items-center justify-between">
+                  <span>网格主页（默认）</span>
+                  <Icon v-if="(prefs?.home_layout || 'launchpad') === 'launchpad'" name="check" :size="13" class="text-[var(--ddt-accent)]" />
+                </div>
+                <div class="text-[11px] text-[var(--ddt-text-muted)] mt-0.5">全窗口卡片网格展示全部分组，便于多号检索与批量操作</div>
+              </button>
+
+              <button
+                type="button"
+                class="p-2.5 rounded-[var(--ddt-radius-md)] border text-left transition cursor-pointer"
+                :class="
+                  prefs?.home_layout === 'sidebar'
+                    ? 'bg-[var(--ddt-accent-soft)] border-[var(--ddt-accent)] text-[var(--ddt-text-on-active)]'
+                    : 'bg-[var(--ddt-bg-subtle)] border-[var(--ddt-border)] text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card)]'
+                "
+                @click="patchPref({ home_layout: 'sidebar' }, '已切换为「经典侧栏列表」')"
+              >
+                <div class="font-medium flex items-center justify-between">
+                  <span>经典侧栏列表</span>
+                  <Icon v-if="prefs?.home_layout === 'sidebar'" name="check" :size="13" class="text-[var(--ddt-accent)]" />
+                </div>
+                <div class="text-[11px] text-[var(--ddt-text-muted)] mt-0.5">始终保持左侧账号列表，未登录时右侧为空白画布（无 Flash 窗口）</div>
+              </button>
+            </div>
+          </div>
+
           <div class="pt-2 border-t border-[var(--ddt-border)] space-y-3">
             <label class="flex items-center justify-between cursor-pointer">
               <div>
@@ -1168,6 +1216,14 @@ async function onExportErrorLog() {
           </div>
         </section>
       </div>
+
+      <!-- ==================== 1a. 功能模块 ==================== -->
+      <ModulesSettingsTab
+        v-else-if="activeTab === 'modules'"
+        :state="state"
+        @notify="notify"
+        @select-tab="selectTab"
+      />
 
       <!-- ==================== 1b. 外观与主题 ==================== -->
       <ThemeSettingsTab v-else-if="activeTab === 'appearance'" :state="state" @notify="notify" />
@@ -1482,6 +1538,8 @@ async function onExportErrorLog() {
             />
           </label>
         </section>
+
+        <StreamerSettingsSection :state="state" @patch="patchPref" />
       </div>
 
       <!-- ==================== 3. 快捷键 ==================== -->

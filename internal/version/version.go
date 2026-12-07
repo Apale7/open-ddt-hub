@@ -22,6 +22,14 @@ func Display() string {
 	return "v" + Current()
 }
 
+// DisplayWithChannel returns the display version with channel tag when running a dedicated channel build.
+func DisplayWithChannel() string {
+	if StreamerEdition {
+		return Display() + " · 主播版"
+	}
+	return Display()
+}
+
 // Normalize strips surrounding whitespace and an optional leading "v"/"V".
 func Normalize(raw string) string {
 	s := strings.TrimSpace(raw)

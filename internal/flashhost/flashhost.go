@@ -133,6 +133,7 @@ var (
 	procShowWindow         = modUser32.NewProc("ShowWindow")
 	procUpdateWindow       = modUser32.NewProc("UpdateWindow")
 	procDefWindowProcW     = modUser32.NewProc("DefWindowProcW")
+	procCallWindowProcW    = modUser32.NewProc("CallWindowProcW")
 	procGetMessageW        = modUser32.NewProc("GetMessageW")
 	procTranslateMessage   = modUser32.NewProc("TranslateMessage")
 	procDispatchMessageW   = modUser32.NewProc("DispatchMessageW")
@@ -222,6 +223,7 @@ const (
 	idcArrow           = 32512
 	gwlStyle           = ^uintptr(15) // -16
 	gwlExStyle         = ^uintptr(19) // -20
+	gwlpWndProc        = ^uintptr(3)  // -4
 	swpNoSize          = 0x0001
 	swpNoMove          = 0x0002
 	swpNoZOrder        = 0x0004
@@ -243,11 +245,16 @@ const (
 	wmSize        = 0x0005
 	wmActivate    = 0x0006
 	wmSetFocus    = 0x0007
-	wmClose       = 0x0010
-	wmTimer       = 0x0113
-	wmMouseMove   = 0x0200
-	wmLButtonDown = 0x0201
-	wmLButtonUp   = 0x0202
+	wmClose         = 0x0010
+	wmContextMenu   = 0x007B
+	wmNcDestroy     = 0x0082
+	wmTimer         = 0x0113
+	wmMouseMove     = 0x0200
+	wmLButtonDown   = 0x0201
+	wmLButtonUp     = 0x0202
+	wmRButtonDown   = 0x0204
+	wmRButtonUp     = 0x0205
+	wmRButtonDblClk = 0x0206
 	wmDpiChanged  = 0x02E0
 	mkLButton     = 0x0001
 	wmApp           = 0x8000
@@ -471,6 +478,9 @@ var (
 	gVtInPlaceFrame vtblInPlaceFrame
 	gVtDispatch     vtblDispatch
 	gWndProcCB      uintptr
+	gFlashChildCB   uintptr
+	gFlashChildOnce sync.Once
+	gFlashChildOrig sync.Map // childHWND -> original WndProc uintptr
 
 	gHostSeq  atomic.Uintptr
 	gHosts    sync.Map // hostID (uintptr) -> *Host
@@ -1179,6 +1189,7 @@ func (h *Host) resizeFlashToClient() {
 	if h.hwnd == 0 || h.inPlace == 0 || h.scaleHealing {
 		return
 	}
+	h.installFlashRightClickBlockOnUI()
 	var rc rect
 	procGetClientRect.Call(h.hwnd, uintptr(unsafe.Pointer(&rc)))
 	stageRC := rc
@@ -1450,6 +1461,9 @@ func flashHostWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 
 	case wmDDTClose:
 		procDestroyWindow.Call(hwnd)
+		return 0
+
+	case wmContextMenu, wmRButtonDown, wmRButtonUp, wmRButtonDblClk:
 		return 0
 
 	case wmClose:
@@ -2072,6 +2086,7 @@ func (h *Host) initOnUIThread(absOCX string, cfg Config) error {
 	h.extendFastScaleGuardOnUI(scaleGuardBootWindow)
 
 	comCall(h.oleObj, 0, uintptr(unsafe.Pointer(&iidIOleInPlaceObject)), uintptr(unsafe.Pointer(&h.inPlace)))
+	h.installFlashRightClickBlockOnUI()
 	h.resizeFlashToClient()
 
 	if cfg.InitialMuted {
@@ -2261,6 +2276,57 @@ func (h *Host) HideOffscreen() {
 		0, 0, 0, 0, 0,
 		swpNoMove|swpNoSize|swpNoZOrder|swpNoActivate|swpHideWindow|swpAsyncWindowPos,
 	)
+}
+
+// installFlashRightClickBlockOnUI subclasses the embedded Flash ActiveX child window
+// to suppress the native Adobe Flash Player right-click menu across the entire game canvas
+// without affecting left clicks, dragging, keyboard shortcuts, or IME input.
+func (h *Host) installFlashRightClickBlockOnUI() {
+	if h == nil || h.hwnd == 0 {
+		return
+	}
+	var child uintptr
+	if h.inPlace != 0 {
+		comCall(h.inPlace, 3, uintptr(unsafe.Pointer(&child))) // IOleWindow::GetWindow
+	}
+	if child == 0 {
+		child, _, _ = procGetWindow.Call(h.hwnd, gwChild)
+	}
+	if child == 0 || child == h.hwnd {
+		return
+	}
+	gFlashChildOnce.Do(func() {
+		gFlashChildCB = syscall.NewCallback(flashChildWndProc)
+	})
+	curProc, _, _ := procGetWindowLongPtrW.Call(child, gwlpWndProc)
+	if curProc == 0 || curProc == gFlashChildCB {
+		return
+	}
+	prev, _, _ := procSetWindowLongPtrW.Call(child, gwlpWndProc, gFlashChildCB)
+	if prev != 0 && prev != gFlashChildCB {
+		gFlashChildOrig.Store(child, prev)
+	}
+}
+
+func flashChildWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
+	switch msg {
+	case wmRButtonDown, wmRButtonUp, wmRButtonDblClk, wmContextMenu:
+		// Suppress Flash native context menu completely across the game stage.
+		return 0
+	case wmNcDestroy:
+		if raw, ok := gFlashChildOrig.LoadAndDelete(hwnd); ok {
+			orig := raw.(uintptr)
+			procSetWindowLongPtrW.Call(hwnd, gwlpWndProc, orig)
+			r, _, _ := procCallWindowProcW.Call(orig, hwnd, msg, wParam, lParam)
+			return r
+		}
+	}
+	if raw, ok := gFlashChildOrig.Load(hwnd); ok {
+		r, _, _ := procCallWindowProcW.Call(raw.(uintptr), hwnd, msg, wParam, lParam)
+		return r
+	}
+	r, _, _ := procDefWindowProcW.Call(hwnd, msg, wParam, lParam)
+	return r
 }
 
 // FlashChildHWND returns the embedded Flash ActiveX child window handle (for forwarding mouse/keyboard/IME input).

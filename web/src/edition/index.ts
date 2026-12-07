@@ -1,5 +1,6 @@
 import type { Component } from 'vue'
 import type { AppState, ChannelOption, ClassicServerOption } from '../types'
+import type { WorkbenchModuleDef } from '../utils/workbenchModules'
 
 export interface EditionConfig {
   appName: string
@@ -7,7 +8,8 @@ export interface EditionConfig {
   runtimeSubtitle: string
   runtimeAutoOptionLabel: string
   extraDrawerTitle: string
-  extraSettingsTabs: Array<{ key: string; label: string; icon: 'monitor' | 'ruler' | 'keyboard' | 'crown' | 'folder-open'; insertBefore?: string }>
+  extraSettingsTabs: Array<{ key: string; label: string; icon: 'monitor' | 'grid' | 'ruler' | 'keyboard' | 'crown' | 'folder-open'; insertBefore?: string }>
+  extraWorkbenchModules: WorkbenchModuleDef[]
   buildFallbackChannels: (servers4399: ClassicServerOption[]) => ChannelOption[]
   trackPV: (view: string) => void
   settingsButtonTitle: (state: AppState | null, fallback: string) => string
@@ -32,6 +34,7 @@ export const edition: EditionConfig = {
   runtimeAutoOptionLabel: '自动选择（优先本地导入，默认复用系统 Flash）',
   extraDrawerTitle: '',
   extraSettingsTabs: [],
+  extraWorkbenchModules: [],
   buildFallbackChannels: (servers4399: ClassicServerOption[]) => [
     {
       id: '7road_classic',

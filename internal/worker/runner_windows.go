@@ -67,6 +67,7 @@ type WorkerReport struct {
 	TurnCountdown     int    `json:"turn_countdown,omitempty"`     // initial seconds for this turn
 	TurnDeadlineMs    int64  `json:"turn_deadline_ms,omitempty"`   // unix ms deadline for local UI countdown
 	ProWorkerReport
+	StreamerWorkerReport
 }
 
 func fillReportTurnFields(rep *WorkerReport, r protocol.RoomState) {
@@ -224,6 +225,8 @@ func RunWorker(shmName, reportURL, authToken string) int {
 	var movieSettled atomic.Bool
 	roomTracker := protocol.NewRoomTracker()
 	labyrinthTracker := protocol.NewLabyrinthTracker()
+	pvpBridge := startWorkerPVPBridge(sendReport)
+	defer pvpBridge.Close()
 	extObs := startWorkerExtObserver(bridge, authToken, sendReport)
 	defer extObs.Close()
 	turnFallback := newFlashCallTurnFallback()
@@ -242,6 +245,7 @@ func RunWorker(shmName, reportURL, authToken string) int {
 		for ev := range evCh {
 			now := time.Now()
 			extObs.Observe(ev)
+			pvpBridge.Observe(ev)
 			roomSt, roomChanged := roomTracker.HandleEvent(ev)
 			labSt, labChanged := labyrinthTracker.HandleEvent(ev)
 			var labPtr *protocol.LabyrinthState

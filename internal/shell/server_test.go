@@ -197,6 +197,7 @@ func TestShellServerAPIEndToEnd(t *testing.T) {
 type countingHooks struct {
 	sessionUpdatedCount int
 	focusStageCount     int
+	visualChangedCount  int
 	openedBrowsers      []ChannelBrowserRequest
 	reloadedBrowsers    []string
 	closedBrowsers      []string
@@ -211,7 +212,7 @@ func (h *countingHooks) OnActiveChannelChanged(_ *worker.FrameChannel, _ *Sessio
 }
 func (h *countingHooks) OnSessionStateUpdated()                                    { h.sessionUpdatedCount++ }
 func (h *countingHooks) OnSidebarLayoutChanged(int, bool)                          {}
-func (h *countingHooks) OnVisualPrefsChanged()                                     {}
+func (h *countingHooks) OnVisualPrefsChanged()                                     { h.visualChangedCount++ }
 func (h *countingHooks) OnThemeChanged(theme.State)                                {}
 func (h *countingHooks) OnLiveCaptureFrame()                                       {}
 func (h *countingHooks) OnLiveCaptureConfigChanged()                               {}
@@ -2528,5 +2529,125 @@ func TestSessionErrorSanitizesSensitiveQueryParams(t *testing.T) {
 	gotBrowserErr := snap.Sessions[0].Error
 	if strings.Contains(gotBrowserErr, "super_secret_tok_777") || strings.Contains(gotBrowserErr, "Bob") {
 		t.Fatalf("FailBrowserLogin leaked sensitive info: %s", gotBrowserErr)
+	}
+}
+
+func TestSidebarModulesPreferencesMergePatch(t *testing.T) {
+	dir := t.TempDir()
+	store, err := account.OpenStore(filepath.Join(dir, "store.json"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	mgr, err := NewManager(store)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	srv, err := StartServer(mgr, nil)
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+
+	// 1. Hide speed and labyrinth modules.
+	resp1, err := http.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"sidebar_modules":{"speed":false,"labyrinth":false}}`))
+	if err != nil || resp1.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/preferences #1 failed: err=%v resp=%v", err, resp1)
+	}
+	var prefs1 account.Preferences
+	_ = json.NewDecoder(resp1.Body).Decode(&prefs1)
+	_ = resp1.Body.Close()
+	if prefs1.SidebarModules["speed"] != false || prefs1.SidebarModules["labyrinth"] != false {
+		t.Fatalf("unexpected sidebar_modules after patch #1: %+v", prefs1.SidebarModules)
+	}
+
+	// 2. Patch a different module key (flash_quality) — previous overrides must be preserved (merge patch).
+	resp2, err := http.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"sidebar_modules":{"flash_quality":false,"speed":true}}`))
+	if err != nil || resp2.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/preferences #2 failed: err=%v resp=%v", err, resp2)
+	}
+	var prefs2 account.Preferences
+	_ = json.NewDecoder(resp2.Body).Decode(&prefs2)
+	_ = resp2.Body.Close()
+	if !prefs2.SidebarModules["speed"] || prefs2.SidebarModules["labyrinth"] != false || prefs2.SidebarModules["flash_quality"] != false {
+		t.Fatalf("expected merge patch to preserve labyrinth=false while updating speed/flash_quality, got: %+v", prefs2.SidebarModules)
+	}
+
+	// 3. Verify GET /api/state reflects merged preferences.
+	stResp, err := http.Get(srv.URL() + "/api/state")
+	if err != nil || stResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/state failed: err=%v resp=%v", err, stResp)
+	}
+	var state AppState
+	_ = json.NewDecoder(stResp.Body).Decode(&state)
+	_ = stResp.Body.Close()
+	if state.Preferences.SidebarModules["labyrinth"] != false || state.Preferences.SidebarModules["flash_quality"] != false || !state.Preferences.SidebarModules["speed"] {
+		t.Fatalf("GET /api/state sidebar_modules mismatch: %+v", state.Preferences.SidebarModules)
+	}
+}
+
+func TestHomeLayoutPreferencesAPIAndWindowDecision(t *testing.T) {
+	dir := t.TempDir()
+	store, err := account.OpenStore(filepath.Join(dir, "store.json"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	mgr, err := NewManager(store)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	hooks := &countingHooks{}
+	mgr.SetHooks(hooks)
+
+	srv, err := StartServer(mgr, nil)
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+
+	w := &Window{mgr: mgr}
+	if !w.shouldUseLaunchpad() {
+		t.Fatalf("expected default 0-session shouldUseLaunchpad=true")
+	}
+
+	// Switch to classic sidebar layout when 0 sessions are running.
+	resp, err := http.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"home_layout":"sidebar"}`))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/preferences sidebar failed: err=%v resp=%v", err, resp)
+	}
+	var got account.Preferences
+	_ = json.NewDecoder(resp.Body).Decode(&got)
+	_ = resp.Body.Close()
+	if got.HomeLayout != "sidebar" {
+		t.Fatalf("expected home_layout=sidebar, got %q", got.HomeLayout)
+	}
+	if hooks.visualChangedCount == 0 {
+		t.Fatalf("expected updating home_layout to notify visual prefs change immediately")
+	}
+	if w.shouldUseLaunchpad() {
+		t.Fatalf("expected 0-session shouldUseLaunchpad=false when home_layout=sidebar")
+	}
+
+	// Reject invalid values.
+	badResp, err := http.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"home_layout":"invalid"}`))
+	if err != nil {
+		t.Fatalf("POST invalid home_layout error: %v", err)
+	}
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid home_layout, got %d", badResp.StatusCode)
+	}
+
+	// Switch back to launchpad.
+	resp2, err := http.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"home_layout":"launchpad"}`))
+	if err != nil || resp2.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/preferences launchpad failed: err=%v resp=%v", err, resp2)
+	}
+	_ = resp2.Body.Close()
+	if !w.shouldUseLaunchpad() {
+		t.Fatalf("expected 0-session shouldUseLaunchpad=true after switching back to launchpad")
 	}
 }

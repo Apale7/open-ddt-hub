@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import Icon from './components/Icon.vue'
+import { StreamerSidebarButton, streamerWorkbenchModules } from './edition/streamer'
 import SpeedControl from './components/SpeedControl.vue'
 import PowerTable from './components/PowerTable.vue'
 import TangoImportPanel from './components/TangoImportPanel.vue'
@@ -12,6 +13,13 @@ import type { AccountView, AppState, ChannelOption, ClassicServerOption, FlashQu
 import { accountLabel, buildFourCharStamp } from './utils/stamp'
 import { parseBatchAccounts, parseQuickAccount } from './utils/parseAccount'
 import { formatSpeedChip } from './utils/speed'
+import {
+  buildModuleVisibilityPatch,
+  isCoreModuleVisible,
+  isWorkbenchModuleVisible,
+  resolveAllWorkbenchModules,
+  type WorkbenchModuleDef,
+} from './utils/workbenchModules'
 import { useDragReorder } from './composables/useDragReorder'
 
 const SAFE_LAUNCH_GROUP_LIMIT = 8
@@ -121,6 +129,18 @@ const sessCtxMenu = ref<{
   session: null,
 })
 
+const footerCtxMenu = ref<{
+  visible: boolean
+  x: number
+  y: number
+  width: number
+}>({
+  visible: false,
+  x: 0,
+  y: 0,
+  width: 176,
+})
+
 // Two-click inline delete confirmation
 const confirmDeleteKey = ref('')
 let confirmTimer: number | undefined
@@ -157,6 +177,9 @@ function closeContextMenu() {
   }
   if (sessCtxMenu.value.visible) {
     sessCtxMenu.value.visible = false
+  }
+  if (footerCtxMenu.value.visible) {
+    footerCtxMenu.value.visible = false
   }
 }
 
@@ -260,7 +283,7 @@ function onGlobalKeydown(ev: KeyboardEvent) {
       launchGroupConfirm.value = null
       return
     }
-    if (ctxMenu.value.visible || sessCtxMenu.value.visible) {
+    if (ctxMenu.value.visible || sessCtxMenu.value.visible || footerCtxMenu.value.visible) {
       closeContextMenu()
       return
     }
@@ -283,8 +306,9 @@ onMounted(async () => {
     const s = await api.getState()
     applyIncomingState(s)
     localPaneHeight.value = s.preferences.active_pane_height || 164
+    const initLaunchpad = s.sessions.length === 0 && (s.preferences.home_layout || 'launchpad') !== 'sidebar'
     const viewName =
-      s.sessions.length === 0
+      initLaunchpad
         ? 'launchpad'
         : s.preferences.sidebar_collapsed || rootWidth.value < 100
           ? 'sidebar_collapsed'
@@ -359,7 +383,23 @@ async function onCancelThemePreview() {
 }
 
 const prefs = computed(() => state.value?.preferences)
-const isLaunchpad = computed(() => (state.value ? state.value.sessions.length === 0 : rootWidth.value > 450))
+const allWorkbenchModules = computed<WorkbenchModuleDef[]>(() =>
+  resolveAllWorkbenchModules(edition.extraWorkbenchModules, streamerWorkbenchModules)
+)
+const showSpeedModule = computed(() => isCoreModuleVisible(prefs.value, 'speed'))
+const showPowerTableModule = computed(() => isCoreModuleVisible(prefs.value, 'power_table'))
+const showLabyrinthModule = computed(() => isCoreModuleVisible(prefs.value, 'labyrinth'))
+const showFlashQualityModule = computed(() => isCoreModuleVisible(prefs.value, 'flash_quality'))
+const showWindowPresetModule = computed(() => isCoreModuleVisible(prefs.value, 'window_preset'))
+const hasAnyVisibleSidebarFooterTool = computed(() =>
+  allWorkbenchModules.value.some(
+    (mod) => mod.group === 'toolbar' && isWorkbenchModuleVisible(prefs.value, mod)
+  )
+)
+const isLaunchpad = computed(() => {
+  if (!state.value) return rootWidth.value > 450
+  return state.value.sessions.length === 0 && (state.value.preferences.home_layout || 'launchpad') !== 'sidebar'
+})
 const isCollapsed = computed(() => {
   if (!state.value || isLaunchpad.value) return false
   return state.value.preferences.sidebar_collapsed || rootWidth.value < 100
@@ -1465,6 +1505,7 @@ async function onToggleLiveCaptureLock(s: SessionView) {
 
 function openSessionContextMenu(ev: MouseEvent, s: SessionView) {
   ctxMenu.value.visible = false
+  footerCtxMenu.value.visible = false
   const menuW = 160
   const hasLiveAction = s.stage !== 'browser_login' && (state.value?.live_capture?.supported ?? true)
   const menuH =
@@ -1543,7 +1584,43 @@ function onExplorerKeydown(ev: KeyboardEvent) {
   }
 }
 
+function openFooterContextMenu(ev: MouseEvent) {
+  if (ev.target instanceof HTMLElement && ev.target.closest('input, textarea')) {
+    return
+  }
+  ev.preventDefault()
+  if (isCollapsed.value) {
+    closeContextMenu()
+    void openSettings('modules')
+    return
+  }
+  ctxMenu.value.visible = false
+  sessCtxMenu.value.visible = false
+  const menuW = Math.min(176, Math.max(140, window.innerWidth - 8))
+  const menuH = 34 + allWorkbenchModules.value.length * 28 + 38
+  const x = Math.max(4, Math.min(window.innerWidth - menuW - 4, ev.clientX))
+  const preferTop = ev.clientY - menuH
+  const y = Math.max(4, Math.min(window.innerHeight - menuH - 4, preferTop >= 4 ? preferTop : ev.clientY))
+  footerCtxMenu.value = {
+    visible: true,
+    x,
+    y,
+    width: menuW,
+  }
+}
+
+async function onToggleWorkbenchModule(mod: WorkbenchModuleDef) {
+  const next = !isWorkbenchModuleVisible(prefs.value, mod)
+  try {
+    await api.updatePreferences(buildModuleVisibilityPatch(mod, next))
+  } catch (e) {
+    notify((e as Error).message, true)
+  }
+}
+
 function openAccountContextMenu(ev: MouseEvent, acc: AccountView) {
+  sessCtxMenu.value.visible = false
+  footerCtxMenu.value.visible = false
   selectedAccountId.value = acc.id
   const menuW = 160
   const menuH = 132 + (acc.has_secondary_password ? 30 : 0)
@@ -2126,7 +2203,7 @@ function stageDotClass(s: SessionView): string {
         </div>
 
         <!-- Right: Primary Account Actions + Utility Controls -->
-        <div class="flex items-center gap-1.5 shrink-0">
+        <div class="flex items-center gap-1.5 shrink-0" @contextmenu="openFooterContextMenu($event)">
           <button
             type="button"
             data-ddt-guard="keep"
@@ -2168,6 +2245,7 @@ function stageDotClass(s: SessionView): string {
           />
 
           <select
+            v-if="showFlashQualityModule"
             :value="prefs?.flash_quality || 'best'"
             class="h-[28px] px-1.5 bg-[var(--ddt-bg-card)] border border-[var(--ddt-border-strong)] rounded-[var(--ddt-radius-sm)] text-[var(--ddt-text-primary)] focus:outline-none cursor-pointer"
             title="Flash 渲染画质（实时生效）"
@@ -2180,6 +2258,7 @@ function stageDotClass(s: SessionView): string {
           </select>
 
           <select
+            v-if="showWindowPresetModule"
             :value="prefs?.window_preset || 'medium'"
             class="h-[28px] px-1.5 bg-[var(--ddt-bg-card)] border border-[var(--ddt-border-strong)] rounded-[var(--ddt-radius-sm)] text-[var(--ddt-text-primary)] focus:outline-none cursor-pointer"
             title="窗口尺寸预设"
@@ -2193,6 +2272,7 @@ function stageDotClass(s: SessionView): string {
           </select>
 
           <button
+            v-if="showPowerTableModule"
             type="button"
             class="h-[28px] px-2 rounded-[var(--ddt-radius-sm)] border flex items-center gap-1 cursor-pointer transition"
             :class="
@@ -2208,6 +2288,7 @@ function stageDotClass(s: SessionView): string {
           </button>
 
           <button
+            v-if="showLabyrinthModule"
             type="button"
             class="relative h-[28px] px-2 rounded-[var(--ddt-radius-sm)] border flex items-center gap-1 cursor-pointer transition"
             :class="
@@ -2221,6 +2302,8 @@ function stageDotClass(s: SessionView): string {
             <Icon name="layers" :size="13" />
             <span>秘境</span>
           </button>
+
+          <StreamerSidebarButton :state="state" variant="launchpad" />
 
           <button
             type="button"
@@ -2891,6 +2974,7 @@ function stageDotClass(s: SessionView): string {
         <div
           data-ddt-part="sidebar-footer"
           class="flex flex-col items-center gap-1.5 pt-2 border-t border-[var(--ddt-border)] w-full shrink-0"
+          @contextmenu="openFooterContextMenu($event)"
         >
           <button
             v-if="activeSession?.has_secondary_password"
@@ -2916,9 +3000,10 @@ function stageDotClass(s: SessionView): string {
             @open-settings="openSettings"
           />
 
-          <SpeedControl :state="state" :collapsed="true" @notify="notify" />
+          <SpeedControl v-if="showSpeedModule" :state="state" :collapsed="true" @notify="notify" />
 
           <button
+            v-if="showPowerTableModule"
             type="button"
             class="w-[40px] h-[26px] rounded-[var(--ddt-radius-sm)] border flex items-center justify-center cursor-pointer transition"
             :class="
@@ -2933,6 +3018,7 @@ function stageDotClass(s: SessionView): string {
           </button>
 
           <button
+            v-if="showLabyrinthModule"
             type="button"
             class="relative w-[40px] h-[26px] rounded-[var(--ddt-radius-sm)] border flex items-center justify-center cursor-pointer transition"
             :class="
@@ -2949,6 +3035,8 @@ function stageDotClass(s: SessionView): string {
               class="absolute top-1 right-1.5 w-[5px] h-[5px] rounded-full bg-[var(--ddt-accent)]"
             />
           </button>
+
+          <StreamerSidebarButton :state="state" variant="rail" />
 
           <button
             data-ddt-guard="keep"
@@ -3086,7 +3174,13 @@ function stageDotClass(s: SessionView): string {
         ref="sessionsRef"
         data-ddt-part="session-list"
         data-ddt-guard="scroll"
-        :style="bothPanesOpen ? { height: `${localPaneHeight}px` } : { flex: '1 1 0%', minHeight: 0 }"
+        :style="
+          bothPanesOpen
+            ? displayedSessions.length === 0
+              ? { height: 'auto' }
+              : { height: `${localPaneHeight}px` }
+            : { flex: '1 1 0%', minHeight: 0 }
+        "
         class="relative z-10 overflow-y-auto thin-scroll py-0.5 border-b border-[var(--ddt-border)]"
       >
         <div v-if="displayedSessions.length === 0" class="ddt-sidebar-muted px-3 py-3 text-[var(--ddt-text-muted)]">暂无运行中账号</div>
@@ -3244,9 +3338,9 @@ function stageDotClass(s: SessionView): string {
         </div>
       </div>
 
-      <!-- Horizontal Drag Sash when both sections are open -->
+      <!-- Horizontal Drag Sash when both sections are open and sessions exist -->
       <div
-        v-if="bothPanesOpen"
+        v-if="bothPanesOpen && displayedSessions.length > 0"
         class="h-sash relative z-20 shrink-0"
         :class="{ dragging: draggingH }"
         title="上下拖拽调整比例"
@@ -3583,15 +3677,23 @@ function stageDotClass(s: SessionView): string {
       />
 
       <!-- Docked Flash Timeline Speed Controller (0.01x ~ 256.0x with magnetic presets & Alt+S) -->
-      <SpeedControl :state="state" :collapsed="false" class="relative z-10" @notify="notify" />
+      <div
+        v-if="showSpeedModule"
+        class="relative z-10 shrink-0"
+        @contextmenu="openFooterContextMenu($event)"
+      >
+        <SpeedControl :state="state" :collapsed="false" @notify="notify" />
+      </div>
 
-      <!-- Slim Bottom Control Strip (High-Frequency Only: Quality, Window Preset, ⚙ Settings) -->
+      <!-- Slim Bottom Control Strip (Modular Optional Controls + Always-On ⚙ Settings) -->
       <div
         data-ddt-part="sidebar-footer"
         class="relative z-10 p-1.5 border-t border-[var(--ddt-border)] bg-[var(--ddt-bg-toolbar)] shrink-0"
+        @contextmenu="openFooterContextMenu($event)"
       >
         <div class="flex items-center gap-1">
           <select
+            v-if="showFlashQualityModule"
             :value="prefs?.flash_quality || 'best'"
             class="w-[54px] shrink-0 px-1 py-1 bg-[var(--ddt-bg-card)] border border-[var(--ddt-border-strong)] rounded-[var(--ddt-radius-sm)] text-[var(--ddt-text-primary)] focus:outline-none cursor-pointer"
             title="Flash 渲染画质（实时生效）"
@@ -3604,6 +3706,7 @@ function stageDotClass(s: SessionView): string {
           </select>
 
           <select
+            v-if="showWindowPresetModule"
             :value="prefs?.window_preset || 'medium'"
             class="flex-1 min-w-0 px-1 py-1 bg-[var(--ddt-bg-card)] border border-[var(--ddt-border-strong)] rounded-[var(--ddt-radius-sm)] text-[var(--ddt-text-primary)] focus:outline-none cursor-pointer"
             title="窗口尺寸预设"
@@ -3616,7 +3719,10 @@ function stageDotClass(s: SessionView): string {
             <option value="maximized">最大化</option>
           </select>
 
+          <div v-if="!showWindowPresetModule && showFlashQualityModule" class="flex-1" />
+
           <button
+            v-if="showPowerTableModule"
             type="button"
             class="p-1.5 rounded-[var(--ddt-radius-sm)] border shrink-0 cursor-pointer transition"
             :class="
@@ -3631,6 +3737,7 @@ function stageDotClass(s: SessionView): string {
           </button>
 
           <button
+            v-if="showLabyrinthModule"
             type="button"
             class="relative p-1.5 rounded-[var(--ddt-radius-sm)] border shrink-0 cursor-pointer transition"
             :class="
@@ -3648,18 +3755,77 @@ function stageDotClass(s: SessionView): string {
             />
           </button>
 
+          <StreamerSidebarButton :state="state" variant="sidebar" />
+
+          <div v-if="!showWindowPresetModule && !showFlashQualityModule" class="flex-1" />
+
           <button
             type="button"
             data-ddt-guard="keep"
-            class="p-1.5 bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] border border-[var(--ddt-border-strong)] rounded-[var(--ddt-radius-sm)] text-[var(--ddt-text-primary)] shrink-0 cursor-pointer"
-            title="打开设置窗口"
+            class="bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] border border-[var(--ddt-border-strong)] rounded-[var(--ddt-radius-sm)] text-[var(--ddt-text-primary)] shrink-0 cursor-pointer flex items-center gap-1"
+            :class="hasAnyVisibleSidebarFooterTool ? 'p-1.5' : 'px-2 py-1 text-[11px]'"
+            title="打开设置窗口（右键底栏可自定义左下角模块）"
             @click="openSettings()"
           >
             <Icon name="settings" :size="13" />
+            <span v-if="!hasAnyVisibleSidebarFooterTool">设置</span>
           </button>
         </div>
       </div>
     </template>
+
+    <!-- ==================== RIGHT-CLICK WORKBENCH MODULES CONTEXT MENU ==================== -->
+    <div
+      v-if="footerCtxMenu.visible"
+      data-ddt-part="context-menu"
+      class="fixed z-50 py-1 bg-[var(--ddt-bg-menu)] border border-[var(--ddt-border-strong)] text-[var(--ddt-text-primary)] rounded-[var(--ddt-radius-md)] shadow-[var(--ddt-shadow-menu)] text-[12px]"
+      :style="{ left: `${footerCtxMenu.x}px`, top: `${footerCtxMenu.y}px`, width: `${footerCtxMenu.width}px` }"
+      @click.stop
+      @contextmenu.prevent.stop
+    >
+      <div class="px-2.5 py-1 text-[10.5px] font-medium text-[var(--ddt-text-muted)]">
+        自定义左下角模块
+      </div>
+
+      <button
+        v-for="mod in allWorkbenchModules"
+        :key="mod.id"
+        type="button"
+        class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-card-hover)] flex items-center justify-between gap-2 cursor-pointer"
+        @click="onToggleWorkbenchModule(mod)"
+      >
+        <span class="flex items-center gap-2 min-w-0">
+          <Icon
+            :name="mod.icon"
+            :size="12"
+            :class="isWorkbenchModuleVisible(prefs, mod) ? 'text-[var(--ddt-accent)]' : 'text-[var(--ddt-text-muted)]'"
+          />
+          <span
+            class="truncate"
+            :class="isWorkbenchModuleVisible(prefs, mod) ? 'text-[var(--ddt-text-primary)]' : 'text-[var(--ddt-text-muted)]'"
+          >
+            {{ mod.label }}
+          </span>
+        </span>
+        <Icon
+          v-if="isWorkbenchModuleVisible(prefs, mod)"
+          name="check"
+          :size="12"
+          class="text-[var(--ddt-accent)] shrink-0"
+        />
+      </button>
+
+      <div class="my-1 border-t border-[var(--ddt-border)]" />
+
+      <button
+        type="button"
+        class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-2 text-[var(--ddt-accent)] cursor-pointer"
+        @click="closeContextMenu(); openSettings('modules')"
+      >
+        <Icon name="grid" :size="12" />
+        <span>管理功能模块...</span>
+      </button>
+    </div>
 
     <!-- ==================== RIGHT-CLICK RUNNING SESSION CONTEXT MENU ==================== -->
     <div

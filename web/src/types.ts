@@ -56,6 +56,7 @@ export interface AccountView {
 
 export type FlashQuality = 'low' | 'medium' | 'high' | 'best'
 export type BackgroundSyncMode = 'off' | 'smart' | 'always'
+export type HomeLayout = 'launchpad' | 'sidebar'
 export type SpeedScope = 'all' | 'active'
 export type PowerTableMode = 'dock' | 'float'
 export type PowerTableFloatLayout = 'split' | 'wide'
@@ -78,6 +79,7 @@ export interface Preferences extends EditionPreferencesFields {
   window_maximized: boolean
   sidebar_width: number
   sidebar_collapsed: boolean
+  home_layout?: HomeLayout
   active_pane_height: number
   sec_active_open: boolean
   sec_explorer_open: boolean
@@ -117,6 +119,7 @@ export interface Preferences extends EditionPreferencesFields {
   theme_wallpaper_blur: number
   theme_wallpaper_dim: number
   theme_surface_opacity: number
+  sidebar_modules?: Record<string, boolean>
 }
 
 export interface NativeTheme {
