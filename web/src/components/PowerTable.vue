@@ -45,7 +45,6 @@ const methodsWithNotes = computed(() => selectedMethods.value.filter((m) => m.wi
 const hasVisibleNotes = computed(() => showNotes.value && methodsWithNotes.value.length > 0)
 
 const pickerOpen = ref(false)
-const highlightedDist = ref<number>(0)
 
 const ALL_DISTS = Array.from({ length: 20 }, (_, i) => i + 1)
 const DISTS_1_10 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
@@ -101,10 +100,6 @@ async function patchPref(patch: Partial<Preferences>) {
   } catch {
     // ignore transient error
   }
-}
-
-function toggleDistHighlight(d: number) {
-  highlightedDist.value = highlightedDist.value === d ? 0 : d
 }
 
 function toggleMethod(id: string) {
@@ -330,16 +325,12 @@ function toggleFloatLayout() {
             <th
               v-for="d in ALL_DISTS"
               :key="d"
-              class="h-[23px] px-1 text-center font-mono cursor-pointer transition min-w-[32px]"
+              class="h-[23px] px-1 text-center font-mono min-w-[32px]"
               :class="
-                highlightedDist === d
-                  ? 'bg-[var(--ddt-accent)] text-[var(--ddt-text-on-accent)] font-bold'
-                  : d % 5 === 0
-                    ? 'bg-[var(--ddt-bg-section-header)] text-[var(--ddt-text-primary)] font-bold border-r border-[var(--ddt-border)]'
-                    : 'text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card-hover)]'
+                d % 5 === 0
+                  ? 'bg-[var(--ddt-bg-section-header)] text-[var(--ddt-text-primary)] font-bold border-r border-[var(--ddt-border)]'
+                  : 'text-[var(--ddt-text-secondary)]'
               "
-              :title="`点击高亮 ${d} 距列`"
-              @click="toggleDistHighlight(d)"
             >
               {{ d }}
             </th>
@@ -366,17 +357,14 @@ function toggleFloatLayout() {
             <td
               v-for="d in ALL_DISTS"
               :key="d"
-              class="h-[22px] px-1 text-center font-mono cursor-pointer transition"
+              class="h-[22px] px-1 text-center font-mono"
               :class="
-                highlightedDist === d
-                  ? 'bg-[var(--ddt-bg-active)] text-[var(--ddt-text-on-active)] font-bold'
-                  : d % 5 === 0
-                    ? 'bg-[var(--ddt-bg-subtle)] font-semibold text-[var(--ddt-text-primary)] border-r border-[var(--ddt-border)]'
-                    : m.powers[d - 1] === null
-                      ? 'text-[var(--ddt-text-muted)] opacity-45'
-                      : 'text-[var(--ddt-text-primary)]'
+                d % 5 === 0
+                  ? 'bg-[var(--ddt-bg-subtle)] font-semibold text-[var(--ddt-text-primary)] border-r border-[var(--ddt-border)]'
+                  : m.powers[d - 1] === null
+                    ? 'text-[var(--ddt-text-muted)] opacity-45'
+                    : 'text-[var(--ddt-text-primary)]'
               "
-              @click="toggleDistHighlight(d)"
             >
               {{ formatPowerCell(m.powers[d - 1]) }}
             </td>
@@ -409,15 +397,12 @@ function toggleFloatLayout() {
               <th
                 v-for="d in slice"
                 :key="d"
-                class="h-[22px] px-1 text-center font-mono cursor-pointer transition"
+                class="h-[22px] px-1 text-center font-mono"
                 :class="
-                  highlightedDist === d
-                    ? 'bg-[var(--ddt-accent)] text-[var(--ddt-text-on-accent)] font-bold'
-                    : d % 5 === 0
-                      ? 'bg-[var(--ddt-bg-section-header)] text-[var(--ddt-text-primary)] font-bold'
-                      : 'text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card-hover)]'
+                  d % 5 === 0
+                    ? 'bg-[var(--ddt-bg-section-header)] text-[var(--ddt-text-primary)] font-bold'
+                    : 'text-[var(--ddt-text-secondary)]'
                 "
-                @click="toggleDistHighlight(d)"
               >
                 {{ d }}
               </th>
@@ -438,17 +423,14 @@ function toggleFloatLayout() {
               <td
                 v-for="d in slice"
                 :key="d"
-                class="h-[22px] px-1 text-center font-mono cursor-pointer transition"
+                class="h-[22px] px-1 text-center font-mono"
                 :class="
-                  highlightedDist === d
-                    ? 'bg-[var(--ddt-bg-active)] text-[var(--ddt-text-on-active)] font-bold'
-                    : d % 5 === 0
-                      ? 'bg-[var(--ddt-bg-subtle)] font-semibold text-[var(--ddt-text-primary)]'
-                      : m.powers[d - 1] === null
-                        ? 'text-[var(--ddt-text-muted)] opacity-45'
-                        : 'text-[var(--ddt-text-primary)]'
+                  d % 5 === 0
+                    ? 'bg-[var(--ddt-bg-subtle)] font-semibold text-[var(--ddt-text-primary)]'
+                    : m.powers[d - 1] === null
+                      ? 'text-[var(--ddt-text-muted)] opacity-45'
+                      : 'text-[var(--ddt-text-primary)]'
                 "
-                @click="toggleDistHighlight(d)"
               >
                 {{ formatPowerCell(m.powers[d - 1]) }}
               </td>
