@@ -167,7 +167,7 @@ func TestFlashOCXBackgroundSyncHiddenFrameRate(t *testing.T) {
 		t.Fatalf("expected HideOwned + bgSync=true >= 20fps, got %.2f fps", fpsAfterHideOn)
 	}
 
-	// 5. CompactHiddenStage (80x48 ShowAll) must preserve full 1x and 5x ActionScript sync while hidden,
+	// 5. CompactHiddenStage (1000x600 zero-paint ShowAll) must preserve full 1x and 5x ActionScript sync while hidden,
 	//    and restore cleanly to 1500x900 when returning to foreground.
 	host.SetMovieSettled(true)
 	if !host.CompactHiddenStage() {
@@ -182,7 +182,7 @@ func TestFlashOCXBackgroundSyncHiddenFrameRate(t *testing.T) {
 			BgCompactWidth, BgCompactHeight, compactRC.Right, compactRC.Bottom)
 	}
 	fpsCompact1x, dfC1, dtC1 := measureFPS(500 * time.Millisecond)
-	t.Logf("Compact 80x48 bgSync 1.0x:         %.2f fps (dFrames=%d, dTimer=%dms)", fpsCompact1x, dfC1, dtC1)
+	t.Logf("Compact 1000x600 bgSync 1.0x:      %.2f fps (dFrames=%d, dTimer=%dms)", fpsCompact1x, dfC1, dtC1)
 	if fpsCompact1x < 20.0 {
 		t.Fatalf("expected CompactHiddenStage 1.0x >= 20fps, got %.2f fps", fpsCompact1x)
 	}
@@ -190,7 +190,7 @@ func TestFlashOCXBackgroundSyncHiddenFrameRate(t *testing.T) {
 	host.SetSpeedMultiplier(5.0)
 	time.Sleep(100 * time.Millisecond)
 	fpsCompact5x, dfC5, dtC5 := measureFPS(400 * time.Millisecond)
-	t.Logf("Compact 80x48 bgSync 5.0x:         %.2f fps (dFrames=%d, dTimer=%dms)", fpsCompact5x, dfC5, dtC5)
+	t.Logf("Compact 1000x600 bgSync 5.0x:      %.2f fps (dFrames=%d, dTimer=%dms)", fpsCompact5x, dfC5, dtC5)
 	host.SetSpeedMultiplier(1.0)
 	if fpsCompact5x < 90.0 {
 		t.Fatalf("expected CompactHiddenStage 5.0x >= 90fps (full dungeon speed sync!), got %.2f fps", fpsCompact5x)

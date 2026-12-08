@@ -78,6 +78,10 @@ func TestMaximizedProportionalCentering(t *testing.T) {
 // - Caches cachedW/cachedH from Stage.width/Stage.height initially and updates them on Stage.onResize
 // - Reports Stage.scaleMode | Stage.width x Stage.height | cachedW x cachedH | _xmouse,_ymouse on every click.
 func buildSilentStageReferanceCalibSWF() []byte {
+	return buildSilentStageReferanceCalibSWFDelay(0)
+}
+
+func buildSilentStageReferanceCalibSWFDelay(delayFrames int) []byte {
 	type bitWriter struct{ bits []byte }
 	writeUB := func(bw *bitWriter, n int, val uint32) {
 		for i := n - 1; i >= 0; i-- {
@@ -294,6 +298,9 @@ func buildSilentStageReferanceCalibSWF() []byte {
 
 	var tags bytes.Buffer
 	tags.Write(makeTag(9, []byte{0x22, 0xC5, 0x5E})) // Vivid green stage background (#22C55E) for capture verification
+	for i := 0; i < delayFrames; i++ {
+		tags.Write(makeTag(1, nil))
+	}
 	tags.Write(makeTag(12, action.Bytes()))
 	tags.Write(makeTag(1, nil))
 	tags.Write(makeTag(0, nil))
@@ -301,7 +308,7 @@ func buildSilentStageReferanceCalibSWF() []byte {
 	var body bytes.Buffer
 	body.Write(encodeRect(0, 1000*20, 0, 600*20))
 	_ = binary.Write(&body, binary.LittleEndian, uint16(25<<8))
-	_ = binary.Write(&body, binary.LittleEndian, uint16(1))
+	_ = binary.Write(&body, binary.LittleEndian, uint16(delayFrames+1))
 	body.Write(tags.Bytes())
 
 	var swf bytes.Buffer
@@ -769,5 +776,474 @@ func TestDirectNativeScaleGuardEdgeCasesLive(t *testing.T) {
 	})
 	assertStageHealthyAt1500x900("HeavyUIStallAndSlowdownDuringScaleHeal")
 	SetSpeedMultiplier(1.0)
+}
+
+func TestCompactHiddenStageNoScaleGuardAndRestoreWindowLive(t *testing.T) {
+	ocxPath := filepath.Join("..", "..", "runtime", "flash", "Flash64_19_0_0_162.ocx")
+	if _, err := os.Stat(ocxPath); err != nil {
+		t.Skipf("local Flash OCX not present at %s: %v", ocxPath, err)
+	}
+
+	swfPath := filepath.Join(t.TempDir(), "delayed_noscale.swf")
+	if err := os.WriteFile(swfPath, buildSilentStageReferanceCalibSWFDelay(6), 0o600); err != nil {
+		t.Fatalf("write swf: %v", err)
+	}
+
+	initCh := make(chan string, 4)
+	clickCh := make(chan string, 4)
+	host, err := Start(Config{
+		OCXPath:         ocxPath,
+		Title:           "Compact NoScale Guard Test",
+		Movie:           swfPath,
+		WMode:           "Window",
+		Scale:           "ShowAll",
+		Quality:         "High",
+		Width:           1000,
+		Height:          600,
+		DesignWidth:     1000,
+		DesignHeight:    600,
+		BorderlessPopup: true,
+		StartHidden:     true,
+		InitialMuted:    true,
+		OnEvent: func(h *Host, ev Event) {
+			if ev.Type != EventFSCommand {
+				return
+			}
+			switch ev.Arg1 {
+			case "init":
+				select {
+				case initCh <- ev.Arg2:
+				default:
+				}
+			case "click":
+				select {
+				case clickCh <- ev.Arg2:
+				default:
+				}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() {
+		host.Close()
+		host.Wait()
+	}()
+
+	// Simulate premature settle + CompactHiddenStage(1000x600, ScaleGuard=0Hz) BEFORE Frame 7 flips NoScale.
+	host.SetMovieSettled(true)
+	if !host.CompactHiddenStage() {
+		t.Fatalf("expected CompactHiddenStage() to compact hidden host")
+	}
+
+	select {
+	case <-initCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for delayed frame init")
+	}
+
+	// Verify 0x0401 immediate guard caught NoScale while hiddenOwned & snapped ObjectRects back to 1000x600.
+	deadline := time.Now().Add(2 * time.Second)
+	var snappedObjRC rect
+	for time.Now().Before(deadline) {
+		host.runOnUI(func() { snappedObjRC = host.lastObjRect })
+		if snappedObjRC.Right-snappedObjRC.Left == 1000 && snappedObjRC.Bottom-snappedObjRC.Top == 600 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if snappedObjRC.Right-snappedObjRC.Left != 1000 || snappedObjRC.Bottom-snappedObjRC.Top != 600 {
+		t.Fatalf("expected 0x0401 guard to snap ObjectRects back to 1000x600 while compacted, got %+v", snappedObjRC)
+	}
+
+	// Restore to 1500x900 and verify ScaleHeal finishes cleanly (ShowAll, StageReferance=1000x600, accurate mouse hit-test).
+	host.ApplyDirectNativeRect(0, 100, 80, 1500, 900, false)
+	restoreDeadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(restoreDeadline) {
+		var healing bool
+		host.runOnUI(func() { healing = host.scaleHealing })
+		if m, err := host.GetScaleMode(); err == nil && m == ScaleModeShowAll && !healing {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	time.Sleep(80 * time.Millisecond)
+	for len(clickCh) > 0 {
+		<-clickCh
+	}
+	if err := host.ClickStage(750, 450); err != nil {
+		t.Fatalf("ClickStage: %v", err)
+	}
+	select {
+	case raw := <-clickCh:
+		sm, stW, stH, cachedW, cachedH, mx, my, err := parseStageEvent(raw)
+		if err != nil {
+			t.Fatalf("parse %q: %v", raw, err)
+		}
+		if !strings.EqualFold(sm, "showAll") || stW != 1000 || stH != 600 || cachedW != 1000 || cachedH != 600 {
+			t.Fatalf("expected clean ShowAll 1000x600 StageReferance after compact->NoScale->restore, got mode=%s stage=%dx%d cached=%dx%d",
+				sm, stW, stH, cachedW, cachedH)
+		}
+		if math.Abs(mx-500) > 2.0 || math.Abs(my-300) > 2.0 {
+			t.Fatalf("mouse center mismatch after compact restore: (%.1f, %.1f)", mx, my)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for click verification after compact restore")
+	}
+}
+
+// buildTextFieldLayoutRegressionSWF builds a silent 1000x600 SWF that recreates two fresh
+// GDI TextFields on every frame loop (a 14pt bold 6-char VIP nickname and a 12pt word-wrapped
+// NPC chat bubble) and reports their Flash textWidth/textHeight via FSCommand("tf_metrics", ...).
+func buildTextFieldLayoutRegressionSWF() []byte {
+	type bitWriter struct{ bits []byte }
+	writeUB := func(bw *bitWriter, n int, val uint32) {
+		for i := n - 1; i >= 0; i-- {
+			bw.bits = append(bw.bits, byte((val>>uint(i))&1))
+		}
+	}
+	writeSB := func(bw *bitWriter, n int, val int32) {
+		writeUB(bw, n, uint32(val)&((uint32(1)<<uint(n))-1))
+	}
+	flushBits := func(bw *bitWriter) []byte {
+		for len(bw.bits)%8 != 0 {
+			bw.bits = append(bw.bits, 0)
+		}
+		out := make([]byte, len(bw.bits)/8)
+		for i := range out {
+			var b byte
+			for j := 0; j < 8; j++ {
+				b = (b << 1) | bw.bits[i*8+j]
+			}
+			out[i] = b
+		}
+		return out
+	}
+	sbBits := func(vals ...int32) int {
+		var m uint32
+		for _, v := range vals {
+			uv := uint32(v)
+			if v < 0 {
+				uv = uint32(-v)
+			}
+			if uv > m {
+				m = uv
+			}
+		}
+		if m == 0 {
+			return 1
+		}
+		n := 1
+		for m > 0 {
+			n++
+			m >>= 1
+		}
+		return n
+	}
+	encodeRect := func(xmin, xmax, ymin, ymax int32) []byte {
+		bw := &bitWriter{}
+		n := sbBits(xmin, xmax, ymin, ymax)
+		writeUB(bw, 5, uint32(n))
+		writeSB(bw, n, xmin)
+		writeSB(bw, n, xmax)
+		writeSB(bw, n, ymin)
+		writeSB(bw, n, ymax)
+		return flushBits(bw)
+	}
+	makeTag := func(code uint16, payload []byte) []byte {
+		var buf bytes.Buffer
+		if len(payload) < 0x3F {
+			_ = binary.Write(&buf, binary.LittleEndian, (code<<6)|uint16(len(payload)))
+		} else {
+			_ = binary.Write(&buf, binary.LittleEndian, (code<<6)|0x3F)
+			_ = binary.Write(&buf, binary.LittleEndian, uint32(len(payload)))
+		}
+		buf.Write(payload)
+		return buf.Bytes()
+	}
+	pushStr := func(s string) []byte {
+		var buf bytes.Buffer
+		buf.WriteByte(0x96)
+		_ = binary.Write(&buf, binary.LittleEndian, uint16(len(s)+2))
+		buf.WriteByte(0x00)
+		buf.WriteString(s)
+		buf.WriteByte(0x00)
+		return buf.Bytes()
+	}
+	pushInt := func(v int32) []byte {
+		var buf bytes.Buffer
+		buf.WriteByte(0x96)
+		_ = binary.Write(&buf, binary.LittleEndian, uint16(5))
+		buf.WriteByte(0x07)
+		_ = binary.Write(&buf, binary.LittleEndian, v)
+		return buf.Bytes()
+	}
+	pushBool := func(b bool) []byte {
+		var buf bytes.Buffer
+		buf.WriteByte(0x96)
+		_ = binary.Write(&buf, binary.LittleEndian, uint16(2))
+		buf.WriteByte(0x05)
+		if b {
+			buf.WriteByte(1)
+		} else {
+			buf.WriteByte(0)
+		}
+		return buf.Bytes()
+	}
+
+	// Frame 1: create TextFormats (14pt bold VIP name + 12pt NPC speech bubble)
+	var a1 bytes.Buffer
+	a1.Write(pushStr("fmtName"))
+	a1.Write(pushBool(true))
+	a1.Write(pushInt(0xFFFFFF))
+	a1.Write(pushInt(14))
+	a1.Write(pushStr("宋体"))
+	a1.Write(pushInt(4))
+	a1.Write(pushStr("TextFormat"))
+	a1.WriteByte(0x40)
+	a1.WriteByte(0x1D)
+
+	a1.Write(pushStr("fmtChat"))
+	a1.Write(pushBool(false))
+	a1.Write(pushInt(0x000000))
+	a1.Write(pushInt(12))
+	a1.Write(pushStr("SimSun"))
+	a1.Write(pushInt(4))
+	a1.Write(pushStr("TextFormat"))
+	a1.WriteByte(0x40)
+	a1.WriteByte(0x1D)
+	a1.WriteByte(0x00)
+
+	// Frame 2: recreate both TextFields fresh each tick so GDI measures at current stage scale
+	var a2 bytes.Buffer
+	createTF := func(name string, depth, w, h int32, wrap bool, fmtVar, text string) {
+		a2.Write(pushInt(h))
+		a2.Write(pushInt(w))
+		a2.Write(pushInt(0))
+		a2.Write(pushInt(0))
+		a2.Write(pushInt(depth))
+		a2.Write(pushStr(name))
+		a2.Write(pushInt(6))
+		a2.Write(pushStr("_root"))
+		a2.WriteByte(0x1C)
+		a2.Write(pushStr("createTextField"))
+		a2.WriteByte(0x52)
+		a2.WriteByte(0x17)
+
+		a2.Write(pushStr(name))
+		a2.WriteByte(0x1C)
+		a2.Write(pushStr("autoSize"))
+		a2.Write(pushStr("left"))
+		a2.WriteByte(0x4F)
+
+		if wrap {
+			a2.Write(pushStr(name))
+			a2.WriteByte(0x1C)
+			a2.Write(pushStr("wordWrap"))
+			a2.Write(pushBool(true))
+			a2.WriteByte(0x4F)
+
+			a2.Write(pushStr(name))
+			a2.WriteByte(0x1C)
+			a2.Write(pushStr("multiline"))
+			a2.Write(pushBool(true))
+			a2.WriteByte(0x4F)
+		}
+
+		a2.Write(pushStr(fmtVar))
+		a2.WriteByte(0x1C)
+		a2.Write(pushInt(1))
+		a2.Write(pushStr(name))
+		a2.WriteByte(0x1C)
+		a2.Write(pushStr("setNewTextFormat"))
+		a2.WriteByte(0x52)
+		a2.WriteByte(0x17)
+
+		a2.Write(pushStr(name))
+		a2.WriteByte(0x1C)
+		a2.Write(pushStr("text"))
+		a2.Write(pushStr(text))
+		a2.WriteByte(0x4F)
+	}
+	createTF("tfName", 1, 100, 22, false, "fmtName", "聪明勇敢有力")
+	createTF("tfChat", 2, 140, 22, true, "fmtChat", "愚蠢的入侵者，接受图腾的惩罚吧！")
+
+	a2.Write(pushStr("FSCommand:tf_metrics"))
+	a2.Write(pushStr(""))
+	fields := [][2]string{
+		{"tfName", "textWidth"},
+		{"tfName", "textHeight"},
+		{"tfChat", "textWidth"},
+		{"tfChat", "textHeight"},
+	}
+	for i, f := range fields {
+		a2.Write(pushStr(f[0]))
+		a2.WriteByte(0x1C)
+		a2.Write(pushStr(f[1]))
+		a2.WriteByte(0x4E)
+		a2.WriteByte(0x47)
+		if i < len(fields)-1 {
+			a2.Write(pushStr(","))
+			a2.WriteByte(0x47)
+		}
+	}
+	a2.WriteByte(0x9A)
+	_ = binary.Write(&a2, binary.LittleEndian, uint16(1))
+	a2.WriteByte(0x00)
+	a2.WriteByte(0x00)
+
+	var a3 bytes.Buffer
+	a3.WriteByte(0x81)
+	_ = binary.Write(&a3, binary.LittleEndian, uint16(2))
+	_ = binary.Write(&a3, binary.LittleEndian, uint16(1))
+	a3.WriteByte(0x06)
+	a3.WriteByte(0x00)
+
+	var body bytes.Buffer
+	body.Write(encodeRect(0, 1000*20, 0, 600*20))
+	body.Write([]byte{0x00, 0x19})
+	_ = binary.Write(&body, binary.LittleEndian, uint16(3))
+	body.Write(makeTag(9, []byte{0x10, 0x10, 0x10}))
+	body.Write(makeTag(12, a1.Bytes()))
+	body.Write(makeTag(1, nil))
+	body.Write(makeTag(12, a2.Bytes()))
+	body.Write(makeTag(1, nil))
+	body.Write(makeTag(12, a3.Bytes()))
+	body.Write(makeTag(1, nil))
+	body.Write(makeTag(0, nil))
+
+	var swf bytes.Buffer
+	swf.WriteString("FWS")
+	swf.WriteByte(8)
+	_ = binary.Write(&swf, binary.LittleEndian, uint32(8+body.Len()))
+	swf.Write(body.Bytes())
+	return swf.Bytes()
+}
+
+// TestCompactHiddenStagePreservesTextFieldMetricsLive guards against GDI TextField metric
+// inflation when a settled session transitions to hidden background compaction (regression test
+// for 80x48 compacting inflating VIP nickname widths 2x-2.5x and NPC ChatBall heights 4.4x).
+func TestCompactHiddenStagePreservesTextFieldMetricsLive(t *testing.T) {
+	ocxPath := filepath.Join("..", "..", "runtime", "flash", "Flash64_19_0_0_162.ocx")
+	if _, err := os.Stat(ocxPath); err != nil {
+		t.Skipf("local Flash OCX not present at %s: %v", ocxPath, err)
+	}
+	swfPath := filepath.Join(t.TempDir(), "tf_compact_guard.swf")
+	if err := os.WriteFile(swfPath, buildTextFieldLayoutRegressionSWF(), 0o600); err != nil {
+		t.Fatalf("write swf: %v", err)
+	}
+
+	parse4 := func(raw string) (nw, nh, bw, bh float64, err error) {
+		parts := strings.Split(strings.TrimSpace(raw), ",")
+		if len(parts) != 4 {
+			return 0, 0, 0, 0, fmt.Errorf("unexpected metrics %q", raw)
+		}
+		if nw, err = strconv.ParseFloat(parts[0], 64); err != nil {
+			return
+		}
+		if nh, err = strconv.ParseFloat(parts[1], 64); err != nil {
+			return
+		}
+		if bw, err = strconv.ParseFloat(parts[2], 64); err != nil {
+			return
+		}
+		bh, err = strconv.ParseFloat(parts[3], 64)
+		return
+	}
+
+	for _, enhance := range []bool{false, true} {
+		en := enhance
+		t.Run(fmt.Sprintf("fontEnhance=%v", en), func(t *testing.T) {
+			metricsCh := make(chan string, 64)
+			host, err := Start(Config{
+				OCXPath:         ocxPath,
+				Title:           "Compact TextField Regression",
+				Movie:           swfPath,
+				WMode:           "Window",
+				Scale:           "ShowAll",
+				Quality:         "High",
+				FontEnhance:     &en,
+				Width:           1000,
+				Height:          600,
+				DesignWidth:     1000,
+				DesignHeight:    600,
+				BorderlessPopup: true,
+				StartHidden:     true,
+				InitialMuted:    true,
+				InitialBgSync:   true,
+				OnEvent: func(h *Host, ev Event) {
+					if ev.Type == EventFSCommand && ev.Arg1 == "tf_metrics" {
+						select {
+						case metricsCh <- ev.Arg2:
+						default:
+						}
+					}
+				},
+			})
+			if err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			defer func() {
+				SetPerfTelemetryEnabled(false)
+				host.Close()
+				host.Wait()
+			}()
+
+			readMetrics := func() (nw, nh, bw, bh float64) {
+				time.Sleep(140 * time.Millisecond)
+				var last string
+				for len(metricsCh) > 0 {
+					last = <-metricsCh
+				}
+				if last == "" {
+					select {
+					case last = <-metricsCh:
+					case <-time.After(2 * time.Second):
+						t.Fatal("timed out waiting for tf_metrics")
+					}
+				}
+				var err error
+				nw, nh, bw, bh, err = parse4(last)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+
+			host.SetMovieSettled(true)
+			host.ApplyDirectNativeRect(0, 100, 100, 1295, 777, false)
+			fgNW, fgNH, fgBW, fgBH := readMetrics()
+
+			// Hide and compact settled background host, then verify both zero-paint AND exact 1:1 TextField metrics.
+			host.HideOwned()
+			host.SetBackgroundSyncActive(true)
+			if !host.CompactHiddenStage() {
+				t.Fatalf("expected CompactHiddenStage() to succeed")
+			}
+
+			SetPerfTelemetryEnabled(true)
+			p0 := ReadPerfCounters(false)
+			bgNW, bgNH, bgBW, bgBH := readMetrics()
+			p1 := ReadPerfCounters(false)
+			SetPerfTelemetryEnabled(false)
+
+			t.Logf("[enh=%v] fg(1295x777): name=%.0fx%.0f chat=%.0fx%.0f | bgCompact: name=%.0fx%.0f chat=%.0fx%.0f | bgPaint=%d",
+				en, fgNW, fgNH, fgBW, fgBH, bgNW, bgNH, bgBW, bgBH, p1.PaintCount-p0.PaintCount)
+
+			if p1.PaintCount != p0.PaintCount {
+				t.Fatalf("expected 0 BeginPaint while hidden-compacted, got %d", p1.PaintCount-p0.PaintCount)
+			}
+			if bgNW > fgNW+12 || bgNW > 110 {
+				t.Fatalf("background 6-char bold nickname width inflated: bg=%.1f vs fg=%.1f", bgNW, fgNW)
+			}
+			if bgNH > fgNH+6 || bgNH > 28 {
+				t.Fatalf("background 6-char bold nickname height inflated: bg=%.1f vs fg=%.1f", bgNH, fgNH)
+			}
+			if bgBH > fgBH+10 || bgBH > 48 {
+				t.Fatalf("background wrapped NPC chat bubble height inflated: bg=%.1f vs fg=%.1f", bgBH, fgBH)
+			}
+		})
+	}
 }
 

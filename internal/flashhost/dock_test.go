@@ -892,7 +892,7 @@ func TestDirectNativeZeroSmallFlashOnRestoreAndScaleHeal(t *testing.T) {
 
 	time.Sleep(150 * time.Millisecond)
 
-	// 1. Settle and compact hidden background host to 80x48, then restore to 1500x900:
+	// 1. Settle and compact hidden background host to 1000x600 zero-paint, then restore to 1500x900:
 	//    Must paint synchronously at 1500x900 while DWM-cloaked and uncloak cleanly before returning.
 	host.SetMovieSettled(true)
 	if !host.CompactHiddenStage() {

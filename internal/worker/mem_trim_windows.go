@@ -128,7 +128,7 @@ func (t *workerMemoryTrimmer) OnStageCompacted(now time.Time) {
 	if !t.settled || t.foreground || t.bgCapture {
 		return
 	}
-	// Right after shrinking hidden stage to 80x48 and disabling WM_PAINT, reclaim the cold
+	// Right after parking hidden stage at 1000x600 and disabling WM_PAINT, reclaim the cold
 	// full-size backbuffer and sprite bitmaps cleanly.
 	t.scheduleLocked(now.Add(memTrimBackgroundDelay), !t.inBattle, false)
 }

@@ -1419,7 +1419,7 @@ func (h *Host) finishScaleHealOnUI() {
 		procKillTimer.Call(h.hwnd, timerIDScaleHeal)
 	}
 	h.scaleHealing = false
-	h.scaleHealingAtomic.Store(false)
+	defer h.scaleHealingAtomic.Store(false)
 	h.scaleHealTicks = 0
 	wasCloaked := h.scaleHealCloaked
 	h.scaleHealCloaked = false
@@ -1429,11 +1429,7 @@ func (h *Host) finishScaleHealOnUI() {
 		}
 		return
 	}
-	comCall(h.flash, 14, uintptr(ScaleModeShowAll)) // put_ScaleMode(0 = ShowAll)
-	h.putBSTRProp(49, "ShowAll")                    // put_Scale("ShowAll")
-	h.putBSTRProp(43, "")                           // put_SAlign("")
-	h.salignCleared = true
-	h.resizeFlashToClient()
+	h.bounceShowAllOnUI()
 	if wasCloaked {
 		h.syncRedrawVisibleOnUI()
 		h.setCloakedOnUI(false)
@@ -2005,10 +2001,10 @@ func Start(cfg Config) (*Host, error) {
 				procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
 				procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
 			}
-			// During initial SWF boot/login (before movieSettled), catch Loading.swf / 2.png flipping
-			// Stage.scaleMode = "noScale" immediately after a Flash frame tick (0x0401) in 0ms
-			// instead of waiting up to 16ms for the next ScaleGuard timer tick.
-			if m.Message == 0x0401 && !h.movieSettled.Load() && h.proportionalScale && !h.scaleHealing && h.flash != 0 && h.hwnd != 0 {
+			// During initial SWF boot/login or while hidden-owned (where ScaleGuard timer may be 0Hz when compacted),
+			// catch Loading.swf / 2.png flipping Stage.scaleMode = "noScale" immediately after a Flash frame tick (0x0401)
+			// in 0ms instead of waiting for the next timer tick.
+			if m.Message == 0x0401 && (!h.movieSettled.Load() || h.hiddenOwned) && h.proportionalScale && !h.scaleHealing && h.flash != 0 && h.hwnd != 0 {
 				if mode, hr := h.getScaleModeOnUI(); hrSucceeded(hr) && mode == ScaleModeNoScale {
 					h.checkScaleGuardOnUI()
 				}

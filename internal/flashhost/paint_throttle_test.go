@@ -503,9 +503,9 @@ func TestPaintThrottleLiveFlashOCX(t *testing.T) {
 	host.SetBackgroundSyncActive(true)
 	host.CompactHiddenStage()
 
-	bg1 := sample("BG 80x48 Low  1x", 1.0, "Low")
-	bg10 := sample("BG 80x48 Low 10x", 10.0, "Low")
-	bg40 := sample("BG 80x48 Low 40x", 40.0, "Low")
+	bg1 := sample("BG 1000x600 Low  1x", 1.0, "Low")
+	bg10 := sample("BG 1000x600 Low 10x", 10.0, "Low")
+	bg40 := sample("BG 1000x600 Low 40x", 40.0, "Low")
 
 	if bg1.fps < 18 || bg1.bp > 2 {
 		t.Fatalf("BG 1x expected >=18fps and 0 paint, got fps=%.1f bp=%.1f", bg1.fps, bg1.bp)

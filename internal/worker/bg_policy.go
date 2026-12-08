@@ -119,6 +119,14 @@ func (p *bgSyncPolicy) ShouldSync(now time.Time, mode int32) bool {
 	return false
 }
 
+// IsLoadingGuardActive reports whether startup/reload full-rate loading (or its post-login grace window)
+// is still active, during which hidden stages delay post-login zero-paint compaction.
+func (p *bgSyncPolicy) IsLoadingGuardActive(now time.Time) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.isLoadingGuardActiveLocked(now)
+}
+
 func (p *bgSyncPolicy) isLoadingGuardActiveLocked(now time.Time) bool {
 	if p.loadStartedAt.IsZero() {
 		return false

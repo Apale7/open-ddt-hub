@@ -27,6 +27,7 @@ const (
 	hwndTop               = 0
 	gwlpHwndParent        = ^uintptr(7) // -8: sets/clears Owner HWND on a top-level WS_POPUP window
 	swpFrameChanged       = 0x0020
+	swpNoCopyBits         = 0x0100
 	swpNoOwnerZOrder      = 0x0200
 	wsExTopMost           = 0x00000008
 	gwHwndNext            = 2
@@ -615,7 +616,7 @@ func (h *Host) ApplyDirectNativeRect(ownerHWND uintptr, screenX, screenY, width,
 		}
 
 		// Pre-size AND bounce ExactFit->ShowAll while STILL hidden when transitioning from
-		// hidden (80x48 compacted or 1000x600 boot) -> visible (width x height), so childHWND,
+		// hidden (1000x600 parked/boot) -> visible (width x height), so childHWND,
 		// ObjectRects, and Flash's ShowAll transform reach final dimensions BEFORE SWP_SHOWWINDOW!
 		bouncedBeforeShow := false
 		if !wasVisible {
@@ -641,7 +642,7 @@ func (h *Host) ApplyDirectNativeRect(ownerHWND uintptr, screenX, screenY, width,
 		// Cloak via DWMWA_CLOAK before exposing an invisible window with SWP_SHOWWINDOW:
 		// Win32 treats the window as WS_VISIBLE so Flash synchronously rasterizes the complete
 		// full-resolution, un-dimmed frame during RedrawWindow, while DWM withholds composition
-		// until uncloak — eliminating any brief 80x48 or 1000x600 top-left flash.
+		// until uncloak — eliminating any brief 1000x600 top-left flash.
 		keepCloakedForHeal := false
 		if !wasVisible {
 			h.setCloakedOnUI(true)
@@ -659,6 +660,9 @@ func (h *Host) ApplyDirectNativeRect(ownerHWND uintptr, screenX, screenY, width,
 		// behind mainHWND (producing a #FAFAFA white screen until the user clicks).
 		needZOrder := !wasVisible || ownerChanged || styleChanged || modeChanged || behindOwner
 		flags := uintptr(swpShowWindow | swpNoActivate | swpNoOwnerZOrder)
+		if sizeChanged {
+			flags |= swpNoCopyBits
+		}
 		insertAfter := uintptr(hwndTop)
 		if needZOrder {
 			insertAfter = insertAfterAboveOwner(h.hwnd, h.ownerHWND)
@@ -688,6 +692,7 @@ func (h *Host) ApplyDirectNativeRect(ownerHWND uintptr, screenX, screenY, width,
 			)
 		}
 
+		wasPaintHidden := h.paintHidden.Load()
 		// Re-enable Flash painting ONLY AFTER h.hwnd has reached final (width x height) & ShowAll
 		// (and while still DWM-cloaked on hidden->visible transitions).
 		h.SetPaintHidden(false)
@@ -696,8 +701,8 @@ func (h *Host) ApplyDirectNativeRect(ownerHWND uintptr, screenX, screenY, width,
 			h.checkScaleGuardOnUI()
 			h.resizeFlashToClient()
 			// Only bounce ExactFit -> ShowAll when dimensions changed from hidden/parked boot/resize
-			// and not already bounced prior to show.
-			if !bouncedBeforeShow && ((sizeChanged && (!wasVisible || wasHiddenOwned || wasParkedBg)) || wasResizedHidden) && !h.scaleHealing && h.flash != 0 {
+			// and not already bounced prior to show (or if pre-show bounce ran while paintHidden suppressed invalidation).
+			if (!bouncedBeforeShow || wasPaintHidden) && ((sizeChanged && (!wasVisible || wasHiddenOwned || wasParkedBg)) || wasResizedHidden) && !h.scaleHealing && h.flash != 0 {
 				h.bounceShowAllOnUI()
 			}
 		}
@@ -717,7 +722,7 @@ func (h *Host) ApplyDirectNativeRect(ownerHWND uintptr, screenX, screenY, width,
 		if activateFocus {
 			focusedNow = h.activateForegroundAndFocusOnUI()
 		}
-		if !wasVisible && !h.scaleHealing {
+		if (!wasVisible || sizeChanged) && !h.scaleHealing {
 			h.syncRedrawVisibleOnUI()
 		}
 		if activateFocus && !focusedNow {
@@ -981,16 +986,27 @@ func (h *Host) NeedsParkedBackgroundRepair(ownerHWND uintptr, dockBehindOwner bo
 }
 
 const (
-	// Compact 5:3 (16-px aligned) stage dimensions used for settled hidden background sessions.
-	// In ScaleMode=ShowAll, ActionScript Stage.stageWidth/stageHeight stay locked at 1000x600 while
-	// Flash's internal CPU rasterizer and DIB/Direct backbuffer shrink from 600k-2.4M px to 3,840 px (~156x-625x less).
-	BgCompactWidth  = 80
-	BgCompactHeight = 48
+	// Native 1:1 (1000x600) stage dimensions used for settled hidden background sessions.
+	//
+	// NEVER shrink a hidden Flash 19 ActiveX host below 1000x600 (e.g. 80x48 / 0.08x):
+	// Flash scales GDI CreateFontIndirect lfHeight by (stagePixelW / 1000) and divides GDI glyph
+	// metrics back by that ratio. At sub-1.0x micro sizes like 80x48, 12-16pt fonts hit GDI's 1px
+	// floor (returning 2-3px glyph boxes -> 25-37.5px per char in stage coordinates), permanently
+	// inflating background-measured TextFields by 2x-4.4x regardless of SimSun vs YaHei UI (causing
+	// >3-char VIP nicknames to truncate with "..." and expand GradientText hitboxes over the
+	// Transfer-Host button, and blowing up NPC ChatBall speech bubbles 4x+ across the screen).
+	//
+	// Zero-paint suppression (SetPaintHidden(true)) already drops background WM_PAINT/BitBlt to 0.0/s
+	// at 1000x600 with identical CPU/RAM, while 1000x600 also caps 2K/4K backbuffers and keeps
+	// StageReferance natively immune to any background NoScale transition.
+	BgCompactWidth  = DefaultDesignWidth
+	BgCompactHeight = DefaultDesignHeight
 )
 
-// CompactHiddenStage shrinks a settled, genuinely hidden (SW_HIDE) background Flash host to a tiny
-// 5:3 (80x48) render target while keeping ScaleMode=ShowAll so ActionScript logic, timers, and
-// dungeon sync continue at 100% exact speed with minimal CPU vector rasterization and backbuffer memory.
+// CompactHiddenStage parks a settled, genuinely hidden (SW_HIDE) background Flash host at exact
+// native 1000x600 (1.0x) with zero-paint suppression (SetPaintHidden(true)) and ScaleMode=ShowAll,
+// so ActionScript logic, timers, GDI TextField layout, and StageReferance remain 100% exact while
+// background WM_PAINT/BitBlt drops to 0.0/s and 2K/4K backbuffers stay capped at 1000x600.
 func (h *Host) CompactHiddenStage() bool {
 	if h == nil || h.hwnd == 0 {
 		return false
@@ -1005,7 +1021,7 @@ func (h *Host) CompactHiddenStage() bool {
 			h.proportionalScale = true
 			h.offscreen = false
 		}
-		// Never leave 1000x600 unless Flash is confirmed in ShowAll mode.
+		// Never resize unless Flash is confirmed in ShowAll mode.
 		h.checkScaleGuardOnUI()
 		if h.scaleHealing {
 			return
@@ -1014,9 +1030,13 @@ func (h *Host) CompactHiddenStage() bool {
 		if !hrSucceeded(hr) || mode != ScaleModeShowAll {
 			return
 		}
+		compactW, compactH := h.designW, h.designH
+		if compactW <= 0 || compactH <= 0 {
+			compactW, compactH = BgCompactWidth, BgCompactHeight
+		}
 		var prevRC rect
 		procGetClientRect.Call(h.hwnd, uintptr(unsafe.Pointer(&prevRC)))
-		if int(prevRC.Right-prevRC.Left) == BgCompactWidth && int(prevRC.Bottom-prevRC.Top) == BgCompactHeight {
+		if int(prevRC.Right-prevRC.Left) == compactW && int(prevRC.Bottom-prevRC.Top) == compactH {
 			h.SetPaintHidden(true)
 			h.syncScaleGuardTimerOnUI()
 			compacted = true
@@ -1027,8 +1047,8 @@ func (h *Host) CompactHiddenStage() bool {
 			0,
 			0,
 			0,
-			uintptr(BgCompactWidth),
-			uintptr(BgCompactHeight),
+			uintptr(compactW),
+			uintptr(compactH),
 			swpNoMove|swpNoZOrder|swpNoActivate|swpNoOwnerZOrder,
 		)
 		h.resizedWhileHidden = true

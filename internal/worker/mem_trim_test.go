@@ -81,7 +81,7 @@ func TestWorkerMemoryTrimmerForegroundAndPeriodicAvoidPageFaultFlush(t *testing.
 	tr.OnPresentation(tHide, false, false, true)
 	tr.OnStageCompacted(tHide)
 	if got := tr.evaluateLocked(tHide.Add(memTrimBackgroundDelay)); got != memTrimFull {
-		t.Fatalf("expected full trim once after 80x48 OnStageCompacted, got %v", got)
+		t.Fatalf("expected full trim once after 1000x600 OnStageCompacted, got %v", got)
 	}
 
 	// Periodic hidden maintenance stays light-only (zero 90s WS eviction stalls at both 1x and 40x).

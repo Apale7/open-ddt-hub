@@ -25,7 +25,16 @@ func TestBgSyncPolicyOffModeLoadingGuardAndSleep(t *testing.T) {
 
 	// Fresh boot: settle at +6s -> stays active for +12s grace (until +18s), then sleeps
 	p.ResetLoading(t0)
+	if !p.IsLoadingGuardActive(t0.Add(5 * time.Second)) {
+		t.Fatalf("expected IsLoadingGuardActive=true before settle")
+	}
 	p.MarkLoadSettled(t0.Add(6 * time.Second))
+	if !p.IsLoadingGuardActive(t0.Add(17 * time.Second)) {
+		t.Fatalf("expected IsLoadingGuardActive=true during 12s post-login grace")
+	}
+	if p.IsLoadingGuardActive(t0.Add(19 * time.Second)) {
+		t.Fatalf("expected IsLoadingGuardActive=false after 12s post-login grace")
+	}
 	if !p.ShouldSync(t0.Add(17*time.Second), BackgroundSyncOff) {
 		t.Fatalf("expected off mode to stay active during 12s post-login grace")
 	}

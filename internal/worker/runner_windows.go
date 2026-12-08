@@ -297,6 +297,7 @@ func RunWorker(shmName, reportURL, authToken string) int {
 	var latestFP atomic.Int64
 	var tcpKeyReady atomic.Bool
 	var movieSettled atomic.Bool
+	var tcpConnectedAtNano atomic.Int64
 	roomTracker := protocol.NewRoomTracker()
 	labyrinthTracker := protocol.NewLabyrinthTracker()
 	pvpBridge := startWorkerPVPBridge(sendReport)
@@ -334,12 +335,13 @@ func RunWorker(shmName, reportURL, authToken string) int {
 			switch ev.Type {
 			case protocol.EventTCPConnected:
 				tcpKeyReady.Store(false)
-				movieSettled.Store(true)
+				tcpConnectedAtNano.Store(now.UnixNano())
 				turnFallback.SetTCPConnected()
 				bgPolicy.UpdateRoom(now, roomSt.InRoom, roomSt.InBattle)
 				nudgeSync()
 			case protocol.EventTCPClosed:
 				tcpKeyReady.Store(false)
+				tcpConnectedAtNano.Store(0)
 				turnFallback.SetTCPClosed()
 				bgPolicy.UpdateRoom(now, roomSt.InRoom, roomSt.InBattle)
 				nudgeSync()
@@ -603,6 +605,7 @@ func RunWorker(shmName, reportURL, authToken string) int {
 		if rSeq := fc.ReloadSeq(); rSeq != lastReload {
 			lastReload = rSeq
 			childHWND = 0
+			tcpConnectedAtNano.Store(0)
 			movieSettled.Store(false)
 			lastSettled = false
 			hiddenCompacted = false
@@ -610,6 +613,12 @@ func RunWorker(shmName, reportURL, authToken string) int {
 			bgPolicy.ResetLoading(now)
 			memTrimmer.OnReload()
 			_ = host.LoadMovie(targetMovie, targetFlashVars, targetBase)
+		}
+		if !movieSettled.Load() {
+			if ts := tcpConnectedAtNano.Load(); ts != 0 && now.Sub(time.Unix(0, ts)) >= 15*time.Second {
+				movieSettled.Store(true)
+				bgPolicy.MarkLoadSettled(now)
+			}
 		}
 		wantSettled := movieSettled.Load()
 		if wantSettled != lastSettled {
@@ -705,10 +714,10 @@ func RunWorker(shmName, reportURL, authToken string) int {
 					lastQuality = FlashQualityLow
 				}
 			}
-			// Once settled online, compact hidden background Flash windows to a tiny 5:3 (80x48) render target
-			// in ScaleMode=ShowAll: AVM2 logic & dungeon timers stay 100% synchronized at full speed (1x..40x)
-			// while Flash's CPU vector rasterizer and DIB/Direct backbuffer shrink by 156x-625x.
-			if wantSettled && !hiddenCompacted {
+			// Once settled online and past startup/post-login grace, park hidden background Flash windows at native
+			// 1000x600 with zero-paint suppression (SetPaintHidden(true)) and ScaleMode=ShowAll so AVM2 logic,
+			// dungeon timers, and GDI TextField layout stay 100% exact while capping 2K/4K backbuffers.
+			if wantSettled && !hiddenCompacted && !bgPolicy.IsLoadingGuardActive(now) {
 				if host.CompactHiddenStage() {
 					hiddenCompacted = true
 					lastSX, lastSY, lastSW, lastSH = 0, 0, 0, 0
