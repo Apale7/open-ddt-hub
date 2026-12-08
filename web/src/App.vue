@@ -2257,7 +2257,7 @@ function stageDotClass(s: SessionView): string {
 
           <select
             v-if="showFlashQualityModule"
-            :value="prefs?.flash_quality || 'best'"
+            :value="prefs?.flash_quality || 'high'"
             class="h-[28px] px-1.5 bg-[var(--ddt-bg-card)] border border-[var(--ddt-border-strong)] rounded-[var(--ddt-radius-sm)] text-[var(--ddt-text-primary)] focus:outline-none cursor-pointer"
             title="Flash 渲染画质（实时生效）"
             @change="onChangeQuality"
@@ -3838,7 +3838,7 @@ function stageDotClass(s: SessionView): string {
         <div class="flex items-center gap-1">
           <select
             v-if="showFlashQualityModule"
-            :value="prefs?.flash_quality || 'best'"
+            :value="prefs?.flash_quality || 'high'"
             class="w-[54px] shrink-0 px-1 py-1 bg-[var(--ddt-bg-card)] border border-[var(--ddt-border-strong)] rounded-[var(--ddt-radius-sm)] text-[var(--ddt-text-primary)] focus:outline-none cursor-pointer"
             title="Flash 渲染画质（实时生效）"
             @change="onChangeQuality"

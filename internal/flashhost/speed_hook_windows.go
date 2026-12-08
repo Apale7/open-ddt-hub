@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"unsafe"
 )
@@ -36,6 +37,14 @@ const (
 	// so switching 0.01x -> 1.0x responds naturally within <=1 normal frame (~20ms avg) with zero
 	// cross-thread handle tracking or CloseHandle hooks.
 	maxSlowdownRealWait100ns int64 = -400_000 // 40ms in negative 100ns relative units
+
+	// Floor scaled relative waits at 1.0ms for 1x..10x so 2x..10x frame scheduling stays 100% exact.
+	// Above 10.0x (10.1x..40x+), floor waits at 5.5ms so QPC/timeGetTime/getTimer/Timers advance
+	// at exact speed up to 40x while preventing Flash 19's <4ms 1000Hz busy-wait spin loop.
+	// Foreground and background workers share the exact same floor, keeping multi-account dungeons in lockstep.
+	minFastRealWait100ns      int64 = -10_000 // 1.0ms in negative 100ns relative units (1x..10x)
+	minUltraFastRealWait100ns int64 = -55_000 // 5.5ms in negative 100ns relative units (>10x)
+	ultraFastFloorRate              = 10.0
 )
 
 // NormalizeSpeedMultiplier enforces the exact user-facing precision & range rules:
@@ -96,33 +105,40 @@ func EffectiveEngineMultiplier(uiMult float64) float64 {
 	return norm
 }
 
-type speedClockState struct {
-	mu      sync.Mutex
-	uiRate  float64
-	effRate float64
+type speedClockQPC struct {
+	mu   sync.Mutex
+	init bool
+	rate float64
+	base int64
+	virt float64
+}
 
-	qpcInit bool
-	baseQPC int64
-	virtQPC float64
+type speedClockU32 struct {
+	mu   sync.Mutex
+	init bool
+	rate float64
+	base uint32
+	virt float64
+}
 
-	tgtInit bool
-	baseTGT uint32
-	virtTGT float64
-
-	gtcInit bool
-	baseGTC uint32
-	virtGTC float64
-
-	gtc64Init bool
-	baseGTC64 uint64
-	virtGTC64 float64
+type speedClockU64 struct {
+	mu   sync.Mutex
+	init bool
+	rate float64
+	base uint64
+	virt float64
 }
 
 var (
-	gSpeed = speedClockState{
-		uiRate:  1.0,
-		effRate: 1.0,
-	}
+	gSpeedRateMu   sync.Mutex
+	gSpeedUIBits   atomic.Uint64
+	gSpeedEffBits  atomic.Uint64
+	gSpeedAdjusted atomic.Bool
+
+	gClockQPC   = speedClockQPC{rate: 1.0}
+	gClockTGT   = speedClockU32{rate: 1.0}
+	gClockGTC   = speedClockU32{rate: 1.0}
+	gClockGTC64 = speedClockU64{rate: 1.0}
 
 	speedInstallOnce sync.Once
 
@@ -152,6 +168,19 @@ var (
 	procSpeedGetProcAddress   = modKernel32.NewProc("GetProcAddress")
 	procSpeedSetTimer         = modUser32.NewProc("SetTimer")
 )
+
+func init() {
+	gSpeedUIBits.Store(math.Float64bits(1.0))
+	gSpeedEffBits.Store(math.Float64bits(1.0))
+}
+
+func currentEffRateAtomic() float64 {
+	r := math.Float64frombits(gSpeedEffBits.Load())
+	if r <= 0 || math.IsNaN(r) || math.IsInf(r, 0) {
+		return 1.0
+	}
+	return r
+}
 
 func rawQPC() (int64, uintptr) {
 	var raw int64
@@ -195,52 +224,76 @@ func SetSpeedMultiplier(uiMult float64) {
 	norm := NormalizeSpeedMultiplier(uiMult)
 	eff := EffectiveEngineMultiplier(norm)
 
-	gSpeed.mu.Lock()
-	prevEff := gSpeed.effRate
-	if gSpeed.qpcInit {
-		if raw, ok := rawQPC(); ok != 0 && raw > gSpeed.baseQPC {
-			gSpeed.virtQPC += float64(raw-gSpeed.baseQPC) * prevEff
-			gSpeed.baseQPC = raw
+	gSpeedRateMu.Lock()
+	defer gSpeedRateMu.Unlock()
+
+	if eff != 1.0 {
+		gSpeedAdjusted.Store(true)
+	}
+
+	gClockQPC.mu.Lock()
+	if gClockQPC.init {
+		if raw, ok := rawQPC(); ok != 0 && raw > gClockQPC.base {
+			gClockQPC.virt += float64(raw-gClockQPC.base) * gClockQPC.rate
+			gClockQPC.base = raw
 		}
 	}
-	if gSpeed.tgtInit {
+	gClockQPC.rate = eff
+	gClockQPC.mu.Unlock()
+
+	gClockTGT.mu.Lock()
+	if gClockTGT.init {
 		raw := rawTimeGetTime()
-		if d := raw - gSpeed.baseTGT; int32(d) > 0 {
-			gSpeed.virtTGT += float64(d) * prevEff
-			gSpeed.baseTGT = raw
+		if d := raw - gClockTGT.base; int32(d) > 0 {
+			gClockTGT.virt += float64(d) * gClockTGT.rate
+			gClockTGT.base = raw
 		}
 	}
-	if gSpeed.gtcInit {
+	gClockTGT.rate = eff
+	gClockTGT.mu.Unlock()
+
+	gClockGTC.mu.Lock()
+	if gClockGTC.init {
 		raw := rawGetTickCount()
-		if d := raw - gSpeed.baseGTC; int32(d) > 0 {
-			gSpeed.virtGTC += float64(d) * prevEff
-			gSpeed.baseGTC = raw
+		if d := raw - gClockGTC.base; int32(d) > 0 {
+			gClockGTC.virt += float64(d) * gClockGTC.rate
+			gClockGTC.base = raw
 		}
 	}
-	if gSpeed.gtc64Init {
+	gClockGTC.rate = eff
+	gClockGTC.mu.Unlock()
+
+	gClockGTC64.mu.Lock()
+	if gClockGTC64.init {
 		raw := rawGetTickCount64()
-		if raw > gSpeed.baseGTC64 {
-			gSpeed.virtGTC64 += float64(raw-gSpeed.baseGTC64) * prevEff
-			gSpeed.baseGTC64 = raw
+		if raw > gClockGTC64.base {
+			gClockGTC64.virt += float64(raw-gClockGTC64.base) * gClockGTC64.rate
+			gClockGTC64.base = raw
 		}
 	}
-	gSpeed.uiRate = norm
-	gSpeed.effRate = eff
-	gSpeed.mu.Unlock()
+	gClockGTC64.rate = eff
+	gClockGTC64.mu.Unlock()
+
+	gSpeedUIBits.Store(math.Float64bits(norm))
+	gSpeedEffBits.Store(math.Float64bits(eff))
 }
 
 // CurrentSpeedMultiplier returns the active UI multiplier and effective engine multiplier for this process.
 func CurrentSpeedMultiplier() (uiMult, effMult float64) {
-	gSpeed.mu.Lock()
-	uiMult = gSpeed.uiRate
-	effMult = gSpeed.effRate
-	gSpeed.mu.Unlock()
+	uiMult = math.Float64frombits(gSpeedUIBits.Load())
+	effMult = currentEffRateAtomic()
+	if uiMult <= 0 || math.IsNaN(uiMult) || math.IsInf(uiMult, 0) {
+		uiMult = 1.0
+	}
 	return
 }
 
 // SetSpeedMultiplier on Host sets the process-local Flash OCX speed multiplier.
 func (h *Host) SetSpeedMultiplier(uiMult float64) {
 	SetSpeedMultiplier(uiMult)
+	if h != nil && EffectiveEngineMultiplier(uiMult) <= paintThrottleRateThreshold && gPaintHasPending.Load() {
+		h.scheduleScaleCheckAsync()
+	}
 }
 
 func hookedSpeedQPC(lpCount uintptr) uintptr {
@@ -248,66 +301,79 @@ func hookedSpeedQPC(lpCount uintptr) uintptr {
 	if ok == 0 || lpCount == 0 {
 		return ok
 	}
-	gSpeed.mu.Lock()
-	if !gSpeed.qpcInit {
-		gSpeed.baseQPC = raw
-		gSpeed.virtQPC = float64(raw)
-		gSpeed.qpcInit = true
-	} else if raw > gSpeed.baseQPC {
-		gSpeed.virtQPC += float64(raw-gSpeed.baseQPC) * gSpeed.effRate
-		gSpeed.baseQPC = raw
+	if !gSpeedAdjusted.Load() {
+		*(*int64)(nativePtr(lpCount)) = raw
+		return ok
 	}
-	out := int64(gSpeed.virtQPC)
-	gSpeed.mu.Unlock()
+	gClockQPC.mu.Lock()
+	if !gClockQPC.init {
+		gClockQPC.base = raw
+		gClockQPC.virt = float64(raw)
+		gClockQPC.init = true
+	} else if raw > gClockQPC.base {
+		gClockQPC.virt += float64(raw-gClockQPC.base) * gClockQPC.rate
+		gClockQPC.base = raw
+	}
+	out := int64(gClockQPC.virt)
+	gClockQPC.mu.Unlock()
 	*(*int64)(nativePtr(lpCount)) = out
 	return ok
 }
 
 func hookedSpeedTimeGetTime() uintptr {
 	raw := rawTimeGetTime()
-	gSpeed.mu.Lock()
-	if !gSpeed.tgtInit {
-		gSpeed.baseTGT = raw
-		gSpeed.virtTGT = float64(raw)
-		gSpeed.tgtInit = true
-	} else if d := raw - gSpeed.baseTGT; int32(d) > 0 {
-		gSpeed.virtTGT += float64(d) * gSpeed.effRate
-		gSpeed.baseTGT = raw
+	if !gSpeedAdjusted.Load() {
+		return uintptr(raw)
 	}
-	out := uint32(int64(gSpeed.virtTGT))
-	gSpeed.mu.Unlock()
+	gClockTGT.mu.Lock()
+	if !gClockTGT.init {
+		gClockTGT.base = raw
+		gClockTGT.virt = float64(raw)
+		gClockTGT.init = true
+	} else if d := raw - gClockTGT.base; int32(d) > 0 {
+		gClockTGT.virt += float64(d) * gClockTGT.rate
+		gClockTGT.base = raw
+	}
+	out := uint32(int64(gClockTGT.virt))
+	gClockTGT.mu.Unlock()
 	return uintptr(out)
 }
 
 func hookedSpeedGetTickCount() uintptr {
 	raw := rawGetTickCount()
-	gSpeed.mu.Lock()
-	if !gSpeed.gtcInit {
-		gSpeed.baseGTC = raw
-		gSpeed.virtGTC = float64(raw)
-		gSpeed.gtcInit = true
-	} else if d := raw - gSpeed.baseGTC; int32(d) > 0 {
-		gSpeed.virtGTC += float64(d) * gSpeed.effRate
-		gSpeed.baseGTC = raw
+	if !gSpeedAdjusted.Load() {
+		return uintptr(raw)
 	}
-	out := uint32(int64(gSpeed.virtGTC))
-	gSpeed.mu.Unlock()
+	gClockGTC.mu.Lock()
+	if !gClockGTC.init {
+		gClockGTC.base = raw
+		gClockGTC.virt = float64(raw)
+		gClockGTC.init = true
+	} else if d := raw - gClockGTC.base; int32(d) > 0 {
+		gClockGTC.virt += float64(d) * gClockGTC.rate
+		gClockGTC.base = raw
+	}
+	out := uint32(int64(gClockGTC.virt))
+	gClockGTC.mu.Unlock()
 	return uintptr(out)
 }
 
 func hookedSpeedGetTickCount64() uintptr {
 	raw := rawGetTickCount64()
-	gSpeed.mu.Lock()
-	if !gSpeed.gtc64Init {
-		gSpeed.baseGTC64 = raw
-		gSpeed.virtGTC64 = float64(raw)
-		gSpeed.gtc64Init = true
-	} else if raw > gSpeed.baseGTC64 {
-		gSpeed.virtGTC64 += float64(raw-gSpeed.baseGTC64) * gSpeed.effRate
-		gSpeed.baseGTC64 = raw
+	if !gSpeedAdjusted.Load() {
+		return uintptr(raw)
 	}
-	out := uint64(gSpeed.virtGTC64)
-	gSpeed.mu.Unlock()
+	gClockGTC64.mu.Lock()
+	if !gClockGTC64.init {
+		gClockGTC64.base = raw
+		gClockGTC64.virt = float64(raw)
+		gClockGTC64.init = true
+	} else if raw > gClockGTC64.base {
+		gClockGTC64.virt += float64(raw-gClockGTC64.base) * gClockGTC64.rate
+		gClockGTC64.base = raw
+	}
+	out := uint64(gClockGTC64.virt)
+	gClockGTC64.mu.Unlock()
 	return uintptr(out)
 }
 
@@ -319,10 +385,7 @@ func scaleWaitableTimerArgs(lpDueTime uintptr, lPeriod int32, tolerable uint32) 
 		useDue = true
 	}
 
-	gSpeed.mu.Lock()
-	rate := gSpeed.effRate
-	gSpeed.mu.Unlock()
-
+	rate := currentEffRateAtomic()
 	if rate == 1.0 || rate <= 0 {
 		if IsBackgroundSyncActive() {
 			scaledTol = 0
@@ -332,8 +395,20 @@ func scaleWaitableTimerArgs(lpDueTime uintptr, lPeriod int32, tolerable uint32) 
 
 	if useDue && scaledDue < 0 {
 		// Negative lpDueTime is relative 100-nanosecond intervals.
+		floorWait := minFastRealWait100ns
+		if rate > ultraFastFloorRate {
+			floorWait = minUltraFastRealWait100ns
+		}
 		f := float64(scaledDue) / rate
-		if f > -1.0 {
+		if rate > 1.0 && f > float64(floorWait) {
+			if scaledDue < floorWait {
+				scaledDue = floorWait
+			} else if f > -1.0 {
+				scaledDue = -1
+			} else {
+				scaledDue = int64(f)
+			}
+		} else if f > -1.0 {
 			scaledDue = -1
 		} else if rate < 1.0 && f < float64(maxSlowdownRealWait100ns) {
 			// Wake every <=40ms during heavy slowdown; Flash checks virtual QPC and re-arms cleanly.
@@ -411,9 +486,7 @@ func hookedSpeedGetProcAddress(hModule, lpProcName uintptr) uintptr {
 }
 
 func hookedSpeedSetTimer(hwnd, nIDEvent, uElapse, lpTimerFunc uintptr) uintptr {
-	gSpeed.mu.Lock()
-	rate := gSpeed.effRate
-	gSpeed.mu.Unlock()
+	rate := currentEffRateAtomic()
 
 	elapse := uint32(uElapse)
 	if rate != 1.0 && rate > 0 && elapse > 0 {
@@ -461,7 +534,9 @@ func InstallFlashSpeedIATHook(ocxModuleHandle uintptr) (int, error) {
 	}{
 		"QueryPerformanceCounter": {hook: cbSpeedQPC, orig: &origSpeedQPC},
 		"GetTickCount":            {hook: cbSpeedGetTickCount, orig: &origSpeedGetTickCount},
+		"GetTickCount64":          {hook: cbSpeedGetTickCount64, orig: &origSpeedGetTickCount64},
 		"SetWaitableTimer":        {hook: cbSpeedSetWaitableTimer, orig: &origSpeedSetWaitableTimer},
+		"SetWaitableTimerEx":      {hook: cbSpeedSetWaitableTimerEx, orig: &origSpeedSetWaitableTimerEx},
 		"GetProcAddress":          {hook: cbSpeedGetProcAddress, orig: &origSpeedGetProcAddress},
 	})
 	total += nK
@@ -505,7 +580,9 @@ func RestoreFlashSpeedIATHook(ocxModuleHandle uintptr) int {
 	}{
 		"QueryPerformanceCounter": {hook: cbSpeedQPC, orig: &origSpeedQPC},
 		"GetTickCount":            {hook: cbSpeedGetTickCount, orig: &origSpeedGetTickCount},
+		"GetTickCount64":          {hook: cbSpeedGetTickCount64, orig: &origSpeedGetTickCount64},
 		"SetWaitableTimer":        {hook: cbSpeedSetWaitableTimer, orig: &origSpeedSetWaitableTimer},
+		"SetWaitableTimerEx":      {hook: cbSpeedSetWaitableTimerEx, orig: &origSpeedSetWaitableTimerEx},
 		"GetProcAddress":          {hook: cbSpeedGetProcAddress, orig: &origSpeedGetProcAddress},
 	})
 	total += restoreModuleIAT(ocxModuleHandle, "WINMM.dll", map[string]struct {

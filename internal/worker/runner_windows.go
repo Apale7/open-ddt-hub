@@ -88,6 +88,7 @@ func fillReportTurnFields(rep *WorkerReport, r protocol.RoomState) {
 func RunWorker(shmName, reportURL, authToken string) int {
 	diaglog.SetBreadcrumb("worker:dpi_init")
 	log.Printf("[worker] boot pid=%d", os.Getpid())
+	TuneWorkerRuntimeMemory()
 	flashhost.EnablePerMonitorDPIv2()
 
 	diaglog.SetBreadcrumb("worker:read_stdin")
@@ -306,6 +307,7 @@ func RunWorker(shmName, reportURL, authToken string) int {
 	defer extObs.Close()
 	turnFallback := newFlashCallTurnFallback()
 	bgPolicy := newBgSyncPolicy(time.Now())
+	memTrimmer := newWorkerMemoryTrimmer()
 	syncCh := make(chan struct{}, 1)
 	nudgeSync := func() {
 		select {
@@ -415,6 +417,7 @@ func RunWorker(shmName, reportURL, authToken string) int {
 				}
 				if roomChanged {
 					bgPolicy.UpdateRoom(now, roomSt.InRoom, roomSt.InBattle)
+					memTrimmer.OnBattleState(now, roomSt.InBattle)
 					nudgeSync()
 					cpRoom := roomSt
 					rep.Room = &cpRoom
@@ -446,7 +449,7 @@ func RunWorker(shmName, reportURL, authToken string) int {
 		Movie:           targetMovie,
 		FlashVars:       targetFlashVars,
 		BaseURL:         targetBase,
-		WMode:           "Direct",
+		WMode:           "Window",
 		Scale:           "ShowAll",
 		Quality:         initQuality,
 		FontEnhance:     &fontEnhance,
@@ -524,6 +527,7 @@ func RunWorker(shmName, reportURL, authToken string) int {
 	)
 	lastSettled := false
 	lastBgSync := true
+	hiddenCompacted := false
 	presentMode := presentHidden
 	highResTimer := false
 	powerThrottleDisabled := false
@@ -541,9 +545,12 @@ func RunWorker(shmName, reportURL, authToken string) int {
 	var lastMainHWND uintptr
 
 	syncState := func() {
-		if curChild := host.FlashChildHWND(); curChild != 0 && curChild != childHWND {
-			childHWND = curChild
-			fc.SetWorkerHandles(uint32(os.Getpid()), host.HWND(), childHWND)
+		now := time.Now()
+		if childHWND == 0 {
+			if curChild := host.FlashChildHWND(); curChild != 0 {
+				childHWND = curChild
+				fc.SetWorkerHandles(uint32(os.Getpid()), host.HWND(), childHWND)
+			}
 		}
 		if hk := fc.HotkeyBindings(); hk != lastHK {
 			host.SetHotkeyBindings(hk)
@@ -565,16 +572,22 @@ func RunWorker(shmName, reportURL, authToken string) int {
 		// Handle explicit reload request
 		if rSeq := fc.ReloadSeq(); rSeq != lastReload {
 			lastReload = rSeq
+			childHWND = 0
 			movieSettled.Store(false)
 			lastSettled = false
+			hiddenCompacted = false
 			lastSX, lastSY, lastSW, lastSH = 0, 0, 0, 0
-			bgPolicy.ResetLoading(time.Now())
+			bgPolicy.ResetLoading(now)
+			memTrimmer.OnReload()
 			_ = host.LoadMovie(targetMovie, targetFlashVars, targetBase)
 		}
 		wantSettled := movieSettled.Load()
 		if wantSettled != lastSettled {
 			host.SetMovieSettled(wantSettled)
 			lastSettled = wantSettled
+			if wantSettled {
+				memTrimmer.OnSettled(now)
+			}
 		}
 
 		mainHWND, hostVisible, sx, sy, sw, sh := fc.StageLayout()
@@ -585,10 +598,12 @@ func RunWorker(shmName, reportURL, authToken string) int {
 		focusSeq := fc.FocusSeq()
 		foreground := active && hostVisible
 		bgCapture := fc.BackgroundCapture()
+		memTrimmer.OnPresentation(now, foreground, bgCapture, wantSettled)
+		memTrimmer.Tick(now)
 
 		// Toggle in-process Flash 19 invisible-window anti-throttle BEFORE HideOwned() / ParkCapturableBackground()
 		// so transitioning from foreground -> background under active sync or capture has zero dropped/throttled frames.
-		wantBgSync := !foreground && (bgCapture || bgPolicy.ShouldSync(time.Now(), fc.BackgroundSyncMode()))
+		wantBgSync := !foreground && (bgCapture || bgPolicy.ShouldSync(now, fc.BackgroundSyncMode()))
 		if wantBgSync != lastBgSync {
 			host.SetBackgroundSyncActive(wantBgSync)
 			lastBgSync = wantBgSync
@@ -614,6 +629,7 @@ func RunWorker(shmName, reportURL, authToken string) int {
 
 		if !foreground {
 			if bgCapture {
+				hiddenCompacted = false
 				// Preserve configured Flash quality while background-capturable so switching tabs never alters pixels mid-script.
 				wantQuality := fc.FlashQuality()
 				if wantQuality != lastQuality {
@@ -658,17 +674,27 @@ func RunWorker(shmName, reportURL, authToken string) int {
 					lastQuality = FlashQualityLow
 				}
 			}
-			// Once StageReferance has settled in the game, silently keep the hidden HWND & Direct3D surface
-			// aligned to the current stage size so even the very first switch has zero 1000x600 top-left flash.
-			if wantSettled && sw > 0 && sh > 0 && (sx != lastSX || sy != lastSY || sw != lastSW || sh != lastSH) {
-				host.PrepareHiddenStageSize(int(sx), int(sy), int(sw), int(sh))
-				lastSX, lastSY, lastSW, lastSH = sx, sy, sw, sh
+			// Once settled online, compact hidden background Flash windows to a tiny 5:3 (80x48) render target
+			// in ScaleMode=ShowAll: AVM2 logic & dungeon timers stay 100% synchronized at full speed (1x..40x)
+			// while Flash's CPU vector rasterizer and DIB/Direct backbuffer shrink by 156x-625x.
+			if wantSettled && !hiddenCompacted {
+				if host.CompactHiddenStage() {
+					hiddenCompacted = true
+					lastSX, lastSY, lastSW, lastSH = 0, 0, 0, 0
+					memTrimmer.OnStageCompacted(now)
+				}
 			}
 			return
 		}
 
+		hiddenCompacted = false
 		// Upgrade Flash Quality2 BEFORE presenting foreground window.
+		// During high-speed fast-forward (>2.4x), temporarily step Best -> High to keep 4x4 vector
+		// anti-aliasing crisp while avoiding costly forced animated bitmap resampling.
 		wantQuality := fc.FlashQuality()
+		if wantQuality == FlashQualityBest && flashhost.EffectiveEngineMultiplier(flashhost.SpeedFromCenti(wantSpeedCenti)) > 2.4 {
+			wantQuality = FlashQualityHigh
+		}
 		if wantQuality != lastQuality {
 			if err := host.SetQuality2(FlashQualityName(wantQuality)); err == nil {
 				lastQuality = wantQuality

@@ -127,8 +127,8 @@ function onSearchKeyDown(ev: KeyboardEvent) {
 const FLASH_QUALITIES: { key: FlashQuality; label: string; desc: string }[] = [
   { key: 'low', label: '低', desc: '关闭矢量抗锯齿，CPU 占用最低' },
   { key: 'medium', label: '中', desc: '2×2 矢量抗锯齿' },
-  { key: 'high', label: '高', desc: '4×4 矢量抗锯齿' },
-  { key: 'best', label: '极高', desc: '4×4 抗锯齿 + 全程位图平滑（默认）' },
+  { key: 'high', label: '高', desc: '4×4 矢量抗锯齿 + 静态位图平滑（推荐）' },
+  { key: 'best', label: '极高', desc: '4×4 抗锯齿 + 全程动态位图平滑（较高 CPU）' },
 ]
 
 const BG_SYNC_MODES: { key: BackgroundSyncMode; label: string; sub: string; desc: string }[] = [
@@ -811,7 +811,7 @@ async function onExportErrorLog() {
               type="button"
               class="py-1.5 px-2 rounded-[var(--ddt-radius-md)] border text-center transition cursor-pointer"
               :class="
-                (prefs?.flash_quality || 'best') === q.key
+                (prefs?.flash_quality || 'high') === q.key
                   ? 'bg-[var(--ddt-accent-soft)] border-[var(--ddt-accent)] text-[var(--ddt-text-on-active)] font-semibold'
                   : 'bg-[var(--ddt-bg-subtle)] border-[var(--ddt-border)] text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card)]'
               "

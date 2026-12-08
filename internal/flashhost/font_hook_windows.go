@@ -228,6 +228,7 @@ func RestoreAllFlashIATHooks(ocxModuleHandle uintptr) int {
 	total := 0
 	total += RestoreFlashFontIATHook(ocxModuleHandle)
 	total += RestoreFlashNavIATHook(ocxModuleHandle)
+	total += RestoreFlashPaintIATHook(ocxModuleHandle)
 	total += RestoreFlashBgSyncIATHook(ocxModuleHandle)
 	total += RestoreFlashSpeedIATHook(ocxModuleHandle)
 	return total

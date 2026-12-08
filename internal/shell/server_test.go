@@ -158,8 +158,8 @@ func TestShellServerAPIEndToEnd(t *testing.T) {
 	}
 
 	// 4. Verify Flash quality hot-switch & FontEnhance settings persistence
-	if st.Preferences.FlashQuality != "best" || !st.Preferences.FontEnhance {
-		t.Fatalf("expected default flash_quality='best' font_enhance=true, got %+v", st.Preferences)
+	if st.Preferences.FlashQuality != "high" || !st.Preferences.FontEnhance {
+		t.Fatalf("expected default flash_quality='high' font_enhance=true, got %+v", st.Preferences)
 	}
 	pResp, err := http.Post(srv.URL()+"/api/preferences", "application/json",
 		bytes.NewBufferString(`{"flash_quality":"low","font_enhance":false}`))

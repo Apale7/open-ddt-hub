@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 func locateTestFlashOCX() string {
@@ -164,5 +165,44 @@ func TestFlashOCXBackgroundSyncHiddenFrameRate(t *testing.T) {
 	t.Logf("After HideOwned bgSync=true:       %.2f fps (dFrames=%d, dTimer=%dms)", fpsAfterHideOn, dfAHOn, dtAHOn)
 	if fpsAfterHideOn < 20.0 {
 		t.Fatalf("expected HideOwned + bgSync=true >= 20fps, got %.2f fps", fpsAfterHideOn)
+	}
+
+	// 5. CompactHiddenStage (80x48 ShowAll) must preserve full 1x and 5x ActionScript sync while hidden,
+	//    and restore cleanly to 1500x900 when returning to foreground.
+	host.SetMovieSettled(true)
+	if !host.CompactHiddenStage() {
+		t.Fatalf("expected CompactHiddenStage() to compact settled hidden host")
+	}
+	var compactRC rect
+	host.runOnUI(func() {
+		procGetClientRect.Call(host.HWND(), uintptr(unsafe.Pointer(&compactRC)))
+	})
+	if compactRC.Right != BgCompactWidth || compactRC.Bottom != BgCompactHeight {
+		t.Fatalf("expected compacted hidden stage %dx%d, got %dx%d",
+			BgCompactWidth, BgCompactHeight, compactRC.Right, compactRC.Bottom)
+	}
+	fpsCompact1x, dfC1, dtC1 := measureFPS(500 * time.Millisecond)
+	t.Logf("Compact 80x48 bgSync 1.0x:         %.2f fps (dFrames=%d, dTimer=%dms)", fpsCompact1x, dfC1, dtC1)
+	if fpsCompact1x < 20.0 {
+		t.Fatalf("expected CompactHiddenStage 1.0x >= 20fps, got %.2f fps", fpsCompact1x)
+	}
+
+	host.SetSpeedMultiplier(5.0)
+	time.Sleep(100 * time.Millisecond)
+	fpsCompact5x, dfC5, dtC5 := measureFPS(400 * time.Millisecond)
+	t.Logf("Compact 80x48 bgSync 5.0x:         %.2f fps (dFrames=%d, dTimer=%dms)", fpsCompact5x, dfC5, dtC5)
+	host.SetSpeedMultiplier(1.0)
+	if fpsCompact5x < 90.0 {
+		t.Fatalf("expected CompactHiddenStage 5.0x >= 90fps (full dungeon speed sync!), got %.2f fps", fpsCompact5x)
+	}
+
+	host.ApplyDirectNativeRect(0, 120, 120, 1500, 900, false)
+	var restoredRC rect
+	host.runOnUI(func() {
+		procGetClientRect.Call(host.HWND(), uintptr(unsafe.Pointer(&restoredRC)))
+	})
+	if restoredRC.Right != 1500 || restoredRC.Bottom != 900 {
+		t.Fatalf("expected ApplyDirectNativeRect to restore 1500x900 after compact, got %dx%d",
+			restoredRC.Right, restoredRC.Bottom)
 	}
 }

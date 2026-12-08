@@ -39,6 +39,13 @@ type processPowerThrottlingState struct {
 var (
 	bgSyncInstallOnce sync.Once
 	gBgSyncActiveCnt  atomic.Int32
+	gTotalHostCount   atomic.Int32
+
+	// Single-host fast-path cache for --worker processes: avoids GetAncestor + sync.Map lookups
+	// on every RectVisible/IsWindowVisible call (~100-500/s per worker).
+	gFastBgHost      atomic.Pointer[Host]
+	gFastBgRootHWND  atomic.Uintptr
+	gFastBgChildHWND atomic.Uintptr
 
 	origBgIsWindowVisible uintptr
 	origBgIsIconic        uintptr
@@ -73,9 +80,24 @@ func (h *Host) SetBackgroundSyncActive(active bool) {
 		return
 	}
 	if active {
-		gBgSyncActiveCnt.Add(1)
+		if gBgSyncActiveCnt.Add(1) == 1 {
+			if hw := h.hwndAtomic.Load(); hw != 0 {
+				gFastBgHost.Store(h)
+				gFastBgRootHWND.Store(hw)
+				gFastBgChildHWND.Store(0)
+			}
+		} else {
+			gFastBgHost.Store(nil)
+			gFastBgRootHWND.Store(0)
+			gFastBgChildHWND.Store(0)
+		}
 	} else {
 		gBgSyncActiveCnt.Add(-1)
+		if gFastBgHost.Load() == h {
+			gFastBgHost.Store(nil)
+			gFastBgRootHWND.Store(0)
+			gFastBgChildHWND.Store(0)
+		}
 	}
 }
 
@@ -91,13 +113,22 @@ func hostForFlashWindow(hwnd uintptr) *Host {
 	if hwnd == 0 {
 		return nil
 	}
+	if fh := gFastBgHost.Load(); fh != nil {
+		if hwnd == gFastBgChildHWND.Load() || hwnd == gFastBgRootHWND.Load() {
+			return fh
+		}
+	}
 	if v, ok := gHwndHost.Load(hwnd); ok {
 		return v.(*Host)
 	}
 	root, _, _ := procGetAncestor.Call(hwnd, gaRoot)
 	if root != 0 && root != hwnd {
 		if v, ok := gHwndHost.Load(root); ok {
-			return v.(*Host)
+			h := v.(*Host)
+			if gFastBgHost.Load() == h && gFastBgRootHWND.Load() == root {
+				gFastBgChildHWND.Store(hwnd)
+			}
+			return h
 		}
 	}
 	return nil
@@ -133,6 +164,12 @@ func hookedBgIsIconic(hwnd uintptr) uintptr {
 
 func hookedBgRectVisible(hdc, lprect uintptr) uintptr {
 	if gBgSyncActiveCnt.Load() > 0 && hdc != 0 {
+		// Single-host worker fast path: avoids a Win32 WindowFromDC syscall on every frame tick (500-2000/s).
+		if gTotalHostCount.Load() == 1 {
+			if fh := gFastBgHost.Load(); fh != nil && fh.bgSync.Load() {
+				return 1
+			}
+		}
 		hwnd, _, _ := procWindowFromDC.Call(hdc)
 		if h := hostForFlashWindow(hwnd); h != nil && h.bgSync.Load() {
 			return 1

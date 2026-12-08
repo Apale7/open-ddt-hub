@@ -191,7 +191,7 @@ func NormalizePowerTableMethods(in []string) []string {
 
 func DefaultPreferences() Preferences {
 	return Preferences{
-		FlashQuality:       "best",
+		FlashQuality:       "high",
 		BackgroundSyncMode: "off",
 		BackgroundCapture:  false,
 		LiveCaptureEnabled:    false,
@@ -496,7 +496,7 @@ func (s *Store) load() error {
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			s.data = storeFile{
-				Version:             2,
+				Version:             3,
 				DefaultGroupsSeeded: true,
 				SeededChannels:      []string{protocol.Channel7RoadClassic, protocol.ChannelQQGameClassic, protocol.Channel4399Classic},
 				Groups:              buildDefaultGroups(),
@@ -511,14 +511,20 @@ func (s *Store) load() error {
 	}
 
 	// Pre-populate defaults so existing store.json files missing new boolean keys (e.g. font_enhance)
-	// cleanly inherit their intended defaults (font_enhance=true, flash_quality="best").
+	// cleanly inherit their intended defaults (font_enhance=true, flash_quality="high").
 	f := storeFile{Preferences: DefaultPreferences()}
 	if err := json.Unmarshal(raw, &f); err != nil {
 		return fmt.Errorf("parse store json: %w", err)
 	}
 	needsMigrationSave := false
-	if f.Version < 2 {
-		f.Version = 2
+	if f.Version < 3 {
+		// One-time v3 performance migration: upgrade legacy default "best" (forced per-frame animated
+		// bitmap resampling, ~3x 1x CPU) to Flash standard "high" (4x4 vector AA + static bitmap smoothing).
+		// Users who explicitly re-select "best" after v3 keep their choice permanently.
+		if strings.EqualFold(strings.TrimSpace(f.Preferences.FlashQuality), "best") {
+			f.Preferences.FlashQuality = "high"
+		}
+		f.Version = 3
 		needsMigrationSave = true
 	}
 	f.Preferences = normalizePreferences(f.Preferences)

@@ -1068,6 +1068,7 @@ type Host struct {
 	scaleCheckPosted     atomic.Bool
 	movieSettled         atomic.Bool
 	bgSync               atomic.Bool
+	paintHidden          atomic.Bool
 	hotkeyGuides          atomic.Uint32
 	hotkeySpeed           atomic.Uint32
 	hotkeyPrevTab         atomic.Uint32
@@ -1293,6 +1294,7 @@ func (h *Host) getScaleModeOnUI() (int32, uintptr) {
 //            EXIT_FRAME reliably reset StageReferance.stageWidth/stageHeight back to 1000x600 even across XML stalls.
 //   Phase 2: Switch to ShowAll + clear SAlign("") + expand ObjectRects to full strict 5:3 client rect.
 func (h *Host) checkScaleGuardOnUI() {
+	FlushPendingPaintOnUI()
 	if h.proportionalScale {
 		h.syncScaleGuardTimerOnUI()
 	}
@@ -1726,6 +1728,7 @@ func Start(cfg Config) (*Host, error) {
 		inputFilter:       newInputFilterEngine(),
 	}
 	gHosts.Store(h.id, h)
+	gTotalHostCount.Add(1)
 
 	initDone := make(chan error, 1)
 
@@ -1736,7 +1739,10 @@ func Start(cfg Config) (*Host, error) {
 			h.uiThreadID.Store(uint32(tid))
 		}
 		defer close(h.closed)
-		defer gHosts.Delete(h.id)
+		defer func() {
+			gHosts.Delete(h.id)
+			gTotalHostCount.Add(-1)
+		}()
 		defer h.cleanupOnUIThread()
 
 		if err := h.initOnUIThread(absOCX, cfg); err != nil {
@@ -2007,6 +2013,12 @@ func (h *Host) initOnUIThread(absOCX string, cfg Config) error {
 	} else {
 		log.Printf("[flashhost] bgsync IAT hook ok (patched=%d)", nBg)
 	}
+	diaglog.SetBreadcrumb("flash:iat_paint")
+	if nPnt, errPnt := InstallFlashPaintIATHook(hOcx); errPnt != nil {
+		log.Printf("[flashhost] paint IAT hook warn (patched=%d): %v", nPnt, errPnt)
+	} else {
+		log.Printf("[flashhost] paint IAT hook ok (patched=%d)", nPnt)
+	}
 	diaglog.SetBreadcrumb("flash:iat_nav")
 	if nNav, errNav := InstallFlashNavIATHook(hOcx); errNav != nil {
 		log.Printf("[flashhost] nav IAT hook warn (patched=%d): %v", nNav, errNav)
@@ -2194,6 +2206,7 @@ func (h *Host) releaseCaptureSurfaceOnUI() {
 
 func (h *Host) cleanupOnUIThread() {
 	h.quitPosted = true
+	h.SetPaintHidden(false)
 	h.SetBackgroundSyncActive(false)
 	h.releaseCaptureSurfaceOnUI()
 	h.restoreFlashRightClickSubclassOnUI()
@@ -2310,6 +2323,7 @@ func (h *Host) LoadMovie(movie, flashVars, baseURL string) error {
 			return
 		}
 		h.movieSettled.Store(false)
+		h.SetPaintHidden(false)
 		if h.scaleHealing && h.hwnd != 0 {
 			procKillTimer.Call(h.hwnd, timerIDScaleHeal)
 			h.scaleHealing = false

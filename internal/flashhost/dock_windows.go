@@ -479,6 +479,7 @@ func (h *Host) ApplyDirectNativeRect(ownerHWND uintptr, screenX, screenY, width,
 		if h.hwnd == 0 {
 			return
 		}
+		h.SetPaintHidden(false)
 		if ownerHWND != 0 {
 			h.ownerHWND = ownerHWND
 		}
@@ -646,6 +647,9 @@ func (h *Host) HideOwned() {
 			0, 0, 0, 0, 0,
 			swpNoMove|swpNoSize|swpNoZOrder|swpNoActivate|swpHideWindow,
 		)
+		if h.movieSettled.Load() {
+			h.SetPaintHidden(true)
+		}
 		h.deactivateForBackgroundOnUI()
 		exStyle, _, _ := procGetWindowLongW.Call(h.hwnd, gwlExStyle)
 		wantEx := exStyle | wsExToolWindow | wsExNoActivate
@@ -691,6 +695,7 @@ func (h *Host) ParkCapturableBackground(ownerHWND uintptr, dockBehindOwner bool,
 		if h.hwnd == 0 {
 			return
 		}
+		h.SetPaintHidden(false)
 		// Hand OS foreground cleanly back to mainHWND before stepping out of foreground so
 		// GetForegroundWindow() never drops to NULL when switching to a loading session.
 		if ownerHWND != 0 && isWindowVisible(ownerHWND) && !isWindowIconic(ownerHWND) {
@@ -855,6 +860,65 @@ func (h *Host) NeedsParkedBackgroundRepair(ownerHWND uintptr, dockBehindOwner bo
 	vx, _, _ := procGetSystemMetricsFH.Call(smXVirtualScreenFH)
 	vy, _, _ := procGetSystemMetricsFH.Call(smYVirtualScreenFH)
 	return int(wr.Right) > int(int32(vx)) && int(wr.Bottom) > int(int32(vy))
+}
+
+const (
+	// Compact 5:3 (16-px aligned) stage dimensions used for settled hidden background sessions.
+	// In ScaleMode=ShowAll, ActionScript Stage.stageWidth/stageHeight stay locked at 1000x600 while
+	// Flash's internal CPU rasterizer and DIB/Direct backbuffer shrink from 600k-2.4M px to 3,840 px (~156x-625x less).
+	BgCompactWidth  = 80
+	BgCompactHeight = 48
+)
+
+// CompactHiddenStage shrinks a settled, genuinely hidden (SW_HIDE) background Flash host to a tiny
+// 5:3 (80x48) render target while keeping ScaleMode=ShowAll so ActionScript logic, timers, and
+// dungeon sync continue at 100% exact speed with minimal CPU vector rasterization and backbuffer memory.
+func (h *Host) CompactHiddenStage() bool {
+	if h == nil || h.hwnd == 0 {
+		return false
+	}
+	compacted := false
+	h.runOnUI(func() {
+		if h.hwnd == 0 || !h.movieSettled.Load() || isWindowVisible(h.hwnd) || h.scaleHealing || h.parkedBackground {
+			return
+		}
+		h.hiddenOwned = true
+		if !h.proportionalScale || h.offscreen {
+			h.proportionalScale = true
+			h.offscreen = false
+		}
+		// Never leave 1000x600 unless Flash is confirmed in ShowAll mode.
+		h.checkScaleGuardOnUI()
+		if h.scaleHealing {
+			return
+		}
+		mode, hr := h.getScaleModeOnUI()
+		if !hrSucceeded(hr) || mode != ScaleModeShowAll {
+			return
+		}
+		var prevRC rect
+		procGetClientRect.Call(h.hwnd, uintptr(unsafe.Pointer(&prevRC)))
+		if int(prevRC.Right-prevRC.Left) == BgCompactWidth && int(prevRC.Bottom-prevRC.Top) == BgCompactHeight {
+			h.SetPaintHidden(true)
+			compacted = true
+			return
+		}
+		procSetWindowPos.Call(
+			h.hwnd,
+			0,
+			0,
+			0,
+			uintptr(BgCompactWidth),
+			uintptr(BgCompactHeight),
+			swpNoMove|swpNoZOrder|swpNoActivate|swpNoOwnerZOrder,
+		)
+		h.resizedWhileHidden = true
+		h.resizeFlashToClient()
+		h.syncScaleGuardTimerOnUI()
+		h.SetPaintHidden(true)
+		compacted = true
+	})
+	return compacted
 }
 
 // PrepareHiddenStageSize pre-sizes a settled hidden background session to match the current stage

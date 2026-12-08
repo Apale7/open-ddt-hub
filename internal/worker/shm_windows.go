@@ -59,10 +59,10 @@ func FlashQualityCode(q string) int32 {
 		return FlashQualityLow
 	case "medium", "med":
 		return FlashQualityMedium
-	case "high":
-		return FlashQualityHigh
-	default:
+	case "best":
 		return FlashQualityBest
+	default:
+		return FlashQualityHigh
 	}
 }
 
@@ -72,10 +72,10 @@ func FlashQualityName(code int32) string {
 		return "Low"
 	case FlashQualityMedium:
 		return "Medium"
-	case FlashQualityHigh:
-		return "High"
-	default:
+	case FlashQualityBest:
 		return "Best"
+	default:
+		return "High"
 	}
 }
 
@@ -191,7 +191,7 @@ func mapChannel(name string, handle uintptr, zeroHeader bool) (*FrameChannel, er
 			hdrSlice[i] = 0
 		}
 		atomic.StoreInt32(&hdr.HostVisible, 1)
-		atomic.StoreInt32(&hdr.FlashQuality, FlashQualityBest)
+		atomic.StoreInt32(&hdr.FlashQuality, FlashQualityHigh)
 		atomic.StoreUint32(&hdr.SpeedCenti, flashhost.DefaultSpeedCenti)
 	}
 	return &FrameChannel{
@@ -264,7 +264,7 @@ func (c *FrameChannel) SetFlashQuality(code int32) {
 
 func (c *FrameChannel) FlashQuality() int32 {
 	if c == nil || c.hdr == nil {
-		return FlashQualityBest
+		return FlashQualityHigh
 	}
 	return atomic.LoadInt32(&c.hdr.FlashQuality)
 }
