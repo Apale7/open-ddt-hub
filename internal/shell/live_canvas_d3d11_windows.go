@@ -38,7 +38,7 @@ const (
 	d3d11UsageDefault        = 0
 	d3d11BindConstantBuffer  = 0x4
 	d3d11BindShaderResource  = 0x8
-	d3d11PrimitiveTriStrip   = 4
+	d3d11PrimitiveTriStrip   = 5 // D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP (4 is TRIANGLELIST!)
 	d3d11FilterLinear        = 0x15
 	d3d11TextureAddressClamp = 3
 	d3d11ComparisonNever     = 1
