@@ -280,6 +280,11 @@ type Window struct {
 	chromium     *edge.Chromium
 	settingsHWND           uintptr
 	settingsCr             *edge.Chromium
+	closeConfirmHWND       uintptr
+	closeConfirmCr         *edge.Chromium
+	trayIcon               uintptr
+	trayAdded              bool
+	forceClosing           bool
 	powerDockHWND          uintptr
 	powerDockCr            *edge.Chromium
 	powerDockCreating      bool
@@ -530,6 +535,12 @@ func (w *Window) createWindowsOnUI(prefs account.Preferences) error {
 	cr.SetPermission(edge.CoreWebView2PermissionKindClipboardRead, edge.CoreWebView2PermissionStateAllow)
 	_ = os.MkdirAll(cr.DataPath, 0o755)
 	cr.AcceleratorKeyCallback = func(vk uint) bool {
+		if isModKeyDown(vkControl) && !isModKeyDown(vkMenu) && !isModKeyDown(vkShift) && vk == 'F' {
+			if w.chromium != nil {
+				w.chromium.Eval("window.dispatchEvent(new CustomEvent('ddt:focus-search'))")
+			}
+			return true
+		}
 		return w.handleAppAcceleratorKey(vk)
 	}
 	if !cr.Embed(sideHWND) {
@@ -726,6 +737,7 @@ func (w *Window) computeStageLayoutOnUI() StageLayoutInfo {
 	w.layoutMu.RUnlock()
 
 	iconic, _, _ := procIsIconic.Call(w.mainHWND)
+	visible, _, _ := procIsWindowVisible.Call(w.mainHWND)
 	var wr rect
 	procGetWindowRect.Call(w.mainHWND, uintptr(unsafe.Pointer(&wr)))
 	pt := point{X: int32(stageX), Y: 0}
@@ -739,7 +751,7 @@ func (w *Window) computeStageLayoutOnUI() StageLayoutInfo {
 	gameRC, _, _ := ComputeStageAndRulerInWorkspace(stageW, stageH, dpi, rulerOn)
 	return StageLayoutInfo{
 		MainHWND:    w.mainHWND,
-		HostVisible: iconic == 0,
+		HostVisible: iconic == 0 && visible != 0,
 		MainLeft:    wr.Left,
 		MainTop:     wr.Top,
 		MainRight:   wr.Right,
@@ -880,6 +892,56 @@ func (w *Window) handleAppAcceleratorKey(vk uint) bool {
 	bindings := packHotkeyBindings(prefs)
 	if slot, ok := flashhost.MatchSpeedPresetHotkey(bindings.SpeedPresetMask, uint32(vk), ctrlDown, altDown, shiftDown); ok {
 		go w.mgr.ToggleSpeedPresetByIndex(slot)
+		return true
+	}
+	if action, ok := flashhost.MatchBuiltinBrowserHotkey(uint32(vk), ctrlDown, altDown, shiftDown); ok {
+		return w.dispatchBuiltinBrowserHotkey(action, hasSess)
+	}
+	return false
+}
+
+func (w *Window) dispatchBuiltinBrowserHotkey(action uintptr, hasSess bool) bool {
+	if w.mgr == nil {
+		return false
+	}
+	switch action {
+	case flashhost.HotkeyActionCloseActiveSession:
+		if !hasSess {
+			return false
+		}
+		w.prepareShortcutFocusHandoffOnUI()
+		go w.mgr.CloseActiveSession()
+		return true
+	case flashhost.HotkeyActionReloadActiveSession:
+		if !hasSess {
+			return false
+		}
+		go func() { _ = w.mgr.ReloadSession("") }()
+		return true
+	case flashhost.HotkeyActionRestartActiveSession:
+		if !hasSess {
+			return false
+		}
+		go func() { _ = w.mgr.RestartSession("") }()
+		return true
+	case flashhost.HotkeyActionReopenClosedSession:
+		if !w.mgr.HasRecentlyClosedAccount() {
+			return false
+		}
+		w.prepareShortcutFocusHandoffOnUI()
+		go w.mgr.ReopenLastClosedSession()
+		return true
+	case flashhost.HotkeyActionToggleMuteActiveSession:
+		if !hasSess {
+			return false
+		}
+		go w.mgr.ToggleMuteActiveSession()
+		return true
+	case flashhost.HotkeyActionToggleSidebar:
+		if w.launchpadMode {
+			return false
+		}
+		go w.mgr.ToggleSidebarCollapsedHotkey()
 		return true
 	}
 	return false
@@ -1314,6 +1376,7 @@ func (w *Window) StageScreenLayout() StageLayoutInfo {
 func (w *Window) RequestCloseWindow() {
 	w.runOnUI(func() {
 		if w.mainHWND != 0 {
+			w.forceClosing = true
 			procPostMessageW.Call(w.mainHWND, wmClose, 0, 0)
 		}
 	})
@@ -1481,13 +1544,62 @@ func mainWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 				go w.mgr.ToggleSpeedPresetByIndex(int(lParam))
 			case flashhost.HotkeyActionPlaymodEmergencyReset:
 				go w.mgr.EmergencyResetAllPlaymod()
+			case flashhost.HotkeyActionCloseActiveSession,
+				flashhost.HotkeyActionReloadActiveSession,
+				flashhost.HotkeyActionRestartActiveSession,
+				flashhost.HotkeyActionReopenClosedSession,
+				flashhost.HotkeyActionToggleMuteActiveSession,
+				flashhost.HotkeyActionToggleSidebar:
+				w.dispatchBuiltinBrowserHotkey(wParam, w.mgr.SessionCount() > 0)
 			}
 		}
 		return 0
 
+	case wmTrayCallback:
+		if w != nil {
+			switch lParam {
+			case wmLButtonUp, wmLButtonDblClk:
+				w.restoreFromTrayOnUI()
+			case wmRButtonUp:
+				w.showTrayContextMenuOnUI()
+			}
+		}
+		return 0
+
+	case wmTrayRestore:
+		if w != nil {
+			w.restoreFromTrayOnUI()
+		}
+		return 0
+
+	case wmCommand:
+		if w != nil {
+			switch wParam & 0xFFFF {
+			case trayMenuRestoreID:
+				w.restoreFromTrayOnUI()
+				return 0
+			case trayMenuExitID:
+				w.forceClosing = true
+				procPostMessageW.Call(hwnd, wmClose, 0, 0)
+				return 0
+			}
+		}
+
 	case wmClose:
 		if w != nil {
+			if !w.forceClosing && w.mgr != nil {
+				switch account.NormalizeCloseAction(w.mgr.Store().Preferences().CloseAction) {
+				case "tray":
+					w.minimizeToTrayOnUI()
+					return 0
+				case "ask":
+					w.openCloseConfirmOnUI()
+					return 0
+				}
+			}
 			w.closingMain = true
+			w.removeTrayIconOnUI()
+			w.closeCloseConfirmOnUI()
 			w.persistWindowBoundsOnClose()
 			w.closeAllChannelBrowsersOnUI()
 			w.closeAllRechargeWindowsOnUI()

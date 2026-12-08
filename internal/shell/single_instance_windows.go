@@ -31,10 +31,14 @@ func AcquireSingleInstance(mutexName string) (release func(), ok bool) {
 		procCloseHandleMain.Call(h)
 		if clsPtr, err := syscall.UTF16PtrFromString("DDTHubMainWindow"); err == nil {
 			if existing, _, _ := procFindWindowW.Call(uintptr(unsafe.Pointer(clsPtr)), 0); existing != 0 {
-				if iconic, _, _ := procIsIconic.Call(existing); iconic != 0 {
-					procShowWindow.Call(existing, swRestore)
+				if vis, _, _ := procIsWindowVisible.Call(existing); vis == 0 {
+					procPostMessageW.Call(existing, wmTrayRestore, 0, 0)
+				} else {
+					if iconic, _, _ := procIsIconic.Call(existing); iconic != 0 {
+						procShowWindow.Call(existing, swRestore)
+					}
+					procSetForegroundWindow.Call(existing)
 				}
-				procSetForegroundWindow.Call(existing)
 			}
 		}
 		return nil, false

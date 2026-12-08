@@ -50,9 +50,11 @@ const (
 	wmPrintClientLC         = 0x0318
 	wmLiveCanvasWake        = wmApp + 310
 	wmLiveCanvasShutdown    = wmApp + 311
-	liveCanvasTimerID       = 1
-	liveCanvasCursorTimerMS = 16  // 60Hz lightweight cursor-position check only while cursor overlay is active
-	liveCanvasIdleTimerMS   = 250 // 4Hz backup housekeeping when idle/cursor off (zero GPU draws)
+	liveCanvasTimerID           = 1
+	liveCanvasCursorTimerMS     = 16                     // 60Hz cursor tracking while mouse is actively moving over stage
+	liveCanvasCursorRestTimerMS = 48                     // ~20Hz relaxed check when cursor has been stationary >350ms
+	liveCanvasCursorRestGrace   = 350 * time.Millisecond // grace window before stepping 16ms -> 48ms
+	liveCanvasIdleTimerMS       = 250                    // 4Hz backup housekeeping when idle/cursor off (zero GPU draws)
 	synchronizeAccessLC     = 0x00100000
 	infiniteWaitLC          = 0xFFFFFFFF
 	coInitApartmentLC       = 0x2
@@ -243,6 +245,9 @@ type liveCanvasHeader struct {
 	CaptureStateSeq   uint32
 	CaptureErrLen     int32
 	CaptureErrUTF8    [256]byte
+
+	// SwapChain presentation mode (written by main shell -> read by --live-canvas)
+	CompatCapture int32 // 0=DXGI_SWAP_EFFECT_FLIP_DISCARD (default), 1=DXGI_SWAP_EFFECT_DISCARD (BufferCount=1)
 }
 
 // liveCanvasChannel wraps a lightweight (~65 KB) Windows shared-memory control & overlay metadata
@@ -435,6 +440,45 @@ func (c *liveCanvasChannel) SetCaptureTarget(targetHWND uintptr, sessionID strin
 	if hw != 0 {
 		procPostMessageW.Call(hw, wmLiveCanvasWake, 0, 0)
 	}
+}
+
+func (c *liveCanvasChannel) SetCompatCapture(enabled bool) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	hdr := c.hdr
+	if hdr == nil {
+		c.mu.Unlock()
+		return
+	}
+	var val int32
+	if enabled {
+		val = 1
+	}
+	prev := atomic.SwapInt32(&hdr.CompatCapture, val)
+	if prev != val {
+		atomic.AddUint32(&hdr.LayoutSeq, 1)
+	}
+	hw := uintptr(atomic.LoadUint64(&hdr.CanvasHWND))
+	c.mu.Unlock()
+
+	if prev != val && hw != 0 {
+		procPostMessageW.Call(hw, wmLiveCanvasWake, 0, 0)
+	}
+}
+
+func (c *liveCanvasChannel) CompatCapture() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	hdr := c.hdr
+	c.mu.Unlock()
+	if hdr == nil {
+		return false
+	}
+	return atomic.LoadInt32(&hdr.CompatCapture) != 0
 }
 
 func (c *liveCanvasChannel) ReadCaptureTarget() (hwnd uintptr, sessionID string, mode int32, enabled bool) {
@@ -671,7 +715,9 @@ type liveCanvasApp struct {
 	lastCurX       int
 	lastCurY       int
 	lastCurHandle  uintptr
+	lastCurMoveAt  time.Time
 	lastStatusText string
+	lastCompat     bool
 	pvp            liveCanvasPVPState
 	playmod        liveCanvasPlaymodState
 
@@ -688,7 +734,7 @@ var gLiveCanvasApp *liveCanvasApp
 
 // RunLiveCanvas runs the isolated --live-canvas subprocess hosting the fixed-resolution,
 // tucked-behind-mainHWND GPU capture window ("直播画布") for Douyin Live Companion & OBS Window Capture.
-func RunLiveCanvas(shmName string, parentPID int) int {
+func RunLiveCanvas(shmName string, parentPID int, cliCompat bool) int {
 	if strings.TrimSpace(shmName) == "" {
 		return 1
 	}
@@ -710,8 +756,13 @@ func RunLiveCanvas(shmName string, parentPID int) int {
 	}
 	defer ch.Close()
 
+	if cliCompat {
+		atomic.CompareAndSwapInt32(&ch.hdr.CompatCapture, 0, 1)
+	}
+
 	app := &liveCanvasApp{
-		ch: ch,
+		ch:         ch,
+		lastCompat: atomic.LoadInt32(&ch.hdr.CompatCapture) != 0,
 	}
 	gLiveCanvasApp = app
 	defer func() { gLiveCanvasApp = nil }()
@@ -880,7 +931,11 @@ func (a *liveCanvasApp) syncTimerCadenceOnUI() {
 		atomic.LoadInt32(&hdr.HasTarget) != 0
 	wantMS := uint32(liveCanvasIdleTimerMS)
 	if needFastCursor {
-		wantMS = liveCanvasCursorTimerMS
+		if !a.lastCurMoveAt.IsZero() && time.Since(a.lastCurMoveAt) < liveCanvasCursorRestGrace {
+			wantMS = liveCanvasCursorTimerMS
+		} else {
+			wantMS = liveCanvasCursorRestTimerMS
+		}
 	}
 	if wantMS != a.curTimerMS {
 		a.curTimerMS = wantMS
@@ -1060,15 +1115,17 @@ func (a *liveCanvasApp) updateRenderSnapshotOnUI(requestRender bool) {
 	playmod := a.snapshotPlaymodOverlayBGRA(gw, gh)
 	pvp := a.snapshotPVPOverlayBGRA(gw, gh)
 	status := a.readStatusText()
+	compat := a.ch != nil && a.ch.hdr != nil && atomic.LoadInt32(&a.ch.hdr.CompatCapture) != 0
 
 	a.renderMu.Lock()
 	a.renderState = liveCanvasRenderSnapshot{
-		CanvasW:    cw,
-		CanvasH:    ch,
-		StatusText: status,
-		Cursor:     cur,
-		Playmod:    playmod,
-		PVP:        pvp,
+		CanvasW:       cw,
+		CanvasH:       ch,
+		CompatCapture: compat,
+		StatusText:    status,
+		Cursor:        cur,
+		Playmod:       playmod,
+		PVP:           pvp,
 	}
 	a.renderMu.Unlock()
 
@@ -1123,12 +1180,22 @@ func (a *liveCanvasApp) tick() {
 		a.lastCurX = cur.TipX
 		a.lastCurY = cur.TipY
 		a.lastCurHandle = cur.HCursor
+		a.lastCurMoveAt = time.Now()
+		a.syncTimerCadenceOnUI()
 		needRender = true
+	} else if a.curTimerMS == liveCanvasCursorTimerMS {
+		a.syncTimerCadenceOnUI()
 	}
 
 	curStatus := a.readStatusText()
 	if curStatus != a.lastStatusText {
 		a.lastStatusText = curStatus
+		needRender = true
+	}
+
+	curCompat := atomic.LoadInt32(&hdr.CompatCapture) != 0
+	if curCompat != a.lastCompat {
+		a.lastCompat = curCompat
 		needRender = true
 	}
 
@@ -1292,13 +1359,17 @@ func (c *liveCanvasOutputCapture) LastLine() string {
 	return c.lastLine
 }
 
-func startLiveCanvasCmd(exePath, shmName string) (*exec.Cmd, *os.File, error) {
+func startLiveCanvasCmd(exePath, shmName string, compatCapture bool) (*exec.Cmd, *os.File, error) {
 	tryStart := func(withPipe bool) (*exec.Cmd, *os.File, error) {
-		cmd := exec.Command(exePath,
+		args := []string{
 			"--live-canvas",
 			"--shm", shmName,
 			"--parent-pid", strconv.Itoa(os.Getpid()),
-		)
+		}
+		if compatCapture {
+			args = append(args, "--compat-capture")
+		}
+		cmd := exec.Command(exePath, args...)
 		cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindowFlag}
 		var outR, outW *os.File
 		if withPipe {
@@ -1410,7 +1481,8 @@ func (h *liveCanvasHost) EnsureRunning(exePath string, job *worker.ProcessJob, i
 		return nil
 	}
 
-	cmd, outR, err := startLiveCanvasCmd(exePath, shmName)
+	compat := ch.CompatCapture()
+	cmd, outR, err := startLiveCanvasCmd(exePath, shmName, compat)
 	if err != nil {
 		ch.Close()
 		h.lastErr = fmt.Sprintf("启动直播画布进程失败: %v", err)
@@ -1425,7 +1497,7 @@ func (h *liveCanvasHost) EnsureRunning(exePath string, job *worker.ProcessJob, i
 		_ = job.AssignPID(pid)
 	}
 	outCap := startLiveCanvasOutputCapture(pid, outR)
-	diaglog.RecordEvent("[live-canvas] spawned pid=%d mode=wgc_hw pipeline=gpu_zero_copy", pid)
+	diaglog.RecordEvent("[live-canvas] spawned pid=%d mode=wgc_hw pipeline=gpu_zero_copy compat=%v", pid, compat)
 
 	doneCh := make(chan struct{})
 	h.ch = ch

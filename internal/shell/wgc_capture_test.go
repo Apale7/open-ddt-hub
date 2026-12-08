@@ -210,7 +210,7 @@ func TestWGCPipelineEndToEndGPUZeroReadback(t *testing.T) {
 		}
 		defer eng.Close()
 
-		renderer, err := newD3D11CanvasRenderer(eng.d3dDevice, eng.d3dCtx, canvasHW, 320, 192)
+		renderer, err := newD3D11CanvasRenderer(eng.d3dDevice, eng.d3dCtx, canvasHW, 320, 192, false)
 		if err != nil {
 			done <- err
 			return
@@ -415,6 +415,19 @@ func TestLiveCanvasMetadataSHMAndCursorRaster(t *testing.T) {
 		atomic.LoadInt32(&reader.hdr.CursorEnabled) != 1 ||
 		atomic.LoadInt32(&reader.hdr.StageLeft) != 360 {
 		t.Fatalf("shared memory layout sync mismatch: %+v", *reader.hdr)
+	}
+
+	// 2a. CompatCapture round-trip across SHM
+	if writer.CompatCapture() || reader.CompatCapture() {
+		t.Fatalf("expected CompatCapture default false")
+	}
+	writer.SetCompatCapture(true)
+	if !reader.CompatCapture() {
+		t.Fatalf("expected reader CompatCapture=true after writer SetCompatCapture(true)")
+	}
+	writer.SetCompatCapture(false)
+	if reader.CompatCapture() {
+		t.Fatalf("expected reader CompatCapture=false after writer SetCompatCapture(false)")
 	}
 
 	// 2. Target HWND + status round-trip across metadata-only SHM

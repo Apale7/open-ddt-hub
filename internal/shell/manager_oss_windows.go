@@ -32,6 +32,10 @@ func (m *Manager) checkLaunchAllowedPro() error {
 	return nil
 }
 
+func (m *Manager) isAccountOnlineGuardedPro(_ string) bool {
+	return false
+}
+
 func (m *Manager) launchDirectSessionPro(
 	accountID string,
 	accView account.AccountView,

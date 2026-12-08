@@ -198,6 +198,9 @@ func TestShellServerAPIEndToEnd(t *testing.T) {
 type countingHooks struct {
 	mu                  sync.Mutex
 	sessionUpdatedCount int
+	trayCalls           int
+	forceCloseCalls     int
+	cancelCloseCalls    int
 	focusStageCount     int
 	visualChangedCount  int
 	openedBrowsers      []ChannelBrowserRequest
@@ -229,6 +232,21 @@ func (h *countingHooks) PickTangoConfigFile() (string, error)                   
 func (h *countingHooks) SaveErrorLogFile(string) (string, error)                   { return h.saveLogPath, nil }
 func (h *countingHooks) StageScreenLayout() StageLayoutInfo                        { return StageLayoutInfo{} }
 func (h *countingHooks) RequestCloseWindow()                                       {}
+func (h *countingHooks) MinimizeToTray() {
+	h.mu.Lock()
+	h.trayCalls++
+	h.mu.Unlock()
+}
+func (h *countingHooks) ForceCloseWindow() {
+	h.mu.Lock()
+	h.forceCloseCalls++
+	h.mu.Unlock()
+}
+func (h *countingHooks) CancelCloseConfirm() {
+	h.mu.Lock()
+	h.cancelCloseCalls++
+	h.mu.Unlock()
+}
 func (h *countingHooks) OpenChannelBrowser(req ChannelBrowserRequest) {
 	h.openedBrowsers = append(h.openedBrowsers, req)
 }
@@ -1896,6 +1914,176 @@ func TestBackgroundSyncModePreferencesAndSHMHotSwitch(t *testing.T) {
 	}
 }
 
+func TestPerfTelemetryPreferencesAndSHMHotSwitch(t *testing.T) {
+	store, err := account.OpenStore(filepath.Join(t.TempDir(), "store.json"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	mgr, err := NewManager(store)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	uiFS, err := web.DistFS()
+	if err != nil {
+		t.Fatalf("DistFS: %v", err)
+	}
+	srv, err := StartServer(mgr, uiFS)
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+
+	if store.Preferences().PerfTelemetryEnabled {
+		t.Fatalf("expected perf_telemetry_enabled default false")
+	}
+
+	fc, err := worker.CreateFrameChannel(fmt.Sprintf("Local\\DDTHub_TestPerfTelemetry_%d", os.Getpid()))
+	if err != nil {
+		t.Fatalf("CreateFrameChannel: %v", err)
+	}
+	defer fc.Close()
+
+	mgr.mu.Lock()
+	mgr.sessions = append(mgr.sessions, &managedSession{
+		view: SessionView{ID: "sess_perf_toggle_1", Stage: "online"},
+		shm:  fc,
+	})
+	mgr.mu.Unlock()
+
+	if fc.PerfTelemetry() {
+		t.Fatalf("expected SHM perf telemetry default false")
+	}
+
+	r1, err := http.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"perf_telemetry_enabled":true}`))
+	if err != nil {
+		t.Fatalf("POST /api/preferences perf_telemetry_enabled=true: %v", err)
+	}
+	var p1 account.Preferences
+	_ = json.NewDecoder(r1.Body).Decode(&p1)
+	_ = r1.Body.Close()
+	if r1.StatusCode != http.StatusOK || !p1.PerfTelemetryEnabled || !fc.PerfTelemetry() {
+		t.Fatalf("expected opt-in perf telemetry hot-enable, status=%d pref=%v shm=%v", r1.StatusCode, p1.PerfTelemetryEnabled, fc.PerfTelemetry())
+	}
+
+	r2, err := http.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"perf_telemetry_enabled":false}`))
+	if err != nil {
+		t.Fatalf("POST /api/preferences perf_telemetry_enabled=false: %v", err)
+	}
+	var p2 account.Preferences
+	_ = json.NewDecoder(r2.Body).Decode(&p2)
+	_ = r2.Body.Close()
+	if r2.StatusCode != http.StatusOK || p2.PerfTelemetryEnabled || fc.PerfTelemetry() {
+		t.Fatalf("expected perf telemetry hot-disable, status=%d pref=%v shm=%v", r2.StatusCode, p2.PerfTelemetryEnabled, fc.PerfTelemetry())
+	}
+}
+
+func TestWorkerPerfTelemetryEndpointAndDiagnostics(t *testing.T) {
+	store, err := account.OpenStore(filepath.Join(t.TempDir(), "store.json"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	mgr, err := NewManager(store)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	uiFS, err := web.DistFS()
+	if err != nil {
+		t.Fatalf("DistFS: %v", err)
+	}
+	srv, err := StartServer(mgr, uiFS)
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+
+	mgr.mu.Lock()
+	mgr.activeSessionID = "sess_perf_1"
+	mgr.sessions = append(mgr.sessions,
+		&managedSession{view: SessionView{ID: "sess_perf_1", Channel: "7road_classic", ServerKey: "classic_1_3", Stage: "online", Active: true}},
+		&managedSession{view: SessionView{ID: "sess_perf_2", Channel: "7road_classic", ServerKey: "classic_1_3", Stage: "online"}},
+	)
+	mgr.mu.Unlock()
+
+	// Unauthenticated POST to /internal/worker/perf must be rejected.
+	unauth, err := http.Post(srv.URL()+"/internal/worker/perf", "application/json", bytes.NewBufferString(`{"session_id":"sess_perf_1"}`))
+	if err != nil {
+		t.Fatalf("unauth POST /internal/worker/perf: %v", err)
+	}
+	_ = unauth.Body.Close()
+	if unauth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token, got %d", unauth.StatusCode)
+	}
+
+	postPerf := func(snap worker.WorkerPerfSnapshot) {
+		raw, _ := json.Marshal(snap)
+		req, _ := http.NewRequest(http.MethodPost, srv.URL()+"/internal/worker/perf", bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-DDTHub-Token", mgr.AuthToken())
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST /internal/worker/perf: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNoContent {
+			t.Fatalf("expected 204 from /internal/worker/perf, got %d", resp.StatusCode)
+		}
+	}
+
+	// While default OFF, incoming samples are ignored and diagnostics stay clean.
+	postPerf(worker.WorkerPerfSnapshot{
+		SessionID: "sess_perf_1", PID: 1001, CPUPct: 1.5, WorkingSetMB: 260, PrivateMB: 230,
+	})
+	if diagOff := mgr.BuildDiagnosticsText(); strings.Contains(diagOff, "性能采集快照") {
+		t.Fatalf("expected diagnostics text to omit perf snapshot when telemetry is disabled, got:\n%s", diagOff)
+	}
+
+	// Opt in and verify samples aggregate in /api/perf and BuildDiagnosticsText().
+	if _, err := mgr.SetPerfTelemetryEnabled(true); err != nil {
+		t.Fatalf("SetPerfTelemetryEnabled(true): %v", err)
+	}
+	postPerf(worker.WorkerPerfSnapshot{
+		SessionID: "sess_perf_1", PID: 1001, Foreground: true, PresentMode: "fg", Visible: true,
+		StageW: 2500, StageH: 1500, Quality: "High", SpeedUI: 10,
+		CPUPct: 1.5, WorkingSetMB: 260, PrivateMB: 230, SwtPerS: 240.0, PaintPerS: 29.8,
+	})
+	postPerf(worker.WorkerPerfSnapshot{
+		SessionID: "sess_perf_2", PID: 1002, Foreground: false, PresentMode: "hidden", Compacted: true, PaintHidden: true, BgSync: true,
+		StageW: 80, StageH: 48, Quality: "Low", SpeedUI: 10,
+		CPUPct: 0.7, WorkingSetMB: 210, PrivateMB: 190, SwtPerS: 220.0, PaintPerS: 0,
+	})
+
+	resp, err := http.Get(srv.URL() + "/api/perf")
+	if err != nil {
+		t.Fatalf("GET /api/perf: %v", err)
+	}
+	var ov PerfOverview
+	_ = json.NewDecoder(resp.Body).Decode(&ov)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !ov.Enabled || len(ov.Sessions) != 2 {
+		t.Fatalf("unexpected /api/perf response status=%d enabled=%v sessions=%d", resp.StatusCode, ov.Enabled, len(ov.Sessions))
+	}
+	if ov.TotalWorkerCPUPct != 2.2 || ov.TotalWorkerWSMB != 470.0 {
+		t.Fatalf("unexpected aggregate perf totals: cpu=%.2f ws=%.1f", ov.TotalWorkerCPUPct, ov.TotalWorkerWSMB)
+	}
+
+	diagText := mgr.BuildDiagnosticsText()
+	if !strings.Contains(diagText, "性能采集快照(实时") || !strings.Contains(diagText, "pid=1001") || !strings.Contains(diagText, "pid=1002") {
+		t.Fatalf("expected diagnostics text to include live perf snapshot for both workers, got:\n%s", diagText)
+	}
+
+	// Turning OFF immediately clears cached snapshots.
+	if _, err := mgr.SetPerfTelemetryEnabled(false); err != nil {
+		t.Fatalf("SetPerfTelemetryEnabled(false): %v", err)
+	}
+	if diagCleared := mgr.BuildDiagnosticsText(); strings.Contains(diagCleared, "性能采集快照") {
+		t.Fatalf("expected diagnostics text to clear perf snapshot after disabling telemetry, got:\n%s", diagCleared)
+	}
+}
+
 func TestBackgroundCapturePreferencesAndSHMHotSwitch(t *testing.T) {
 	store, err := account.OpenStore(filepath.Join(t.TempDir(), "store.json"))
 	if err != nil {
@@ -1986,9 +2174,9 @@ func TestLiveCaptureAPIAndSelectiveBackgroundKeepAlive(t *testing.T) {
 	}
 	defer srv.Close()
 
-	if p := store.Preferences(); p.LiveCaptureEnabled || p.LiveCaptureBackdrop || !p.LiveCaptureCursor || p.LiveCaptureResolution != "1000x600" {
-		t.Fatalf("unexpected live_capture defaults: enabled=%v backdrop=%v cursor=%v res=%q",
-			p.LiveCaptureEnabled, p.LiveCaptureBackdrop, p.LiveCaptureCursor, p.LiveCaptureResolution)
+	if p := store.Preferences(); p.LiveCaptureEnabled || p.LiveCaptureBackdrop || p.LiveCaptureCompat || !p.LiveCaptureCursor || p.LiveCaptureResolution != "1000x600" {
+		t.Fatalf("unexpected live_capture defaults: enabled=%v backdrop=%v compat=%v cursor=%v res=%q",
+			p.LiveCaptureEnabled, p.LiveCaptureBackdrop, p.LiveCaptureCompat, p.LiveCaptureCursor, p.LiveCaptureResolution)
 	}
 
 	fc1, err := worker.CreateFrameChannel(fmt.Sprintf("Local\\DDTHubTestLive1_%d", time.Now().UnixNano()))
@@ -2097,6 +2285,32 @@ func TestLiveCaptureAPIAndSelectiveBackgroundKeepAlive(t *testing.T) {
 	_ = bdResp.Body.Close()
 	if store.Preferences().LiveCaptureBackdrop {
 		t.Fatalf("expected deprecated live_capture_backdrop to remain false")
+	}
+
+	// 6a. Toggling live_capture_compat updates SHM CompatCapture & LiveCaptureState, while CLI override takes precedence without mutating store.json.
+	compatResp, err := http.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"live_capture_compat":true}`))
+	if err != nil || compatResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/preferences (live_capture_compat=true) failed: err=%v resp=%v", err, compatResp)
+	}
+	_ = compatResp.Body.Close()
+	if !store.Preferences().LiveCaptureCompat {
+		t.Fatalf("expected persisted LiveCaptureCompat=true")
+	}
+	if ch := mgr.liveCanvas.Channel(); ch == nil || !ch.CompatCapture() {
+		t.Fatalf("expected SHM CompatCapture=true")
+	}
+	if st := mgr.LiveCaptureState(); !st.CompatMode || st.CompatOverride {
+		t.Fatalf("expected LiveCaptureState CompatMode=true CompatOverride=false, got %+v", st)
+	}
+	mgr.SetLiveCaptureCompatOverride(false)
+	if st := mgr.LiveCaptureState(); st.CompatMode || !st.CompatOverride {
+		t.Fatalf("expected CLI override false to take precedence over persisted true, got %+v", st)
+	}
+	if !store.Preferences().LiveCaptureCompat {
+		t.Fatalf("CLI override must not mutate persisted store.json LiveCaptureCompat")
+	}
+	if ch := mgr.liveCanvas.Channel(); ch == nil || ch.CompatCapture() {
+		t.Fatalf("expected SHM CompatCapture=false under CLI override")
 	}
 
 	// 7. Disabling live_capture_enabled tears down canvas channel, clears lock, backdrop, and keep-alive flags.
@@ -2666,4 +2880,307 @@ func TestHomeLayoutPreferencesAPIAndWindowDecision(t *testing.T) {
 	if !w.shouldUseLaunchpad() {
 		t.Fatalf("expected 0-session shouldUseLaunchpad=true after switching back to launchpad")
 	}
+}
+
+func TestLaunchBatchAPIAndSkipOnline(t *testing.T) {
+	dir := t.TempDir()
+	store, err := account.OpenStore(filepath.Join(dir, "store.json"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	mgr, err := NewManager(store)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	// Seed OCXReady so browser-login channel accounts can launch cleanly in unit tests without spawning Flash.
+	mgr.mu.Lock()
+	mgr.rtStatus.OCXReady = true
+	mgr.rtStatus.OCXPath = filepath.Join(dir, "dummy.ocx")
+	mgr.mu.Unlock()
+
+	srv, err := StartServer(mgr, nil)
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+
+	// 1. Empty or invalid account_ids -> 400
+	badResp, err := http.Post(srv.URL()+"/api/sessions/launch-batch", "application/json", bytes.NewBufferString(`{"account_ids":[]}`))
+	if err != nil {
+		t.Fatalf("POST empty launch-batch: %v", err)
+	}
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for empty account_ids, got %d", badResp.StatusCode)
+	}
+
+	// Create 3 browser-login accounts (4399_classic) to test batch launch, deduplication, and skip-online behavior.
+	snap := store.Snapshot()
+	var g4399 string
+	for _, g := range snap.Groups {
+		if g.Channel == protocol.Channel4399Classic {
+			g4399 = g.ID
+			break
+		}
+	}
+	if g4399 == "" {
+		t.Fatalf("missing default 4399 group")
+	}
+	a1, err := store.CreateAccountFull(g4399, protocol.Channel4399Classic, "4399_s1", "u1", "", "一号", "")
+	if err != nil {
+		t.Fatalf("CreateAccountFull a1: %v", err)
+	}
+	a2, err := store.CreateAccountFull(g4399, protocol.Channel4399Classic, "4399_s1", "u2", "", "二号", "")
+	if err != nil {
+		t.Fatalf("CreateAccountFull a2: %v", err)
+	}
+	a3, err := store.CreateAccountFull(g4399, protocol.Channel4399Classic, "4399_s1", "u3", "", "三号", "")
+	if err != nil {
+		t.Fatalf("CreateAccountFull a3: %v", err)
+	}
+
+	// 2. Launch [a1, a2, a1(dup), missing] with focus_first=true -> starts 2, focuses a1.
+	body1, _ := json.Marshal(map[string]any{
+		"account_ids": []string{a1.ID, a2.ID, a1.ID, "nonexistent"},
+		"focus_first": true,
+	})
+	resp1, err := http.Post(srv.URL()+"/api/sessions/launch-batch", "application/json", bytes.NewReader(body1))
+	if err != nil || resp1.StatusCode != http.StatusOK {
+		t.Fatalf("POST launch-batch #1 failed: err=%v resp=%v", err, resp1)
+	}
+	var res1 BatchLaunchResult
+	_ = json.NewDecoder(resp1.Body).Decode(&res1)
+	_ = resp1.Body.Close()
+	if res1.Started != 2 || res1.Skipped != 0 || res1.Failed != 0 {
+		t.Fatalf("unexpected res1: %+v", res1)
+	}
+	st1 := mgr.State()
+	if len(st1.Sessions) != 2 {
+		t.Fatalf("expected 2 sessions after batch #1, got %d", len(st1.Sessions))
+	}
+	var activeAccID string
+	for _, sv := range st1.Sessions {
+		if sv.Active {
+			activeAccID = sv.AccountID
+		}
+	}
+	if activeAccID != a1.ID {
+		t.Fatalf("expected active session to be a1 (%s), got %s", a1.ID, activeAccID)
+	}
+
+	// 3. Launch [a2(already online), a3(offline)] with focus_first=false (silent) -> skips a2, starts a3, keeps a1 active!
+	body2, _ := json.Marshal(map[string]any{
+		"account_ids": []string{a2.ID, a3.ID},
+		"focus_first": false,
+	})
+	resp2, err := http.Post(srv.URL()+"/api/sessions/launch-batch", "application/json", bytes.NewReader(body2))
+	if err != nil || resp2.StatusCode != http.StatusOK {
+		t.Fatalf("POST launch-batch #2 failed: err=%v resp=%v", err, resp2)
+	}
+	var res2 BatchLaunchResult
+	_ = json.NewDecoder(resp2.Body).Decode(&res2)
+	_ = resp2.Body.Close()
+	if res2.Started != 1 || res2.Skipped != 1 || res2.Failed != 0 {
+		t.Fatalf("unexpected res2: %+v", res2)
+	}
+	st2 := mgr.State()
+	if len(st2.Sessions) != 3 {
+		t.Fatalf("expected 3 sessions after batch #2, got %d", len(st2.Sessions))
+	}
+	for _, sv := range st2.Sessions {
+		if sv.Active && sv.AccountID != a1.ID {
+			t.Fatalf("silent batch launch should keep a1 active, got %s", sv.AccountID)
+		}
+	}
+
+	// 4. Launch [a2, a3] (all online) with focus_first=true -> skipped=2, switches focus to a2.
+	body3, _ := json.Marshal(map[string]any{
+		"account_ids": []string{a2.ID, a3.ID},
+		"focus_first": true,
+	})
+	resp3, err := http.Post(srv.URL()+"/api/sessions/launch-batch", "application/json", bytes.NewReader(body3))
+	if err != nil || resp3.StatusCode != http.StatusOK {
+		t.Fatalf("POST launch-batch #3 failed: err=%v resp=%v", err, resp3)
+	}
+	var res3 BatchLaunchResult
+	_ = json.NewDecoder(resp3.Body).Decode(&res3)
+	_ = resp3.Body.Close()
+	if res3.Started != 0 || res3.Skipped != 2 || res3.Failed != 0 {
+		t.Fatalf("unexpected res3: %+v", res3)
+	}
+	st3 := mgr.State()
+	for _, sv := range st3.Sessions {
+		if sv.Active && sv.AccountID != a2.ID {
+			t.Fatalf("expected focus switch to a2 (%s), got %s", a2.ID, sv.AccountID)
+		}
+	}
+}
+
+func TestBrowserShortcutsCloseReopenMuteAndSidebar(t *testing.T) {
+	dir := t.TempDir()
+	store, err := account.OpenStore(filepath.Join(dir, "store.json"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	mgr, err := NewManager(store)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	mgr.mu.Lock()
+	mgr.rtStatus.OCXReady = true
+	mgr.rtStatus.OCXPath = filepath.Join(dir, "dummy.ocx")
+	mgr.mu.Unlock()
+
+	snap := store.Snapshot()
+	var g4399 string
+	for _, g := range snap.Groups {
+		if g.Channel == protocol.Channel4399Classic {
+			g4399 = g.ID
+			break
+		}
+	}
+	a1, err := store.CreateAccountFull(g4399, protocol.Channel4399Classic, "4399_s1", "u1", "", "一号", "")
+	if err != nil {
+		t.Fatalf("CreateAccountFull a1: %v", err)
+	}
+	a2, err := store.CreateAccountFull(g4399, protocol.Channel4399Classic, "4399_s1", "u2", "", "二号", "")
+	if err != nil {
+		t.Fatalf("CreateAccountFull a2: %v", err)
+	}
+
+	if _, err := mgr.LaunchAccountsBatch([]string{a1.ID, a2.ID}, true); err != nil {
+		t.Fatalf("LaunchAccountsBatch: %v", err)
+	}
+
+	// Ctrl+M toggles mute on active session (a1).
+	mgr.ToggleMuteActiveSession()
+	st := mgr.State()
+	var a1Muted bool
+	for _, sv := range st.Sessions {
+		if sv.AccountID == a1.ID {
+			a1Muted = sv.Muted
+		}
+	}
+	if !a1Muted {
+		t.Fatalf("expected active session a1 to become muted after ToggleMuteActiveSession")
+	}
+	mgr.ToggleMuteActiveSession()
+	st = mgr.State()
+	for _, sv := range st.Sessions {
+		if sv.AccountID == a1.ID && sv.Muted {
+			t.Fatalf("expected active session a1 to unmute on second ToggleMuteActiveSession")
+		}
+	}
+
+	// Ctrl+W closes active session a1, then closes a2 -> stack holds [a1, a2].
+	mgr.CloseActiveSession()
+	if mgr.SessionCount() != 1 {
+		t.Fatalf("expected 1 session after first Ctrl+W, got %d", mgr.SessionCount())
+	}
+	mgr.CloseActiveSession()
+	if mgr.SessionCount() != 0 {
+		t.Fatalf("expected 0 sessions after second Ctrl+W, got %d", mgr.SessionCount())
+	}
+	if !mgr.HasRecentlyClosedAccount() {
+		t.Fatalf("expected HasRecentlyClosedAccount=true after closing sessions")
+	}
+
+	// Ctrl+Shift+T reopens a2 first (LIFO), then a1 on second press.
+	mgr.ReopenLastClosedSession()
+	st = mgr.State()
+	if len(st.Sessions) != 1 || st.Sessions[0].AccountID != a2.ID {
+		t.Fatalf("expected first Ctrl+Shift+T to reopen a2, got %+v", st.Sessions)
+	}
+	mgr.ReopenLastClosedSession()
+	st = mgr.State()
+	if len(st.Sessions) != 2 {
+		t.Fatalf("expected second Ctrl+Shift+T to reopen a1 as well, got %d sessions", len(st.Sessions))
+	}
+
+	// Ctrl+B toggles sidebar_collapsed preference.
+	beforeCollapsed := store.Preferences().SidebarCollapsed
+	mgr.ToggleSidebarCollapsedHotkey()
+	if store.Preferences().SidebarCollapsed == beforeCollapsed {
+		t.Fatalf("expected ToggleSidebarCollapsedHotkey to flip SidebarCollapsed")
+	}
+}
+
+func TestCloseActionPreferencesAndDecisionAPI(t *testing.T) {
+	store, err := account.OpenStore(filepath.Join(t.TempDir(), "store.json"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	mgr, err := NewManager(store)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	hooks := &countingHooks{}
+	mgr.SetHooks(hooks)
+
+	srv, err := StartServer(mgr, nil)
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+
+	if got := store.Preferences().CloseAction; got != "ask" {
+		t.Fatalf("expected default close_action=ask, got %q", got)
+	}
+
+	resp, err := http.Post(srv.URL()+"/api/window/close-decision", "application/json", bytes.NewBufferString(`{"action":"cancel","remember":true}`))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("cancel close-decision failed: err=%v resp=%v", err, resp)
+	}
+	_ = resp.Body.Close()
+	if hooks.cancelCloseCalls != 1 {
+		t.Fatalf("expected cancelCloseCalls=1, got %d", hooks.cancelCloseCalls)
+	}
+	if got := store.Preferences().CloseAction; got != "ask" {
+		t.Fatalf("cancel must not mutate close_action, got %q", got)
+	}
+
+	resp, err = http.Post(srv.URL()+"/api/window/close-decision", "application/json", bytes.NewBufferString(`{"action":"tray","remember":false}`))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("tray close-decision failed: err=%v resp=%v", err, resp)
+	}
+	_ = resp.Body.Close()
+	if hooks.trayCalls != 1 {
+		t.Fatalf("expected trayCalls=1, got %d", hooks.trayCalls)
+	}
+	if got := store.Preferences().CloseAction; got != "ask" {
+		t.Fatalf("expected close_action=ask when remember=false, got %q", got)
+	}
+
+	resp, err = http.Post(srv.URL()+"/api/window/close-decision", "application/json", bytes.NewBufferString(`{"action":"tray","remember":true}`))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("tray remember close-decision failed: err=%v resp=%v", err, resp)
+	}
+	_ = resp.Body.Close()
+	if hooks.trayCalls != 2 {
+		t.Fatalf("expected trayCalls=2, got %d", hooks.trayCalls)
+	}
+	if got := store.Preferences().CloseAction; got != "tray" {
+		t.Fatalf("expected persisted close_action=tray, got %q", got)
+	}
+
+	resp, err = http.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"close_action":"exit"}`))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("PATCH close_action=exit failed: err=%v resp=%v", err, resp)
+	}
+	_ = resp.Body.Close()
+	if got := store.Preferences().CloseAction; got != "exit" {
+		t.Fatalf("expected close_action=exit, got %q", got)
+	}
+
+	resp, err = http.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"close_action":"invalid"}`))
+	if err != nil || resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid close_action, got err=%v resp=%v", err, resp)
+	}
+	_ = resp.Body.Close()
 }

@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"ddt-hub/internal/protocol"
 )
 
 func TestStoreDPAPIEncryptionAndGroupCRUD(t *testing.T) {
@@ -894,5 +896,117 @@ func TestStoreHomeLayoutPersistenceAndNormalization(t *testing.T) {
 	}
 	if fallback.HomeLayout != "launchpad" {
 		t.Fatalf("expected invalid HomeLayout to normalize to launchpad, got %q", fallback.HomeLayout)
+	}
+}
+
+func TestStoreCloseActionPersistenceAndNormalization(t *testing.T) {
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "store.json")
+	st, err := OpenStore(storePath)
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+
+	if got := st.Preferences().CloseAction; got != "ask" {
+		t.Fatalf("expected default CloseAction=ask, got %q", got)
+	}
+
+	updated, err := st.UpdatePreferences(func(p *Preferences) {
+		p.CloseAction = " TRAY "
+	})
+	if err != nil {
+		t.Fatalf("UpdatePreferences tray: %v", err)
+	}
+	if updated.CloseAction != "tray" {
+		t.Fatalf("expected normalized CloseAction=tray, got %q", updated.CloseAction)
+	}
+
+	st2, err := OpenStore(storePath)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	if got := st2.Preferences().CloseAction; got != "tray" {
+		t.Fatalf("expected persisted CloseAction=tray, got %q", got)
+	}
+
+	fallback, err := st2.UpdatePreferences(func(p *Preferences) {
+		p.CloseAction = "invalid_action"
+	})
+	if err != nil {
+		t.Fatalf("UpdatePreferences fallback: %v", err)
+	}
+	if fallback.CloseAction != "ask" {
+		t.Fatalf("expected invalid CloseAction to normalize to ask, got %q", fallback.CloseAction)
+	}
+}
+
+func TestStoreRoleIDPersistenceAndCleanup(t *testing.T) {
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "store.json")
+	st, err := OpenStore(storePath)
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+
+	g4, err := st.CreateGroupWithChannel("测试4区", protocol.Channel7RoadClassic, "classic_4")
+	if err != nil {
+		t.Fatalf("CreateGroup g4: %v", err)
+	}
+	g5, err := st.CreateGroupWithChannel("测试5区", protocol.Channel7RoadClassic, "classic_5")
+	if err != nil {
+		t.Fatalf("CreateGroup g5: %v", err)
+	}
+	acc, err := st.CreateAccount(g4.ID, "player_a", "Secret#123", "测试大号")
+	if err != nil {
+		t.Fatalf("CreateAccount: %v", err)
+	}
+
+	st.UpdateAccountProfile(acc.ID, " 880123 ", "弹弹高手", 70, 99999)
+
+	// Re-open from disk and verify RoleID persists.
+	st2, err := OpenStore(storePath)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	var loaded *AccountView
+	for _, a := range st2.Snapshot().Accounts {
+		if a.ID == acc.ID {
+			cp := a
+			loaded = &cp
+			break
+		}
+	}
+	if loaded == nil || loaded.RoleID != "880123" || loaded.RoleNick != "弹弹高手" || loaded.RoleGrade != 70 {
+		t.Fatalf("expected persisted RoleID=880123, got %+v", loaded)
+	}
+
+	// Updating remark only preserves RoleID.
+	kept, err := st2.UpdateAccount(acc.ID, "", "", "", "新备注", false)
+	if err != nil || kept.RoleID != "880123" {
+		t.Fatalf("remark-only update should keep RoleID, err=%v view=%+v", err, kept)
+	}
+
+	// Changing username clears stale RoleID and role metadata.
+	renamed, err := st2.UpdateAccount(acc.ID, "", "player_b", "", "", false)
+	if err != nil || renamed.RoleID != "" || renamed.RoleNick != "" {
+		t.Fatalf("username rename should clear stale RoleID/RoleNick, err=%v view=%+v", err, renamed)
+	}
+
+	// Moving account to a different server clears stale RoleID.
+	st2.UpdateAccountProfile(acc.ID, "880999", "新角色", 65, 50000)
+	moved, err := st2.UpdateAccount(acc.ID, g5.ID, "", "", "", false)
+	if err != nil || moved.RoleID != "" || moved.RoleNick != "" {
+		t.Fatalf("cross-server move should clear stale RoleID/RoleNick, err=%v view=%+v", err, moved)
+	}
+
+	// Editing group's server_key clears RoleID for accounts in that group.
+	st2.UpdateAccountProfile(acc.ID, "550111", "五区角色", 60, 40000)
+	if _, err := st2.UpdateGroup(g5.ID, "", "classic_1_3", nil); err != nil {
+		t.Fatalf("UpdateGroup server change: %v", err)
+	}
+	for _, a := range st2.Snapshot().Accounts {
+		if a.ID == acc.ID && (a.RoleID != "" || a.RoleNick != "") {
+			t.Fatalf("group server change should clear account RoleID/RoleNick, got %+v", a)
+		}
 	}
 }

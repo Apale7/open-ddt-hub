@@ -855,3 +855,106 @@ func TestParkCapturableBackgroundAndPseudoMinimize(t *testing.T) {
 		t.Fatalf("expected host hidden after HideOwned when disabling background capture")
 	}
 }
+
+func TestDirectNativeZeroSmallFlashOnRestoreAndScaleHeal(t *testing.T) {
+	ocxPath := locateTestFlashOCX()
+	if ocxPath == "" {
+		t.Skip("local Flash OCX not present")
+	}
+	swfPath := filepath.Join(t.TempDir(), "zero_flash.swf")
+	if err := os.WriteFile(swfPath, buildAnimatedDirtyVectorSWF(25), 0o600); err != nil {
+		t.Fatalf("write swf: %v", err)
+	}
+
+	host, err := Start(Config{
+		OCXPath:         ocxPath,
+		Title:           "Zero Small Flash Verify",
+		Movie:           swfPath,
+		WMode:           "Window",
+		Scale:           "ShowAll",
+		Quality:         "High",
+		Width:           1000,
+		Height:          600,
+		DesignWidth:     1000,
+		DesignHeight:    600,
+		BorderlessPopup: true,
+		StartHidden:     true,
+		InitialMuted:    true,
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() {
+		SetPerfTelemetryEnabled(false)
+		host.Close()
+		host.Wait()
+	}()
+
+	time.Sleep(150 * time.Millisecond)
+
+	// 1. Settle and compact hidden background host to 80x48, then restore to 1500x900:
+	//    Must paint synchronously at 1500x900 while DWM-cloaked and uncloak cleanly before returning.
+	host.SetMovieSettled(true)
+	if !host.CompactHiddenStage() {
+		t.Fatalf("expected CompactHiddenStage() to compact settled hidden host")
+	}
+
+	SetPerfTelemetryEnabled(true)
+	p0 := ReadPerfCounters(false)
+	host.ApplyDirectNativeRect(0, 200, 120, 1500, 900, false)
+	p1 := ReadPerfCounters(false)
+
+	if !isWindowVisible(host.HWND()) {
+		t.Fatalf("expected host visible after ApplyDirectNativeRect")
+	}
+	if isWindowCloaked(host.HWND()) {
+		t.Fatalf("expected host uncloaked after ApplyDirectNativeRect")
+	}
+	if p1.PaintCount <= p0.PaintCount {
+		t.Fatalf("expected synchronous BeginPaint while DWM-cloaked before uncloak, paint delta=%d", p1.PaintCount-p0.PaintCount)
+	}
+	var hostRC, childRC rect
+	host.runOnUI(func() {
+		procGetClientRect.Call(host.HWND(), uintptr(unsafe.Pointer(&hostRC)))
+		if child := host.flashChildHWNDOnUI(); child != 0 {
+			procGetClientRect.Call(child, uintptr(unsafe.Pointer(&childRC)))
+		}
+	})
+	if hostRC.Right != 1500 || hostRC.Bottom != 900 || childRC.Right != 1500 || childRC.Bottom != 900 {
+		t.Fatalf("expected host & child restored to 1500x900, got host=%dx%d child=%dx%d",
+			hostRC.Right, hostRC.Bottom, childRC.Right, childRC.Bottom)
+	}
+
+	// 2. Simulate login NoScale -> ScaleHeal while visible at 1500x900:
+	//    Must DWM-cloak the popup during the 150ms 1000x600 top-left reset, then uncloak at 1500x900.
+	var cloakedDuringHeal bool
+	host.runOnUI(func() {
+		host.startScaleHealOnUI()
+		cloakedDuringHeal = isWindowCloaked(host.HWND())
+	})
+	if !cloakedDuringHeal {
+		t.Fatalf("expected visible DirectNative popup to be DWM-cloaked while ScaleHeal shrinks to 1000x600")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if !host.scaleHealingAtomic.Load() {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if host.scaleHealingAtomic.Load() {
+		t.Fatalf("ScaleHeal did not complete within 2s")
+	}
+	if isWindowCloaked(host.HWND()) {
+		t.Fatalf("expected host uncloaked immediately once ScaleHeal completed")
+	}
+	host.runOnUI(func() {
+		if child := host.flashChildHWNDOnUI(); child != 0 {
+			procGetClientRect.Call(child, uintptr(unsafe.Pointer(&childRC)))
+		}
+	})
+	if childRC.Right != 1500 || childRC.Bottom != 900 {
+		t.Fatalf("expected child restored to 1500x900 after ScaleHeal, got %dx%d", childRC.Right, childRC.Bottom)
+	}
+}

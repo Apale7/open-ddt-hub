@@ -298,9 +298,9 @@ func (m *Manager) BuildDiagnosticsText() string {
 	if liveBackend == "" {
 		liveBackend = "-"
 	}
-	fmt.Fprintf(&b, "窗口: preset=%s (%dx%d, 最大化=%s) | 侧栏: %s | 画质: %s | 后台同步: %s | 后台保活: %s | 直播采集: %s(画布=%s/%dx%d, 管线=gpu_zero_copy, 后端=%s, 光标=%s, WGC=%s/无黄框=%s) | 字体增强: %s\n",
+	fmt.Fprintf(&b, "窗口: preset=%s (%dx%d, 最大化=%s) | 侧栏: %s | 画质: %s | 后台同步: %s | 后台保活: %s | 直播采集: %s(画布=%s/%dx%d, 管线=gpu_zero_copy, 后端=%s, 兼容BitBlt=%s, 光标=%s, WGC=%s/无黄框=%s) | 字体增强: %s\n",
 		p.WindowPreset, p.WindowWidth, p.WindowHeight, boolCN(p.WindowMaximized), sidebarState, p.FlashQuality, p.BackgroundSyncMode, boolCN(p.BackgroundCapture),
-		boolCN(p.LiveCaptureEnabled), boolCN(st.LiveCapture.CanvasReady), st.LiveCapture.CanvasWidth, st.LiveCapture.CanvasHeight, liveBackend, boolCN(p.LiveCaptureCursor), boolCN(st.LiveCapture.Supported), boolCN(st.LiveCapture.Borderless), boolCN(p.FontEnhance))
+		boolCN(p.LiveCaptureEnabled), boolCN(st.LiveCapture.CanvasReady), st.LiveCapture.CanvasWidth, st.LiveCapture.CanvasHeight, liveBackend, boolCN(st.LiveCapture.CompatMode), boolCN(p.LiveCaptureCursor), boolCN(st.LiveCapture.Supported), boolCN(st.LiveCapture.Borderless), boolCN(p.FontEnhance))
 	fmt.Fprintf(&b, "辅助: 变速=%s | 标尺=%s | 辅助线=%s | 高度线=%s | 力度表=%s | 静音=%s/跟随=%s/出手=%s\n",
 		speedDesc, boolCN(p.RulerEnabled), boolCN(p.GuidesEnabled), heightGuideDesc, powerTableDesc,
 		boolCN(p.GlobalMute), boolCN(p.AudioFollow), boolCN(p.TurnAlertEnabled))
@@ -319,6 +319,33 @@ func (m *Manager) BuildDiagnosticsText() string {
 				line += fmt.Sprintf(" err=%q", sanitizeDiagText(s.Error))
 			}
 			b.WriteString(line + "\n")
+		}
+		if p.PerfTelemetryEnabled {
+			perf := m.PerfSnapshot()
+			hasPerf := false
+			for _, se := range perf.Sessions {
+				if se.Perf != nil {
+					hasPerf = true
+					break
+				}
+			}
+			if hasPerf {
+				fmt.Fprintf(&b, "性能采集快照(实时, 逻辑核=%d | 汇总: Worker总CPU=%.2f%% | 总WS=%.0fMB | 总私有=%.0fMB):\n",
+					perf.LogicalCPUs, perf.TotalWorkerCPUPct, perf.TotalWorkerWSMB, perf.TotalWorkerPrivMB)
+				for _, se := range perf.Sessions {
+					act := ""
+					if se.Active {
+						act = "*"
+					}
+					if se.Perf == nil {
+						fmt.Fprintf(&b, "  #%d%s [%s] (等待首个5秒采样)\n", se.Index, act, se.ServerKey)
+						continue
+					}
+					fmt.Fprintf(&b, "  #%d%s [pid=%d %s] %s\n", se.Index, act, se.Perf.PID, se.ServerKey, se.Perf.FormatLogLine())
+				}
+			} else {
+				b.WriteString("性能采集快照(实时): 已开启，等待首个5秒采样\n")
+			}
 		}
 	}
 

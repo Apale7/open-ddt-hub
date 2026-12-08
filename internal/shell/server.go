@@ -58,6 +58,7 @@ func StartServer(mgr *Manager, uiFS fs.FS) (*Server, error) {
 	mux.HandleFunc("/api/import/tango/preview", s.handleTangoPreview)
 	mux.HandleFunc("/api/import/tango/commit", s.handleTangoCommit)
 	mux.HandleFunc("/api/sessions/launch", s.handleLaunchAccount)
+	mux.HandleFunc("/api/sessions/launch-batch", s.handleLaunchBatch)
 	mux.HandleFunc("/api/sessions/launch-group", s.handleLaunchGroup)
 	mux.HandleFunc("/api/sessions/reorder", s.handleReorderSessions)
 	mux.HandleFunc("/api/sessions/reset-order", s.handleResetSessionOrder)
@@ -68,6 +69,7 @@ func StartServer(mgr *Manager, uiFS fs.FS) (*Server, error) {
 	mux.HandleFunc("/api/preferences", s.handlePreferences)
 	mux.HandleFunc("/api/window/preset", s.handleWindowPreset)
 	mux.HandleFunc("/api/window/settings", s.handleWindowSettings)
+	mux.HandleFunc("/api/window/close-decision", s.handleWindowCloseDecision)
 	mux.HandleFunc("/api/dialog/pick-ocx", s.handlePickOCX)
 	mux.HandleFunc("/api/actions/open-datadir", s.handleOpenDataDir)
 	mux.HandleFunc("/api/actions/clear-cache", s.handleClearCache)
@@ -76,6 +78,7 @@ func StartServer(mgr *Manager, uiFS fs.FS) (*Server, error) {
 	mux.HandleFunc("/api/diagnostics", s.handleDiagnostics)
 	mux.HandleFunc("/api/diagnostics/report", s.handleDiagnosticsReport)
 	mux.HandleFunc("/api/diagnostics/export", s.handleExportErrorLog)
+	mux.HandleFunc("/api/perf", s.handlePerf)
 	mux.HandleFunc("/api/runtime/import-ocx", s.handleImportOCX)
 	mux.HandleFunc("/api/runtime/refresh", s.handleRefreshRuntime)
 	mux.HandleFunc("/api/theme", s.handleThemeState)
@@ -98,6 +101,7 @@ func StartServer(mgr *Manager, uiFS fs.FS) (*Server, error) {
 	s.registerStreamerRoutes(mux)
 	mux.HandleFunc("/internal/worker/report", s.handleWorkerReport)
 	mux.HandleFunc("/internal/worker/navigate", s.handleWorkerNavigate)
+	mux.HandleFunc("/internal/worker/perf", s.handleWorkerPerf)
 
 	if uiFS != nil {
 		fileSrv := http.FileServer(http.FS(uiFS))
@@ -567,6 +571,31 @@ func (s *Server) handleLaunchAccount(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, sv)
 }
 
+func (s *Server) handleLaunchBatch(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req struct {
+		AccountIDs []string `json:"account_ids"`
+		FocusFirst *bool    `json:"focus_first"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	focusFirst := true
+	if req.FocusFirst != nil {
+		focusFirst = *req.FocusFirst
+	}
+	res, err := s.mgr.LaunchAccountsBatch(req.AccountIDs, focusFirst)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
 func (s *Server) handleLaunchGroup(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeErr(w, http.StatusMethodNotAllowed, "POST required")
@@ -580,12 +609,12 @@ func (s *Server) handleLaunchGroup(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	n, err := s.mgr.LaunchGroupWithLimit(req.GroupID, req.Limit)
+	res, err := s.mgr.LaunchGroupDetailed(req.GroupID, req.Limit)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]int{"started": n})
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleReorderSessions(w http.ResponseWriter, r *http.Request) {
@@ -789,10 +818,12 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 		LiveCaptureResolution *string `json:"live_capture_resolution"`
 		LiveCaptureCursor     *bool   `json:"live_capture_cursor"`
 		LiveCaptureBackdrop   *bool   `json:"live_capture_backdrop"`
+		LiveCaptureCompat     *bool   `json:"live_capture_compat"`
 		FontEnhance        *bool   `json:"font_enhance"`
 		SidebarWidth       *int    `json:"sidebar_width"`
 		SidebarCollapsed   *bool   `json:"sidebar_collapsed"`
 		HomeLayout         *string `json:"home_layout"`
+		CloseAction        *string `json:"close_action"`
 		ActivePaneHeight   *int    `json:"active_pane_height"`
 		SecActiveOpen      *bool   `json:"sec_active_open"`
 		SecExplorerOpen    *bool   `json:"sec_explorer_open"`
@@ -818,12 +849,13 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 		LabyrinthEnabled       *bool     `json:"labyrinth_enabled"`
 		LabyrinthFloatTopmost  *bool     `json:"labyrinth_float_topmost"`
 		LabyrinthAutoOpen      *bool     `json:"labyrinth_auto_open"`
-		SpeedEnabled       *bool      `json:"speed_enabled"`
-		SpeedMultiplier    *float64   `json:"speed_multiplier"`
-		SpeedScope         *string    `json:"speed_scope"`
-		SpeedPresets       *[]float64 `json:"speed_presets"`
-		SpeedPresetHotkeys *bool      `json:"speed_preset_hotkeys"`
-		SecSpeedOpen       *bool      `json:"sec_speed_open"`
+		SpeedEnabled         *bool      `json:"speed_enabled"`
+		SpeedMultiplier      *float64   `json:"speed_multiplier"`
+		SpeedScope           *string    `json:"speed_scope"`
+		SpeedPresets         *[]float64 `json:"speed_presets"`
+		SpeedPresetHotkeys   *bool      `json:"speed_preset_hotkeys"`
+		SecSpeedOpen         *bool      `json:"sec_speed_open"`
+		PerfTelemetryEnabled *bool      `json:"perf_telemetry_enabled"`
 		HotkeyToggleSpeed  *string    `json:"hotkey_toggle_speed"`
 		HotkeyPrevSession  *string    `json:"hotkey_prev_session"`
 		HotkeyNextSession  *string    `json:"hotkey_next_session"`
@@ -853,6 +885,14 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 		case "launchpad", "sidebar":
 		default:
 			writeErr(w, http.StatusBadRequest, "主页样式仅支持 launchpad（网格主页）或 sidebar（经典侧栏）")
+			return
+		}
+	}
+	if req.CloseAction != nil {
+		switch strings.ToLower(strings.TrimSpace(*req.CloseAction)) {
+		case "ask", "tray", "exit":
+		default:
+			writeErr(w, http.StatusBadRequest, "关闭按钮行为仅支持 ask（每次询问）、tray（最小化到托盘）或 exit（直接退出）")
 			return
 		}
 	}
@@ -935,6 +975,12 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if req.PerfTelemetryEnabled != nil {
+		if _, err := s.mgr.SetPerfTelemetryEnabled(*req.PerfTelemetryEnabled); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
 
 	if req.FlashQuality != nil {
 		if _, err := s.mgr.SetFlashQuality(*req.FlashQuality); err != nil {
@@ -978,6 +1024,12 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if req.LiveCaptureCompat != nil {
+		if _, err := s.mgr.SetLiveCaptureCompat(*req.LiveCaptureCompat); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
 	if req.FontEnhance != nil {
 		if _, err := s.mgr.SetFontEnhance(*req.FontEnhance); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
@@ -1015,7 +1067,7 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 		isStreamerVisualPatch(req.streamerPreferencesPatch)
 	hotkeysChanged := req.HotkeyToggleGuides != nil || req.HotkeyToggleSpeed != nil || req.HotkeyPrevSession != nil || req.HotkeyNextSession != nil || req.HotkeyTogglePowerTable != nil ||
 		req.SpeedPresets != nil || req.SpeedPresetHotkeys != nil
-	miscChanged := req.FlashOCXPath != nil || req.ActivePaneHeight != nil || req.SecActiveOpen != nil || req.SecExplorerOpen != nil ||
+	miscChanged := req.FlashOCXPath != nil || req.CloseAction != nil || req.ActivePaneHeight != nil || req.SecActiveOpen != nil || req.SecExplorerOpen != nil ||
 		req.TurnAlertEnabled != nil || req.TurnAlertSound != nil ||
 		req.SpeedPresets != nil || req.SpeedPresetHotkeys != nil || req.SecSpeedOpen != nil ||
 		req.ThemeWallpaperScope != nil || req.ThemeWallpaperBlur != nil || req.ThemeWallpaperDim != nil || req.ThemeSurfaceOpacity != nil ||
@@ -1038,6 +1090,9 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 			}
 			if req.HomeLayout != nil {
 				p.HomeLayout = account.NormalizeHomeLayout(*req.HomeLayout)
+			}
+			if req.CloseAction != nil {
+				p.CloseAction = account.NormalizeCloseAction(*req.CloseAction)
 			}
 			if req.SecActiveOpen != nil {
 				p.SecActiveOpen = *req.SecActiveOpen
@@ -1186,6 +1241,26 @@ func (s *Server) handleWindowPreset(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+func (s *Server) handleWindowCloseDecision(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req struct {
+		Action   string `json:"action"`
+		Remember bool   `json:"remember"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.mgr.HandleCloseDecision(req.Action, req.Remember); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
 func (s *Server) handleClearCache(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeErr(w, http.StatusMethodNotAllowed, "POST required")
@@ -1266,6 +1341,32 @@ func (s *Server) handleWorkerNavigate(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mgr.HandleWorkerNavigate(ev)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleWorkerPerf(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	if r.Header.Get("X-DDTHub-Token") != s.mgr.AuthToken() {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	var snap worker.WorkerPerfSnapshot
+	if err := json.NewDecoder(r.Body).Decode(&snap); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.mgr.HandleWorkerPerf(snap)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handlePerf(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "GET required")
+		return
+	}
+	writeJSON(w, http.StatusOK, s.mgr.PerfSnapshot())
 }
 
 func (s *Server) handleWindowSettings(w http.ResponseWriter, r *http.Request) {

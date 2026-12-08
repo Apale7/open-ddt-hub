@@ -45,10 +45,15 @@ const (
 	asfwAnyFH             = 0xFFFFFFFF
 	smXVirtualScreenFH    = 76
 	smYVirtualScreenFH    = 77
+	dwmwaCloakFH          = 13
+	dwmwaCloakedFH        = 14
 	settingsWindowClassFH = "DDTHubSettingsWindow"
 )
 
 var (
+	modDwmapiFH                    = syscall.NewLazyDLL("dwmapi.dll")
+	procDwmSetWindowAttrFH         = modDwmapiFH.NewProc("DwmSetWindowAttribute")
+	procDwmGetWindowAttrFH         = modDwmapiFH.NewProc("DwmGetWindowAttribute")
 	procSetWindowLongPtrW          = modUser32.NewProc("SetWindowLongPtrW")
 	procGetWindowLongPtrW          = modUser32.NewProc("GetWindowLongPtrW")
 	procSetForegroundWindowFH      = modUser32.NewProc("SetForegroundWindow")
@@ -198,6 +203,71 @@ func isWindowVisible(hwnd uintptr) bool {
 	return r != 0
 }
 
+// setWindowCloaked sets DWMWA_CLOAK on a top-level Win32 popup so DWM omits it from desktop
+// composition while still allowing Win32 WS_VISIBLE + synchronous WM_PAINT / BitBlt updates.
+func setWindowCloaked(hwnd uintptr, cloaked bool) bool {
+	if hwnd == 0 || procDwmSetWindowAttrFH.Find() != nil {
+		return false
+	}
+	var val int32
+	if cloaked {
+		val = 1
+	}
+	hr, _, _ := procDwmSetWindowAttrFH.Call(hwnd, dwmwaCloakFH, uintptr(unsafe.Pointer(&val)), unsafe.Sizeof(val))
+	return hr == 0
+}
+
+func isWindowCloaked(hwnd uintptr) bool {
+	if hwnd == 0 || procDwmGetWindowAttrFH.Find() != nil {
+		return false
+	}
+	var val int32
+	hr, _, _ := procDwmGetWindowAttrFH.Call(hwnd, dwmwaCloakedFH, uintptr(unsafe.Pointer(&val)), unsafe.Sizeof(val))
+	return hr == 0 && val != 0
+}
+
+func (h *Host) setCloakedOnUI(cloaked bool) {
+	if h == nil || h.hwnd == 0 {
+		if h != nil {
+			h.dwmCloaked = false
+		}
+		return
+	}
+	if !cloaked && !h.dwmCloaked {
+		return
+	}
+	if cloaked && h.dwmCloaked {
+		return
+	}
+	if setWindowCloaked(h.hwnd, cloaked) {
+		h.dwmCloaked = cloaked
+	} else if !cloaked {
+		h.dwmCloaked = false
+	}
+}
+
+func (h *Host) syncRedrawVisibleOnUI() {
+	if h == nil || h.hwnd == 0 || !isWindowVisible(h.hwnd) {
+		return
+	}
+	procRedrawWindow.Call(h.hwnd, 0, 0, rdwInvalidate|rdwAllChildren|rdwUpdatenow)
+	if child := h.flashChildHWNDOnUI(); child != 0 {
+		procRedrawWindow.Call(child, 0, 0, rdwInvalidate|rdwUpdatenow)
+	}
+}
+
+func (h *Host) bounceShowAllOnUI() {
+	if h == nil || h.flash == 0 || h.scaleHealing {
+		return
+	}
+	comCall(h.flash, 14, uintptr(ScaleModeExactFit))
+	comCall(h.flash, 14, uintptr(ScaleModeShowAll))
+	h.putBSTRProp(49, "ShowAll")
+	h.putBSTRProp(43, "")
+	h.salignCleared = true
+	h.resizeFlashToClient()
+}
+
 func isWindowIconic(hwnd uintptr) bool {
 	if hwnd == 0 {
 		return false
@@ -237,7 +307,20 @@ func isBehindInZOrder(target, reference uintptr) bool {
 	if target == 0 || reference == 0 || target == reference {
 		return false
 	}
+	// O(1) fast path: an active foreground worker sits 1-2 HWNDs ABOVE ownerHWND (reference).
+	// Scanning upward via GW_HWNDPREV avoids walking 1,000+ desktop windows downward to confirm false.
 	cur := reference
+	for i := 0; i < 32 && cur != 0; i++ {
+		prev, _, _ := procGetWindow.Call(cur, gwHwndPrev)
+		if prev == target {
+			return false
+		}
+		if prev == 0 {
+			break
+		}
+		cur = prev
+	}
+	cur = reference
 	for i := 0; i < 4096 && cur != 0; i++ {
 		next, _, _ := procGetWindow.Call(cur, gwHwndNext)
 		if next == target {
@@ -479,7 +562,6 @@ func (h *Host) ApplyDirectNativeRect(ownerHWND uintptr, screenX, screenY, width,
 		if h.hwnd == 0 {
 			return
 		}
-		h.SetPaintHidden(false)
 		if ownerHWND != 0 {
 			h.ownerHWND = ownerHWND
 		}
@@ -532,20 +614,43 @@ func (h *Host) ApplyDirectNativeRect(ownerHWND uintptr, screenX, screenY, width,
 			h.checkScaleGuardOnUI()
 		}
 
-		// Pre-size while STILL hidden when transitioning from hidden (1000x600) -> visible (width x height)
-		// so childHWND and ObjectRects reach final dimensions BEFORE SWP_SHOWWINDOW exposes h.hwnd to DWM!
-		if !wasVisible && sizeChanged {
-			procSetWindowPos.Call(
-				h.hwnd,
-				0,
-				uintptr(int32(screenX)),
-				uintptr(int32(screenY)),
-				uintptr(width),
-				uintptr(height),
-				swpNoZOrder|swpNoActivate|swpNoOwnerZOrder,
-			)
-			h.checkScaleGuardOnUI()
-			h.resizeFlashToClient()
+		// Pre-size AND bounce ExactFit->ShowAll while STILL hidden when transitioning from
+		// hidden (80x48 compacted or 1000x600 boot) -> visible (width x height), so childHWND,
+		// ObjectRects, and Flash's ShowAll transform reach final dimensions BEFORE SWP_SHOWWINDOW!
+		bouncedBeforeShow := false
+		if !wasVisible {
+			if sizeChanged {
+				procSetWindowPos.Call(
+					h.hwnd,
+					0,
+					uintptr(int32(screenX)),
+					uintptr(int32(screenY)),
+					uintptr(width),
+					uintptr(height),
+					swpNoZOrder|swpNoActivate|swpNoOwnerZOrder,
+				)
+				h.checkScaleGuardOnUI()
+				h.resizeFlashToClient()
+			}
+			if (sizeChanged || wasResizedHidden) && !h.scaleHealing && h.flash != 0 {
+				h.bounceShowAllOnUI()
+				bouncedBeforeShow = true
+			}
+		}
+
+		// Cloak via DWMWA_CLOAK before exposing an invisible window with SWP_SHOWWINDOW:
+		// Win32 treats the window as WS_VISIBLE so Flash synchronously rasterizes the complete
+		// full-resolution, un-dimmed frame during RedrawWindow, while DWM withholds composition
+		// until uncloak — eliminating any brief 80x48 or 1000x600 top-left flash.
+		keepCloakedForHeal := false
+		if !wasVisible {
+			h.setCloakedOnUI(true)
+			defer func() {
+				if !keepCloakedForHeal {
+					h.scaleHealCloaked = false
+					h.setCloakedOnUI(false)
+				}
+			}()
 		}
 
 		// Step A: ALWAYS show and place directly above ownerHWND with SWP_NOACTIVATE | SWP_NOOWNERZORDER first.
@@ -583,19 +688,28 @@ func (h *Host) ApplyDirectNativeRect(ownerHWND uintptr, screenX, screenY, width,
 			)
 		}
 
+		// Re-enable Flash painting ONLY AFTER h.hwnd has reached final (width x height) & ShowAll
+		// (and while still DWM-cloaked on hidden->visible transitions).
+		h.SetPaintHidden(false)
+
 		if sizeChanged || modeChanged || !wasVisible || wasHiddenOwned || wasParkedBg {
 			h.checkScaleGuardOnUI()
 			h.resizeFlashToClient()
-			// Only bounce ExactFit -> ShowAll when dimensions changed from hidden/parked boot/resize!
-			// Skipping this when !sizeChanged && !wasResizedHidden keeps already-settled WMode="Direct" swapchains rock-steady.
-			if ((sizeChanged && (!wasVisible || wasHiddenOwned || wasParkedBg)) || wasResizedHidden) && !h.scaleHealing && h.flash != 0 {
-				comCall(h.flash, 14, uintptr(ScaleModeExactFit))
-				comCall(h.flash, 14, uintptr(ScaleModeShowAll))
-				h.putBSTRProp(49, "ShowAll")
-				h.putBSTRProp(43, "")
-				h.resizeFlashToClient()
+			// Only bounce ExactFit -> ShowAll when dimensions changed from hidden/parked boot/resize
+			// and not already bounced prior to show.
+			if !bouncedBeforeShow && ((sizeChanged && (!wasVisible || wasHiddenOwned || wasParkedBg)) || wasResizedHidden) && !h.scaleHealing && h.flash != 0 {
+				h.bounceShowAllOnUI()
 			}
 		}
+
+		// If ScaleHeal is currently running (1000x600 NoScale reset during login), keep the popup
+		// DWM-cloaked until finishScaleHealOnUI() expands back to full size and paints the first frame.
+		if h.scaleHealing && h.borderlessPopup {
+			h.setCloakedOnUI(true)
+			h.scaleHealCloaked = true
+			keepCloakedForHeal = true
+		}
+
 		// Step B: Claim OS foreground & UI-activate Flash BEFORE synchronous RedrawWindow so:
 		//   1) 1-hop foreground handoff from the previous worker completes in <1ms;
 		//   2) AS3 Event.ACTIVATE removes DDTank's dim mask BEFORE the very first painted frame!
@@ -603,8 +717,8 @@ func (h *Host) ApplyDirectNativeRect(ownerHWND uintptr, screenX, screenY, width,
 		if activateFocus {
 			focusedNow = h.activateForegroundAndFocusOnUI()
 		}
-		if !wasVisible {
-			procRedrawWindow.Call(h.hwnd, 0, 0, rdwInvalidate|rdwAllChildren|rdwUpdatenow)
+		if !wasVisible && !h.scaleHealing {
+			h.syncRedrawVisibleOnUI()
 		}
 		if activateFocus && !focusedNow {
 			h.activateForegroundAndFocusOnUI()
@@ -647,6 +761,8 @@ func (h *Host) HideOwned() {
 			0, 0, 0, 0, 0,
 			swpNoMove|swpNoSize|swpNoZOrder|swpNoActivate|swpHideWindow,
 		)
+		h.scaleHealCloaked = false
+		h.setCloakedOnUI(false)
 		if h.movieSettled.Load() {
 			h.SetPaintHidden(true)
 		}
@@ -695,6 +811,8 @@ func (h *Host) ParkCapturableBackground(ownerHWND uintptr, dockBehindOwner bool,
 		if h.hwnd == 0 {
 			return
 		}
+		h.scaleHealCloaked = false
+		h.setCloakedOnUI(false)
 		h.SetPaintHidden(false)
 		// Hand OS foreground cleanly back to mainHWND before stepping out of foreground so
 		// GetForegroundWindow() never drops to NULL when switching to a loading session.
@@ -900,6 +1018,7 @@ func (h *Host) CompactHiddenStage() bool {
 		procGetClientRect.Call(h.hwnd, uintptr(unsafe.Pointer(&prevRC)))
 		if int(prevRC.Right-prevRC.Left) == BgCompactWidth && int(prevRC.Bottom-prevRC.Top) == BgCompactHeight {
 			h.SetPaintHidden(true)
+			h.syncScaleGuardTimerOnUI()
 			compacted = true
 			return
 		}
@@ -914,8 +1033,8 @@ func (h *Host) CompactHiddenStage() bool {
 		)
 		h.resizedWhileHidden = true
 		h.resizeFlashToClient()
-		h.syncScaleGuardTimerOnUI()
 		h.SetPaintHidden(true)
+		h.syncScaleGuardTimerOnUI()
 		compacted = true
 	})
 	return compacted
@@ -967,12 +1086,17 @@ func (h *Host) PrepareHiddenStageSize(screenX, screenY, width, height int) {
 
 // SetMovieSettled marks whether the loaded game SWF has completed startup StageReferance initialization
 // (e.g. connected to game TCP / loaded PlayerProfile). Once true, HideOwned preserves current stage size
-// so multi-account tab switches never shrink/re-expand the Direct3D swapchain.
+// so multi-account tab switches never shrink/re-expand the Direct3D swapchain, and ScaleGuard relaxes
+// from 62.5Hz boot polling to event-driven / low-frequency steady guard (0Hz while hidden & zero-paint).
 func (h *Host) SetMovieSettled(settled bool) {
 	if h == nil {
 		return
 	}
-	h.movieSettled.Store(settled)
+	prev := h.movieSettled.Swap(settled)
+	if settled && !prev {
+		h.trimFastGuardPending.Store(true)
+		h.scheduleScaleCheckAsync()
+	}
 }
 
 // SetSyncLayoutHandler registers a callback fired on the UI thread when WmHostSyncLayout arrives.

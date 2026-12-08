@@ -48,6 +48,7 @@ type AccountRecord struct {
 	EncryptedPassword          string    `json:"enc_password,omitempty"`
 	EncryptedSecondaryPassword string    `json:"enc_secondary_password,omitempty"`
 	Remark                     string    `json:"remark,omitempty"`
+	RoleID                     string    `json:"role_id,omitempty"`
 	RoleNick                   string    `json:"role_nick,omitempty"`
 	RoleGrade                  int       `json:"role_grade,omitempty"`
 	RoleFightPower             int64     `json:"role_fight_power,omitempty"`
@@ -64,6 +65,7 @@ type AccountView struct {
 	HasPassword          bool      `json:"has_password"`
 	HasSecondaryPassword bool      `json:"has_secondary_password,omitempty"`
 	Remark               string    `json:"remark"`
+	RoleID               string    `json:"role_id,omitempty"`
 	RoleNick             string    `json:"role_nick,omitempty"`
 	RoleGrade            int       `json:"role_grade,omitempty"`
 	RoleFightPower       int64     `json:"role_fight_power,omitempty"`
@@ -93,6 +95,7 @@ type Preferences struct {
 	LiveCaptureResolution string `json:"live_capture_resolution,omitempty"` // Fixed 5:3 canvas pixels: "1000x600" (default) | "1250x750" | "1500x900"
 	LiveCaptureCursor     bool   `json:"live_capture_cursor"`              // Draw live mouse cursor on capture canvas (auto-hidden when locked in background)
 	LiveCaptureBackdrop   bool   `json:"live_capture_backdrop"`            // Optional fallback: also mirror frames onto main stage backdrop
+	LiveCaptureCompat     bool   `json:"live_capture_compat"`              // Compatibility capture mode: use D3D11 DXGI_SWAP_EFFECT_DISCARD (BufferCount=1) for BitBlt capture
 	FontEnhance        bool   `json:"font_enhance"`             // true = Microsoft YaHei UI + AA (default), false = native SimSun
 	WindowPreset       string `json:"window_preset"`        // "compact" | "medium" | "large" | "maximized" | "custom"
 	WindowWidth        int    `json:"window_width"`         // Logical DIP width
@@ -101,6 +104,7 @@ type Preferences struct {
 	SidebarWidth       int    `json:"sidebar_width"`        // Logical DIP (175..380)
 	SidebarCollapsed   bool   `json:"sidebar_collapsed"`    // True = 54 DIP 2x2 stamp rail
 	HomeLayout         string `json:"home_layout"`          // "launchpad" (default full-window grid when 0 sessions) | "sidebar" (classic sidebar + empty stage)
+	CloseAction        string `json:"close_action"`         // "ask" (default) | "tray" | "exit"
 	ActivePaneHeight   int    `json:"active_pane_height"`
 	SecActiveOpen      bool   `json:"sec_active_open"`
 	SecExplorerOpen    bool   `json:"sec_explorer_open"`
@@ -136,12 +140,13 @@ type Preferences struct {
 	LabyrinthFloatW        int      `json:"labyrinth_float_w,omitempty"`
 	LabyrinthFloatH        int      `json:"labyrinth_float_h,omitempty"`
 	LabyrinthFloatHasPos   bool     `json:"labyrinth_float_has_pos,omitempty"`
-	SpeedEnabled       bool      `json:"speed_enabled"`        // Master toggle for Flash speed control (starts false on cold launch)
-	SpeedMultiplier    float64   `json:"speed_multiplier"`     // Target multiplier 0.01..256.0 (<1: 0.01 step; >=1: 0.1 step)
-	SpeedScope         string    `json:"speed_scope"`          // "all" (sync all accounts) | "active" (independent per account)
-	SpeedPresets       []float64 `json:"speed_presets"`        // User-customizable quick/snap speed gears (ordered by user)
-	SpeedPresetHotkeys bool      `json:"speed_preset_hotkeys"` // Enable Alt+1..9 direct speed-preset hotkeys
-	SecSpeedOpen       bool      `json:"sec_speed_open"`       // Expand/collapse speed slider & presets body in sidebar
+	SpeedEnabled         bool      `json:"speed_enabled"`          // Master toggle for Flash speed control (starts false on cold launch)
+	SpeedMultiplier      float64   `json:"speed_multiplier"`       // Target multiplier 0.01..256.0 (<1: 0.01 step; >=1: 0.1 step)
+	SpeedScope           string    `json:"speed_scope"`            // "all" (sync all accounts) | "active" (independent per account)
+	SpeedPresets         []float64 `json:"speed_presets"`          // User-customizable quick/snap speed gears (ordered by user)
+	SpeedPresetHotkeys   bool      `json:"speed_preset_hotkeys"`   // Enable Alt+1..9 direct speed-preset hotkeys
+	SecSpeedOpen         bool      `json:"sec_speed_open"`         // Expand/collapse speed slider & presets body in sidebar
+	PerfTelemetryEnabled bool      `json:"perf_telemetry_enabled"` // Opt-in troubleshooting performance telemetry (default false)
 	HotkeyToggleSpeed  string    `json:"hotkey_toggle_speed"`  // e.g. "Alt+S" or ""
 	HotkeyPrevSession  string    `json:"hotkey_prev_session"`  // Optional extra shortcut for previous logged-in account
 	HotkeyNextSession  string    `json:"hotkey_next_session"`  // Optional extra shortcut for next logged-in account
@@ -198,6 +203,7 @@ func DefaultPreferences() Preferences {
 		LiveCaptureResolution: "1000x600",
 		LiveCaptureCursor:     true,
 		LiveCaptureBackdrop:   false,
+		LiveCaptureCompat:     false,
 		FontEnhance:        true,
 		WindowPreset:       "medium",
 		WindowWidth:        1498,
@@ -206,6 +212,7 @@ func DefaultPreferences() Preferences {
 		SidebarWidth:       244,
 		SidebarCollapsed:   false,
 		HomeLayout:         "launchpad",
+		CloseAction:        "ask",
 		ActivePaneHeight:   164,
 		SecActiveOpen:      true,
 		SecExplorerOpen:    true,
@@ -231,12 +238,13 @@ func DefaultPreferences() Preferences {
 		LabyrinthEnabled:       false,
 		LabyrinthFloatTopmost:  true,
 		LabyrinthAutoOpen:      false,
-		SpeedEnabled:       false,
-		SpeedMultiplier:    2.0,
-		SpeedScope:         "all",
-		SpeedPresets:       DefaultSpeedPresets(),
-		SpeedPresetHotkeys: true,
-		SecSpeedOpen:       true,
+		SpeedEnabled:         false,
+		SpeedMultiplier:      2.0,
+		SpeedScope:           "all",
+		SpeedPresets:         DefaultSpeedPresets(),
+		SpeedPresetHotkeys:   true,
+		SecSpeedOpen:         true,
+		PerfTelemetryEnabled: false,
 		HotkeyToggleSpeed:  "Alt+S",
 		HotkeyPrevSession:  "",
 		HotkeyNextSession:  "",
@@ -735,6 +743,7 @@ func normalizePreferences(p Preferences) Preferences {
 		p.SidebarWidth = def.SidebarWidth
 	}
 	p.HomeLayout = NormalizeHomeLayout(p.HomeLayout)
+	p.CloseAction = NormalizeCloseAction(p.CloseAction)
 	if p.ActivePaneHeight < 60 || p.ActivePaneHeight > 600 {
 		p.ActivePaneHeight = def.ActivePaneHeight
 	}
@@ -861,7 +870,7 @@ func clonePreferences(p Preferences) Preferences {
 	} else {
 		p.SidebarModules = nil
 	}
-	return cloneStreamerPreferences(p)
+	return cloneStreamerPreferences(cloneProPreferences(p))
 }
 
 // NormalizeHomeLayout normalizes the 0-session home layout mode ("launchpad" | "sidebar").
@@ -871,6 +880,18 @@ func NormalizeHomeLayout(mode string) string {
 		return "sidebar"
 	default:
 		return "launchpad"
+	}
+}
+
+// NormalizeCloseAction normalizes the main window close button behavior ("ask" | "tray" | "exit").
+func NormalizeCloseAction(action string) string {
+	switch strings.ToLower(strings.TrimSpace(action)) {
+	case "tray":
+		return "tray"
+	case "exit":
+		return "exit"
+	default:
+		return "ask"
 	}
 }
 
@@ -1031,6 +1052,7 @@ func (s *Store) Snapshot() Snapshot {
 			HasPassword:          s.hasPasswordLocked(ch, a.Username),
 			HasSecondaryPassword: a.EncryptedSecondaryPassword != "",
 			Remark:               a.Remark,
+			RoleID:               a.RoleID,
 			RoleNick:             a.RoleNick,
 			RoleGrade:            a.RoleGrade,
 			RoleFightPower:       a.RoleFightPower,
@@ -1204,6 +1226,7 @@ func (s *Store) UpdateGroupWithChannel(id, name, channel, serverKey string, coll
 			continue
 		}
 		oldChannel := protocol.NormalizeChannelID(s.data.Groups[i].Channel)
+		oldServerKey := s.data.Groups[i].ServerKey
 		targetChannel := oldChannel
 		channelChanged := false
 		if strings.TrimSpace(channel) != "" {
@@ -1262,6 +1285,23 @@ func (s *Store) UpdateGroupWithChannel(id, name, channel, serverKey string, coll
 		if collapsed != nil {
 			s.data.Groups[i].Collapsed = *collapsed
 		}
+		if channelChanged || s.data.Groups[i].ServerKey != oldServerKey {
+			var movedNon7Road []string
+			for j := range s.data.Accounts {
+				if s.data.Accounts[j].GroupID == id {
+					s.data.Accounts[j].RoleID = ""
+					s.data.Accounts[j].RoleNick = ""
+					s.data.Accounts[j].RoleGrade = 0
+					s.data.Accounts[j].RoleFightPower = 0
+					if targetChannel != protocol.Channel7RoadClassic {
+						movedNon7Road = append(movedNon7Road, s.data.Accounts[j].ID)
+					}
+				}
+			}
+			if len(movedNon7Road) > 0 {
+				s.pruneRemovedAccountsProLocked(movedNon7Road...)
+			}
+		}
 		s.catalogRev++
 		if err := s.saveLocked(); err != nil {
 			return Group{}, err
@@ -1287,12 +1327,18 @@ func (s *Store) DeleteGroup(id string) error {
 	s.data.Groups = append(s.data.Groups[:idx], s.data.Groups[idx+1:]...)
 	// Also remove accounts belonging to the deleted group
 	kept := s.data.Accounts[:0]
+	var removedIDs []string
 	for _, a := range s.data.Accounts {
 		if a.GroupID != id {
 			kept = append(kept, a)
+		} else {
+			removedIDs = append(removedIDs, a.ID)
 		}
 	}
 	s.data.Accounts = kept
+	if len(removedIDs) > 0 {
+		s.pruneRemovedAccountsProLocked(removedIDs...)
+	}
 	s.syncCredentialsSliceLocked()
 	s.catalogRev++
 	return s.saveLocked()
@@ -1819,11 +1865,14 @@ func (s *Store) UpdateAccountFull(id, groupID, username, password, remark string
 		}
 		oldGroupID := s.data.Accounts[i].GroupID
 		oldChannel := protocol.NormalizeChannelID(s.data.Accounts[i].Channel)
+		oldServerKey := ""
 		if g, ok := s.findGroupLocked(oldGroupID); ok {
 			oldChannel = protocol.NormalizeChannelID(g.Channel)
+			oldServerKey = g.ServerKey
 		}
 		targetGroupID := oldGroupID
 		targetChannel := oldChannel
+		targetServerKey := oldServerKey
 		if groupID != "" && groupID != oldGroupID {
 			g, ok := s.findGroupLocked(groupID)
 			if !ok {
@@ -1831,6 +1880,7 @@ func (s *Store) UpdateAccountFull(id, groupID, username, password, remark string
 			}
 			targetGroupID = g.ID
 			targetChannel = protocol.NormalizeChannelID(g.Channel)
+			targetServerKey = g.ServerKey
 		}
 
 		chOpt, chKnown := protocol.ResolveChannel(targetChannel)
@@ -1878,6 +1928,15 @@ func (s *Store) UpdateAccountFull(id, groupID, username, password, remark string
 		s.data.Accounts[i].Channel = targetChannel
 		s.data.Accounts[i].Username = newUsername
 		s.data.Accounts[i].EncryptedPassword = ""
+		if targetChannel != oldChannel || targetServerKey != oldServerKey || !strings.EqualFold(newUsername, oldUsername) {
+			s.data.Accounts[i].RoleID = ""
+			s.data.Accounts[i].RoleNick = ""
+			s.data.Accounts[i].RoleGrade = 0
+			s.data.Accounts[i].RoleFightPower = 0
+		}
+		if targetChannel != protocol.Channel7RoadClassic {
+			s.pruneRemovedAccountsProLocked(id)
+		}
 		if clearRemark {
 			s.data.Accounts[i].Remark = ""
 		} else if remark != "" {
@@ -1902,6 +1961,7 @@ func (s *Store) UpdateAccountFull(id, groupID, username, password, remark string
 			HasPassword:          s.hasPasswordLocked(a.Channel, a.Username),
 			HasSecondaryPassword: a.EncryptedSecondaryPassword != "",
 			Remark:               a.Remark,
+			RoleID:               a.RoleID,
 			RoleNick:             a.RoleNick,
 			RoleGrade:            a.RoleGrade,
 			RoleFightPower:       a.RoleFightPower,
@@ -1946,6 +2006,7 @@ func (s *Store) DeleteAccount(id string) error {
 	for i, a := range s.data.Accounts {
 		if a.ID == id {
 			s.data.Accounts = append(s.data.Accounts[:i], s.data.Accounts[i+1:]...)
+			s.pruneRemovedAccountsProLocked(id)
 			s.syncCredentialsSliceLocked()
 			s.catalogRev++
 			return s.saveLocked()
@@ -2018,6 +2079,7 @@ func (s *Store) ResolveLaunchCredentials(accountID string) (ResolvedCredentials,
 			HasPassword:          encPwd != "",
 			HasSecondaryPassword: rec.EncryptedSecondaryPassword != "",
 			Remark:               rec.Remark,
+			RoleID:               rec.RoleID,
 			RoleNick:             rec.RoleNick,
 			RoleGrade:            rec.RoleGrade,
 			RoleFightPower:       rec.RoleFightPower,
@@ -2073,11 +2135,15 @@ func (s *Store) ResolveCredentials(accountID string) (acc AccountView, password 
 }
 
 // UpdateAccountProfile records character metadata captured passively from Login.ashx.
-func (s *Store) UpdateAccountProfile(accountID, nick string, grade int, fightPower int64) {
+func (s *Store) UpdateAccountProfile(accountID, roleID, nick string, grade int, fightPower int64) {
+	roleID = strings.TrimSpace(roleID)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := range s.data.Accounts {
 		if s.data.Accounts[i].ID == accountID {
+			if roleID != "" {
+				s.data.Accounts[i].RoleID = roleID
+			}
 			if nick != "" {
 				s.data.Accounts[i].RoleNick = nick
 			}

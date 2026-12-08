@@ -9,7 +9,16 @@ import ChannelImportPanel from './components/ChannelImportPanel.vue'
 import { api } from './api'
 import { edition } from './edition'
 import { syncAppTheme } from './theme/engine'
-import type { AccountView, AppState, ChannelOption, ClassicServerOption, FlashQuality, Group, SessionView } from './types'
+import type {
+  AccountOnlineStatusResult,
+  AccountView,
+  AppState,
+  ChannelOption,
+  ClassicServerOption,
+  FlashQuality,
+  Group,
+  SessionView,
+} from './types'
 import { accountLabel, buildFourCharStamp } from './utils/stamp'
 import { parseBatchAccounts, parseQuickAccount } from './utils/parseAccount'
 import { formatSpeedChip } from './utils/speed'
@@ -23,7 +32,29 @@ import {
 import { useDragReorder } from './composables/useDragReorder'
 
 const SAFE_LAUNCH_GROUP_LIMIT = 8
+const LAST_MULTI_LAUNCH_STORAGE_KEY = 'ddt_last_multi_launch'
 const EMPTY_ACCOUNTS: AccountView[] = []
+
+function loadLastSquadIds(): string[] {
+  try {
+    const raw = window.localStorage.getItem(LAST_MULTI_LAUNCH_STORAGE_KEY)
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    const seen = new Set<string>()
+    const out: string[] = []
+    for (const item of parsed) {
+      if (typeof item === 'string' && item && !seen.has(item)) {
+        seen.add(item)
+        out.push(item)
+        if (out.length >= 16) break
+      }
+    }
+    return out
+  } catch {
+    return []
+  }
+}
 
 const state = ref<AppState | null>(null)
 const catalogGroups = shallowRef<Group[]>([])
@@ -67,8 +98,23 @@ const showSecPwd = ref(false)
 const copiedSecKey = ref('')
 let copiedSecTimer: number | undefined
 
-// Safe-guard confirmation modal when launching a large group (> SAFE_LAUNCH_GROUP_LIMIT accounts)
+// Safe-guard confirmation modal when launching a large group or large multi-select batch (> SAFE_LAUNCH_GROUP_LIMIT accounts)
 const launchGroupConfirm = ref<{ group: Group; pendingCount: number } | null>(null)
+const launchBatchConfirm = ref<{ accountIds: string[]; pendingCount: number; focusFirst: boolean } | null>(null)
+
+// Ephemeral in-memory role online status snapshots and pre-login anti-kick confirmation prompt
+const roleStatusMap = ref<Record<string, AccountOnlineStatusResult>>({})
+const roleStatusCheckingIds = ref<Record<string, boolean>>({})
+const guardPassedSessions = ref<
+  Record<string, { at: number; checkedAt: string; cached?: boolean; seenSession: boolean }>
+>({})
+const onlineGuardPrompt = ref<{
+  account: AccountView
+  serverLabel: string
+  result: AccountOnlineStatusResult
+  focus: boolean
+  uncertain: boolean
+} | null>(null)
 
 const groupForm = ref({ id: '', name: '', channel: '7road_classic', server_key: 'classic_4' })
 const accForm = ref({
@@ -91,9 +137,17 @@ const quickParseHint = ref('')
 const quickParseErr = ref(false)
 
 // Selected account row in Explorer (single-click highlights only; double-click or ▶ launches)
+// Multi-select supports explicit ☑ toggle mode AND invisible Ctrl/Shift Explorer shortcuts.
 const selectedAccountId = ref('')
+const multiSelectMode = ref(false)
+const selectedAccountIds = ref<string[]>([])
+const selectionAnchorId = ref('')
+const batchLaunching = ref(false)
+const lastSquadIds = ref<string[]>(loadLastSquadIds())
 const explorerRef = ref<HTMLElement | null>(null)
 const sessionsRef = ref<HTMLElement | null>(null)
+const launchpadSearchRef = ref<HTMLInputElement | null>(null)
+const sidebarSearchRef = ref<HTMLInputElement | null>(null)
 
 // Virtual scrolling metrics for both Launchpad workbench and Sidebar account tree
 const explorerScrollTop = ref(0)
@@ -108,12 +162,14 @@ const ctxMenu = ref<{
   x: number
   y: number
   account: AccountView | null
+  isMulti: boolean
   confirmDelete: boolean
 }>({
   visible: false,
   x: 0,
   y: 0,
   account: null,
+  isMulti: false,
   confirmDelete: false,
 })
 
@@ -272,15 +328,66 @@ function updateRootWidth() {
   closeContextMenu()
 }
 
+async function onFocusSearchShortcut() {
+  if (drawer.value !== 'none') return
+  closeContextMenu()
+  if (isLaunchpad.value) {
+    await nextTick()
+    launchpadSearchRef.value?.focus()
+    launchpadSearchRef.value?.select()
+    return
+  }
+  if (isCollapsed.value) {
+    try {
+      await api.updatePreferences({ sidebar_collapsed: false })
+    } catch {
+      // ignore
+    }
+  }
+  if (!secExplorerOpen.value) {
+    try {
+      await api.updatePreferences({ sec_explorer_open: true })
+    } catch {
+      // ignore
+    }
+  }
+  showSearch.value = true
+  await nextTick()
+  sidebarSearchRef.value?.focus()
+  sidebarSearchRef.value?.select()
+}
+
 function onGlobalKeydown(ev: KeyboardEvent) {
   if (ev.ctrlKey && ev.altKey && ev.shiftKey && ev.key.toLowerCase() === 'r') {
     ev.preventDefault()
     void api.resetTheme().then(() => notify('已通过急救快捷键恢复默认浅色主题')).catch(() => {})
     return
   }
+  if (ev.ctrlKey && !ev.altKey && !ev.shiftKey && ev.key.toLowerCase() === 'f') {
+    ev.preventDefault()
+    void onFocusSearchShortcut()
+    return
+  }
+  if (ev.ctrlKey && !ev.altKey && !ev.shiftKey && ev.key.toLowerCase() === 'a') {
+    const tag = (ev.target as HTMLElement | null)?.tagName
+    const editable = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT'
+    if (!editable && drawer.value === 'none' && multiSelectMode.value && flatVisibleAccounts.value.length > 0) {
+      ev.preventDefault()
+      selectedAccountIds.value = flatVisibleAccounts.value.map((a) => a.id)
+      return
+    }
+  }
   if (ev.key === 'Escape') {
+    if (onlineGuardPrompt.value) {
+      onlineGuardPrompt.value = null
+      return
+    }
     if (launchGroupConfirm.value) {
       launchGroupConfirm.value = null
+      return
+    }
+    if (launchBatchConfirm.value) {
+      launchBatchConfirm.value = null
       return
     }
     if (ctxMenu.value.visible || sessCtxMenu.value.visible || footerCtxMenu.value.visible) {
@@ -289,6 +396,15 @@ function onGlobalKeydown(ev: KeyboardEvent) {
     }
     if (drawer.value !== 'none' && !submitting.value && !tangoBusy.value) {
       drawer.value = 'none'
+      return
+    }
+    if (multiSelectMode.value || selectedAccountIds.value.length > 0) {
+      clearMultiSelect()
+      return
+    }
+    if (!isLaunchpad.value && showSearch.value) {
+      searchQuery.value = ''
+      showSearch.value = false
       return
     }
     if (isLaunchpad.value && searchQuery.value) {
@@ -302,6 +418,7 @@ onMounted(async () => {
   window.addEventListener('resize', updateRootWidth)
   window.addEventListener('click', closeContextMenu)
   window.addEventListener('keydown', onGlobalKeydown)
+  window.addEventListener('ddt:focus-search', onFocusSearchShortcut)
   try {
     const s = await api.getState()
     applyIncomingState(s)
@@ -324,6 +441,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('resize', updateRootWidth)
   window.removeEventListener('click', closeContextMenu)
   window.removeEventListener('keydown', onGlobalKeydown)
+  window.removeEventListener('ddt:focus-search', onFocusSearchShortcut)
   window.clearInterval(turnClockTimer)
   window.clearInterval(previewCountdownTimer)
   window.clearTimeout(searchDebounceTimer)
@@ -734,6 +852,72 @@ const sessionByAccount = computed(() => {
   for (const s of sessions.value) m[s.account_id] = s
   return m
 })
+
+const accountById = computed(() => {
+  const m = new Map<string, AccountView>()
+  for (const a of accounts.value) m.set(a.id, a)
+  return m
+})
+
+const selectedAccountIdSet = computed(() => new Set(selectedAccountIds.value))
+const isMultiSelecting = computed(() => multiSelectMode.value || selectedAccountIds.value.length > 0)
+const selectedOfflineAccountIds = computed(() =>
+  selectedAccountIds.value.filter((id) => !sessionByAccount.value[id] || sessionByAccount.value[id].stage === 'error')
+)
+const lastSquadAccounts = computed<AccountView[]>(() => {
+  const m = accountById.value
+  const out: AccountView[] = []
+  for (const id of lastSquadIds.value) {
+    const a = m.get(id)
+    if (a) out.push(a)
+  }
+  return out
+})
+const lastSquadSummaryTitle = computed(() =>
+  lastSquadAccounts.value.map((a) => accountLabel(a.remark, a.username)).join('、')
+)
+
+function saveLastSquadIds(ids: string[]) {
+  const seen = new Set<string>()
+  const clean: string[] = []
+  for (const id of ids) {
+    if (id && !seen.has(id) && accountById.value.has(id)) {
+      seen.add(id)
+      clean.push(id)
+      if (clean.length >= 16) break
+    }
+  }
+  if (clean.length < 2) return
+  lastSquadIds.value = clean
+  try {
+    window.localStorage.setItem(LAST_MULTI_LAUNCH_STORAGE_KEY, JSON.stringify(clean))
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+watch(accounts, () => {
+  const valid = accountById.value
+  if (selectedAccountIds.value.length > 0) {
+    const next = selectedAccountIds.value.filter((id) => valid.has(id))
+    if (next.length !== selectedAccountIds.value.length) {
+      selectedAccountIds.value = next
+    }
+  }
+  if (selectedAccountId.value && !valid.has(selectedAccountId.value)) {
+    selectedAccountId.value = ''
+  }
+})
+
+watch(
+  () => sessions.value.length,
+  (nextLen, prevLen) => {
+    // Record the active squad whenever session count grows to >= 2, but never shrink it when closing sessions one by one.
+    if (nextLen >= 2 && nextLen > (prevLen ?? 0)) {
+      saveLastSquadIds(sessions.value.map((s) => s.account_id))
+    }
+  }
+)
 
 // Single O(N) grouping index over catalogAccounts (zero re-runs on session/battle SSE deltas)
 const accountsByGroupRaw = computed(() => {
@@ -1280,33 +1464,594 @@ function releaseSidebarFocus() {
   }
 }
 
-function selectAccount(accId: string) {
-  if (drag.shouldSuppressClick()) return
-  selectedAccountId.value = accId
+function isAccountChecked(accId: string): boolean {
+  return selectedAccountIdSet.value.has(accId)
 }
 
-async function onLaunchAccount(accId: string, focus = true) {
-  if (drag.shouldSuppressClick()) return
+function clearMultiSelect() {
+  multiSelectMode.value = false
+  selectedAccountIds.value = []
+}
+
+function toggleMultiSelectMode() {
   closeContextMenu()
+  if (multiSelectMode.value || selectedAccountIds.value.length > 0) {
+    clearMultiSelect()
+  } else {
+    multiSelectMode.value = true
+  }
+}
+
+function toggleAccountChecked(accId: string) {
+  if (drag.shouldSuppressClick()) return
+  const exists = selectedAccountIdSet.value.has(accId)
+  if (exists) {
+    selectedAccountIds.value = selectedAccountIds.value.filter((id) => id !== accId)
+  } else {
+    selectedAccountIds.value = [...selectedAccountIds.value, accId]
+    if (!multiSelectMode.value) {
+      multiSelectMode.value = true
+    }
+  }
   selectedAccountId.value = accId
-  if (focus) {
+  selectionAnchorId.value = accId
+}
+
+function onAccountPointerDown(ev: PointerEvent, groupId: string, accId: string, label: string) {
+  if (multiSelectMode.value || ev.ctrlKey || ev.metaKey || ev.shiftKey) return
+  drag.onAccountPointerDown(ev, groupId, accId, label)
+}
+
+function onAccountClick(ev: MouseEvent, acc: AccountView) {
+  if (drag.shouldSuppressClick()) return
+  const accId = acc.id
+  const orderedIds = flatVisibleAccounts.value.map((a) => a.id)
+
+  if (ev.shiftKey) {
+    const anchor = selectionAnchorId.value || selectedAccountId.value || accId
+    const aIdx = orderedIds.indexOf(anchor)
+    const bIdx = orderedIds.indexOf(accId)
+    if (aIdx >= 0 && bIdx >= 0) {
+      const lo = Math.min(aIdx, bIdx)
+      const hi = Math.max(aIdx, bIdx)
+      const range = orderedIds.slice(lo, hi + 1)
+      const base = ev.ctrlKey || ev.metaKey || multiSelectMode.value ? selectedAccountIds.value : []
+      const merged = [...base]
+      const seen = new Set(merged)
+      for (const id of range) {
+        if (!seen.has(id)) {
+          seen.add(id)
+          merged.push(id)
+        }
+      }
+      selectedAccountIds.value = merged
+      multiSelectMode.value = true
+      selectedAccountId.value = accId
+      return
+    }
+  }
+
+  if (ev.ctrlKey || ev.metaKey) {
+    let base = [...selectedAccountIds.value]
+    if (
+      base.length === 0 &&
+      selectedAccountId.value &&
+      selectedAccountId.value !== accId &&
+      orderedIds.includes(selectedAccountId.value)
+    ) {
+      base = [selectedAccountId.value]
+    }
+    const idx = base.indexOf(accId)
+    if (idx >= 0) {
+      base.splice(idx, 1)
+    } else {
+      base.push(accId)
+    }
+    selectedAccountIds.value = base
+    if (base.length >= 2) {
+      multiSelectMode.value = true
+    }
+    selectedAccountId.value = accId
+    selectionAnchorId.value = accId
+    return
+  }
+
+  if (multiSelectMode.value) {
+    toggleAccountChecked(accId)
+    return
+  }
+
+  if (selectedAccountIds.value.length > 0) {
+    selectedAccountIds.value = []
+  }
+  selectedAccountId.value = accId
+  selectionAnchorId.value = accId
+}
+
+function onAccountDblClick(acc: AccountView) {
+  if (multiSelectMode.value) return
+  onLaunchAccount(acc.id, true)
+}
+
+// Browser-like middle-click on an offline account launches it silently in background without stealing focus.
+function onAccountMiddleDown(ev: MouseEvent) {
+  if (ev.button === 1) {
+    ev.preventDefault()
+  }
+}
+
+function onAccountAuxClick(ev: MouseEvent, acc: AccountView) {
+  if (ev.button !== 1) return
+  ev.preventDefault()
+  ev.stopPropagation()
+  const existing = sessionByAccount.value[acc.id]
+  if (existing && existing.stage !== 'error') {
+    notify(`「${accountLabel(acc.remark, acc.username)}」已在运行中`)
+    return
+  }
+  void onLaunchAccount(acc.id, false)
+}
+
+function selectGroupAccounts(groupId: string) {
+  closeContextMenu()
+  const list = filteredCatalog.value.byGroup.get(groupId) || accountsByGroupRaw.value.get(groupId) || EMPTY_ACCOUNTS
+  if (list.length === 0) return
+  selectedAccountIds.value = list.map((a) => a.id)
+  multiSelectMode.value = true
+  selectedAccountId.value = list[0].id
+  selectionAnchorId.value = list[0].id
+  notify(`已选中本组 ${list.length} 个账号`)
+}
+
+function onEnterMultiSelectFromCtx() {
+  const acc = ctxMenu.value.account
+  closeContextMenu()
+  multiSelectMode.value = true
+  if (acc && !selectedAccountIdSet.value.has(acc.id)) {
+    selectedAccountIds.value = [...selectedAccountIds.value, acc.id]
+    selectedAccountId.value = acc.id
+    selectionAnchorId.value = acc.id
+  }
+}
+
+function sortAccountIdsByVisibleOrder(ids: string[]): string[] {
+  const rank = new Map<string, number>()
+  flatVisibleAccounts.value.forEach((a, i) => rank.set(a.id, i))
+  return [...new Set(ids)].sort((a, b) => {
+    const ra = rank.get(a)
+    const rb = rank.get(b)
+    if (ra !== undefined && rb !== undefined) return ra - rb
+    if (ra !== undefined) return -1
+    if (rb !== undefined) return 1
+    return 0
+  })
+}
+
+async function executeBatchLaunch(accountIds: string[], focusFirst = true) {
+  launchBatchConfirm.value = null
+  closeContextMenu()
+  const ordered = sortAccountIdsByVisibleOrder(accountIds)
+  if (ordered.length === 0 || batchLaunching.value) return
+  batchLaunching.value = true
+  if (focusFirst) {
     releaseSidebarFocus()
   }
   try {
-    await api.launchAccount(accId, focus)
-    if (!focus) {
-      notify('已在后台静默启动登录')
+    if (ordered.length >= 2) {
+      saveLastSquadIds(ordered)
+    }
+    const res = await api.launchAccountsBatch(ordered, focusFirst)
+    clearMultiSelect()
+    const guardedCount = res.skipped_guarded || 0
+    if (res.started > 0) {
+      const skipPart = res.skipped > 0 ? `，跳过 ${res.skipped} 个已在线` : ''
+      const guardPart = guardedCount > 0 ? `，跳过 ${guardedCount} 个防顶号账号` : ''
+      const failPart = res.failed > 0 ? `，${res.failed} 个启动失败` : ''
+      notify(`${focusFirst ? '已批量启动' : '已在后台静默启动'} ${res.started} 个账号${skipPart}${guardPart}${failPart}`, res.failed > 0)
+    } else if (guardedCount > 0 && res.skipped > 0) {
+      notify(`所选账号中 ${res.skipped} 个已在线、${guardedCount} 个已开启防顶号（请单独登录检测）`)
+    } else if (guardedCount > 0) {
+      notify(`所选 ${guardedCount} 个账号均已开启防顶号，已跳过（请单独点击登录检测）`)
+    } else if (res.skipped > 0) {
+      notify(focusFirst ? '所选账号均已在线，已切换至首个账号' : '所选账号均已在线')
+    }
+  } catch (e) {
+    notify((e as Error).message, true)
+  } finally {
+    batchLaunching.value = false
+  }
+}
+
+function onLaunchBatch(accountIds: string[], focusFirst = true) {
+  const ordered = sortAccountIdsByVisibleOrder(accountIds)
+  if (ordered.length === 0) return
+  const runningMap = sessionByAccount.value
+  const accMap = new Map(accounts.value.map((a) => [a.id, a]))
+  const pendingCount = ordered.filter((id) => {
+    if (runningMap[id] && runningMap[id].stage !== 'error') return false
+    const a = accMap.get(id)
+    if (a && isAccountOnlineGuarded(a)) return false
+    return true
+  }).length
+  if (pendingCount > SAFE_LAUNCH_GROUP_LIMIT) {
+    closeContextMenu()
+    launchBatchConfirm.value = { accountIds: ordered, pendingCount, focusFirst }
+    return
+  }
+  void executeBatchLaunch(ordered, focusFirst)
+}
+
+function onLaunchSelectedBatch(focusFirst = true) {
+  if (selectedAccountIds.value.length === 0) return
+  onLaunchBatch(selectedAccountIds.value, focusFirst)
+}
+
+function onRelaunchLastSquad() {
+  const ids = lastSquadAccounts.value.map((a) => a.id)
+  if (ids.length === 0) return
+  onLaunchBatch(ids, true)
+}
+
+function accountGroup(acc: AccountView): Group | undefined {
+  return groupById.value.get(acc.group_id)
+}
+
+function isAccountOnlineCheckSupported(acc: AccountView): boolean {
+  return edition.isAccountOnlineCheckSupported(acc, accountGroup(acc))
+}
+
+function isAccountOnlineGuarded(acc: AccountView): boolean {
+  return edition.isAccountOnlineGuarded(prefs.value, acc, accountGroup(acc))
+}
+
+function isAccountOnlineGuardMarked(acc: AccountView): boolean {
+  return edition.isAccountOnlineGuardMarked(prefs.value, acc, accountGroup(acc))
+}
+
+const editingAccount = computed<AccountView | null>(() => {
+  if (drawer.value !== 'account-edit' || !accForm.value.id) return null
+  return accounts.value.find((a) => a.id === accForm.value.id) || null
+})
+
+function accountRecentRoleStatus(accId: string): AccountOnlineStatusResult | null {
+  if (!edition.supportsAccountOnlineCheck) return null
+  const sess = sessionByAccount.value[accId]
+  if (sess && sess.stage !== 'error') return null
+  const res = roleStatusMap.value[accId]
+  if (!res || (res.status !== 'online' && res.status !== 'offline')) return null
+  if (res.checked_at) {
+    const ts = new Date(res.checked_at).getTime()
+    if (Number.isFinite(ts) && Date.now() - ts > 5 * 60 * 1000) {
+      return null
+    }
+  }
+  return res
+}
+
+function formatRoleStatusTooltip(res: AccountOnlineStatusResult): string {
+  const parts: string[] = [res.online ? '角色当前在线（可能有人正在游玩）' : '角色当前离线']
+  if (res.nick_name) parts.push(res.nick_name)
+  if (res.grade) parts.push(`Lv.${res.grade}`)
+  if (res.fight_power) {
+    const n = Number(res.fight_power)
+    parts.push(`战力 ${Number.isFinite(n) && n > 0 ? formatFightPower(n) : res.fight_power}`)
+  }
+  if (res.consortia_name) parts.push(`公会 ${res.consortia_name}`)
+  if (res.checked_at) {
+    const d = new Date(res.checked_at)
+    if (!Number.isNaN(d.getTime())) {
+      const pad = (v: number) => String(v).padStart(2, '0')
+      parts.push(`${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())} 检测${res.cached ? '(缓存)' : ''}`)
+    }
+  }
+  return parts.join(' · ')
+}
+
+function setRoleStatusChecking(accId: string, busy: boolean) {
+  const next = { ...roleStatusCheckingIds.value }
+  if (busy) {
+    next[accId] = true
+  } else {
+    delete next[accId]
+  }
+  roleStatusCheckingIds.value = next
+}
+
+async function onCheckAccountRoleStatus(acc: AccountView) {
+  closeContextMenu()
+  if (!edition.checkAccountOnlineStatus || roleStatusCheckingIds.value[acc.id]) return
+  if (!acc.role_nick) {
+    notify('需先成功登录一次以自动采集角色昵称', true)
+    return
+  }
+  setRoleStatusChecking(acc.id, true)
+  try {
+    const res = await edition.checkAccountOnlineStatus(acc.id)
+    if (res.status === 'online' || res.status === 'offline') {
+      roleStatusMap.value = { ...roleStatusMap.value, [acc.id]: res }
+    }
+    const name = res.nick_name || acc.role_nick || acc.remark || acc.username
+    const cacheTag = res.cached ? '（缓存）' : ''
+    switch (res.status) {
+      case 'online': {
+        const extra = [
+          res.grade ? `Lv.${res.grade}` : '',
+          res.consortia_name ? `公会 ${res.consortia_name}` : '',
+        ].filter(Boolean).join(' · ')
+        notify(`「${name}」当前在线${extra ? `（${extra}）` : ''}${cacheTag}，登录将会顶号`, true)
+        break
+      }
+      case 'offline':
+        notify(`「${name}」当前离线${cacheTag}，可安全登录`)
+        break
+      case 'local_running':
+        notify(`「${name}」已在本机运行`)
+        break
+      case 'ambiguous':
+      case 'not_found':
+      case 'rate_limited':
+      case 'missing_role_id':
+      case 'unsupported':
+      case 'error':
+      default:
+        notify(res.message || '在线状态查询失败', true)
+        break
+    }
+  } catch (e) {
+    notify((e as Error).message, true)
+  } finally {
+    setRoleStatusChecking(acc.id, false)
+  }
+}
+
+async function onToggleAccountOnlineGuard(acc: AccountView, explicitEnabled?: boolean) {
+  closeContextMenu()
+  if (!edition.setAccountOnlineGuard) return
+  const target = explicitEnabled !== undefined ? explicitEnabled : !isAccountOnlineGuardMarked(acc)
+  try {
+    await edition.setAccountOnlineGuard(acc.id, target)
+    const label = accountLabel(acc.remark, acc.username)
+    if (target) {
+      const suffix = acc.role_nick ? '' : '（首次登录成功后自动采集角色昵称生效）'
+      notify(`已为「${label}」开启登录前防顶号${suffix}`)
+    } else {
+      notify(`已关闭「${label}」登录前防顶号`)
     }
   } catch (e) {
     notify((e as Error).message, true)
   }
 }
 
+type AccountShieldVisualState = 'checking' | 'passed' | 'online' | 'armed'
+
+function accountShieldState(acc: AccountView): AccountShieldVisualState | null {
+  if (!edition.supportsAccountOnlineCheck) return null
+  if (roleStatusCheckingIds.value[acc.id]) return 'checking'
+  if (guardPassedSessions.value[acc.id]) return 'passed'
+  const recent = accountRecentRoleStatus(acc.id)
+  const guarded = isAccountOnlineGuarded(acc)
+  if (recent) {
+    if (recent.online) return guarded ? 'online' : null
+    if (guarded) return 'passed'
+  }
+  return guarded ? 'armed' : null
+}
+
+function accountShieldClass(st: AccountShieldVisualState | null): string {
+  switch (st) {
+    case 'checking':
+      return 'text-amber-500 animate-pulse'
+    case 'passed':
+      return 'text-[var(--ddt-success-text)] fill-emerald-500/20'
+    case 'online':
+      return 'text-[var(--ddt-danger-text)] fill-red-500/20'
+    case 'armed':
+    default:
+      return 'text-[var(--ddt-accent)]'
+  }
+}
+
+function accountShieldTitle(acc: AccountView, st: AccountShieldVisualState | null): string {
+  switch (st) {
+    case 'checking':
+      return '正在检测角色是否在线…'
+    case 'passed': {
+      const passed = guardPassedSessions.value[acc.id]
+      if (passed) {
+        return sessionGuardPassedTitle(acc.id)
+      }
+      return '检测通过：角色当前离线，可安全登录'
+    }
+    case 'online':
+      return '警告：检测到角色当前在线，登录将会顶号'
+    case 'armed':
+    default:
+      return '已开启登录前防顶号（右键可管理）'
+  }
+}
+
+function sessionGuardPassedTitle(accountId: string): string {
+  const info = guardPassedSessions.value[accountId]
+  if (!info) return ''
+  let timePart = ''
+  if (info.checkedAt) {
+    const d = new Date(info.checkedAt)
+    if (!Number.isNaN(d.getTime())) {
+      const pad = (v: number) => String(v).padStart(2, '0')
+      timePart = `（${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}${info.cached ? ' 缓存' : ''}）`
+    }
+  }
+  return `防顶号检测已通过：角色当时离线，已安全登录${timePart}`
+}
+
+function clearGuardPassedSession(accountId: string) {
+  if (!guardPassedSessions.value[accountId]) return
+  const next = { ...guardPassedSessions.value }
+  delete next[accountId]
+  guardPassedSessions.value = next
+}
+
+watch(
+  () => sessions.value.map((s) => `${s.account_id}:${s.stage}`).join(','),
+  () => {
+    const entries = Object.entries(guardPassedSessions.value)
+    if (entries.length === 0) return
+    const activeIds = new Set(sessions.value.filter((s) => s.stage !== 'error').map((s) => s.account_id))
+    let changed = false
+    const next = { ...guardPassedSessions.value }
+    const now = Date.now()
+    for (const [accId, info] of entries) {
+      if (activeIds.has(accId)) {
+        if (!info.seenSession) {
+          next[accId] = { ...info, seenSession: true }
+          changed = true
+        }
+      } else if (info.seenSession || now - info.at > 15000) {
+        delete next[accId]
+        changed = true
+      }
+    }
+    if (changed) {
+      guardPassedSessions.value = next
+    }
+  }
+)
+
+async function doLaunchAccountDirect(accId: string, focus = true, okToast = '') {
+  if (focus) {
+    releaseSidebarFocus()
+  }
+  try {
+    await api.launchAccount(accId, focus)
+    if (okToast) {
+      notify(okToast)
+    } else if (!focus) {
+      notify('已在后台静默启动登录')
+    }
+  } catch (e) {
+    clearGuardPassedSession(accId)
+    notify((e as Error).message, true)
+  }
+}
+
+function onConfirmOnlineGuardLaunch() {
+  const p = onlineGuardPrompt.value
+  onlineGuardPrompt.value = null
+  if (!p) return
+  void doLaunchAccountDirect(p.account.id, p.focus)
+}
+
+async function onLaunchAccount(accId: string, focus = true) {
+  if (drag.shouldSuppressClick()) return
+  closeContextMenu()
+  selectedAccountId.value = accId
+
+  // Already running locally -> switch focus immediately with zero remote checks.
+  const runningSess = sessionByAccount.value[accId]
+  if (runningSess && runningSess.stage !== 'error') {
+    await doLaunchAccountDirect(accId, focus)
+    return
+  }
+
+  const acc = accounts.value.find((a) => a.id === accId)
+  if (acc && edition.supportsAccountOnlineCheck && edition.checkAccountOnlineStatus) {
+    const grp = accountGroup(acc)
+    const { shouldCheck, explicitMarked } = edition.shouldCheckAccountBeforeLogin(prefs.value, acc, grp)
+    if (shouldCheck) {
+      if (!acc.role_nick) {
+        if (explicitMarked) {
+          notify('该账号尚未采集角色昵称，本次登录成功后将自动关联并启用防顶号')
+        }
+        await doLaunchAccountDirect(accId, focus)
+        return
+      }
+      if (roleStatusCheckingIds.value[accId]) return
+      setRoleStatusChecking(accId, true)
+      try {
+        const res = await edition.checkAccountOnlineStatus(accId)
+        if (res.status === 'online' || res.status === 'offline') {
+          roleStatusMap.value = { ...roleStatusMap.value, [accId]: res }
+        }
+        if (res.status === 'offline') {
+          guardPassedSessions.value = {
+            ...guardPassedSessions.value,
+            [accId]: {
+              at: Date.now(),
+              checkedAt: res.checked_at || new Date().toISOString(),
+              cached: res.cached,
+              seenSession: false,
+            },
+          }
+          const cacheTag = res.cached ? '（缓存）' : ''
+          const msg = focus
+            ? `防顶号通过：角色当前离线${cacheTag}，正在安全登录`
+            : `防顶号通过：角色当前离线${cacheTag}，已在后台静默登录`
+          await doLaunchAccountDirect(accId, focus, msg)
+          return
+        }
+        if (res.status === 'local_running') {
+          await doLaunchAccountDirect(accId, focus)
+          return
+        }
+        if (res.status === 'online') {
+          onlineGuardPrompt.value = {
+            account: acc,
+            serverLabel: grp ? groupFullLabel(grp) : '经典服',
+            result: res,
+            focus,
+            uncertain: false,
+          }
+          return
+        }
+        if (explicitMarked) {
+          onlineGuardPrompt.value = {
+            account: acc,
+            serverLabel: grp ? groupFullLabel(grp) : '经典服',
+            result: res,
+            focus,
+            uncertain: true,
+          }
+          return
+        }
+        notify(`在线检测未完成（${res.message || '网络异常'}），已直接启动登录`, true)
+        await doLaunchAccountDirect(accId, focus)
+        return
+      } catch (e) {
+        const msg = (e as Error).message || '在线状态查询失败'
+        if (explicitMarked) {
+          onlineGuardPrompt.value = {
+            account: acc,
+            serverLabel: grp ? groupFullLabel(grp) : '经典服',
+            result: { status: 'error', online: false, message: msg },
+            focus,
+            uncertain: true,
+          }
+          return
+        }
+        notify(`在线检测失败（${msg}），已直接启动登录`, true)
+        await doLaunchAccountDirect(accId, focus)
+        return
+      } finally {
+        setRoleStatusChecking(accId, false)
+      }
+    }
+  }
+
+  await doLaunchAccountDirect(accId, focus)
+}
+
 async function executeLaunchGroup(groupId: string, limit?: number) {
   launchGroupConfirm.value = null
   try {
     const res = await api.launchGroup(groupId, limit)
-    notify(`已启动 ${res.started} 个账号`)
+    const guardedCount = res.skipped_guarded || 0
+    if (res.started > 0 && guardedCount > 0) {
+      notify(`已启动 ${res.started} 个账号，跳过 ${guardedCount} 个防顶号账号（请单独登录检测）`)
+    } else if (res.started === 0 && guardedCount > 0) {
+      notify(`本组 ${guardedCount} 个待启动账号均已开启防顶号，已跳过（请单独点击登录检测）`)
+    } else {
+      notify(`已启动 ${res.started} 个账号`)
+    }
   } catch (e) {
     notify((e as Error).message, true)
   }
@@ -1316,7 +2061,9 @@ async function onLaunchGroup(groupId: string) {
   const g = groupById.value.get(groupId)
   const allAccs = accountsByGroupRaw.value.get(groupId) || EMPTY_ACCOUNTS
   const runningMap = sessionByAccount.value
-  const pendingCount = allAccs.filter((a) => !runningMap[a.id] || runningMap[a.id].stage === 'error').length
+  const pendingCount = allAccs.filter(
+    (a) => (!runningMap[a.id] || runningMap[a.id].stage === 'error') && !isAccountOnlineGuarded(a)
+  ).length
   if (g && pendingCount > SAFE_LAUNCH_GROUP_LIMIT) {
     launchGroupConfirm.value = { group: g, pendingCount }
     return
@@ -1587,9 +2334,11 @@ function onExplorerKeydown(ev: KeyboardEvent) {
     }
     selectedAccountId.value = list[nextIdx].id
     scrollAccountIntoView(selectedAccountId.value)
-  } else if (ev.key === 'Enter' && selectedAccountId.value) {
+  } else if (ev.key === 'Enter') {
     ev.preventDefault()
-    if (list.some((a) => a.id === selectedAccountId.value)) {
+    if (selectedAccountIds.value.length >= 2) {
+      onLaunchSelectedBatch(true)
+    } else if (selectedAccountId.value && list.some((a) => a.id === selectedAccountId.value)) {
       onLaunchAccount(selectedAccountId.value, true)
     }
   }
@@ -1632,9 +2381,14 @@ async function onToggleWorkbenchModule(mod: WorkbenchModuleDef) {
 function openAccountContextMenu(ev: MouseEvent, acc: AccountView) {
   sessCtxMenu.value.visible = false
   footerCtxMenu.value.visible = false
-  selectedAccountId.value = acc.id
-  const menuW = 160
-  const menuH = 132 + (acc.has_secondary_password ? 30 : 0)
+  const inMulti = selectedAccountIdSet.value.has(acc.id) && selectedAccountIds.value.length >= 2
+  if (!inMulti) {
+    selectedAccountId.value = acc.id
+    selectionAnchorId.value = acc.id
+  }
+  const menuW = inMulti ? 186 : 180
+  const roleExtraH = !inMulti && isAccountOnlineCheckSupported(acc) ? 74 : 0
+  const menuH = inMulti ? 168 : 162 + (acc.has_secondary_password ? 30 : 0) + roleExtraH
   const x = Math.max(4, Math.min(window.innerWidth - menuW - 4, ev.clientX))
   const y = Math.max(4, Math.min(window.innerHeight - menuH - 4, ev.clientY))
   ctxMenu.value = {
@@ -1642,6 +2396,7 @@ function openAccountContextMenu(ev: MouseEvent, acc: AccountView) {
     x,
     y,
     account: acc,
+    isMulti: inMulti,
     confirmDelete: false,
   }
 }
@@ -2156,6 +2911,7 @@ function stageDotClass(s: SessionView): string {
               class="absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--ddt-text-muted)] pointer-events-none"
             />
             <input
+              ref="launchpadSearchRef"
               v-model="searchQuery"
               type="text"
               placeholder="搜索分组 / 备注 / 角色名 / 账号..."
@@ -2459,6 +3215,33 @@ function stageDotClass(s: SessionView): string {
 
         <div class="flex items-center gap-1.5 shrink-0">
           <button
+            v-if="lastSquadAccounts.length >= 2"
+            type="button"
+            class="h-[24px] px-2 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-accent-border)] bg-[var(--ddt-accent-soft)] hover:bg-[var(--ddt-accent)] text-[var(--ddt-text-on-active)] hover:text-[var(--ddt-text-on-accent)] text-[11px] font-medium flex items-center gap-1 cursor-pointer transition"
+            :title="`一键重开上次多开的 ${lastSquadAccounts.length} 个账号：${lastSquadSummaryTitle}`"
+            :disabled="batchLaunching"
+            @click="onRelaunchLastSquad"
+          >
+            <Icon name="history" :size="12" />
+            <span>重开上次 {{ lastSquadAccounts.length }} 个</span>
+          </button>
+
+          <button
+            type="button"
+            class="h-[24px] px-2 rounded-[var(--ddt-radius-sm)] border text-[11px] flex items-center gap-1 cursor-pointer transition"
+            :class="
+              isMultiSelecting
+                ? 'border-[var(--ddt-accent)] bg-[var(--ddt-accent)] text-[var(--ddt-text-on-accent)] font-medium'
+                : 'border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] text-[var(--ddt-text-secondary)] hover:text-[var(--ddt-text-primary)]'
+            "
+            title="开启多选模式，一次勾选多个账号批量登录（平时也可直接 Ctrl/Shift+单击多选）"
+            @click="toggleMultiSelectMode"
+          >
+            <Icon name="check-square" :size="12" />
+            <span>{{ isMultiSelecting ? `多选中 (${selectedAccountIds.length})` : '多选开号' }}</span>
+          </button>
+
+          <button
             type="button"
             class="h-[24px] px-2 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] text-[11px] text-[var(--ddt-text-secondary)] hover:text-[var(--ddt-text-primary)] flex items-center gap-1 cursor-pointer transition"
             :title="anyGroupExpanded ? '一键折叠全部分组' : '一键展开全部分组'"
@@ -2709,36 +3492,87 @@ function stageDotClass(s: SessionView): string {
                   :data-acc-id="a.id"
                   :data-drag-acc-group="row.group.id"
                   data-ddt-part="account-card"
-                  :data-ddt-state="selectedAccountId === a.id ? 'selected' : undefined"
+                  :data-ddt-state="isAccountChecked(a.id) || selectedAccountId === a.id ? 'selected' : undefined"
                   class="group/card relative h-[86px] px-3 py-2.5 border rounded-[var(--ddt-radius-md)] flex flex-col justify-between gap-1.5 cursor-pointer transition"
                   :class="
                     drag.dragKind.value === 'account' && drag.dragAccountId.value === a.id
                       ? 'border-dashed border-[var(--ddt-accent)] bg-[var(--ddt-accent-soft)] opacity-65'
-                      : selectedAccountId === a.id
+                      : isAccountChecked(a.id) || (!isMultiSelecting && selectedAccountId === a.id)
                         ? 'bg-[var(--ddt-bg-active-soft)] border-[var(--ddt-accent)] shadow-[var(--ddt-shadow-card)]'
                         : 'bg-[var(--ddt-bg-card)] border-[var(--ddt-border)] hover:border-[var(--ddt-accent-border)] hover:shadow-[var(--ddt-shadow-card)]'
                   "
-                  title="单击选中 · 双击或按回车登录 · 拖拽调整组内顺序（右键更多操作）"
-                  @pointerdown="drag.onAccountPointerDown($event, row.group.id, a.id, accountCardTitle(a))"
-                  @click="selectAccount(a.id)"
-                  @dblclick="onLaunchAccount(a.id, true)"
+                  :title="
+                    multiSelectMode
+                      ? '单击勾选 / 取消勾选（右键或点底部批量登录）'
+                      : '单击选中 · 双击或按回车登录 · 拖拽调整组内顺序 · Ctrl/Shift 多选（右键更多操作）'
+                  "
+                  @pointerdown="onAccountPointerDown($event, row.group.id, a.id, accountCardTitle(a))"
+                  @click="onAccountClick($event, a)"
+                  @dblclick="onAccountDblClick(a)"
+                  @mousedown="onAccountMiddleDown"
+                  @auxclick="onAccountAuxClick($event, a)"
                   @contextmenu.prevent="openAccountContextMenu($event, a)"
                 >
                   <div class="flex items-start justify-between gap-2 min-w-0">
-                    <div class="min-w-0 flex-1">
-                      <div class="text-[13px] font-semibold text-[var(--ddt-text-primary)] truncate">
-                        {{ accountCardTitle(a) }}
-                      </div>
-                      <div class="text-[11px] font-mono text-[var(--ddt-text-muted)] truncate mt-0.5">
-                        {{ accountCardSub(a) }}
+                    <div class="flex items-start gap-2 min-w-0 flex-1">
+                      <button
+                        type="button"
+                        class="mt-0.5 w-[15px] h-[15px] rounded-[3px] border flex items-center justify-center shrink-0 cursor-pointer transition"
+                        :class="
+                          isAccountChecked(a.id)
+                            ? 'bg-[var(--ddt-accent)] border-[var(--ddt-accent)] text-[var(--ddt-text-on-accent)] opacity-100'
+                            : isMultiSelecting
+                              ? 'bg-[var(--ddt-bg-card)] border-[var(--ddt-border-strong)] hover:border-[var(--ddt-accent)] opacity-100'
+                              : 'bg-[var(--ddt-bg-card)] border-[var(--ddt-border-strong)] hover:border-[var(--ddt-accent)] opacity-0 group-hover/card:opacity-100'
+                        "
+                        :title="isAccountChecked(a.id) ? '取消勾选' : '勾选加入批量登录'"
+                        @pointerdown.stop
+                        @click.stop="toggleAccountChecked(a.id)"
+                        @dblclick.stop
+                      >
+                        <Icon v-if="isAccountChecked(a.id)" name="check" :size="10" />
+                      </button>
+                      <div class="min-w-0 flex-1">
+                        <div class="text-[13px] font-semibold text-[var(--ddt-text-primary)] flex items-center gap-1 min-w-0">
+                          <span class="truncate">{{ accountCardTitle(a) }}</span>
+                          <Icon
+                            v-if="accountShieldState(a)"
+                            name="shield"
+                            :size="11"
+                            class="shrink-0 transition-colors"
+                            :class="accountShieldClass(accountShieldState(a))"
+                            :title="accountShieldTitle(a, accountShieldState(a))"
+                          />
+                        </div>
+                        <div class="text-[11px] font-mono text-[var(--ddt-text-muted)] truncate mt-0.5">
+                          {{ accountCardSub(a) }}
+                        </div>
                       </div>
                     </div>
-                    <span
-                      class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] text-[10px] font-medium shrink-0"
-                      :class="channelBadgeClass(groupChannel(row.group), { border: true })"
-                    >
-                      {{ groupBadgeText(row.group) }}
-                    </span>
+                    <div class="flex items-center gap-1 shrink-0">
+                      <span
+                        v-if="accountRecentRoleStatus(a.id)"
+                        class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] text-[10px] font-medium flex items-center gap-1 shrink-0"
+                        :class="
+                          accountRecentRoleStatus(a.id)?.online
+                            ? 'bg-[var(--ddt-danger-bg)] text-[var(--ddt-danger-text)] border border-[var(--ddt-danger-border)]'
+                            : 'bg-[var(--ddt-success-bg)] text-[var(--ddt-success-text)] border border-[var(--ddt-success-border)]'
+                        "
+                        :title="formatRoleStatusTooltip(accountRecentRoleStatus(a.id)!)"
+                      >
+                        <span
+                          class="w-1.5 h-1.5 rounded-full"
+                          :class="accountRecentRoleStatus(a.id)?.online ? 'bg-current' : 'bg-emerald-500'"
+                        />
+                        <span>{{ accountRecentRoleStatus(a.id)?.online ? '在线' : '离线' }}</span>
+                      </span>
+                      <span
+                        class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] text-[10px] font-medium shrink-0"
+                        :class="channelBadgeClass(groupChannel(row.group), { border: true })"
+                      >
+                        {{ groupBadgeText(row.group) }}
+                      </span>
+                    </div>
                   </div>
 
                   <div class="flex items-center justify-between gap-1.5 pt-1 border-t border-[var(--ddt-border-subtle)]">
@@ -2800,12 +3634,13 @@ function stageDotClass(s: SessionView): string {
                       <button
                         type="button"
                         data-ddt-guard="keep-inline"
-                        class="ml-0.5 px-2 py-0.5 rounded-[var(--ddt-radius-sm)] text-[11px] font-medium bg-[var(--ddt-accent-soft)] text-[var(--ddt-text-on-active)] border border-[var(--ddt-accent-border)] hover:bg-[var(--ddt-accent)] hover:text-[var(--ddt-text-on-accent)] hover:border-[var(--ddt-accent)] flex items-center gap-1 cursor-pointer transition"
-                        title="一键登录此账号"
+                        :disabled="Boolean(roleStatusCheckingIds[a.id])"
+                        class="ml-0.5 px-2 py-0.5 rounded-[var(--ddt-radius-sm)] text-[11px] font-medium bg-[var(--ddt-accent-soft)] text-[var(--ddt-text-on-active)] border border-[var(--ddt-accent-border)] hover:bg-[var(--ddt-accent)] hover:text-[var(--ddt-text-on-accent)] hover:border-[var(--ddt-accent)] disabled:opacity-60 flex items-center gap-1 cursor-pointer transition"
+                        :title="roleStatusCheckingIds[a.id] ? '正在检测角色在线状态…' : '一键登录此账号'"
                         @click="onLaunchAccount(a.id, true)"
                       >
                         <Icon name="play" :size="10" />
-                        <span>登录</span>
+                        <span>{{ roleStatusCheckingIds[a.id] ? '检测中' : '登录' }}</span>
                       </button>
                     </div>
                   </div>
@@ -2818,25 +3653,72 @@ function stageDotClass(s: SessionView): string {
                 :data-acc-id="row.account.id"
                 :data-drag-acc-group="row.group.id"
                 data-ddt-part="account-card"
-                :data-ddt-state="selectedAccountId === row.account.id ? 'selected' : undefined"
+                :data-ddt-state="isAccountChecked(row.account.id) || selectedAccountId === row.account.id ? 'selected' : undefined"
                 class="group/card absolute left-0 right-0 px-3 border-b border-[var(--ddt-border-subtle)] flex items-center justify-between gap-3 cursor-pointer transition"
                 :class="
                   drag.dragKind.value === 'account' && drag.dragAccountId.value === row.account.id
                     ? 'border border-dashed border-[var(--ddt-accent)] bg-[var(--ddt-accent-soft)] opacity-65'
-                    : selectedAccountId === row.account.id
+                    : isAccountChecked(row.account.id) || (!isMultiSelecting && selectedAccountId === row.account.id)
                       ? 'bg-[var(--ddt-bg-active-soft)] text-[var(--ddt-text-on-active)]'
                       : 'bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)]'
                 "
                 :style="{ top: `${row.top}px`, height: `${row.height}px` }"
-                title="单击选中 · 双击或按回车登录 · 拖拽调整组内顺序（右键更多操作）"
-                @pointerdown="drag.onAccountPointerDown($event, row.group.id, row.account.id, accountCardTitle(row.account))"
-                @click="selectAccount(row.account.id)"
-                @dblclick="onLaunchAccount(row.account.id, true)"
+                :title="
+                  multiSelectMode
+                    ? '单击勾选 / 取消勾选（右键或点底部批量登录）'
+                    : '单击选中 · 双击或按回车登录 · 拖拽调整组内顺序 · Ctrl/Shift 多选（右键更多操作）'
+                "
+                @pointerdown="onAccountPointerDown($event, row.group.id, row.account.id, accountCardTitle(row.account))"
+                @click="onAccountClick($event, row.account)"
+                @dblclick="onAccountDblClick(row.account)"
+                @mousedown="onAccountMiddleDown"
+                @auxclick="onAccountAuxClick($event, row.account)"
                 @contextmenu.prevent="openAccountContextMenu($event, row.account)"
               >
-                <div class="flex items-center gap-2.5 min-w-0 flex-1">
+                <div class="flex items-center gap-2 min-w-0 flex-1">
+                  <button
+                    type="button"
+                    class="w-[14px] h-[14px] rounded-[3px] border flex items-center justify-center shrink-0 cursor-pointer transition"
+                    :class="
+                      isAccountChecked(row.account.id)
+                        ? 'bg-[var(--ddt-accent)] border-[var(--ddt-accent)] text-[var(--ddt-text-on-accent)] opacity-100'
+                        : isMultiSelecting
+                          ? 'bg-[var(--ddt-bg-card)] border-[var(--ddt-border-strong)] hover:border-[var(--ddt-accent)] opacity-100'
+                          : 'bg-[var(--ddt-bg-card)] border-[var(--ddt-border-strong)] hover:border-[var(--ddt-accent)] opacity-0 group-hover/card:opacity-100'
+                    "
+                    :title="isAccountChecked(row.account.id) ? '取消勾选' : '勾选加入批量登录'"
+                    @pointerdown.stop
+                    @click.stop="toggleAccountChecked(row.account.id)"
+                    @dblclick.stop
+                  >
+                    <Icon v-if="isAccountChecked(row.account.id)" name="check" :size="9" />
+                  </button>
                   <span class="text-[12px] font-medium text-[var(--ddt-text-primary)] truncate max-w-[30%]">
                     {{ accountCardTitle(row.account) }}
+                  </span>
+                  <Icon
+                    v-if="accountShieldState(row.account)"
+                    name="shield"
+                    :size="11"
+                    class="shrink-0 transition-colors"
+                    :class="accountShieldClass(accountShieldState(row.account))"
+                    :title="accountShieldTitle(row.account, accountShieldState(row.account))"
+                  />
+                  <span
+                    v-if="accountRecentRoleStatus(row.account.id)"
+                    class="px-1 py-0.2 rounded-[var(--ddt-radius-sm)] text-[10px] font-medium flex items-center gap-1 shrink-0"
+                    :class="
+                      accountRecentRoleStatus(row.account.id)?.online
+                        ? 'bg-[var(--ddt-danger-bg)] text-[var(--ddt-danger-text)] border border-[var(--ddt-danger-border)]'
+                        : 'bg-[var(--ddt-success-bg)] text-[var(--ddt-success-text)] border border-[var(--ddt-success-border)]'
+                    "
+                    :title="formatRoleStatusTooltip(accountRecentRoleStatus(row.account.id)!)"
+                  >
+                    <span
+                      class="w-1.5 h-1.5 rounded-full"
+                      :class="accountRecentRoleStatus(row.account.id)?.online ? 'bg-current' : 'bg-emerald-500'"
+                    />
+                    <span>{{ accountRecentRoleStatus(row.account.id)?.online ? '在线' : '离线' }}</span>
                   </span>
                   <span class="text-[11px] font-mono text-[var(--ddt-text-muted)] truncate max-w-[26%]">
                     {{ accountCardSub(row.account) }}
@@ -2895,12 +3777,13 @@ function stageDotClass(s: SessionView): string {
                   <button
                     type="button"
                     data-ddt-guard="keep-inline"
-                    class="ml-0.5 px-2 py-0.5 rounded-[var(--ddt-radius-sm)] text-[11px] font-medium bg-[var(--ddt-accent-soft)] text-[var(--ddt-text-on-active)] border border-[var(--ddt-accent-border)] hover:bg-[var(--ddt-accent)] hover:text-[var(--ddt-text-on-accent)] hover:border-[var(--ddt-accent)] flex items-center gap-1 cursor-pointer transition"
-                    title="一键登录此账号"
+                    :disabled="Boolean(roleStatusCheckingIds[row.account.id])"
+                    class="ml-0.5 px-2 py-0.5 rounded-[var(--ddt-radius-sm)] text-[11px] font-medium bg-[var(--ddt-accent-soft)] text-[var(--ddt-text-on-active)] border border-[var(--ddt-accent-border)] hover:bg-[var(--ddt-accent)] hover:text-[var(--ddt-text-on-accent)] hover:border-[var(--ddt-accent)] disabled:opacity-60 flex items-center gap-1 cursor-pointer transition"
+                    :title="roleStatusCheckingIds[row.account.id] ? '正在检测角色在线状态…' : '一键登录此账号'"
                     @click="onLaunchAccount(row.account.id, true)"
                   >
                     <Icon name="play" :size="10" />
-                    <span>登录</span>
+                    <span>{{ roleStatusCheckingIds[row.account.id] ? '检测中' : '登录' }}</span>
                   </button>
                 </div>
               </div>
@@ -2931,6 +3814,44 @@ function stageDotClass(s: SessionView): string {
               </div>
             </template>
           </div>
+        </div>
+      </div>
+
+      <!-- Launchpad Bottom Multi-Select Action Bar -->
+      <div
+        v-if="isMultiSelecting"
+        class="relative z-10 px-4 py-2 border-t border-[var(--ddt-border)] bg-[var(--ddt-bg-toolbar)] flex items-center justify-between gap-3 shrink-0"
+      >
+        <div class="flex items-center gap-2 min-w-0 text-[12px]">
+          <Icon name="check-square" :size="14" class="text-[var(--ddt-accent)] shrink-0" />
+          <span class="font-medium text-[var(--ddt-text-primary)] shrink-0">
+            {{ selectedAccountIds.length > 0 ? `已选 ${selectedAccountIds.length} 个账号` : '多选模式' }}
+          </span>
+          <span class="text-[11px] text-[var(--ddt-text-muted)] truncate">
+            {{
+              selectedAccountIds.length > 0
+                ? '点击右侧按钮或右键任意已选卡片即可批量启动（支持 Ctrl 跳选 / Shift 连选 / Esc 取消）'
+                : '直接单击账号卡片勾选，支持 Ctrl 跳选 / Shift 连选'
+            }}
+          </span>
+        </div>
+        <div class="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            class="h-[28px] px-3 rounded-[var(--ddt-radius-sm)] bg-[var(--ddt-accent)] hover:bg-[var(--ddt-accent-hover)] text-[var(--ddt-text-on-accent)] font-medium text-[12px] flex items-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:pointer-events-none transition"
+            :disabled="selectedAccountIds.length === 0 || batchLaunching"
+            @click="onLaunchSelectedBatch(true)"
+          >
+            <Icon name="play" :size="11" />
+            <span>批量登录{{ selectedAccountIds.length > 0 ? ` (${selectedAccountIds.length})` : '' }}</span>
+          </button>
+          <button
+            type="button"
+            class="h-[28px] px-2.5 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] text-[var(--ddt-text-secondary)] text-[12px] cursor-pointer transition"
+            @click="clearMultiSelect"
+          >
+            退出多选
+          </button>
         </div>
       </div>
 
@@ -3263,14 +4184,28 @@ function stageDotClass(s: SessionView): string {
         data-ddt-guard="scroll"
         :style="
           bothPanesOpen
-            ? displayedSessions.length === 0
-              ? { height: 'auto' }
-              : { height: `${localPaneHeight}px` }
+            ? { height: `${localPaneHeight}px` }
             : { flex: '1 1 0%', minHeight: 0 }
         "
-        class="relative z-10 overflow-y-auto thin-scroll py-0.5 border-b border-[var(--ddt-border)]"
+        class="relative z-10 overflow-y-auto thin-scroll py-0.5 border-b border-[var(--ddt-border)] shrink-0"
       >
-        <div v-if="displayedSessions.length === 0" class="ddt-sidebar-muted px-3 py-3 text-[var(--ddt-text-muted)]">暂无运行中账号</div>
+        <div
+          v-if="displayedSessions.length === 0"
+          class="h-full min-h-[44px] px-3 py-2 flex flex-col items-center justify-center gap-1.5 text-center"
+        >
+          <span class="ddt-sidebar-muted text-[var(--ddt-text-muted)]">暂无运行中账号</span>
+          <button
+            v-if="lastSquadAccounts.length >= 2 && localPaneHeight >= 86"
+            type="button"
+            class="max-w-full px-2.5 py-1 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-accent-border)] bg-[var(--ddt-accent-soft)] hover:bg-[var(--ddt-accent)] text-[var(--ddt-text-on-active)] hover:text-[var(--ddt-text-on-accent)] text-[11px] font-medium flex items-center gap-1 cursor-pointer transition"
+            :title="`一键重开上次多开的 ${lastSquadAccounts.length} 个账号：${lastSquadSummaryTitle}`"
+            :disabled="batchLaunching"
+            @click="onRelaunchLastSquad"
+          >
+            <Icon name="history" :size="11" />
+            <span class="truncate">重开上次 {{ lastSquadAccounts.length }} 个号</span>
+          </button>
+        </div>
         <div
           v-for="(s, idx) in displayedSessions"
           :key="s.id"
@@ -3310,6 +4245,13 @@ function stageDotClass(s: SessionView): string {
               <span class="truncate" :class="s.active ? 'font-medium' : ''">{{
                 accountLabel(s.remark, s.username)
               }}</span>
+              <Icon
+                v-if="guardPassedSessions[s.account_id]"
+                name="shield"
+                :size="11"
+                class="text-[var(--ddt-success-text)] fill-emerald-500/20 shrink-0"
+                :title="sessionGuardPassedTitle(s.account_id)"
+              />
               <span
                 v-if="showSubDetail && s.remark"
                 class="ddt-sidebar-muted font-mono text-[var(--ddt-text-muted)] truncate opacity-75"
@@ -3425,9 +4367,9 @@ function stageDotClass(s: SessionView): string {
         </div>
       </div>
 
-      <!-- Horizontal Drag Sash when both sections are open and sessions exist -->
+      <!-- Horizontal Drag Sash kept mounted when both panes are open so launching #1 causes zero vertical jump -->
       <div
-        v-if="bothPanesOpen && displayedSessions.length > 0"
+        v-if="bothPanesOpen"
         class="h-sash relative z-20 shrink-0"
         :class="{ dragging: draggingH }"
         title="上下拖拽调整比例"
@@ -3464,6 +4406,23 @@ function stageDotClass(s: SessionView): string {
               <Icon name="chev-right" :size="13" />
             </button>
           </template>
+          <button
+            type="button"
+            class="p-1 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card-hover)] cursor-pointer transition"
+            :class="
+              isMultiSelecting
+                ? 'text-[var(--ddt-accent)] bg-[var(--ddt-accent-soft)]'
+                : 'text-[var(--ddt-text-secondary)]'
+            "
+            :title="
+              isMultiSelecting
+                ? '退出多选模式 (Esc)'
+                : '多选批量登录（平时也可直接 Ctrl/Shift+单击多选，中键后台打开）'
+            "
+            @click="toggleMultiSelectMode"
+          >
+            <Icon name="check-square" :size="13" />
+          </button>
           <button
             class="p-1 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card-hover)] cursor-pointer"
             :class="showSearch ? 'text-[var(--ddt-accent)]' : 'text-[var(--ddt-text-secondary)]'"
@@ -3506,6 +4465,7 @@ function stageDotClass(s: SessionView): string {
 
       <div v-if="secExplorerOpen && showSearch" class="relative z-10 p-1.5 border-b border-[var(--ddt-border)] shrink-0">
         <input
+          ref="sidebarSearchRef"
           v-model="searchQuery"
           type="text"
           placeholder="搜索分组 / 备注 / 账号"
@@ -3538,6 +4498,22 @@ function stageDotClass(s: SessionView): string {
           @click="channelFilter = ch.id"
         >
           {{ ch.short_name }}
+        </button>
+      </div>
+
+      <div
+        v-if="secExplorerOpen && multiSelectMode"
+        class="relative z-10 px-2 py-1 border-b border-[var(--ddt-border)] bg-[var(--ddt-accent-soft)] flex items-center justify-between gap-1.5 shrink-0 text-[11px]"
+      >
+        <span class="text-[var(--ddt-text-on-active)] font-medium truncate">
+          勾选模式 · 点行多选
+        </span>
+        <button
+          type="button"
+          class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] text-[var(--ddt-text-secondary)] text-[10.5px] shrink-0 cursor-pointer transition"
+          @click="clearMultiSelect"
+        >
+          退出
         </button>
       </div>
 
@@ -3641,32 +4617,76 @@ function stageDotClass(s: SessionView): string {
                 :data-acc-id="row.account.id"
                 :data-drag-acc-group="row.group.id"
                 data-ddt-part="account-row"
-                :data-ddt-state="selectedAccountId === row.account.id ? 'selected' : sessionByAccount[row.account.id]?.active ? 'active' : undefined"
-                class="group relative ml-[12px] border-l border-[var(--ddt-border)] h-[26px] pl-2.5 pr-1.5 flex items-center justify-between gap-1 cursor-pointer"
+                :data-ddt-state="
+                  isAccountChecked(row.account.id) || selectedAccountId === row.account.id
+                    ? 'selected'
+                    : sessionByAccount[row.account.id]?.active
+                      ? 'active'
+                      : undefined
+                "
+                class="group relative ml-[12px] border-l border-[var(--ddt-border)] h-[26px] pl-2 pr-1.5 flex items-center justify-between gap-1 cursor-pointer"
                 :class="
                   drag.dragKind.value === 'account' && drag.dragAccountId.value === row.account.id
                     ? 'bg-[var(--ddt-accent-soft)] border border-dashed border-[var(--ddt-accent)] opacity-65'
-                    : selectedAccountId === row.account.id
+                    : isAccountChecked(row.account.id) || (!isMultiSelecting && selectedAccountId === row.account.id)
                       ? 'bg-[var(--ddt-bg-active)] text-[var(--ddt-text-on-active)]'
                       : sessionByAccount[row.account.id]?.active
                         ? 'bg-[var(--ddt-bg-active-soft)] text-[var(--ddt-text-on-active)]'
                         : 'hover:bg-[var(--ddt-bg-card-hover)]'
                 "
-                title="单击选中 · 双击或按回车登录 · 拖拽调整组内顺序（右键更多操作）"
-                @pointerdown="drag.onAccountPointerDown($event, row.group.id, row.account.id, accountLabel(row.account.remark, row.account.username))"
-                @click="selectAccount(row.account.id)"
-                @dblclick="onLaunchAccount(row.account.id, true)"
+                :title="
+                  multiSelectMode
+                    ? '单击勾选 / 取消勾选（右键或点底部批量登录）'
+                    : '双击或点 ▶ 登录 · 中键后台静默登录 · 拖拽调整顺序 · Ctrl/Shift 多选（右键更多操作）'
+                "
+                @pointerdown="onAccountPointerDown($event, row.group.id, row.account.id, accountLabel(row.account.remark, row.account.username))"
+                @click="onAccountClick($event, row.account)"
+                @dblclick="onAccountDblClick(row.account)"
+                @mousedown="onAccountMiddleDown"
+                @auxclick="onAccountAuxClick($event, row.account)"
                 @contextmenu.prevent="openAccountContextMenu($event, row.account)"
               >
                 <span
-                  v-if="selectedAccountId === row.account.id"
+                  v-if="isAccountChecked(row.account.id) || (!isMultiSelecting && selectedAccountId === row.account.id)"
                   class="absolute left-0 inset-y-0.5 w-[2px] bg-[var(--ddt-accent)]"
                 />
 
                 <div class="flex items-center gap-1.5 min-w-0 flex-1">
-                  <span class="truncate" :class="selectedAccountId === row.account.id ? 'font-medium' : ''">{{
+                  <button
+                    v-if="isMultiSelecting"
+                    type="button"
+                    class="w-[13px] h-[13px] rounded-[3px] border flex items-center justify-center shrink-0 cursor-pointer transition"
+                    :class="
+                      isAccountChecked(row.account.id)
+                        ? 'bg-[var(--ddt-accent)] border-[var(--ddt-accent)] text-[var(--ddt-text-on-accent)]'
+                        : 'bg-[var(--ddt-bg-card)] border-[var(--ddt-border-strong)] hover:border-[var(--ddt-accent)]'
+                    "
+                    @pointerdown.stop
+                    @click.stop="toggleAccountChecked(row.account.id)"
+                    @dblclick.stop
+                  >
+                    <Icon v-if="isAccountChecked(row.account.id)" name="check" :size="9" />
+                  </button>
+                  <span
+                    class="truncate"
+                    :class="isAccountChecked(row.account.id) || selectedAccountId === row.account.id ? 'font-medium' : ''"
+                  >{{
                     accountLabel(row.account.remark, row.account.username)
                   }}</span>
+                  <Icon
+                    v-if="accountShieldState(row.account)"
+                    name="shield"
+                    :size="10"
+                    class="shrink-0 transition-colors"
+                    :class="accountShieldClass(accountShieldState(row.account))"
+                    :title="accountShieldTitle(row.account, accountShieldState(row.account))"
+                  />
+                  <span
+                    v-if="accountRecentRoleStatus(row.account.id) && !accountShieldState(row.account)"
+                    class="w-1.5 h-1.5 rounded-full shrink-0"
+                    :class="accountRecentRoleStatus(row.account.id)?.online ? 'bg-[var(--ddt-danger-text)]' : 'bg-emerald-500'"
+                    :title="formatRoleStatusTooltip(accountRecentRoleStatus(row.account.id)!)"
+                  />
                   <span
                     v-if="showSubDetail && row.account.remark"
                     class="ddt-sidebar-muted font-mono text-[var(--ddt-text-muted)] truncate opacity-80"
@@ -3710,9 +4730,16 @@ function stageDotClass(s: SessionView): string {
                   <button
                     v-else
                     type="button"
-                    class="px-1 py-0.5 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-accent-soft)] text-[var(--ddt-accent)] transition cursor-pointer"
-                    :class="selectedAccountId === row.account.id ? 'opacity-100' : 'opacity-70 group-hover:opacity-100'"
-                    title="单击一键登录"
+                    :disabled="Boolean(roleStatusCheckingIds[row.account.id])"
+                    class="px-1 py-0.5 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-accent-soft)] transition cursor-pointer disabled:opacity-70"
+                    :class="
+                      roleStatusCheckingIds[row.account.id]
+                        ? 'text-amber-500 animate-pulse opacity-100'
+                        : selectedAccountId === row.account.id
+                          ? 'text-[var(--ddt-accent)] opacity-100'
+                          : 'text-[var(--ddt-accent)] opacity-70 group-hover:opacity-100'
+                    "
+                    :title="roleStatusCheckingIds[row.account.id] ? '正在检测角色在线状态…' : '单击一键登录'"
                     @click="onLaunchAccount(row.account.id, true)"
                   >
                     <Icon name="play" :size="11" />
@@ -3747,6 +4774,42 @@ function stageDotClass(s: SessionView): string {
               </div>
             </template>
           </div>
+        </div>
+      </div>
+
+      <!-- Sidebar Sticky Batch Launch Action Bar -->
+      <div
+        v-if="secExplorerOpen && selectedAccountIds.length >= 1 && (multiSelectMode || selectedAccountIds.length >= 2)"
+        class="relative z-10 px-2 py-1.5 border-t border-[var(--ddt-border)] bg-[var(--ddt-bg-toolbar)] flex items-center justify-between gap-1.5 shrink-0 text-[11.5px]"
+      >
+        <div class="min-w-0 truncate">
+          <span class="font-medium text-[var(--ddt-text-primary)]">已选 {{ selectedAccountIds.length }}</span>
+          <span
+            v-if="selectedOfflineAccountIds.length < selectedAccountIds.length"
+            class="ml-1 text-[10.5px] text-[var(--ddt-text-muted)]"
+          >
+            (可启 {{ selectedOfflineAccountIds.length }})
+          </span>
+        </div>
+        <div class="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            class="px-2 py-0.5 rounded-[var(--ddt-radius-sm)] bg-[var(--ddt-accent)] hover:bg-[var(--ddt-accent-hover)] text-[var(--ddt-text-on-accent)] font-medium text-[11px] flex items-center gap-1 cursor-pointer disabled:opacity-45 disabled:pointer-events-none transition"
+            :disabled="batchLaunching"
+            title="批量登录所选账号（右键已选行还可后台静默启动）"
+            @click="onLaunchSelectedBatch(true)"
+          >
+            <Icon name="play" :size="10" />
+            <span>批量登录</span>
+          </button>
+          <button
+            type="button"
+            class="p-1 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] text-[var(--ddt-text-secondary)] cursor-pointer transition"
+            title="取消多选 (Esc)"
+            @click="clearMultiSelect"
+          >
+            <Icon name="close" :size="11" />
+          </button>
         </div>
       </div>
 
@@ -4070,70 +5133,158 @@ function stageDotClass(s: SessionView): string {
     <div
       v-if="ctxMenu.visible && ctxMenu.account"
       data-ddt-part="context-menu"
-      class="fixed z-50 w-[158px] py-1 bg-[var(--ddt-bg-menu)] border border-[var(--ddt-border-strong)] text-[var(--ddt-text-primary)] rounded-[var(--ddt-radius-md)] shadow-[var(--ddt-shadow-menu)] text-[12px]"
-      :style="{ left: `${ctxMenu.x}px`, top: `${ctxMenu.y}px` }"
+      class="fixed z-50 py-1 bg-[var(--ddt-bg-menu)] border border-[var(--ddt-border-strong)] text-[var(--ddt-text-primary)] rounded-[var(--ddt-radius-md)] shadow-[var(--ddt-shadow-menu)] text-[12px]"
+      :style="{ left: `${ctxMenu.x}px`, top: `${ctxMenu.y}px`, width: `${ctxMenu.isMulti ? 186 : 180}px` }"
       @click.stop
     >
-      <button
-        type="button"
-        class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-active-soft)] hover:text-[var(--ddt-text-on-active)] flex items-center gap-2 cursor-pointer"
-        @click="onLaunchAccount(ctxMenu.account.id, true)"
-      >
-        <Icon name="play" :size="11" class="text-[var(--ddt-accent)]" />
-        <span>{{ sessionByAccount[ctxMenu.account.id] ? '切换到此账号' : '登录账号' }}</span>
-      </button>
+      <template v-if="ctxMenu.isMulti">
+        <div class="px-2.5 py-1 text-[10.5px] text-[var(--ddt-text-muted)] border-b border-[var(--ddt-border)] mb-1">
+          已选 {{ selectedAccountIds.length }} 个账号
+          <span v-if="selectedOfflineAccountIds.length < selectedAccountIds.length">
+            （未在线 {{ selectedOfflineAccountIds.length }}）
+          </span>
+        </div>
 
-      <button
-        v-if="!isBrowserChannel(accountChannel(ctxMenu.account))"
-        type="button"
-        :disabled="Boolean(sessionByAccount[ctxMenu.account.id] && sessionByAccount[ctxMenu.account.id].stage !== 'error')"
-        class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-active-soft)] hover:text-[var(--ddt-text-on-active)] disabled:opacity-45 disabled:pointer-events-none flex items-center gap-2 cursor-pointer"
-        @click="onLaunchAccount(ctxMenu.account.id, false)"
-      >
-        <Icon name="sidebar" :size="12" class="text-[var(--ddt-text-secondary)]" />
-        <span>后台静默登录</span>
-      </button>
+        <button
+          type="button"
+          class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-active-soft)] hover:text-[var(--ddt-text-on-active)] flex items-center gap-2 cursor-pointer font-medium"
+          @click="onLaunchSelectedBatch(true)"
+        >
+          <Icon name="play" :size="11" class="text-[var(--ddt-accent)]" />
+          <span>
+            {{
+              selectedOfflineAccountIds.length > 0
+                ? `批量登录已选 (${selectedOfflineAccountIds.length})`
+                : '切换到首个已选账号'
+            }}
+          </span>
+        </button>
 
-      <button
-        v-else
-        type="button"
-        class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-2 cursor-pointer"
-        @click="onClearAccountProfile(ctxMenu.account.id)"
-      >
-        <Icon name="refresh" :size="12" class="text-amber-500" />
-        <span>清除登录态缓存</span>
-      </button>
+        <button
+          type="button"
+          :disabled="selectedOfflineAccountIds.length === 0"
+          class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-active-soft)] hover:text-[var(--ddt-text-on-active)] disabled:opacity-45 disabled:pointer-events-none flex items-center gap-2 cursor-pointer"
+          @click="onLaunchSelectedBatch(false)"
+        >
+          <Icon name="sidebar" :size="12" class="text-[var(--ddt-text-secondary)]" />
+          <span>后台静默批量登录 ({{ selectedOfflineAccountIds.length }})</span>
+        </button>
 
-      <div class="my-1 border-t border-[var(--ddt-border)]" />
+        <div class="my-1 border-t border-[var(--ddt-border)]" />
 
-      <button
-        v-if="ctxMenu.account.has_secondary_password"
-        type="button"
-        class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-2 cursor-pointer"
-        @click="onCopyAccountSecondaryPassword(ctxMenu.account)"
-      >
-        <Icon name="key" :size="12" class="text-[var(--ddt-accent)]" />
-        <span>复制二级密码</span>
-      </button>
+        <button
+          type="button"
+          class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-2 cursor-pointer"
+          @click="selectGroupAccounts(ctxMenu.account.group_id)"
+        >
+          <Icon name="check-square" :size="12" class="text-[var(--ddt-text-secondary)]" />
+          <span>选中本组全部账号</span>
+        </button>
 
-      <button
-        type="button"
-        class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-2 cursor-pointer"
-        @click="openEditAccount(ctxMenu.account)"
-      >
-        <Icon name="edit" :size="12" class="text-[var(--ddt-text-secondary)]" />
-        <span>编辑账号</span>
-      </button>
+        <button
+          type="button"
+          class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-card-hover)] text-[var(--ddt-text-secondary)] flex items-center gap-2 cursor-pointer"
+          @click="closeContextMenu(); clearMultiSelect()"
+        >
+          <Icon name="close" :size="12" />
+          <span>取消多选</span>
+        </button>
+      </template>
 
-      <button
-        type="button"
-        class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-danger-bg)] text-[var(--ddt-danger-text)] flex items-center gap-2 cursor-pointer"
-        @click="onCtxDeleteAccount"
-      >
-        <Icon name="trash" :size="12" />
-        <span>{{ ctxMenu.confirmDelete ? '再次点击确认删除' : '删除账号' }}</span>
-      </button>
+      <template v-else>
+        <button
+          type="button"
+          class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-active-soft)] hover:text-[var(--ddt-text-on-active)] flex items-center gap-2 cursor-pointer"
+          @click="onLaunchAccount(ctxMenu.account.id, true)"
+        >
+          <Icon name="play" :size="11" class="text-[var(--ddt-accent)]" />
+          <span>{{ sessionByAccount[ctxMenu.account.id] ? '切换到此账号' : '登录账号' }}</span>
+        </button>
+
+        <button
+          v-if="!isBrowserChannel(accountChannel(ctxMenu.account))"
+          type="button"
+          :disabled="Boolean(sessionByAccount[ctxMenu.account.id] && sessionByAccount[ctxMenu.account.id].stage !== 'error')"
+          class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-active-soft)] hover:text-[var(--ddt-text-on-active)] disabled:opacity-45 disabled:pointer-events-none flex items-center justify-between gap-2 cursor-pointer"
+          @click="onLaunchAccount(ctxMenu.account.id, false)"
+        >
+          <span class="flex items-center gap-2">
+            <Icon name="sidebar" :size="12" class="text-[var(--ddt-text-secondary)]" />
+            <span>后台静默登录</span>
+          </span>
+          <span class="text-[10px] text-[var(--ddt-text-muted)]">中键</span>
+        </button>
+
+        <button
+          v-else
+          type="button"
+          class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-2 cursor-pointer"
+          @click="onClearAccountProfile(ctxMenu.account.id)"
+        >
+          <Icon name="refresh" :size="12" class="text-amber-500" />
+          <span>清除登录态缓存</span>
+        </button>
+
+        <button
+          type="button"
+          class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-2 cursor-pointer"
+          @click="onEnterMultiSelectFromCtx"
+        >
+          <Icon name="check-square" :size="12" class="text-[var(--ddt-accent)]" />
+          <span>多选批量登录…</span>
+        </button>
+
+        <component
+          :is="edition.AccountContextMenuExtra"
+          v-if="edition.AccountContextMenuExtra"
+          :account="ctxMenu.account"
+          :supported="isAccountOnlineCheckSupported(ctxMenu.account)"
+          :guarded="isAccountOnlineGuardMarked(ctxMenu.account)"
+          :checking="Boolean(roleStatusCheckingIds[ctxMenu.account.id])"
+          :running-locally="Boolean(sessionByAccount[ctxMenu.account.id] && sessionByAccount[ctxMenu.account.id].stage !== 'error')"
+          @check="onCheckAccountRoleStatus(ctxMenu.account)"
+          @toggle-guard="onToggleAccountOnlineGuard(ctxMenu.account)"
+        />
+
+        <div class="my-1 border-t border-[var(--ddt-border)]" />
+
+        <button
+          v-if="ctxMenu.account.has_secondary_password"
+          type="button"
+          class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-2 cursor-pointer"
+          @click="onCopyAccountSecondaryPassword(ctxMenu.account)"
+        >
+          <Icon name="key" :size="12" class="text-[var(--ddt-accent)]" />
+          <span>复制二级密码</span>
+        </button>
+
+        <button
+          type="button"
+          class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-2 cursor-pointer"
+          @click="openEditAccount(ctxMenu.account)"
+        >
+          <Icon name="edit" :size="12" class="text-[var(--ddt-text-secondary)]" />
+          <span>编辑账号</span>
+        </button>
+
+        <button
+          type="button"
+          class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-danger-bg)] text-[var(--ddt-danger-text)] flex items-center gap-2 cursor-pointer"
+          @click="onCtxDeleteAccount"
+        >
+          <Icon name="trash" :size="12" />
+          <span>{{ ctxMenu.confirmDelete ? '再次点击确认删除' : '删除账号' }}</span>
+        </button>
+      </template>
     </div>
+
+    <component
+      :is="edition.AccountGuardModal"
+      v-if="edition.AccountGuardModal"
+      :prompt="onlineGuardPrompt"
+      @cancel="onlineGuardPrompt = null"
+      @confirm="onConfirmOnlineGuardLaunch"
+    />
 
     <!-- ==================== SAFE GUARD CONFIRMATION FOR LARGE GROUP LAUNCH ==================== -->
     <div
@@ -4181,6 +5332,67 @@ function stageDotClass(s: SessionView): string {
               type="button"
               class="px-3.5 py-1 bg-[var(--ddt-accent)] hover:bg-[var(--ddt-accent-hover)] text-[var(--ddt-text-on-accent)] font-medium rounded-[var(--ddt-radius-sm)] cursor-pointer"
               @click="executeLaunchGroup(launchGroupConfirm.group.id, SAFE_LAUNCH_GROUP_LIMIT)"
+            >
+              仅启动前 {{ SAFE_LAUNCH_GROUP_LIMIT }} 个
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== SAFE GUARD CONFIRMATION FOR LARGE BATCH LAUNCH ==================== -->
+    <div
+      v-if="launchBatchConfirm"
+      class="absolute inset-0 z-40 bg-[var(--ddt-bg-overlay)] flex items-center justify-center p-4"
+      @mousedown.self="launchBatchConfirm = null"
+    >
+      <div class="w-full max-w-[390px] bg-[var(--ddt-bg-menu)] border border-[var(--ddt-border-strong)] rounded-[var(--ddt-radius-md)] shadow-[var(--ddt-shadow-menu)] overflow-hidden">
+        <div class="h-[32px] px-3 border-b border-[var(--ddt-border)] bg-[var(--ddt-bg-section-header)] flex items-center justify-between font-semibold">
+          <span class="flex items-center gap-1.5 text-[var(--ddt-warn-text)]">
+            <Icon name="alert" :size="14" />
+            <span>批量启动数量提醒</span>
+          </span>
+          <button
+            type="button"
+            class="p-0.5 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card-hover)] cursor-pointer"
+            @click="launchBatchConfirm = null"
+          >
+            <Icon name="close" :size="14" />
+          </button>
+        </div>
+        <div class="p-3.5 space-y-3 text-[12px]">
+          <p class="text-[var(--ddt-text-primary)] leading-relaxed">
+            本次待启动
+            <strong class="font-mono text-[var(--ddt-accent)]">{{ launchBatchConfirm.pendingCount }}</strong>
+            个未登录账号。同时拉起过多游戏窗口会消耗大量内存并可能导致系统卡顿。
+          </p>
+          <div class="flex flex-wrap justify-end gap-1.5 pt-1">
+            <button
+              type="button"
+              class="px-3 py-1 bg-[var(--ddt-bg-card)] border border-[var(--ddt-border-strong)] text-[var(--ddt-text-primary)] rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card-hover)] cursor-pointer"
+              @click="launchBatchConfirm = null"
+            >
+              取消
+            </button>
+            <button
+              v-if="launchBatchConfirm.pendingCount <= 16"
+              type="button"
+              class="px-3 py-1 bg-[var(--ddt-bg-card)] border border-[var(--ddt-border-strong)] text-[var(--ddt-text-primary)] rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card-hover)] cursor-pointer"
+              @click="executeBatchLaunch(launchBatchConfirm.accountIds, launchBatchConfirm.focusFirst)"
+            >
+              全部启动 ({{ launchBatchConfirm.pendingCount }})
+            </button>
+            <button
+              type="button"
+              class="px-3.5 py-1 bg-[var(--ddt-accent)] hover:bg-[var(--ddt-accent-hover)] text-[var(--ddt-text-on-accent)] font-medium rounded-[var(--ddt-radius-sm)] cursor-pointer"
+              @click="
+                executeBatchLaunch(
+                  launchBatchConfirm.accountIds
+                    .filter((id) => !sessionByAccount[id] || sessionByAccount[id].stage === 'error')
+                    .slice(0, SAFE_LAUNCH_GROUP_LIMIT),
+                  launchBatchConfirm.focusFirst
+                )
+              "
             >
               仅启动前 {{ SAFE_LAUNCH_GROUP_LIMIT }} 个
             </button>
@@ -4539,6 +5751,15 @@ function stageDotClass(s: SessionView): string {
               <span>清除已保存的二级密码</span>
             </label>
           </div>
+          <component
+            :is="edition.AccountEditExtra"
+            v-if="drawer === 'account-edit' && edition.AccountEditExtra && editingAccount"
+            :account="editingAccount"
+            :supported="isAccountOnlineCheckSupported(editingAccount)"
+            :guarded="isAccountOnlineGuardMarked(editingAccount)"
+            :mode-off="edition.isAccountOnlineGuardModeOff(prefs)"
+            @toggle-guard="onToggleAccountOnlineGuard(editingAccount, $event)"
+          />
           <div class="flex justify-end gap-1.5 pt-2">
             <button
               type="button"

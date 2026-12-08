@@ -128,8 +128,14 @@ export const api = {
   launchAccount: (account_id: string, focus = true) =>
     req('/api/sessions/launch', { method: 'POST', body: JSON.stringify({ account_id, focus }) }),
 
+  launchAccountsBatch: (account_ids: string[], focus_first = true) =>
+    req<{ started: number; skipped: number; skipped_guarded?: number; failed: number }>('/api/sessions/launch-batch', {
+      method: 'POST',
+      body: JSON.stringify({ account_ids, focus_first }),
+    }),
+
   launchGroup: (group_id: string, limit?: number) =>
-    req<{ started: number }>('/api/sessions/launch-group', {
+    req<{ started: number; skipped_guarded?: number }>('/api/sessions/launch-group', {
       method: 'POST',
       body: JSON.stringify(limit && limit > 0 ? { group_id, limit } : { group_id }),
     }),
@@ -187,6 +193,12 @@ export const api = {
 
   openSettingsWindow: (tab = '') =>
     req('/api/window/settings', { method: 'POST', body: JSON.stringify({ tab }) }),
+
+  submitCloseDecision: (payload: { action: 'tray' | 'exit' | 'cancel'; remember?: boolean }) =>
+    req<{ ok: boolean }>('/api/window/close-decision', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   pickOCX: () =>
     req<{ cancelled: boolean; path?: string; runtime?: RuntimeStatus }>('/api/dialog/pick-ocx', {

@@ -83,8 +83,9 @@ type Config struct {
 	Scale             string
 	Quality           string      // Flash Quality2: "Low" | "Medium" | "High" | "Best" (default "Best")
 	FontEnhance       *bool       // Nil or true = upgrade SimSun -> Microsoft YaHei UI + AA; false = native SimSun
-	InitialSpeed      float64     // Initial timeline/timer speed multiplier (0 defaults to 1.0x)
-	InitialBgSync     bool        // Keep full 25fps while initially hidden (prevents startup background 3fps throttle)
+	InitialSpeed         float64     // Initial timeline/timer speed multiplier (0 defaults to 1.0x)
+	InitialPerfTelemetry bool        // Opt-in in-process performance telemetry (default false)
+	InitialBgSync        bool        // Keep full 25fps while initially hidden (prevents startup background 3fps throttle)
 	BGColor           string
 	Width             int
 	Height            int
@@ -137,6 +138,8 @@ var (
 	procDefWindowProcW     = modUser32.NewProc("DefWindowProcW")
 	procCallWindowProcW    = modUser32.NewProc("CallWindowProcW")
 	procGetMessageW        = modUser32.NewProc("GetMessageW")
+	procPeekMessageW       = modUser32.NewProc("PeekMessageW")
+	procGetQueueStatus     = modUser32.NewProc("GetQueueStatus")
 	procTranslateMessage   = modUser32.NewProc("TranslateMessage")
 	procDispatchMessageW   = modUser32.NewProc("DispatchMessageW")
 	procPostQuitMessage    = modUser32.NewProc("PostQuitMessage")
@@ -257,24 +260,34 @@ const (
 	wmRButtonDown   = 0x0204
 	wmRButtonUp     = 0x0205
 	wmRButtonDblClk = 0x0206
-	wmDpiChanged  = 0x02E0
+	wmKeyFirstFH    = 0x0100
+	wmKeyLastFH     = 0x0109
+	wmMouseFirstFH  = 0x0200
+	wmMouseLastFH   = 0x020E
+	pmRemoveFH          = 0x0001
+	qsInputPriority     = 0x0001 | 0x0002 | 0x0004 | 0x0080 // QS_KEY | QS_MOUSEMOVE | QS_MOUSEBUTTON | QS_HOTKEY
+	qsInputPriorityMask = qsInputPriority | (qsInputPriority << 16)
+	wmDpiChanged        = 0x02E0
 	mkLButton     = 0x0001
 	wmApp           = 0x8000
 	wmDDTRunUI      = wmApp + 101
 	wmDDTClose      = wmApp + 102
 	wmDDTCheckScale = wmApp + 103
 
-	timerIDScaleGuard          = 1
-	timerIDScaleHeal           = 2
-	scaleGuardFastIntervalMs   = 16  // Sub-frame (~60Hz) guard during boot/reload so NoScale is caught within <=1 frame
-	scaleGuardSteadyIntervalMs = 50  // Steady-state guard (~1 Flash frame at 25fps, <1us vtable check)
-	scaleGuardHiddenIntervalMs = 150 // Relaxed guard while hidden at native 1000x600
-	scaleHealBaseTickMs        = 45  // ~1.125 Flash frames at 25fps per idle STA message-loop tick
-	scaleHealMaxTickMs         = 180 // Cap per-tick wait under heavy <0.25x slowdown
-	scaleHealMinTicks          = 4   // Require >=4 distinct post-stall message-pump turns at 1000x600
-	scaleHealMinDuration       = 150 * time.Millisecond
-	scaleGuardBootWindow       = 45 * time.Second
-	scaleGuardPostHealWindow   = 15 * time.Second
+	timerIDScaleGuard           = 1
+	timerIDScaleHeal            = 2
+	timerIDPaintFlush           = 4
+	scaleGuardFastIntervalMs    = 16  // Sub-frame (~60Hz) guard during boot/reload so NoScale is caught within <=1 frame
+	scaleGuardSteadyIntervalMs  = 50  // Pre-settle guard (~1 Flash frame at 25fps, <1us vtable check)
+	scaleGuardSettledIntervalMs = 500 // Relaxed 2Hz guard once game SWF has settled online (0 BSTR allocs)
+	scaleGuardHiddenIntervalMs  = 150 // Relaxed guard while hidden during boot at native 1000x600
+	scaleHealBaseTickMs         = 45  // ~1.125 Flash frames at 25fps per idle STA message-loop tick
+	scaleHealMaxTickMs          = 180 // Cap per-tick wait under heavy <0.25x slowdown
+	scaleHealMinTicks           = 4   // Require >=4 distinct post-stall message-pump turns at 1000x600
+	scaleHealMinDuration        = 150 * time.Millisecond
+	scaleGuardBootWindow        = 45 * time.Second
+	scaleGuardPostHealWindow    = 15 * time.Second
+	scaleGuardPostSettleWindow  = 2 * time.Second
 	dpiContextPerMonitorV2     = ^uintptr(3) // (DPI_AWARENESS_CONTEXT)-4
 
 	hkeyClassesRoot = ^uintptr(0x7FFFFFFF) // (HKEY)(ULONG_PTR)(LONG)0x80000000
@@ -484,8 +497,9 @@ var (
 	gFlashChildOnce sync.Once
 	gFlashChildOrig sync.Map // childHWND -> original WndProc uintptr
 
-	gHostSeq  atomic.Uintptr
-	gHosts    sync.Map // hostID (uintptr) -> *Host
+	gHostSeq          atomic.Uintptr
+	gSingleActiveHost atomic.Pointer[Host]
+	gHosts            sync.Map // hostID (uintptr) -> *Host
 	gHwndHost sync.Map // hwnd (uintptr) -> *Host
 	gUICallID atomic.Uintptr
 	gUICalls  sync.Map // callID (uintptr) -> func()
@@ -1051,24 +1065,32 @@ type Host struct {
 	designH              int
 	preset               ScalePreset
 	proportionalScale    bool
+	borderlessPopup      bool
 	offscreen            bool
 	hiddenOwned          bool
 	parkedBackground     bool
 	resizedWhileHidden   bool
+	dwmCloaked           bool
+	scaleHealCloaked     bool
 	scaleGuardActive     bool
 	scaleGuardIntervalMs uint32
 	guardFastUntil       time.Time
 	scaleHealing         bool
 	scaleHealTicks       int
 	scaleHealStartedAt   time.Time
+	salignCleared        bool
 	hasObjRect           bool
 	lastObjRect          rect
 	lastStageRect        rect
 	stageMu              sync.RWMutex
 	scaleCheckPosted     atomic.Bool
+	trimFastGuardPending atomic.Bool
+	paintFlushTimerArmed atomic.Bool
 	movieSettled         atomic.Bool
 	bgSync               atomic.Bool
 	paintHidden          atomic.Bool
+	scaleHealingAtomic   atomic.Bool
+	lastScaleModeAtomic  atomic.Int32
 	hotkeyGuides          atomic.Uint32
 	hotkeySpeed           atomic.Uint32
 	hotkeyPrevTab         atomic.Uint32
@@ -1111,11 +1133,26 @@ func (h *Host) extendFastScaleGuardOnUI(d time.Duration) {
 }
 
 func (h *Host) desiredScaleGuardIntervalMsOnUI() uint32 {
+	if h.scaleHealing {
+		if h.hiddenOwned {
+			return scaleGuardHiddenIntervalMs
+		}
+		return scaleGuardFastIntervalMs
+	}
+	settled := h.movieSettled.Load()
 	if h.hiddenOwned {
+		if settled && h.paintHidden.Load() {
+			// Settled zero-paint hidden background worker needs 0Hz ScaleGuard timer wakeups;
+			// foreground/parked restoration always runs checkScaleGuardOnUI synchronously first.
+			return 0
+		}
 		return scaleGuardHiddenIntervalMs
 	}
 	if time.Now().Before(h.guardFastUntil) {
 		return scaleGuardFastIntervalMs
+	}
+	if settled {
+		return scaleGuardSettledIntervalMs
 	}
 	return scaleGuardSteadyIntervalMs
 }
@@ -1130,10 +1167,28 @@ func (h *Host) syncScaleGuardTimerOnUI() {
 		return
 	}
 	want := h.desiredScaleGuardIntervalMsOnUI()
+	if want == 0 {
+		if h.scaleGuardActive {
+			procKillTimer.Call(h.hwnd, timerIDScaleGuard)
+			h.scaleGuardActive = false
+			h.scaleGuardIntervalMs = 0
+		}
+		return
+	}
 	if !h.scaleGuardActive || h.scaleGuardIntervalMs != want {
 		procSetTimer.Call(h.hwnd, timerIDScaleGuard, uintptr(want), 0)
 		h.scaleGuardActive = true
 		h.scaleGuardIntervalMs = want
+	}
+}
+
+func (h *Host) onPaintFlushTimerOnUI() {
+	FlushPendingPaintOnUI()
+	if !gPaintHasPending.Load() {
+		h.paintFlushTimerArmed.Store(false)
+		if h.hwnd != 0 {
+			procKillTimer.Call(h.hwnd, timerIDPaintFlush)
+		}
 	}
 }
 
@@ -1172,9 +1227,17 @@ func (h *Host) startScaleHealOnUI() {
 	if h.hwnd == 0 || h.inPlace == 0 {
 		return
 	}
+	// Cloak visible DirectNative popups BEFORE shrinking ObjectRects to 1000x600 so the 150ms
+	// StageReferance NoScale reset never flashes a miniature 1000x600 top-left box on screen.
+	if h.borderlessPopup && isWindowVisible(h.hwnd) && !h.hiddenOwned && !h.parkedBackground {
+		h.setCloakedOnUI(true)
+		h.scaleHealCloaked = true
+	}
 	h.scaleHealing = true
+	h.scaleHealingAtomic.Store(true)
 	h.scaleHealTicks = 0
 	h.scaleHealStartedAt = time.Now()
+	h.salignCleared = false
 	h.extendFastScaleGuardOnUI(scaleGuardPostHealWindow)
 	h.syncScaleGuardTimerOnUI()
 
@@ -1195,6 +1258,10 @@ func (h *Host) stepScaleHealOnUI() {
 		if h.hwnd != 0 {
 			procKillTimer.Call(h.hwnd, timerIDScaleHeal)
 		}
+		if h.scaleHealCloaked {
+			h.scaleHealCloaked = false
+			h.setCloakedOnUI(false)
+		}
 		return
 	}
 	if !h.proportionalScale || h.flash == 0 || h.hwnd == 0 {
@@ -1214,7 +1281,8 @@ func (h *Host) stepScaleHealOnUI() {
 	}
 	h.scaleHealTicks++
 	_, minDur := h.computeScaleHealTimingOnUI()
-	if h.scaleHealTicks >= scaleHealMinTicks && time.Since(h.scaleHealStartedAt) >= minDur {
+	elapsed := time.Since(h.scaleHealStartedAt)
+	if (h.scaleHealTicks >= scaleHealMinTicks && elapsed >= minDur) || elapsed >= 2*time.Second {
 		h.finishScaleHealOnUI()
 	}
 }
@@ -1244,13 +1312,18 @@ func (h *Host) resizeFlashToClient() {
 			comCall(h.flash, 14, uintptr(ScaleModeShowAll)) // put_ScaleMode(0 = ShowAll)
 			h.putBSTRProp(49, "ShowAll")                    // put_Scale("ShowAll")
 			h.putBSTRProp(43, "")                           // put_SAlign("") — always clear because AS Stage.align="TL" is invisible to get_SAlign
+			h.salignCleared = true
 		} else {
 			if hrSucceeded(hr) && mode != ScaleModeShowAll {
 				comCall(h.flash, 14, uintptr(ScaleModeShowAll))
 				h.putBSTRProp(49, "ShowAll")
 				h.putBSTRProp(43, "")
-			} else if salign, _ := h.getBSTRProp(42); salign != "" {
-				h.putBSTRProp(43, "")
+				h.salignCleared = true
+			} else if !h.salignCleared || !h.movieSettled.Load() {
+				if salign, _ := h.getBSTRProp(42); salign != "" {
+					h.putBSTRProp(43, "")
+				}
+				h.salignCleared = true
 			}
 		}
 	}
@@ -1284,6 +1357,9 @@ func (h *Host) getScaleModeOnUI() (int32, uintptr) {
 	}
 	var mode int32
 	hr := comCall(h.flash, 13, uintptr(unsafe.Pointer(&mode))) // get_ScaleMode
+	if hrSucceeded(hr) {
+		h.lastScaleModeAtomic.Store(mode)
+	}
 	return mode, hr
 }
 
@@ -1295,6 +1371,15 @@ func (h *Host) getScaleModeOnUI() (int32, uintptr) {
 //   Phase 2: Switch to ShowAll + clear SAlign("") + expand ObjectRects to full strict 5:3 client rect.
 func (h *Host) checkScaleGuardOnUI() {
 	FlushPendingPaintOnUI()
+	if h.trimFastGuardPending.Swap(false) {
+		capUntil := time.Now().Add(scaleGuardPostSettleWindow)
+		if h.guardFastUntil.After(capUntil) && !h.scaleHealing {
+			h.guardFastUntil = capUntil
+		}
+		if h.hiddenOwned && !isWindowVisible(h.hwnd) && !h.parkedBackground && h.movieSettled.Load() {
+			h.SetPaintHidden(true)
+		}
+	}
 	if h.proportionalScale {
 		h.syncScaleGuardTimerOnUI()
 	}
@@ -1303,22 +1388,26 @@ func (h *Host) checkScaleGuardOnUI() {
 	}
 	mode, hr := h.getScaleModeOnUI()
 	if hrSucceeded(hr) && mode == ScaleModeNoScale && h.inPlace != 0 && h.hwnd != 0 {
+		h.salignCleared = false
 		if h.hasNonDesignObjRectOnUI() {
 			h.startScaleHealOnUI()
 			return
 		}
 	}
 
-	salign, _ := h.getBSTRProp(42) // get_SAlign
 	changed := false
 	if hrSucceeded(hr) && mode != ScaleModeShowAll {
 		comCall(h.flash, 14, uintptr(ScaleModeShowAll)) // put_ScaleMode(0 = ShowAll)
 		h.putBSTRProp(49, "ShowAll")                    // put_Scale("ShowAll")
 		h.putBSTRProp(43, "")                           // always reset AS Stage.align ("TL" -> "")
+		h.salignCleared = true
 		changed = true
-	} else if salign != "" {
-		h.putBSTRProp(43, "") // put_SAlign("")
-		changed = true
+	} else if !h.salignCleared || !h.movieSettled.Load() {
+		if salign, _ := h.getBSTRProp(42); salign != "" { // get_SAlign
+			h.putBSTRProp(43, "") // put_SAlign("")
+			changed = true
+		}
+		h.salignCleared = true
 	}
 	if changed {
 		h.resizeFlashToClient()
@@ -1330,14 +1419,25 @@ func (h *Host) finishScaleHealOnUI() {
 		procKillTimer.Call(h.hwnd, timerIDScaleHeal)
 	}
 	h.scaleHealing = false
+	h.scaleHealingAtomic.Store(false)
 	h.scaleHealTicks = 0
+	wasCloaked := h.scaleHealCloaked
+	h.scaleHealCloaked = false
 	if !h.proportionalScale || h.flash == 0 {
+		if wasCloaked {
+			h.setCloakedOnUI(false)
+		}
 		return
 	}
 	comCall(h.flash, 14, uintptr(ScaleModeShowAll)) // put_ScaleMode(0 = ShowAll)
 	h.putBSTRProp(49, "ShowAll")                    // put_Scale("ShowAll")
 	h.putBSTRProp(43, "")                           // put_SAlign("")
+	h.salignCleared = true
 	h.resizeFlashToClient()
+	if wasCloaked {
+		h.syncRedrawVisibleOnUI()
+		h.setCloakedOnUI(false)
+	}
 }
 
 func (h *Host) putBSTRProp(slot int, val string) uintptr {
@@ -1460,6 +1560,9 @@ func flashHostWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 			case timerIDInputHold:
 				h.tickInputHoldTimerOnUI()
 				return 0
+			case timerIDPaintFlush:
+				h.onPaintFlushTimerOnUI()
+				return 0
 			}
 		}
 
@@ -1529,7 +1632,11 @@ func flashHostWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 			if h.scaleHealing {
 				procKillTimer.Call(hwnd, timerIDScaleHeal)
 				h.scaleHealing = false
+				h.scaleHealingAtomic.Store(false)
 				h.scaleHealTicks = 0
+			}
+			if h.paintFlushTimerArmed.Swap(false) {
+				procKillTimer.Call(hwnd, timerIDPaintFlush)
 			}
 			if h.onEvent != nil {
 				h.onEvent(h, Event{Type: EventClosed})
@@ -1723,24 +1830,39 @@ func Start(cfg Config) (*Host, error) {
 		designH:           designH,
 		preset:            preset,
 		proportionalScale: proportional,
+		borderlessPopup:   cfg.BorderlessPopup,
 		offscreen:         cfg.Offscreen,
 		hiddenOwned:       cfg.StartHidden && cfg.BorderlessPopup,
 		inputFilter:       newInputFilterEngine(),
 	}
+	h.lastScaleModeAtomic.Store(-1)
 	gHosts.Store(h.id, h)
-	gTotalHostCount.Add(1)
+	if gTotalHostCount.Add(1) == 1 {
+		gSingleActiveHost.Store(h)
+	} else {
+		gSingleActiveHost.Store(nil)
+	}
 
 	initDone := make(chan error, 1)
 
 	go func() {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
+		var registeredUITID uint32
 		if tid, _, _ := procGetCurrentThreadId.Call(); tid != 0 {
-			h.uiThreadID.Store(uint32(tid))
+			registeredUITID = uint32(tid)
+			h.uiThreadID.Store(registeredUITID)
+			registerHostUIThread(registeredUITID)
 		}
 		defer close(h.closed)
 		defer func() {
+			if registeredUITID != 0 {
+				unregisterHostUIThread(registeredUITID)
+			}
 			gHosts.Delete(h.id)
+			if gSingleActiveHost.Load() == h {
+				gSingleActiveHost.Store(nil)
+			}
 			gTotalHostCount.Add(-1)
 		}()
 		defer h.cleanupOnUIThread()
@@ -1754,9 +1876,38 @@ func Start(cfg Config) (*Host, error) {
 
 		var m msgStruct
 		for {
-			r, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
-			if int32(r) <= 0 {
-				break
+			// Input-priority dequeue at high speeds (>2.4x): Win32 GetMessage prioritizes Posted messages
+			// (Flash frame ticks) ahead of hardware keyboard/mouse input (QS_INPUT). Pulling queued
+			// keyboard/mouse messages first keeps clicks and hotkeys 0ms-responsive under high speed.
+			gotInput := false
+			if currentEffRateAtomic() > paintThrottleRateThreshold {
+				if qs, _, _ := procGetQueueStatus.Call(qsInputPriority); (qs & qsInputPriorityMask) != 0 {
+					gUIInputPending.Store(true)
+					if pr, _, _ := procPeekMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, wmKeyFirstFH, wmKeyLastFH, pmRemoveFH); pr != 0 {
+						gotInput = true
+						if gPerfTelemetryEnabled.Load() {
+							gPerfInputPriorityHit.Add(1)
+						}
+					} else if pr, _, _ := procPeekMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, wmMouseFirstFH, wmMouseLastFH, pmRemoveFH); pr != 0 {
+						gotInput = true
+						if gPerfTelemetryEnabled.Load() {
+							gPerfInputPriorityHit.Add(1)
+						}
+					}
+					if !gotInput {
+						gUIInputPending.Store(false)
+					}
+				} else if gUIInputPending.Load() {
+					gUIInputPending.Store(false)
+				}
+			} else if gUIInputPending.Load() {
+				gUIInputPending.Store(false)
+			}
+			if !gotInput {
+				r, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
+				if int32(r) <= 0 {
+					break
+				}
 			}
 			// Forward Ctrl+1..9 multi-account switch hotkeys and configured app shortcuts to main shell when DirectNative Flash has focus
 			if (m.Message == wmKeyDownFH || m.Message == wmSysKeyDownFH) && h.ownerHWND != 0 {
@@ -1823,17 +1974,45 @@ func Start(cfg Config) (*Host, error) {
 					}
 					continue
 				}
+				if action, ok := MatchBuiltinBrowserHotkey(vk, ctrlDown, altDown, shiftDown); ok {
+					if !isRepeat {
+						procAllowSetForegroundWindowFH.Call(asfwAnyFH)
+						procPostMessageW.Call(h.ownerHWND, WmShellHotkey, action, 0)
+					}
+					continue
+				}
 			}
 			if h.filterMessageOnUI(&m) {
 				continue
 			}
-			if h.site != nil && h.site.activeObj != 0 {
-				if comCall(h.site.activeObj, 5, uintptr(unsafe.Pointer(&m))) == sOK {
-					continue
+			if gPerfTelemetryEnabled.Load() {
+				tDisp := time.Now()
+				if h.site != nil && h.site.activeObj != 0 {
+					if comCall(h.site.activeObj, 5, uintptr(unsafe.Pointer(&m))) == sOK {
+						recordUIDispatchPerf(m.Message, time.Since(tDisp).Nanoseconds())
+						continue
+					}
+				}
+				procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
+				procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
+				recordUIDispatchPerf(m.Message, time.Since(tDisp).Nanoseconds())
+			} else {
+				if h.site != nil && h.site.activeObj != 0 {
+					if comCall(h.site.activeObj, 5, uintptr(unsafe.Pointer(&m))) == sOK {
+						continue
+					}
+				}
+				procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
+				procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
+			}
+			// During initial SWF boot/login (before movieSettled), catch Loading.swf / 2.png flipping
+			// Stage.scaleMode = "noScale" immediately after a Flash frame tick (0x0401) in 0ms
+			// instead of waiting up to 16ms for the next ScaleGuard timer tick.
+			if m.Message == 0x0401 && !h.movieSettled.Load() && h.proportionalScale && !h.scaleHealing && h.flash != 0 && h.hwnd != 0 {
+				if mode, hr := h.getScaleModeOnUI(); hrSucceeded(hr) && mode == ScaleModeNoScale {
+					h.checkScaleGuardOnUI()
 				}
 			}
-			procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
-			procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
 		}
 	}()
 
@@ -2000,6 +2179,7 @@ func (h *Host) initOnUIThread(absOCX string, cfg Config) error {
 	if cfg.InitialSpeed > 0 {
 		initSpeed = cfg.InitialSpeed
 	}
+	SetPerfTelemetryEnabled(cfg.InitialPerfTelemetry)
 	SetSpeedMultiplier(initSpeed)
 	diaglog.SetBreadcrumb("flash:iat_speed")
 	if nSpd, errSpd := InstallFlashSpeedIATHook(hOcx); errSpd != nil {
@@ -2206,6 +2386,8 @@ func (h *Host) releaseCaptureSurfaceOnUI() {
 
 func (h *Host) cleanupOnUIThread() {
 	h.quitPosted = true
+	h.scaleHealCloaked = false
+	h.setCloakedOnUI(false)
 	h.SetPaintHidden(false)
 	h.SetBackgroundSyncActive(false)
 	h.releaseCaptureSurfaceOnUI()
@@ -2323,11 +2505,18 @@ func (h *Host) LoadMovie(movie, flashVars, baseURL string) error {
 			return
 		}
 		h.movieSettled.Store(false)
+		h.trimFastGuardPending.Store(false)
+		h.salignCleared = false
 		h.SetPaintHidden(false)
 		if h.scaleHealing && h.hwnd != 0 {
 			procKillTimer.Call(h.hwnd, timerIDScaleHeal)
 			h.scaleHealing = false
+			h.scaleHealingAtomic.Store(false)
 			h.scaleHealTicks = 0
+		}
+		if h.scaleHealCloaked {
+			h.scaleHealCloaked = false
+			h.setCloakedOnUI(false)
 		}
 		if (h.hiddenOwned || h.parkedBackground) && h.hwnd != 0 {
 			procSetWindowPos.Call(
@@ -2655,6 +2844,7 @@ func (h *Host) SetSAlign(align string) error {
 			return
 		}
 		hr = h.putBSTRProp(43, align)
+		h.salignCleared = align == ""
 		h.resizeFlashToClient()
 	})
 	if !ok {
@@ -2670,6 +2860,7 @@ func (h *Host) SetSAlign(align string) error {
 func (h *Host) SetProportionalScale(enabled bool) error {
 	ok := h.runOnUI(func() {
 		h.proportionalScale = enabled
+		h.salignCleared = false
 		if enabled {
 			h.extendFastScaleGuardOnUI(scaleGuardPostHealWindow)
 			h.syncScaleGuardTimerOnUI()

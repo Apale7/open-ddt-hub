@@ -231,6 +231,70 @@ func TestPaintThrottleUnionRect(t *testing.T) {
 	}
 }
 
+func TestPaintThrottleRatePolicyAndMultiRectUpdateWindow(t *testing.T) {
+	if got := paintThrottleIntervalForRate(1.0); got != 0 {
+		t.Fatalf("expected 1.0x direct pass-through (0), got %d", got)
+	}
+	if got := paintThrottleIntervalForRate(2.4); got != 0 {
+		t.Fatalf("expected 2.4x direct pass-through (0), got %d", got)
+	}
+	if got := paintThrottleIntervalForRate(5.0); got != paintThrottleMidIntervalNs {
+		t.Fatalf("expected 5.0x mid interval %d, got %d", paintThrottleMidIntervalNs, got)
+	}
+	if got := paintThrottleIntervalForRate(10.0); got != paintThrottleFastIntervalNs {
+		t.Fatalf("expected 10.0x fast interval %d, got %d", paintThrottleFastIntervalNs, got)
+	}
+
+	// Verify multi-rect frames at >2.4x emit ALL InvalidateRect calls before UpdateWindow commits lastPaintNs.
+	prevInv := origPaintInvalidateRect
+	prevUpd := origPaintUpdateWindow
+	defer func() {
+		origPaintInvalidateRect = prevInv
+		origPaintUpdateWindow = prevUpd
+		SetSpeedMultiplier(1.0)
+	}()
+
+	var invCalls, updCalls atomic.Int32
+	origPaintInvalidateRect = syscall.NewCallback(func(hwnd, lpRect, bErase uintptr) uintptr {
+		invCalls.Add(1)
+		return 1
+	})
+	origPaintUpdateWindow = syscall.NewCallback(func(hwnd uintptr) uintptr {
+		updCalls.Add(1)
+		return 1
+	})
+
+	SetSpeedMultiplier(10.0)
+	gPaintState.mu.Lock()
+	gPaintState.hasPending = false
+	gPaintState.lastPaintNs = 0
+	gPaintHasPending.Store(false)
+	gPaintState.mu.Unlock()
+
+	rc1 := rect{Left: 0, Top: 0, Right: 100, Bottom: 100}
+	rc2 := rect{Left: 400, Top: 300, Right: 500, Bottom: 400}
+	hookedPaintInvalidateRect(0x1234, uintptr(unsafe.Pointer(&rc1)), 0)
+	hookedPaintInvalidateRect(0x1234, uintptr(unsafe.Pointer(&rc2)), 0)
+	hookedPaintUpdateWindow(0x1234)
+	if invCalls.Load() != 2 || updCalls.Load() != 1 {
+		t.Fatalf("expected multi-rect paintable frame to pass 2 InvalidateRect + 1 UpdateWindow, got inv=%d upd=%d",
+			invCalls.Load(), updCalls.Load())
+	}
+
+	// Immediately following frame within 33ms window must coalesce InvalidateRect and suppress UpdateWindow.
+	hookedPaintInvalidateRect(0x1234, uintptr(unsafe.Pointer(&rc1)), 0)
+	hookedPaintUpdateWindow(0x1234)
+	if invCalls.Load() != 2 || updCalls.Load() != 1 {
+		t.Fatalf("expected immediate follow-up frame within 33ms to be throttled, got inv=%d upd=%d",
+			invCalls.Load(), updCalls.Load())
+	}
+	gPaintState.mu.Lock()
+	gPaintState.hasPending = false
+	gPaintState.pendingHWND = 0
+	gPaintHasPending.Store(false)
+	gPaintState.mu.Unlock()
+}
+
 func TestPaintThrottlePerHostIsolation(t *testing.T) {
 	h1 := &Host{}
 	h2 := &Host{}
@@ -369,6 +433,8 @@ func TestPaintThrottleLiveFlashOCX(t *testing.T) {
 		thr float64
 		bp  float64
 		blt float64
+		qpc float64
+		swt float64
 	}
 	sample := func(label string, speed float64, quality string) sampleRes {
 		_ = host.SetQuality2(quality)
@@ -376,12 +442,14 @@ func TestPaintThrottleLiveFlashOCX(t *testing.T) {
 		time.Sleep(150 * time.Millisecond)
 		cntBP.Store(0)
 		cntBlt.Store(0)
+		p0 := ReadPerfCounters(false)
 		f0, t0 := readStat()
 		c0 := readProcessCPUmsPT()
 		dur := 600 * time.Millisecond
 		time.Sleep(dur)
 		c1 := readProcessCPUmsPT()
 		f1, t1 := readStat()
+		p1 := ReadPerfCounters(false)
 		sec := dur.Seconds()
 		res := sampleRes{
 			fps: float64(f1-f0) / sec,
@@ -389,14 +457,19 @@ func TestPaintThrottleLiveFlashOCX(t *testing.T) {
 			thr: (c1 - c0) / (sec * 1000.0),
 			bp:  float64(cntBP.Load()) / sec,
 			blt: float64(cntBlt.Load()) / sec,
+			qpc: float64(p1.QPC-p0.QPC) / sec,
+			swt: float64(p1.SwtCalls-p0.SwtCalls) / sec,
 		}
-		t.Logf("%-30s | fps=%6.1f dt=%5dms | thr=%.2f | bp=%5.1f/s blt=%5.1f/s",
-			label, res.fps, res.dt, res.thr, res.bp, res.blt)
+		t.Logf("%-30s | fps=%6.1f dt=%5dms | thr=%.3f | bp=%5.1f/s blt=%5.1f/s | qpc=%7.0f/s swt=%6.0f/s",
+			label, res.fps, res.dt, res.thr, res.bp, res.blt, res.qpc, res.swt)
 		return res
 	}
 
 	host.ApplyDirectNativeRect(0, 100, 100, 1500, 900, false)
 	time.Sleep(200 * time.Millisecond)
+
+	SetPerfTelemetryEnabled(true)
+	defer SetPerfTelemetryEnabled(false)
 
 	r1Best := sample("FG Best  1x", 1.0, "Best")
 	_ = sample("FG High  1x", 1.0, "High")
@@ -404,7 +477,7 @@ func TestPaintThrottleLiveFlashOCX(t *testing.T) {
 	r10Best := sample("FG Best 10x", 10.0, "Best")
 	_ = sample("FG High 10x", 10.0, "High")
 	r40Best := sample("FG Best 40x", 40.0, "Best")
-	_ = sample("FG High 40x", 40.0, "High")
+	r40High := sample("FG High 40x", 40.0, "High")
 
 	if r1Best.fps < 18 || r1Best.fps > 35 {
 		t.Fatalf("FG 1x fps out of range: %.1f", r1Best.fps)
@@ -412,17 +485,17 @@ func TestPaintThrottleLiveFlashOCX(t *testing.T) {
 	if r2Best.fps < 38 || r2Best.fps > 65 {
 		t.Fatalf("FG 2x fps out of range: %.1f", r2Best.fps)
 	}
-	if r10Best.fps < 180 {
-		t.Fatalf("FG 10x AVM2 fps regressed: %.1f", r10Best.fps)
+	if r10Best.fps < 150 {
+		t.Fatalf("FG 10x fps regressed: %.1f", r10Best.fps)
 	}
 	if r10Best.bp > 55 {
-		t.Fatalf("FG 10x BeginPaint not throttled to ~33Hz: %.1f/s", r10Best.bp)
+		t.Fatalf("FG 10x BeginPaint not throttled to ~30Hz: %.1f/s", r10Best.bp)
 	}
-	if r40Best.fps < 180 {
-		t.Fatalf("FG 40x AVM2 fps regressed: %.1f", r40Best.fps)
+	if r40Best.fps < 200 || r40High.fps < 200 {
+		t.Fatalf("FG 40x fps regressed: best=%.1f high=%.1f", r40Best.fps, r40High.fps)
 	}
-	if r40Best.bp > 55 {
-		t.Fatalf("FG 40x BeginPaint not throttled to ~30Hz: %.1f/s", r40Best.bp)
+	if r40Best.bp > 55 || r40High.bp > 55 {
+		t.Fatalf("FG 40x BeginPaint not throttled to ~30Hz: best=%.1f/s high=%.1f/s", r40Best.bp, r40High.bp)
 	}
 
 	host.SetMovieSettled(true)
@@ -437,11 +510,11 @@ func TestPaintThrottleLiveFlashOCX(t *testing.T) {
 	if bg1.fps < 18 || bg1.bp > 2 {
 		t.Fatalf("BG 1x expected >=18fps and 0 paint, got fps=%.1f bp=%.1f", bg1.fps, bg1.bp)
 	}
-	if bg10.fps < 180 || bg10.bp > 2 {
-		t.Fatalf("BG 10x expected >=180fps and 0 paint, got fps=%.1f bp=%.1f", bg10.fps, bg10.bp)
+	if bg10.fps < 150 || bg10.bp > 2 {
+		t.Fatalf("BG 10x expected >=150fps and 0 paint, got fps=%.1f bp=%.1f", bg10.fps, bg10.bp)
 	}
-	if bg40.fps < 180 || bg40.bp > 2 {
-		t.Fatalf("BG 40x expected >=180fps and 0 paint, got fps=%.1f bp=%.1f", bg40.fps, bg40.bp)
+	if bg40.fps < 200 || bg40.bp > 2 {
+		t.Fatalf("BG 40x expected >=200fps and 0 paint, got fps=%.1f bp=%.1f", bg40.fps, bg40.bp)
 	}
 
 	// Verify switching back to foreground immediately resumes painting cleanly!

@@ -985,6 +985,34 @@ async function onExportErrorLog() {
             </button>
           </div>
 
+          <div id="sec-close-action" class="pt-3 border-t border-[var(--ddt-border)] space-y-2">
+            <div>
+              <div class="font-medium text-[var(--ddt-text-primary)]">点击右上角关闭按钮时</div>
+              <div class="text-[11px] text-[var(--ddt-text-muted)]">防止误触关闭游戏，可设为每次询问或直接最小化到右下角系统托盘</div>
+            </div>
+            <div class="grid grid-cols-3 gap-1.5">
+              <button
+                v-for="opt in [
+                  { key: 'ask', label: '每次询问', sub: '弹窗确认并可勾选不再询问' },
+                  { key: 'tray', label: '最小化到托盘', sub: '隐藏窗口，账号后台保持在线' },
+                  { key: 'exit', label: '直接退出程序', sub: '关闭全部账号并退出' },
+                ]"
+                :key="opt.key"
+                type="button"
+                class="py-1.5 px-2 rounded-[var(--ddt-radius-md)] border text-center transition cursor-pointer"
+                :class="
+                  (prefs?.close_action ?? 'ask') === opt.key
+                    ? 'bg-[var(--ddt-accent-soft)] border-[var(--ddt-accent)] text-[var(--ddt-text-on-active)] font-semibold'
+                    : 'bg-[var(--ddt-bg-subtle)] border-[var(--ddt-border)] text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card)]'
+                "
+                @click="patchPref({ close_action: opt.key as 'ask' | 'tray' | 'exit' }, `关闭行为已设为「${opt.label}」`)"
+              >
+                <div class="text-[12px]">{{ opt.label }}</div>
+                <div class="text-[10px] text-[var(--ddt-text-muted)] font-normal">{{ opt.sub }}</div>
+              </button>
+            </div>
+          </div>
+
           <div id="sec-audio-control" class="pt-3 border-t border-[var(--ddt-border)] space-y-3">
             <label class="flex items-center justify-between cursor-pointer">
               <div>
@@ -1106,6 +1134,13 @@ async function onExportErrorLog() {
             </button>
           </div>
         </section>
+
+        <component
+          :is="edition.GeneralSettingsExtra"
+          v-if="edition.GeneralSettingsExtra"
+          :state="state"
+          @notify="notify"
+        />
       </div>
 
       <!-- ==================== 2. 直播与玩法 / 直播与录屏 ==================== -->
@@ -1446,6 +1481,44 @@ async function onExportErrorLog() {
                     patchPref(
                       { live_capture_cursor: ($event.target as HTMLInputElement).checked },
                       ($event.target as HTMLInputElement).checked ? '已开启直播画布鼠标绘制' : '已隐藏直播画布鼠标'
+                    )
+                  "
+                />
+              </label>
+
+              <label
+                class="flex items-center justify-between gap-3 pt-2 border-t border-[var(--ddt-border)]"
+                :class="liveCapture?.compat_override ? 'opacity-75 cursor-not-allowed' : 'cursor-pointer'"
+              >
+                <div>
+                  <div class="flex items-center gap-1.5 flex-wrap">
+                    <span class="text-[12px] font-medium text-[var(--ddt-text-primary)]">
+                      直播兼容模式（OBS BitBlt / 旧版采集兼容）
+                    </span>
+                    <span
+                      v-if="liveCapture?.compat_override"
+                      class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] text-[10px] font-normal bg-[var(--ddt-accent-soft)] text-[var(--ddt-accent)]"
+                    >
+                      启动参数 --compat-capture 已接管
+                    </span>
+                  </div>
+                  <p class="text-[10.5px] text-[var(--ddt-text-muted)] mt-0.5 leading-relaxed">
+                    默认关闭（保留高性能 DXGI Flip 模型）；开启后将画布 SwapChain 切换为 D3D11
+                    <code class="px-1 rounded bg-[var(--ddt-bg-card)]">DISCARD</code>（单缓冲），用于兼容 OBS「BitBlt」采集或自动退化到 BitBlt 的直播伴侣。
+                  </p>
+                </div>
+                <input
+                  type="checkbox"
+                  class="w-4 h-4 accent-[var(--ddt-accent)] shrink-0"
+                  :class="liveCapture?.compat_override ? 'cursor-not-allowed' : 'cursor-pointer'"
+                  :disabled="Boolean(liveCapture?.compat_override)"
+                  :checked="liveCapture?.compat_mode ?? prefs?.live_capture_compat ?? false"
+                  @change="
+                    patchPref(
+                      { live_capture_compat: ($event.target as HTMLInputElement).checked },
+                      ($event.target as HTMLInputElement).checked
+                        ? '已开启直播兼容模式（D3D11 DISCARD 单缓冲）'
+                        : '已切回高性能 DXGI Flip 模型'
                     )
                   "
                 />
@@ -2122,6 +2195,43 @@ async function onExportErrorLog() {
             v-if="showDiagPreview"
             class="max-h-[190px] overflow-y-auto thin-scroll p-2.5 bg-[var(--ddt-bg-card)] border border-[var(--ddt-border)] rounded-[var(--ddt-radius-sm)] font-mono text-[10.5px] leading-[1.45] text-[var(--ddt-text-primary)] whitespace-pre-wrap break-all select-all"
           >{{ diagText }}</pre>
+
+          <!-- Opt-in Performance Telemetry (Default OFF) -->
+          <div class="pt-2.5 border-t border-[var(--ddt-border)]/70">
+            <label
+              class="flex items-center justify-between gap-3 cursor-pointer"
+              title="默认关闭（零采集开销）。排查卡顿或 CPU/内存异常时临时开启，游玩 1~2 分钟后点击上方「导出错误日志」即可附带详细采样数据，排查完成后建议关闭。"
+            >
+              <div class="min-w-0">
+                <div class="flex items-center gap-1.5">
+                  <span class="text-[12px] font-medium text-[var(--ddt-text-primary)]">性能诊断采集</span>
+                  <span
+                    v-if="prefs?.perf_telemetry_enabled"
+                    class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] text-[10px] font-normal bg-[var(--ddt-accent-soft)] text-[var(--ddt-accent)]"
+                  >
+                    采集中 · 导出日志自动附带
+                  </span>
+                  <span v-else class="text-[10.5px] text-[var(--ddt-text-muted)] font-normal">默认关闭</span>
+                </div>
+                <div class="text-[10.5px] text-[var(--ddt-text-muted)] mt-0.5 leading-relaxed">
+                  排查卡顿或 CPU/内存异常时临时开启，游玩片刻后点击上方「导出错误日志」即可附带实时采样，排查后建议关闭
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                class="w-4 h-4 accent-[var(--ddt-accent)] cursor-pointer shrink-0"
+                :checked="prefs?.perf_telemetry_enabled ?? false"
+                @change="
+                  patchPref(
+                    { perf_telemetry_enabled: ($event.target as HTMLInputElement).checked },
+                    ($event.target as HTMLInputElement).checked
+                      ? '已开启性能诊断采集，游玩 1~2 分钟后导出错误日志即可附带采样数据'
+                      : '已关闭性能诊断采集'
+                  )
+                "
+              />
+            </label>
+          </div>
         </section>
 
         <!-- Version Card -->

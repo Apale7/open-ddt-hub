@@ -26,11 +26,15 @@ import (
 const (
 	dxgiUsageRenderTargetOutput = 0x20
 	dxgiScalingStretch          = 0
-	dxgiSwapEffectDiscard       = 0
-	dxgiSwapEffectFlipSeq       = 3
-	dxgiSwapEffectFlipDiscard   = 4
-	dxgiAlphaModeIgnore         = 3
-	dxgiMWANoAltEnter           = 0x2
+	dxgiSwapEffectDiscard         = 0
+	dxgiSwapEffectSeq             = 1
+	dxgiSwapEffectFlipSeq         = 3
+	dxgiSwapEffectFlipDiscard     = 4
+	dxgiAlphaModeUnspecified      = 0
+	dxgiAlphaModeIgnore           = 3
+	dxgiMWANoAltEnter             = 0x2
+	dxgiSwapChainFlagAllowTearing = 0x00000800
+	dxgiSwapChainFlagFlipOnlyMask = dxgiSwapChainFlagAllowTearing | 0x00000020 | 0x00000040 | 0x00000400 // ALLOW_TEARING | RESTRICTED_CONTENT | RESTRICT_SHARED_RESOURCE_DRIVER | FOREGROUND_LAYER
 
 	dxgiErrDeviceRemoved = 0x887A0005
 	dxgiErrDeviceReset   = 0x887A0007
@@ -344,10 +348,14 @@ type d3d11CanvasRenderer struct {
 	d3dCtx    uintptr
 	hwnd      uintptr
 
-	swapChain uintptr
-	rtv       uintptr
-	swapW     int
-	swapH     int
+	swapChain     uintptr
+	rtv           uintptr
+	swapW         int
+	swapH         int
+	compatCapture bool
+	swapEffect    uint32
+	bufferCount   uint32
+	swapFlags     uint32
 
 	vs          uintptr
 	psOpaque    uintptr
@@ -378,7 +386,7 @@ type d3d11CanvasRenderer struct {
 	cursorReady bool
 }
 
-func newD3D11CanvasRenderer(d3dDevice, d3dCtx, hwnd uintptr, initW, initH int) (*d3d11CanvasRenderer, error) {
+func newD3D11CanvasRenderer(d3dDevice, d3dCtx, hwnd uintptr, initW, initH int, compatCapture bool) (*d3d11CanvasRenderer, error) {
 	if d3dDevice == 0 || d3dCtx == 0 || hwnd == 0 {
 		return nil, errors.New("invalid D3D11 device/hwnd for canvas renderer")
 	}
@@ -386,9 +394,10 @@ func newD3D11CanvasRenderer(d3dDevice, d3dCtx, hwnd uintptr, initW, initH int) (
 		initW, initH = 1000, 600
 	}
 	r := &d3d11CanvasRenderer{
-		d3dDevice: d3dDevice,
-		d3dCtx:    d3dCtx,
-		hwnd:      hwnd,
+		d3dDevice:     d3dDevice,
+		d3dCtx:        d3dCtx,
+		hwnd:          hwnd,
+		compatCapture: compatCapture,
 	}
 	if err := r.initPipeline(); err != nil {
 		r.Close()
@@ -473,6 +482,15 @@ func (r *d3d11CanvasRenderer) initPipeline() error {
 	return nil
 }
 
+// sanitizeSwapChainFlags removes Flip-model-only flags (such as ALLOW_TEARING)
+// when creating or resizing a legacy BitBlt-compatible (DISCARD/SEQUENTIAL) swap chain.
+func sanitizeSwapChainFlags(flags, swapEffect uint32) uint32 {
+	if swapEffect == dxgiSwapEffectDiscard || swapEffect == dxgiSwapEffectSeq {
+		return flags &^ dxgiSwapChainFlagFlipOnlyMask
+	}
+	return flags
+}
+
 func (r *d3d11CanvasRenderer) initSwapChain(w, h int) error {
 	var dxgiDev uintptr
 	hr := wgcComCall(r.d3dDevice, 0, uintptr(unsafe.Pointer(&iidIDXGIDevice)), uintptr(unsafe.Pointer(&dxgiDev)))
@@ -495,19 +513,44 @@ func (r *d3d11CanvasRenderer) initSwapChain(w, h int) error {
 	}
 	defer wgcRelease(factory2)
 
-	swapEffects := []uint32{dxgiSwapEffectFlipDiscard, dxgiSwapEffectFlipSeq, dxgiSwapEffectDiscard}
+	type swapVariant struct {
+		effect      uint32
+		bufferCount uint32
+		alphaMode   uint32
+		flags       uint32
+	}
+	var candidates []swapVariant
+	if r.compatCapture {
+		candidates = []swapVariant{
+			{
+				effect:      dxgiSwapEffectDiscard,
+				bufferCount: 1,
+				alphaMode:   dxgiAlphaModeUnspecified,
+				flags:       sanitizeSwapChainFlags(0, dxgiSwapEffectDiscard),
+			},
+		}
+	} else {
+		candidates = []swapVariant{
+			{effect: dxgiSwapEffectFlipDiscard, bufferCount: 2, alphaMode: dxgiAlphaModeIgnore, flags: 0},
+			{effect: dxgiSwapEffectFlipSeq, bufferCount: 2, alphaMode: dxgiAlphaModeIgnore, flags: 0},
+			{effect: dxgiSwapEffectDiscard, bufferCount: 1, alphaMode: dxgiAlphaModeUnspecified, flags: 0},
+		}
+	}
+
 	var lastHR uintptr
-	for _, eff := range swapEffects {
+	for _, cand := range candidates {
+		flags := sanitizeSwapChainFlags(cand.flags, cand.effect)
 		desc := dxgiSwapChainDesc1{
 			Width:       uint32(w),
 			Height:      uint32(h),
 			Format:      dxgiFormatB8G8R8A8Unorm,
 			SampleDesc:  dxgiSampleDesc{Count: 1, Quality: 0},
 			BufferUsage: dxgiUsageRenderTargetOutput,
-			BufferCount: 2,
+			BufferCount: cand.bufferCount,
 			Scaling:     dxgiScalingStretch,
-			SwapEffect:  eff,
-			AlphaMode:   dxgiAlphaModeIgnore,
+			SwapEffect:  cand.effect,
+			AlphaMode:   cand.alphaMode,
+			Flags:       flags,
 		}
 		var sc uintptr
 		hr = wgcComCall(
@@ -522,12 +565,15 @@ func (r *d3d11CanvasRenderer) initSwapChain(w, h int) error {
 		)
 		if wgcHRSucceeded(hr) && sc != 0 {
 			r.swapChain = sc
+			r.swapEffect = cand.effect
+			r.bufferCount = cand.bufferCount
+			r.swapFlags = flags
 			break
 		}
 		lastHR = hr
 	}
 	if r.swapChain == 0 {
-		return fmt.Errorf("CreateSwapChainForHwnd(%dx%d) failed: 0x%08X", w, h, uint32(lastHR))
+		return fmt.Errorf("CreateSwapChainForHwnd(%dx%d compat=%v) failed: 0x%08X", w, h, r.compatCapture, uint32(lastHR))
 	}
 
 	// Disable DXGI automatic Alt+Enter fullscreen takeover.
@@ -536,6 +582,36 @@ func (r *d3d11CanvasRenderer) initSwapChain(w, h int) error {
 	r.swapW = w
 	r.swapH = h
 	return r.createBackBufferRTV()
+}
+
+// ReconfigureCompat rebuilds the SwapChain in-place when compatCapture toggles at runtime,
+// preserving cached GPU game/overlay textures without dropping the active WGC session.
+func (r *d3d11CanvasRenderer) ReconfigureCompat(w, h int, compatCapture bool) error {
+	if r == nil || r.d3dDevice == 0 || r.hwnd == 0 {
+		return nil
+	}
+	if r.swapChain != 0 && r.compatCapture == compatCapture {
+		return nil
+	}
+	if w <= 0 || h <= 0 {
+		w, h = r.swapW, r.swapH
+	}
+	if w <= 0 || h <= 0 {
+		w, h = 1000, 600
+	}
+	if r.d3dCtx != 0 {
+		wgcComCall(r.d3dCtx, 33, 0, 0, 0) // OMSetRenderTargets(0, NULL, NULL)
+	}
+	if r.rtv != 0 {
+		wgcRelease(r.rtv)
+		r.rtv = 0
+	}
+	if r.swapChain != 0 {
+		wgcRelease(r.swapChain)
+		r.swapChain = 0
+	}
+	r.compatCapture = compatCapture
+	return r.initSwapChain(w, h)
 }
 
 func (r *d3d11CanvasRenderer) createBackBufferRTV() error {
@@ -569,7 +645,8 @@ func (r *d3d11CanvasRenderer) Resize(w, h int) error {
 		wgcRelease(r.rtv)
 		r.rtv = 0
 	}
-	hr := wgcComCall(r.swapChain, 13, 0, uintptr(uint32(w)), uintptr(uint32(h)), dxgiFormatB8G8R8A8Unorm, 0) // ResizeBuffers
+	resizeFlags := sanitizeSwapChainFlags(r.swapFlags, r.swapEffect)
+	hr := wgcComCall(r.swapChain, 13, 0, uintptr(uint32(w)), uintptr(uint32(h)), dxgiFormatB8G8R8A8Unorm, uintptr(resizeFlags)) // ResizeBuffers
 	if !wgcHRSucceeded(hr) {
 		return fmt.Errorf("IDXGISwapChain::ResizeBuffers(%dx%d) failed: 0x%08X", w, h, uint32(hr))
 	}
@@ -932,6 +1009,7 @@ func (r *d3d11CanvasRenderer) Close() {
 		r.vs = 0
 	}
 	r.swapW, r.swapH = 0, 0
+	r.swapEffect, r.bufferCount, r.swapFlags = 0, 0, 0
 }
 
 // rasterizeCursorPremulBGRA renders an HCURSOR (or fallback vector arrow) onto solid black and solid white

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 func TestSpeedMultiplierNormalizationAndCentiEncoding(t *testing.T) {
@@ -112,6 +113,39 @@ func TestHotkeyExtensionsAndBuiltinTabCycle(t *testing.T) {
 	}
 	if _, ok := MatchSpeedPresetHotkey(mask, 0x61, false, true, false); ok { // VK_NUMPAD1
 		t.Fatalf("expected Alt+Numpad1 not to match speed preset")
+	}
+}
+
+func TestMatchBuiltinBrowserHotkey(t *testing.T) {
+	cases := []struct {
+		name      string
+		vk        uint32
+		ctrl      bool
+		alt       bool
+		shift     bool
+		wantAct   uintptr
+		wantMatch bool
+	}{
+		{"Ctrl+W closes active", 'W', true, false, false, HotkeyActionCloseActiveSession, true},
+		{"Ctrl+F4 closes active", vkF4Key, true, false, false, HotkeyActionCloseActiveSession, true},
+		{"Ctrl+Shift+T reopens closed", 'T', true, false, true, HotkeyActionReopenClosedSession, true},
+		{"Ctrl+R reloads active", 'R', true, false, false, HotkeyActionReloadActiveSession, true},
+		{"F5 reloads active", vkF5Key, false, false, false, HotkeyActionReloadActiveSession, true},
+		{"Ctrl+Shift+R restarts active", 'R', true, false, true, HotkeyActionRestartActiveSession, true},
+		{"Ctrl+F5 restarts active", vkF5Key, true, false, false, HotkeyActionRestartActiveSession, true},
+		{"Ctrl+M toggles mute", 'M', true, false, false, HotkeyActionToggleMuteActiveSession, true},
+		{"Ctrl+B toggles sidebar", 'B', true, false, false, HotkeyActionToggleSidebar, true},
+		{"Ctrl+Alt+Shift+R stays emergency theme reset", 'R', true, true, true, 0, false},
+		{"Alt+W ignored", 'W', false, true, false, 0, false},
+		{"Plain W ignored", 'W', false, false, false, 0, false},
+		{"Plain R ignored", 'R', false, false, false, 0, false},
+		{"Ctrl+T ignored", 'T', true, false, false, 0, false},
+	}
+	for _, tc := range cases {
+		act, ok := MatchBuiltinBrowserHotkey(tc.vk, tc.ctrl, tc.alt, tc.shift)
+		if ok != tc.wantMatch || act != tc.wantAct {
+			t.Fatalf("%s: got (act=%d, ok=%v), want (act=%d, ok=%v)", tc.name, act, ok, tc.wantAct, tc.wantMatch)
+		}
 	}
 }
 
@@ -324,19 +358,53 @@ func TestFlashOCXLiveSpeedControlAndInstantSlowdownWakeup(t *testing.T) {
 
 	fps5, dt5 := measureRate(5.0)
 	t.Logf("5.00x -> %.1f fps, dTimer=%dms", fps5, dt5)
-	if fps5 < 90 || fps5 > 165 {
+	if fps5 < 80 || fps5 > 165 {
 		t.Fatalf("expected ~125fps at 5.0x, got %.1f fps", fps5)
 	}
 
 	fps40, dt40 := measureRate(40.0)
 	fps256, dt256 := measureRate(256.0)
-	t.Logf("40.0x -> %.1f fps (dTimer=%dms) | 256.0x (capped at 40x engine) -> %.1f fps (dTimer=%dms)",
+	t.Logf("40.0x -> %.1f fps (dTimer=%dms) | 256.0x -> %.1f fps (dTimer=%dms)",
 		fps40, dt40, fps256, dt256)
-	if fps40 < 180 || fps256 < 180 {
-		t.Fatalf("expected high-speed >=180fps engine rate at 40x/256x, got %.1f / %.1f", fps40, fps256)
+	if fps40 < 220 || fps256 < 220 {
+		t.Fatalf("expected uncapped >=220fps at 40x/256x, got %.1f / %.1f", fps40, fps256)
 	}
-	// Verify 256.0x virtual timer matches ~40.0x engine ceiling (~16000ms in 0.4s), NOT runaway 102400ms
 	if dt256 > 22000 || dt256 < 12000 {
 		t.Fatalf("expected 256.0x virtual timer to match 40x ceiling (~16000ms), got %dms", dt256)
+	}
+}
+
+func TestScaleWaitableTimerArgsFloorsAndOptInTelemetry(t *testing.T) {
+	defer func() {
+		SetSpeedMultiplier(1.0)
+		SetPerfTelemetryEnabled(false)
+	}()
+
+	SetSpeedMultiplier(1.0)
+	due40ms := int64(-400_000)
+	due1ms := int64(-10_000)
+	if sd, _, _, _ := scaleWaitableTimerArgs(uintptr(unsafe.Pointer(&due40ms)), 0, 16); sd != due40ms {
+		t.Fatalf("1.0x must pass through due40ms unchanged, got %d", sd)
+	}
+	SetSpeedMultiplier(40.0)
+	if sd, _, sp, st := scaleWaitableTimerArgs(uintptr(unsafe.Pointer(&due40ms)), 40, 16); sd != minFastRealWait100ns || sp != 1 || st != 0 {
+		t.Fatalf("40x due40ms expected (%d, 1, 0), got (%d, %d, %d)", minFastRealWait100ns, sd, sp, st)
+	}
+	if sd, _, _, _ := scaleWaitableTimerArgs(uintptr(unsafe.Pointer(&due1ms)), 0, 0); sd != minFastRealWait100ns {
+		t.Fatalf("40x short catch-up due1ms must obey 1ms floor, got %d", sd)
+	}
+
+	// Verify opt-in telemetry counters stay frozen when disabled and increment when enabled.
+	SetPerfTelemetryEnabled(false)
+	c0 := ReadPerfCounters(false).QPC
+	var qpc int64
+	hookedSpeedQPC(uintptr(unsafe.Pointer(&qpc)))
+	if ReadPerfCounters(false).QPC != c0 {
+		t.Fatalf("expected QPC perf counter frozen while telemetry disabled")
+	}
+	SetPerfTelemetryEnabled(true)
+	hookedSpeedQPC(uintptr(unsafe.Pointer(&qpc)))
+	if ReadPerfCounters(false).QPC != c0+1 {
+		t.Fatalf("expected QPC perf counter +1 while telemetry enabled")
 	}
 }

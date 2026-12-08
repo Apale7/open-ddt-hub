@@ -33,6 +33,7 @@ defineProps<{
     | 'history'
     | 'external'
     | 'check'
+    | 'check-square'
     | 'import'
     | 'grid'
     | 'grip'
@@ -48,6 +49,7 @@ defineProps<{
     | 'video'
     | 'maximize'
     | 'swords'
+    | 'shield'
   size?: number
 }>()
 </script>
@@ -206,6 +208,10 @@ defineProps<{
     <template v-else-if="name === 'check'">
       <polyline points="20 6 9 17 4 12" />
     </template>
+    <template v-else-if="name === 'check-square'">
+      <rect x="3" y="3" width="18" height="18" rx="3" />
+      <polyline points="8.5 12.5 11 15 16 9.5" />
+    </template>
     <template v-else-if="name === 'import'">
       <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
       <polyline points="7 10 12 15 17 10" />
@@ -290,6 +296,9 @@ defineProps<{
       <path d="M16 16l4 4" />
       <path d="M19 21l2-2" />
       <path d="M9.5 6.5 21 18v3h-3L6.5 9.5" />
+    </template>
+    <template v-else-if="name === 'shield'">
+      <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
     </template>
   </svg>
 </template>

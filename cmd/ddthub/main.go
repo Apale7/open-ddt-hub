@@ -21,6 +21,7 @@ import (
 func main() {
 	isWorker := flag.Bool("worker", false, "Run as an isolated single-account Flash worker subprocess")
 	isLiveCanvas := flag.Bool("live-canvas", false, "Run as an isolated fixed-resolution live-capture canvas subprocess")
+	compatCapture := flag.Bool("compat-capture", false, "Enable BitBlt-compatible D3D11 SwapChain mode (DXGI_SWAP_EFFECT_DISCARD, BufferCount=1) for live canvas")
 	parentPID := flag.Int("parent-pid", 0, "Parent shell PID watchdog (live-canvas mode)")
 	shmName := flag.String("shm", "", "Shared memory mapping name (worker / live-canvas mode)")
 	reportURL := flag.String("report", "", "Main shell callback URL (worker mode)")
@@ -32,6 +33,13 @@ func main() {
 	debugUI := flag.Bool("debug-ui", false, "Enable WebView2 DevTools and context menu")
 	storePath := flag.String("store", "", "Optional override path for store.json")
 	flag.Parse()
+
+	compatCaptureSet := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "compat-capture" {
+			compatCaptureSet = true
+		}
+	})
 
 	if *isLiveCanvas {
 		lcDataDir := appruntime.DefaultDataDir()
@@ -46,7 +54,7 @@ func main() {
 					code = 2
 				}
 			}()
-			return shell.RunLiveCanvas(*shmName, *parentPID)
+			return shell.RunLiveCanvas(*shmName, *parentPID, *compatCapture)
 		}()
 		os.Exit(exitCode)
 	}
@@ -111,6 +119,9 @@ func main() {
 	if err != nil {
 		releaseMutex()
 		log.Fatalf("[ddthub] failed to initialize shell manager: %v", err)
+	}
+	if compatCaptureSet {
+		mgr.SetLiveCaptureCompatOverride(*compatCapture)
 	}
 	startProServices(mgr, *storePath)
 	mgr.StartChannelRefresh()

@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -78,6 +79,7 @@ type managedSession struct {
 	speedTarget  float64
 	movieHost    string
 	room         protocol.RoomState
+	perf         *worker.WorkerPerfSnapshot
 	shm          *worker.FrameChannel
 	cmd          *exec.Cmd
 	proSessionFields
@@ -118,6 +120,8 @@ type LiveCaptureStatus struct {
 	TargetSessionID string `json:"target_session_id,omitempty"`
 	TargetLabel     string `json:"target_label,omitempty"`
 	LockedSessionID string `json:"locked_session_id,omitempty"`
+	CompatMode      bool   `json:"compat_mode"`
+	CompatOverride  bool   `json:"compat_override,omitempty"`
 	LastError       string `json:"last_error,omitempty"`
 }
 
@@ -192,6 +196,9 @@ type ShellHooks interface {
 	SaveErrorLogFile(defaultName string) (string, error)
 	StageScreenLayout() StageLayoutInfo
 	RequestCloseWindow()
+	MinimizeToTray()
+	ForceCloseWindow()
+	CancelCloseConfirm()
 	OpenChannelBrowser(req ChannelBrowserRequest)
 	ReloadChannelBrowser(sessionID, entryURL string)
 	CloseChannelBrowser(sessionID string)
@@ -227,7 +234,9 @@ type Manager struct {
 	manualAccountOrder  []string
 	launchingAccounts          map[string]chan struct{}
 	activeSessionID            string
+	recentlyClosedAccounts     []string
 	liveCaptureLockedSessionID string
+	liveCaptureCompatOverride  *bool
 	lastStageLayout            StageLayoutInfo
 	liveCanvas                 *liveCanvasHost
 	labyrinthSiteURL           string
@@ -382,6 +391,7 @@ func terminateSession(ms *managedSession) {
 	}
 	if ms.shm != nil {
 		ms.shm.RequestShutdown()
+		wakeWorkerHost(ms.shm)
 	}
 	if ms.cmd != nil && ms.cmd.Process != nil {
 		done := make(chan struct{})
@@ -672,6 +682,7 @@ func (m *Manager) startWorkerSubprocess(
 	fc.SetBackgroundCapture(effBgCap)
 	fc.SetMuted(initialMuted)
 	fc.SetSpeedCenti(flashhost.SpeedToCenti(effSpeed))
+	fc.SetPerfTelemetry(prefs.PerfTelemetryEnabled)
 	fc.SetHotkeyBindings(packHotkeyBindings(prefs))
 	if active {
 		fc.BumpFocus()
@@ -918,6 +929,98 @@ func (m *Manager) watchWorkerExit(sessID string, cmd *exec.Cmd, outCap *workerOu
 	m.BroadcastState()
 }
 
+// BatchLaunchResult summarizes a multi-account batch launch operation.
+type BatchLaunchResult struct {
+	Started        int `json:"started"`
+	Skipped        int `json:"skipped"`
+	SkippedGuarded int `json:"skipped_guarded,omitempty"`
+	Failed         int `json:"failed"`
+}
+
+// GroupLaunchResult summarizes a group launch operation.
+type GroupLaunchResult struct {
+	Started        int `json:"started"`
+	SkippedGuarded int `json:"skipped_guarded,omitempty"`
+}
+
+// LaunchAccountsBatch launches the specified accounts in caller order, skipping accounts that are
+// already running (non-error). When focusFirst is true, the first launched account (or the first
+// already-running account if all selected accounts are online) is focused.
+func (m *Manager) LaunchAccountsBatch(accountIDs []string, focusFirst bool) (BatchLaunchResult, error) {
+	if err := m.checkLaunchAllowedPro(); err != nil {
+		return BatchLaunchResult{}, err
+	}
+	snap := m.store.Snapshot()
+	known := make(map[string]bool, len(snap.Accounts))
+	for _, a := range snap.Accounts {
+		known[a.ID] = true
+	}
+
+	seen := make(map[string]bool, len(accountIDs))
+	valid := make([]string, 0, len(accountIDs))
+	for _, raw := range accountIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" || seen[id] || !known[id] {
+			continue
+		}
+		seen[id] = true
+		valid = append(valid, id)
+	}
+	if len(valid) == 0 {
+		return BatchLaunchResult{}, errors.New("请先选择至少一个有效账号")
+	}
+
+	m.mu.RLock()
+	running := make(map[string]bool, len(m.sessions))
+	for _, ms := range m.sessions {
+		if ms.view.Stage != "error" {
+			running[ms.view.AccountID] = true
+		}
+	}
+	m.mu.RUnlock()
+
+	var pending []string
+	var online []string
+	skippedGuarded := 0
+	for _, id := range valid {
+		if running[id] {
+			online = append(online, id)
+		} else if m.isAccountOnlineGuardedPro(id) {
+			skippedGuarded++
+		} else {
+			pending = append(pending, id)
+		}
+	}
+
+	res := BatchLaunchResult{
+		Skipped:        len(online),
+		SkippedGuarded: skippedGuarded,
+	}
+	if len(pending) == 0 {
+		if focusFirst && len(online) > 0 {
+			_, _ = m.LaunchAccount(online[0], true)
+		}
+		return res, nil
+	}
+
+	var firstErr error
+	for i, accID := range pending {
+		focus := focusFirst && i == 0
+		if _, err := m.LaunchAccount(accID, focus); err != nil {
+			res.Failed++
+			if firstErr == nil {
+				firstErr = err
+			}
+		} else {
+			res.Started++
+		}
+	}
+	if res.Started == 0 && firstErr != nil {
+		return res, firstErr
+	}
+	return res, nil
+}
+
 // LaunchGroup starts all non-running accounts in the specified group.
 func (m *Manager) LaunchGroup(groupID string) (int, error) {
 	return m.LaunchGroupWithLimit(groupID, 0)
@@ -925,6 +1028,13 @@ func (m *Manager) LaunchGroup(groupID string) (int, error) {
 
 // LaunchGroupWithLimit starts up to limit non-running accounts in the specified group (limit <= 0 starts all).
 func (m *Manager) LaunchGroupWithLimit(groupID string, limit int) (int, error) {
+	res, err := m.LaunchGroupDetailed(groupID, limit)
+	return res.Started, err
+}
+
+// LaunchGroupDetailed starts up to limit non-running accounts in the specified group while safely
+// skipping accounts with explicit pre-login anti-kick protection (so shared accounts are never kicked blindly).
+func (m *Manager) LaunchGroupDetailed(groupID string, limit int) (GroupLaunchResult, error) {
 	snap := m.store.Snapshot()
 	m.mu.RLock()
 	running := make(map[string]bool, len(m.sessions))
@@ -937,16 +1047,24 @@ func (m *Manager) LaunchGroupWithLimit(groupID string, limit int) (int, error) {
 
 	var allInGroup []string
 	var pending []string
+	skippedGuarded := 0
 	for _, a := range snap.Accounts {
 		if a.GroupID == groupID {
 			allInGroup = append(allInGroup, a.ID)
 			if !running[a.ID] {
-				pending = append(pending, a.ID)
+				if m.isAccountOnlineGuardedPro(a.ID) {
+					skippedGuarded++
+				} else {
+					pending = append(pending, a.ID)
+				}
 			}
 		}
 	}
 	if len(allInGroup) == 0 {
-		return 0, errors.New("该分组下暂无账号")
+		return GroupLaunchResult{}, errors.New("该分组下暂无账号")
+	}
+	if len(pending) == 0 && skippedGuarded > 0 {
+		return GroupLaunchResult{Started: 0, SkippedGuarded: skippedGuarded}, nil
 	}
 	targets := pending
 	if len(targets) == 0 {
@@ -961,7 +1079,7 @@ func (m *Manager) LaunchGroupWithLimit(groupID string, limit int) (int, error) {
 			started++
 		}
 	}
-	return started, nil
+	return GroupLaunchResult{Started: started, SkippedGuarded: skippedGuarded}, nil
 }
 
 // buildAccountOrderRank maps each AccountID to its visual 0-based position in the Explorer tree
@@ -1507,14 +1625,14 @@ func (m *Manager) ReloadSession(sessionID string) error {
 	// Browser-login channels (e.g. QQ Game Hall / 4399 Classic) use short-lived / one-time launch tickets,
 	// so refreshing must re-enter the isolated profile WebView2 login/server-selection flow.
 	if chOpt, ok := protocol.ResolveChannel(chID); ok && chOpt.AuthMode == protocol.AuthModeBrowserLogin {
-		_ = m.CloseSession(sid)
+		_ = m.closeSessionInternal(sid, false)
 		_, err := m.LaunchAccount(accID, true)
 		return err
 	}
 
 	if stage == "error" {
 		// Relaunch cleanly if previous worker crashed/errored
-		_ = m.CloseSession(sid)
+		_ = m.closeSessionInternal(sid, false)
 		_, err := m.LaunchAccount(accID, true)
 		return err
 	}
@@ -1525,6 +1643,10 @@ func (m *Manager) ReloadSession(sessionID string) error {
 }
 
 func (m *Manager) CloseSession(sessionID string) error {
+	return m.closeSessionInternal(sessionID, true)
+}
+
+func (m *Manager) closeSessionInternal(sessionID string, recordClosed bool) error {
 	prefs := m.store.Preferences()
 	m.mu.Lock()
 	idx := -1
@@ -1541,6 +1663,21 @@ func (m *Manager) CloseSession(sessionID string) error {
 	closing := m.sessions[idx]
 	hooks := m.hooks
 	m.sessions = append(m.sessions[:idx], m.sessions[idx+1:]...)
+
+	if recordClosed && closing.view.AccountID != "" {
+		accID := closing.view.AccountID
+		filtered := m.recentlyClosedAccounts[:0]
+		for _, id := range m.recentlyClosedAccounts {
+			if id != accID {
+				filtered = append(filtered, id)
+			}
+		}
+		filtered = append(filtered, accID)
+		if len(filtered) > 16 {
+			filtered = filtered[len(filtered)-16:]
+		}
+		m.recentlyClosedAccounts = filtered
+	}
 
 	if m.liveCaptureLockedSessionID == sessionID {
 		m.liveCaptureLockedSessionID = ""
@@ -1669,6 +1806,92 @@ func normalizeLabyrinthSiteFromFlashSite(flashSite string) string {
 		return s[:len(s)-len("flash")]
 	}
 	return ""
+}
+
+// SessionPerfEntry associates a running session's sanitized metadata with its latest live perf snapshot.
+type SessionPerfEntry struct {
+	Index      int                        `json:"index"`
+	SessionID  string                     `json:"session_id"`
+	Channel    string                     `json:"channel"`
+	ServerKey  string                     `json:"server_key"`
+	Stage      string                     `json:"stage"`
+	Active     bool                       `json:"active"`
+	InRoom     bool                       `json:"in_room"`
+	InBattle   bool                       `json:"in_battle"`
+	Perf       *worker.WorkerPerfSnapshot `json:"perf,omitempty"`
+}
+
+// PerfOverview aggregates live performance telemetry across all running worker processes.
+type PerfOverview struct {
+	Enabled           bool               `json:"enabled"`
+	TimestampMs       int64              `json:"timestamp_ms"`
+	LogicalCPUs       int                `json:"logical_cpus"`
+	TotalWorkerCPUPct float64            `json:"total_worker_cpu_pct"`
+	TotalWorkerWSMB   float64            `json:"total_worker_ws_mb"`
+	TotalWorkerPrivMB float64            `json:"total_worker_private_mb"`
+	SpeedEnabled      bool               `json:"speed_enabled"`
+	SpeedMultiplier   float64            `json:"speed_multiplier"`
+	SpeedScope        string             `json:"speed_scope"`
+	Sessions          []SessionPerfEntry `json:"sessions"`
+}
+
+// HandleWorkerPerf stores the latest periodic performance sample for a worker without triggering SSE broadcasts.
+// Ignored when opt-in performance telemetry is disabled.
+func (m *Manager) HandleWorkerPerf(snap worker.WorkerPerfSnapshot) {
+	if strings.TrimSpace(snap.SessionID) == "" || !m.store.Preferences().PerfTelemetryEnabled {
+		return
+	}
+	m.mu.Lock()
+	for _, ms := range m.sessions {
+		if ms.view.ID == snap.SessionID {
+			cp := snap
+			ms.perf = &cp
+			break
+		}
+	}
+	m.mu.Unlock()
+}
+
+// PerfSnapshot returns an aggregate, privacy-free view of live performance metrics across all workers.
+func (m *Manager) PerfSnapshot() PerfOverview {
+	prefs := m.store.Preferences()
+	m.mu.RLock()
+	activeID := m.activeSessionID
+	out := PerfOverview{
+		Enabled:         prefs.PerfTelemetryEnabled,
+		TimestampMs:     time.Now().UnixMilli(),
+		LogicalCPUs:     runtime.NumCPU(),
+		SpeedEnabled:    prefs.SpeedEnabled,
+		SpeedMultiplier: prefs.SpeedMultiplier,
+		SpeedScope:      prefs.SpeedScope,
+		Sessions:        make([]SessionPerfEntry, 0, len(m.sessions)),
+	}
+	var totalCPU, totalWS, totalPriv float64
+	for i, ms := range m.sessions {
+		entry := SessionPerfEntry{
+			Index:     i + 1,
+			SessionID: ms.view.ID,
+			Channel:   ms.view.Channel,
+			ServerKey: ms.view.ServerKey,
+			Stage:     ms.view.Stage,
+			Active:    ms.view.ID == activeID,
+			InRoom:    ms.view.InRoom,
+			InBattle:  ms.view.InBattle,
+		}
+		if ms.perf != nil {
+			cp := *ms.perf
+			entry.Perf = &cp
+			totalCPU += cp.CPUPct
+			totalWS += cp.WorkingSetMB
+			totalPriv += cp.PrivateMB
+		}
+		out.Sessions = append(out.Sessions, entry)
+	}
+	m.mu.RUnlock()
+	out.TotalWorkerCPUPct = float64(int64(totalCPU*100+0.5)) / 100
+	out.TotalWorkerWSMB = float64(int64(totalWS*10+0.5)) / 10
+	out.TotalWorkerPrivMB = float64(int64(totalPriv*10+0.5)) / 10
+	return out
 }
 
 func (m *Manager) HandleWorkerReport(rep worker.WorkerReport) {
@@ -1857,8 +2080,8 @@ func (m *Manager) HandleWorkerReport(rep worker.WorkerReport) {
 	if becameActiveOnline {
 		m.notifyActiveHooks(true)
 	}
-	if rep.RoleNick != "" || rep.RoleGrade > 0 {
-		m.store.UpdateAccountProfile(rep.AccountID, rep.RoleNick, rep.RoleGrade, rep.RoleFightPower)
+	if rep.RoleID != "" || rep.RoleNick != "" || rep.RoleGrade > 0 {
+		m.store.UpdateAccountProfile(rep.AccountID, rep.RoleID, rep.RoleNick, rep.RoleGrade, rep.RoleFightPower)
 	}
 	if isAct && rep.Room != nil {
 		m.syncEditionSessionContext()
@@ -1933,7 +2156,7 @@ func (m *Manager) RestartSession(sessionID string) error {
 	}
 	accID := target.view.AccountID
 	sid := target.view.ID
-	if err := m.CloseSession(sid); err != nil {
+	if err := m.closeSessionInternal(sid, false); err != nil {
 		return err
 	}
 	sv, err := m.LaunchAccount(accID, true)
@@ -1998,6 +2221,36 @@ func (m *Manager) SetBackgroundSyncMode(mode string) (account.Preferences, error
 	for _, ms := range sessions {
 		if ms.shm != nil {
 			ms.shm.SetBackgroundSyncMode(code)
+			wakeWorkerHost(ms.shm)
+		}
+	}
+
+	m.BroadcastState()
+	return p, nil
+}
+
+// SetPerfTelemetryEnabled toggles opt-in worker performance telemetry live without restarting accounts.
+// When disabled, all workers stop sampling immediately and cached perf snapshots are cleared.
+func (m *Manager) SetPerfTelemetryEnabled(enabled bool) (account.Preferences, error) {
+	p, err := m.store.UpdatePreferences(func(pref *account.Preferences) {
+		pref.PerfTelemetryEnabled = enabled
+	})
+	if err != nil {
+		return p, err
+	}
+
+	m.mu.Lock()
+	sessions := append([]*managedSession(nil), m.sessions...)
+	if !enabled {
+		for _, ms := range m.sessions {
+			ms.perf = nil
+		}
+	}
+	m.mu.Unlock()
+
+	for _, ms := range sessions {
+		if ms.shm != nil {
+			ms.shm.SetPerfTelemetry(enabled)
 			wakeWorkerHost(ms.shm)
 		}
 	}
@@ -2075,6 +2328,8 @@ func (m *Manager) applyLiveCanvasStateToChannel(c *liveCanvasChannel) {
 		locked,
 		status,
 	)
+	compat, _ := m.EffectiveLiveCaptureCompat(prefs)
+	c.SetCompatCapture(compat)
 	tgt := m.resolveLiveMirrorTarget()
 	mode := liveCaptureModeWGCHW
 	if m.liveCanvas != nil {
@@ -2266,6 +2521,7 @@ func (m *Manager) LiveCaptureState() LiveCaptureStatus {
 		backendName = liveCaptureModeName(m.liveCanvas.DesiredMode())
 	}
 	targetIsActive := targetID != "" && targetID == activeID
+	compatMode, compatOverride := m.EffectiveLiveCaptureCompat(prefs)
 	return LiveCaptureStatus{
 		Supported:       caps.Supported,
 		Borderless:      borderless,
@@ -2279,6 +2535,8 @@ func (m *Manager) LiveCaptureState() LiveCaptureStatus {
 		TargetSessionID: targetID,
 		TargetLabel:     targetLabel,
 		LockedSessionID: lockedID,
+		CompatMode:      compatMode,
+		CompatOverride:  compatOverride,
 		LastError:       info.LastError,
 	}
 }
@@ -2344,6 +2602,43 @@ func (m *Manager) SetLiveCaptureBackdrop(_ bool) (account.Preferences, error) {
 	if err != nil {
 		return p, err
 	}
+	m.BroadcastState()
+	return p, nil
+}
+
+// SetLiveCaptureCompatOverride applies a process-lifetime CLI override (e.g. --compat-capture)
+// without modifying persisted store.json preferences.
+func (m *Manager) SetLiveCaptureCompatOverride(enabled bool) {
+	m.mu.Lock()
+	v := enabled
+	m.liveCaptureCompatOverride = &v
+	m.mu.Unlock()
+	m.pushLiveCanvasMetadata()
+	m.BroadcastState()
+}
+
+// EffectiveLiveCaptureCompat returns whether BitBlt compatibility SwapChain mode
+// (DXGI_SWAP_EFFECT_DISCARD, BufferCount=1) is active, and whether it comes from a CLI override.
+func (m *Manager) EffectiveLiveCaptureCompat(prefs account.Preferences) (enabled bool, overridden bool) {
+	m.mu.RLock()
+	ov := m.liveCaptureCompatOverride
+	m.mu.RUnlock()
+	if ov != nil {
+		return *ov, true
+	}
+	return prefs.LiveCaptureCompat, false
+}
+
+// SetLiveCaptureCompat toggles BitBlt compatibility SwapChain mode in persisted preferences
+// and hot-reconfigures any running "直播画布" subprocess without restarting it.
+func (m *Manager) SetLiveCaptureCompat(enabled bool) (account.Preferences, error) {
+	p, err := m.store.UpdatePreferences(func(pref *account.Preferences) {
+		pref.LiveCaptureCompat = enabled
+	})
+	if err != nil {
+		return p, err
+	}
+	m.pushLiveCanvasMetadata()
 	m.BroadcastState()
 	return p, nil
 }
@@ -2459,6 +2754,40 @@ func (m *Manager) ApplyWindowPreset(preset string) error {
 	}
 	m.trackFeaturePro("window_preset", preset)
 	m.BroadcastState()
+	return nil
+}
+
+// HandleCloseDecision processes the user's choice from the close confirmation modal:
+// "cancel" dismisses the modal; "tray" minimizes to system tray; "exit" terminates the app.
+// When remember is true for "tray" or "exit", it persists CloseAction so future clicks skip the prompt.
+func (m *Manager) HandleCloseDecision(action string, remember bool) error {
+	norm := strings.ToLower(strings.TrimSpace(action))
+	switch norm {
+	case "cancel", "tray", "exit":
+	default:
+		return fmt.Errorf("无效的关闭操作: %s", action)
+	}
+	if remember && (norm == "tray" || norm == "exit") {
+		if _, err := m.store.UpdatePreferences(func(pref *account.Preferences) {
+			pref.CloseAction = norm
+		}); err != nil {
+			return err
+		}
+		m.BroadcastState()
+	}
+	m.mu.RLock()
+	hooks := m.hooks
+	m.mu.RUnlock()
+	if hooks != nil {
+		switch norm {
+		case "cancel":
+			hooks.CancelCloseConfirm()
+		case "tray":
+			hooks.MinimizeToTray()
+		case "exit":
+			hooks.ForceCloseWindow()
+		}
+	}
 	return nil
 }
 
@@ -2737,6 +3066,84 @@ func (m *Manager) ToggleGuidesHotkey() {
 	m.trackFeaturePro("guides_toggle", res)
 	m.NotifyVisualPrefsChanged()
 	m.BroadcastState()
+}
+
+// CloseActiveSession closes the currently active session (browser-style Ctrl+W / Ctrl+F4).
+func (m *Manager) CloseActiveSession() {
+	m.mu.RLock()
+	sid := m.activeSessionID
+	m.mu.RUnlock()
+	if sid == "" {
+		return
+	}
+	_ = m.CloseSession(sid)
+}
+
+// HasRecentlyClosedAccount reports whether at least one recently closed account can be reopened.
+func (m *Manager) HasRecentlyClosedAccount() bool {
+	m.mu.RLock()
+	has := len(m.recentlyClosedAccounts) > 0
+	m.mu.RUnlock()
+	return has
+}
+
+// ReopenLastClosedSession relaunches the most recently closed account that still exists
+// and is not already running (browser-style Ctrl+Shift+T).
+func (m *Manager) ReopenLastClosedSession() {
+	snap := m.store.Snapshot()
+	known := make(map[string]bool, len(snap.Accounts))
+	for _, a := range snap.Accounts {
+		known[a.ID] = true
+	}
+
+	m.mu.Lock()
+	running := make(map[string]bool, len(m.sessions))
+	for _, ms := range m.sessions {
+		if ms.view.Stage != "error" {
+			running[ms.view.AccountID] = true
+		}
+	}
+	var targetAccID string
+	for len(m.recentlyClosedAccounts) > 0 {
+		n := len(m.recentlyClosedAccounts)
+		cand := m.recentlyClosedAccounts[n-1]
+		m.recentlyClosedAccounts = m.recentlyClosedAccounts[:n-1]
+		if known[cand] && !running[cand] {
+			targetAccID = cand
+			break
+		}
+	}
+	m.mu.Unlock()
+
+	if targetAccID == "" {
+		return
+	}
+	_, _ = m.LaunchAccount(targetAccID, true)
+}
+
+// ToggleMuteActiveSession toggles mute on the currently active session (browser-style Ctrl+M).
+func (m *Manager) ToggleMuteActiveSession() {
+	m.mu.RLock()
+	var sid string
+	var muted bool
+	for _, ms := range m.sessions {
+		if ms.view.ID == m.activeSessionID {
+			sid = ms.view.ID
+			muted = ms.view.Muted
+			break
+		}
+	}
+	m.mu.RUnlock()
+	if sid == "" {
+		return
+	}
+	_ = m.SetSessionMuted(sid, !muted)
+}
+
+// ToggleSidebarCollapsedHotkey toggles the left sidebar rail/expanded state (browser-style Ctrl+B).
+func (m *Manager) ToggleSidebarCollapsedHotkey() {
+	prefs := m.store.Preferences()
+	_, _ = m.SetSidebarLayout(prefs.SidebarWidth, !prefs.SidebarCollapsed, true)
 }
 
 func (m *Manager) TogglePowerTableHotkey() {

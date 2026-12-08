@@ -57,7 +57,7 @@ func TestD3D11CanvasRendererFullQuadCoverage(t *testing.T) {
 		wgcRelease(dev)
 	}()
 
-	renderer, err := newD3D11CanvasRenderer(dev, ctx, hwnd, canvasW, canvasH)
+	renderer, err := newD3D11CanvasRenderer(dev, ctx, hwnd, canvasW, canvasH, false)
 	if err != nil {
 		t.Fatalf("newD3D11CanvasRenderer: %v", err)
 	}
@@ -182,5 +182,107 @@ func TestD3D11CanvasRendererFullQuadCoverage(t *testing.T) {
 			t.Fatalf("quadrant %s (%d,%d) mismatch: got BGRA=(%d,%d,%d,%d), want (%d,%d,%d,%d)",
 				c.name, c.x, c.y, b, g, r, a, c.b, c.g, c.r, c.a)
 		}
+	}
+}
+
+// TestD3D11CanvasRendererCompatDiscardMode verifies that compat mode enforces DXGI_SWAP_EFFECT_DISCARD,
+// BufferCount=1, strips Flip-only flags (such as ALLOW_TEARING), supports live ReconfigureCompat + Resize,
+// and still renders all 4 quadrants accurately.
+func TestD3D11CanvasRendererCompatDiscardMode(t *testing.T) {
+	if got := sanitizeSwapChainFlags(dxgiSwapChainFlagAllowTearing|0x400|0x20, dxgiSwapEffectDiscard); got != 0 {
+		t.Fatalf("expected Flip-only flags stripped for DISCARD, got 0x%X", got)
+	}
+	if procD3D11CreateDevice.Find() != nil {
+		t.Skip("d3d11.dll unavailable")
+	}
+
+	const (
+		canvasW = 200
+		canvasH = 120
+	)
+	hwnd, cleanupWin := createSolidTestWindow(t, "D3D11Compat", 0x80000000, 0x00000080|0x08000000, 0, -32000, -32000, canvasW, canvasH, 0x000000)
+	if hwnd == 0 {
+		t.Fatal("failed to create test HWND")
+	}
+	defer cleanupWin()
+
+	levels := [3]uint32{d3dFeatureLevel110, d3dFeatureLevel101, d3dFeatureLevel100}
+	var gotLevel uint32
+	var dev, ctx uintptr
+	for _, drv := range []uintptr{d3dDriverTypeHardware, d3dDriverTypeWarp} {
+		hr, _, _ := procD3D11CreateDevice.Call(
+			0, drv, 0, d3d11CreateDevBGRA,
+			uintptr(unsafe.Pointer(&levels[0])), uintptr(len(levels)),
+			d3d11SDKVersion,
+			uintptr(unsafe.Pointer(&dev)), uintptr(unsafe.Pointer(&gotLevel)), uintptr(unsafe.Pointer(&ctx)),
+		)
+		if wgcHRSucceeded(hr) && dev != 0 && ctx != 0 {
+			break
+		}
+		wgcRelease(ctx)
+		wgcRelease(dev)
+		dev, ctx = 0, 0
+	}
+	if dev == 0 || ctx == 0 {
+		t.Skip("no D3D11 hardware or WARP adapter available")
+	}
+	defer func() {
+		wgcRelease(ctx)
+		wgcRelease(dev)
+	}()
+
+	getDesc1 := func(sc uintptr) dxgiSwapChainDesc1 {
+		var desc dxgiSwapChainDesc1
+		hr := wgcComCall(sc, 18, uintptr(unsafe.Pointer(&desc))) // IDXGISwapChain1::GetDesc1
+		if !wgcHRSucceeded(hr) {
+			t.Fatalf("IDXGISwapChain1::GetDesc1 failed: 0x%08X", uint32(hr))
+		}
+		return desc
+	}
+
+	// 1. Default mode (compat=false) retains Flip model with BufferCount=2.
+	renderer, err := newD3D11CanvasRenderer(dev, ctx, hwnd, canvasW, canvasH, false)
+	if err != nil {
+		t.Fatalf("newD3D11CanvasRenderer(default): %v", err)
+	}
+	defer renderer.Close()
+	defDesc := getDesc1(renderer.swapChain)
+	if defDesc.SwapEffect != dxgiSwapEffectFlipDiscard && defDesc.SwapEffect != dxgiSwapEffectFlipSeq {
+		t.Fatalf("expected default mode to use Flip SwapEffect, got %d", defDesc.SwapEffect)
+	}
+	if defDesc.BufferCount != 2 {
+		t.Fatalf("expected default Flip SwapChain BufferCount=2, got %d", defDesc.BufferCount)
+	}
+
+	// 2. Runtime toggle to compat=true enforces DXGI_SWAP_EFFECT_DISCARD, BufferCount=1, Flags=0.
+	if err := renderer.ReconfigureCompat(canvasW, canvasH, true); err != nil {
+		t.Fatalf("ReconfigureCompat(true): %v", err)
+	}
+	compatDesc := getDesc1(renderer.swapChain)
+	if compatDesc.SwapEffect != dxgiSwapEffectDiscard {
+		t.Fatalf("expected compat SwapEffect=DXGI_SWAP_EFFECT_DISCARD (0), got %d", compatDesc.SwapEffect)
+	}
+	if compatDesc.BufferCount != 1 {
+		t.Fatalf("expected compat BufferCount=1, got %d", compatDesc.BufferCount)
+	}
+	if compatDesc.Flags&dxgiSwapChainFlagFlipOnlyMask != 0 {
+		t.Fatalf("expected Flip-only flags removed in compat mode, got 0x%X", compatDesc.Flags)
+	}
+
+	// 3. ResizeBuffers in compat mode preserves DISCARD + BufferCount=1 + no Flip flags.
+	if err := renderer.Resize(250, 150); err != nil {
+		t.Fatalf("Resize(250, 150) in compat mode: %v", err)
+	}
+	resizedDesc := getDesc1(renderer.swapChain)
+	if resizedDesc.Width != 250 || resizedDesc.Height != 150 ||
+		resizedDesc.SwapEffect != dxgiSwapEffectDiscard ||
+		resizedDesc.BufferCount != 1 ||
+		resizedDesc.Flags&dxgiSwapChainFlagFlipOnlyMask != 0 {
+		t.Fatalf("unexpected resized compat SwapChain desc: %+v", resizedDesc)
+	}
+
+	// 4. Verify rendering in compat mode produces valid non-black pixels on the backbuffer.
+	if err := renderer.RenderAndPresent(250, 150, "兼容模式验证", gpuOverlayFrame{}, gpuOverlayFrame{}, gpuCursorState{}, nil); err != nil {
+		t.Fatalf("RenderAndPresent in compat mode: %v", err)
 	}
 }

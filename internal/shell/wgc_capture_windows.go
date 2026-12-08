@@ -1067,12 +1067,13 @@ type liveMirrorRuntimeState struct {
 }
 
 type liveCanvasRenderSnapshot struct {
-	CanvasW    int
-	CanvasH    int
-	StatusText string
-	Cursor     gpuCursorState
-	Playmod    gpuOverlayFrame
-	PVP        gpuOverlayFrame
+	CanvasW       int
+	CanvasH       int
+	CompatCapture bool
+	StatusText    string
+	Cursor        gpuCursorState
+	Playmod       gpuOverlayFrame
+	PVP           gpuOverlayFrame
 }
 
 func isHWNDUsableForWGC(hwnd uintptr) bool {
@@ -1293,7 +1294,7 @@ func (c *liveGPUCanvasController) loop() {
 			}
 		}
 		if renderer == nil {
-			renderer, err = newD3D11CanvasRenderer(eng.d3dDevice, eng.d3dCtx, c.hwnd, snap.CanvasW, snap.CanvasH)
+			renderer, err = newD3D11CanvasRenderer(eng.d3dDevice, eng.d3dCtx, c.hwnd, snap.CanvasW, snap.CanvasH, snap.CompatCapture)
 			if err != nil {
 				attempt, fatal, wait := policy.RecordInitFailure()
 				log.Printf("[live-capture] D3D11 SwapChain init failed (attempt=%d fatal=%v): %v", attempt, fatal, err)
@@ -1309,6 +1310,8 @@ func (c *liveGPUCanvasController) loop() {
 				}
 				return false
 			}
+			log.Printf("[live-capture] D3D11 SwapChain ready (%dx%d compat=%v swapEffect=%d bufferCount=%d flags=0x%X)",
+				renderer.swapW, renderer.swapH, renderer.compatCapture, renderer.swapEffect, renderer.bufferCount, renderer.swapFlags)
 		}
 		policy.RecordInitSuccess()
 		frameCh = eng.FrameArrived()
@@ -1327,6 +1330,19 @@ func (c *liveGPUCanvasController) loop() {
 		status := snap.StatusText
 		if lastErrText != "" && !renderer.hasGameFrame {
 			status = lastErrText
+		}
+		if renderer.compatCapture != snap.CompatCapture {
+			if err := renderer.ReconfigureCompat(snap.CanvasW, snap.CanvasH, snap.CompatCapture); err != nil {
+				attempt, wait := policy.RecordPollFailure()
+				log.Printf("[live-capture] D3D11 SwapChain compat switch failed (attempt=%d, rebuilding GPU pipeline): %v", attempt, err)
+				lastErrText = err.Error()
+				teardownGPU(false)
+				retryAfter = time.Now().Add(wait)
+				armTimer(wait)
+				return
+			}
+			log.Printf("[live-capture] D3D11 SwapChain reconfigured (%dx%d compat=%v swapEffect=%d bufferCount=%d flags=0x%X)",
+				renderer.swapW, renderer.swapH, renderer.compatCapture, renderer.swapEffect, renderer.bufferCount, renderer.swapFlags)
 		}
 		if err := renderer.RenderAndPresent(snap.CanvasW, snap.CanvasH, status, snap.Playmod, snap.PVP, snap.Cursor, drawer); err != nil {
 			attempt, wait := policy.RecordPollFailure()

@@ -16,54 +16,18 @@ const (
 	memTrimBootFollowupDelay  = 35 * time.Second
 	memTrimPostBattleDelay    = 4 * time.Second
 	memTrimBackgroundDelay    = 3 * time.Second
-	memTrimBootCapDelay       = 12 * time.Second
-	memTrimHideCapDelay       = 3 * time.Second
-	memTrimIdleHiddenInterval = 75 * time.Second
+	memTrimIdleHiddenInterval = 90 * time.Second
 	memTrimFullCooldown       = 25 * time.Second
 	memTrimLightCooldown      = 20 * time.Second
 	memTrimMaxHeapsToCompact  = 64
-
-	quotaLimitsHardWSMinDisable = 0x00000002
-	quotaLimitsHardWSMaxEnable  = 0x00000004
-	quotaLimitsHardWSMaxDisable = 0x00000008
-
-	// Adaptive Win32 working-set cap for settled zero-paint hidden background workers:
-	// Keeps cold Flash assets (unpainted hall/shop/bag/dungeon bitmaps) in OS Standby RAM
-	// rather than bloating Active Private Working Set during MMgc sweeps, while staying well
-	// above the ~60-110MB hot AVM2 working set. Automatically steps up or releases if page
-	// fault rate ever rises, and releases synchronously (<20us) on switching back to foreground.
-	bgWSMinBytes            = uintptr(16 * 1024 * 1024)
-	bgWSReleaseMaxBytes     = uintptr(512 * 1024 * 1024)
-	bgWSNormalMaxBytes      = uintptr(176 * 1024 * 1024)
-	bgWSBattleMaxBytes      = uintptr(208 * 1024 * 1024)
-	bgWSAdaptiveStepBytes   = uintptr(32 * 1024 * 1024)
-	bgWSAdaptiveMaxBytes    = uintptr(272 * 1024 * 1024)
-	bgWSFaultCheckInterval  = 2 * time.Second
-	bgWSFaultSpikeThreshold = 4000.0 // faults/sec (>~16MB/s continuous re-faulting)
 )
 
-type processMemoryCountersBasic struct {
-	CB                         uint32
-	PageFaultCount             uint32
-	PeakWorkingSetSize         uintptr
-	WorkingSetSize             uintptr
-	QuotaPeakPagedPoolUsage    uintptr
-	QuotaPagedPoolUsage        uintptr
-	QuotaPeakNonPagedPoolUsage uintptr
-	QuotaNonPagedPoolUsage     uintptr
-	PagefileUsage              uintptr
-	PeakPagefileUsage          uintptr
-}
-
 var (
-	modKernel32Mem                = syscall.NewLazyDLL("kernel32.dll")
-	modPsapiMem                   = syscall.NewLazyDLL("psapi.dll")
-	procGetCurrentProcessMem      = modKernel32Mem.NewProc("GetCurrentProcess")
-	procGetProcessHeapsMem        = modKernel32Mem.NewProc("GetProcessHeaps")
-	procHeapCompactMem            = modKernel32Mem.NewProc("HeapCompact")
-	procSetProcessWorkingSetMem   = modKernel32Mem.NewProc("SetProcessWorkingSetSize")
-	procSetProcessWorkingSetExMem = modKernel32Mem.NewProc("SetProcessWorkingSetSizeEx")
-	procGetProcessMemoryInfoMem   = modPsapiMem.NewProc("GetProcessMemoryInfo")
+	modKernel32Mem              = syscall.NewLazyDLL("kernel32.dll")
+	procGetCurrentProcessMem    = modKernel32Mem.NewProc("GetCurrentProcess")
+	procGetProcessHeapsMem      = modKernel32Mem.NewProc("GetProcessHeaps")
+	procHeapCompactMem          = modKernel32Mem.NewProc("HeapCompact")
+	procSetProcessWorkingSetMem = modKernel32Mem.NewProc("SetProcessWorkingSetSize")
 )
 
 // TuneWorkerRuntimeMemory lowers Go's per-worker GC headroom so multi-account workers
@@ -80,43 +44,34 @@ const (
 	memTrimFull
 )
 
-// workerMemoryTrimmer schedules non-intrusive, cooldown-protected memory compaction, working-set
-// trimming, and self-healing hidden-background working-set bounding on natural lifecycle transitions.
-// Foreground workers are NEVER hard-capped and active battles NEVER run full working-set flushes.
+// workerMemoryTrimmer schedules non-intrusive, cooldown-protected memory compaction and gentle
+// non-hard working-set trims (SetProcessWorkingSetSize(-1, -1)) on natural lifecycle transitions.
+//
+// Deliberately avoids QUOTA_LIMITS_HARDWS_MAX_ENABLE hard working-set caps: Flash 19's conservative
+// MMgc collector sweeps its entire ~200-240MB heap during 10x/40x fast-forward, so a 176MB hard cap
+// triggers thousands of soft page faults/sec (~4x higher background CPU). Event-driven non-hard trims
+// keep cold assets (Loading.swf, unloaded hall/shop/dungeon bitmaps) in OS Standby RAM (<=1,080MB
+// across 4 accounts) with zero page-fault CPU thrashing.
 type workerMemoryTrimmer struct {
-	mu                  sync.Mutex
-	settled             bool
-	settledAt           time.Time
-	inBattle            bool
-	foreground          bool
-	bgCapture           bool
-	hiddenSince         time.Time
-	pendingDue          time.Time
-	pendingFull         bool
-	pendingAllowFg      bool
-	bootFollowupDue     time.Time
-	lastLightTrimAt     time.Time
-	lastFullTrimAt      time.Time
-	activeCapBytes      uintptr
-	adaptiveExtraBytes  uintptr
-	capDisabledByThrash bool
-	faultBaselineReady  bool
-	lastFaultCount      uint32
-	lastFaultAt         time.Time
-	running             atomic.Bool
+	mu              sync.Mutex
+	settled         bool
+	inBattle        bool
+	foreground      bool
+	bgCapture       bool
+	pendingDue      time.Time
+	pendingFull     bool
+	pendingAllowFg  bool
+	bootFollowupDue time.Time
+	lastLightTrimAt time.Time
+	lastFullTrimAt  time.Time
+	running         atomic.Bool
 
-	execFn       func(fullWorkingSet bool)
-	setCapFn     func(maxBytes uintptr) bool
-	releaseCapFn func() bool
-	readFaultsFn func() (uint32, bool)
+	execFn func(fullWorkingSet bool)
 }
 
 func newWorkerMemoryTrimmer() *workerMemoryTrimmer {
 	return &workerMemoryTrimmer{
-		execFn:       performWorkerMemoryTrim,
-		setCapFn:     applyBgWorkingSetCap,
-		releaseCapFn: releaseBgWorkingSetCap,
-		readFaultsFn: readProcessPageFaultCount,
+		execFn: performWorkerMemoryTrim,
 	}
 }
 
@@ -139,34 +94,20 @@ func (t *workerMemoryTrimmer) OnSettled(now time.Time) {
 		return
 	}
 	t.settled = true
-	t.settledAt = now
-	if !t.foreground && !t.bgCapture && t.hiddenSince.IsZero() {
-		t.hiddenSince = now
-	}
-	t.scheduleLocked(now.Add(memTrimBootDelay), true, true)
+	// Only run full working-set trim on boot settle when hidden; foreground gets light Go/heap compaction
+	// so active UI pages never fault back in right after login.
+	t.scheduleLocked(now.Add(memTrimBootDelay), !t.foreground && !t.bgCapture, false)
 	t.bootFollowupDue = now.Add(memTrimBootFollowupDelay)
 }
 
 func (t *workerMemoryTrimmer) OnReload() {
 	t.mu.Lock()
-	needRelease := t.activeCapBytes != 0
 	t.settled = false
-	t.settledAt = time.Time{}
-	t.hiddenSince = time.Time{}
 	t.pendingDue = time.Time{}
 	t.pendingFull = false
 	t.pendingAllowFg = false
 	t.bootFollowupDue = time.Time{}
-	t.activeCapBytes = 0
-	t.adaptiveExtraBytes = 0
-	t.capDisabledByThrash = false
-	t.faultBaselineReady = false
-	releaseFn := t.releaseCapFn
 	t.mu.Unlock()
-
-	if needRelease && releaseFn != nil {
-		releaseFn()
-	}
 }
 
 func (t *workerMemoryTrimmer) OnBattleState(now time.Time, inBattle bool) {
@@ -175,10 +116,8 @@ func (t *workerMemoryTrimmer) OnBattleState(now time.Time, inBattle bool) {
 	wasBattle := t.inBattle
 	t.inBattle = inBattle
 	if wasBattle && !inBattle && t.settled {
-		// Leaving a dungeon/battle leaves 100-200MB of cold map/monster bitmaps in Flash.
-		// Reset battle-time adaptive extra headroom and reclaim immediately even on foreground.
-		t.adaptiveExtraBytes = 0
-		t.capDisabledByThrash = false
+		// Leaving a dungeon/battle leaves 100-200MB of cold map/monster bitmaps in Flash;
+		// reclaim cleanly even while foreground.
 		t.scheduleLocked(now.Add(memTrimPostBattleDelay), true, true)
 	}
 }
@@ -189,9 +128,6 @@ func (t *workerMemoryTrimmer) OnStageCompacted(now time.Time) {
 	if !t.settled || t.foreground || t.bgCapture {
 		return
 	}
-	if t.hiddenSince.IsZero() {
-		t.hiddenSince = now
-	}
 	// Right after shrinking hidden stage to 80x48 and disabling WM_PAINT, reclaim the cold
 	// full-size backbuffer and sprite bitmaps cleanly.
 	t.scheduleLocked(now.Add(memTrimBackgroundDelay), !t.inBattle, false)
@@ -199,71 +135,30 @@ func (t *workerMemoryTrimmer) OnStageCompacted(now time.Time) {
 
 func (t *workerMemoryTrimmer) OnPresentation(now time.Time, foreground, bgCapture, settled bool) {
 	t.mu.Lock()
+	defer t.mu.Unlock()
 	wasHidden := !t.foreground && !t.bgCapture
 	nowHidden := !foreground && !bgCapture
 	t.foreground = foreground
 	t.bgCapture = bgCapture
+
+	if foreground && wasHidden && !t.pendingAllowFg {
+		// Keep foreground-allowed trims (post-battle), cancel queued background-only trims.
+		t.pendingDue = time.Time{}
+		t.pendingFull = false
+	}
+
 	if settled && !t.settled {
 		t.settled = true
-		t.settledAt = now
-		t.scheduleLocked(now.Add(memTrimBootDelay), true, true)
+		t.scheduleLocked(now.Add(memTrimBootDelay), nowHidden, false)
 		t.bootFollowupDue = now.Add(memTrimBootFollowupDelay)
 	}
 
-	var releaseFn func() bool
-	if !nowHidden {
-		t.hiddenSince = time.Time{}
-		if t.activeCapBytes != 0 {
-			t.activeCapBytes = 0
-			t.faultBaselineReady = false
-			releaseFn = t.releaseCapFn
-		}
-	} else if !wasHidden || t.hiddenSince.IsZero() {
-		t.hiddenSince = now
-	}
-
 	if foreground {
-		// Keep foreground-allowed trims (boot settle / post-battle), cancel queued background-only trims.
-		if wasHidden && !t.pendingAllowFg {
-			t.pendingDue = time.Time{}
-			t.pendingFull = false
-		}
-		t.mu.Unlock()
-		if releaseFn != nil {
-			releaseFn()
-		}
 		return
 	}
 	if nowHidden && !wasHidden && t.settled {
 		t.scheduleLocked(now.Add(memTrimBackgroundDelay), !t.inBattle, false)
 	}
-	t.mu.Unlock()
-
-	if releaseFn != nil {
-		releaseFn()
-	}
-}
-
-func (t *workerMemoryTrimmer) desiredBgCapLocked(now time.Time) uintptr {
-	if !t.settled || t.foreground || t.bgCapture || t.capDisabledByThrash {
-		return 0
-	}
-	if t.settledAt.IsZero() || now.Sub(t.settledAt) < memTrimBootCapDelay {
-		return 0
-	}
-	if t.hiddenSince.IsZero() || now.Sub(t.hiddenSince) < memTrimHideCapDelay {
-		return 0
-	}
-	base := bgWSNormalMaxBytes
-	if t.inBattle {
-		base = bgWSBattleMaxBytes
-	}
-	target := base + t.adaptiveExtraBytes
-	if target > bgWSAdaptiveMaxBytes {
-		t.capDisabledByThrash = true
-		return 0
-	}
-	return target
 }
 
 func (t *workerMemoryTrimmer) evaluateLocked(now time.Time) workerMemoryTrimAction {
@@ -271,23 +166,30 @@ func (t *workerMemoryTrimmer) evaluateLocked(now time.Time) workerMemoryTrimActi
 		return memTrimNone
 	}
 	// Schedule the second post-boot pass once hall/initial SWFs have finished loading.
+	// Foreground sessions run light Go/heap compaction only (never evicting active 4K UI pages);
+	// hidden sessions reclaim cold startup assets cleanly once.
+	hidden := !t.foreground && !t.bgCapture
 	if !t.bootFollowupDue.IsZero() && !now.Before(t.bootFollowupDue) {
 		t.bootFollowupDue = time.Time{}
 		if !t.inBattle {
-			t.scheduleLocked(now, true, true)
+			t.scheduleLocked(now, hidden, false)
 		}
 	}
 	// Periodic gentle maintenance for idle zero-paint hidden background sessions:
-	// when hard WS cap is active, use light Go/heap compaction only (avoid redundant full flush).
-	hidden := !t.foreground && !t.bgCapture
-	if hidden && !t.inBattle && t.pendingDue.IsZero() && !t.lastFullTrimAt.IsZero() && now.Sub(t.lastFullTrimAt) >= memTrimIdleHiddenInterval {
-		t.scheduleLocked(now, t.activeCapBytes == 0, false)
+	// ALWAYS use light Go/heap compaction only (zero SetProcessWorkingSetSize(-1,-1) flushes),
+	// so MMgc active pages never suffer periodic 90s page-fault stalls.
+	lastMaint := t.lastFullTrimAt
+	if t.lastLightTrimAt.After(lastMaint) {
+		lastMaint = t.lastLightTrimAt
+	}
+	if hidden && !t.inBattle && t.pendingDue.IsZero() && !lastMaint.IsZero() && now.Sub(lastMaint) >= memTrimIdleHiddenInterval {
+		t.scheduleLocked(now, false, false)
 	}
 
 	if t.pendingDue.IsZero() || now.Before(t.pendingDue) {
 		return memTrimNone
 	}
-	wantFull := t.pendingFull && !t.inBattle && (!t.foreground || t.pendingAllowFg || t.lastFullTrimAt.IsZero())
+	wantFull := t.pendingFull && !t.inBattle && (!t.foreground || t.pendingAllowFg)
 	t.pendingDue = time.Time{}
 	t.pendingFull = false
 	t.pendingAllowFg = false
@@ -306,81 +208,7 @@ func (t *workerMemoryTrimmer) evaluateLocked(now time.Time) workerMemoryTrimActi
 	return memTrimNone
 }
 
-func (t *workerMemoryTrimmer) syncBgWorkingSetCap(now time.Time) {
-	t.mu.Lock()
-	// 1. Self-healing thrash guard: monitor page fault velocity while capped.
-	if t.activeCapBytes > 0 && t.readFaultsFn != nil && (t.lastFaultAt.IsZero() || now.Sub(t.lastFaultAt) >= bgWSFaultCheckInterval) {
-		readFn := t.readFaultsFn
-		wasReady := t.faultBaselineReady
-		prevCount := t.lastFaultCount
-		prevAt := t.lastFaultAt
-		t.mu.Unlock()
-
-		curCount, ok := readFn()
-
-		t.mu.Lock()
-		if ok && t.activeCapBytes > 0 {
-			if !wasReady {
-				t.faultBaselineReady = true
-				t.lastFaultCount = curCount
-				t.lastFaultAt = now
-			} else if dt := now.Sub(prevAt).Seconds(); dt > 0 {
-				var delta uint32
-				if curCount >= prevCount {
-					delta = curCount - prevCount
-				}
-				t.lastFaultCount = curCount
-				t.lastFaultAt = now
-				if float64(delta)/dt > bgWSFaultSpikeThreshold {
-					t.adaptiveExtraBytes += bgWSAdaptiveStepBytes
-				}
-			}
-		}
-	}
-
-	wantCap := t.desiredBgCapLocked(now)
-	curCap := t.activeCapBytes
-	if wantCap == curCap {
-		t.mu.Unlock()
-		return
-	}
-	setFn := t.setCapFn
-	relFn := t.releaseCapFn
-	t.mu.Unlock()
-
-	if wantCap == 0 {
-		if relFn != nil {
-			relFn()
-		}
-		t.mu.Lock()
-		t.activeCapBytes = 0
-		t.faultBaselineReady = false
-		t.mu.Unlock()
-		return
-	}
-
-	if setFn != nil && setFn(wantCap) {
-		t.mu.Lock()
-		// Re-check that worker did not switch to foreground concurrently.
-		if t.foreground || t.bgCapture || !t.settled {
-			t.activeCapBytes = 0
-			t.faultBaselineReady = false
-			t.mu.Unlock()
-			if relFn != nil {
-				relFn()
-			}
-			return
-		}
-		t.activeCapBytes = wantCap
-		t.faultBaselineReady = false
-		t.lastFaultAt = now
-		t.mu.Unlock()
-	}
-}
-
 func (t *workerMemoryTrimmer) Tick(now time.Time) {
-	t.syncBgWorkingSetCap(now)
-
 	t.mu.Lock()
 	action := t.evaluateLocked(now)
 	fn := t.execFn
@@ -407,7 +235,7 @@ func performWorkerMemoryTrim(fullWorkingSet bool) {
 
 	// 3. Gently release cold physical working-set pages (Loading.swf, finished dungeon assets,
 	//    unused DLL/font pages, and untouched hidden-session bitmaps) back to Windows' Standby
-	//    list so multi-account RAM stays lean with sub-millisecond soft page-fault recovery.
+	//    list without imposing a hard WS quota ceiling.
 	if fullWorkingSet {
 		trimProcessWorkingSet()
 	}
@@ -440,55 +268,4 @@ func trimProcessWorkingSet() {
 	}
 	allOnes := ^uintptr(0) // (SIZE_T)-1 tells Windows to trim unused working-set pages cleanly
 	procSetProcessWorkingSetMem.Call(hProc, allOnes, allOnes)
-}
-
-func applyBgWorkingSetCap(maxBytes uintptr) bool {
-	if maxBytes <= bgWSMinBytes || procSetProcessWorkingSetExMem.Find() != nil {
-		return false
-	}
-	hProc, _, _ := procGetCurrentProcessMem.Call()
-	if hProc == 0 {
-		return false
-	}
-	r, _, _ := procSetProcessWorkingSetExMem.Call(
-		hProc,
-		bgWSMinBytes,
-		maxBytes,
-		quotaLimitsHardWSMinDisable|quotaLimitsHardWSMaxEnable,
-	)
-	return r != 0
-}
-
-func releaseBgWorkingSetCap() bool {
-	if procSetProcessWorkingSetExMem.Find() != nil {
-		return false
-	}
-	hProc, _, _ := procGetCurrentProcessMem.Call()
-	if hProc == 0 {
-		return false
-	}
-	r, _, _ := procSetProcessWorkingSetExMem.Call(
-		hProc,
-		bgWSMinBytes,
-		bgWSReleaseMaxBytes,
-		quotaLimitsHardWSMinDisable|quotaLimitsHardWSMaxDisable,
-	)
-	return r != 0
-}
-
-func readProcessPageFaultCount() (uint32, bool) {
-	if procGetProcessMemoryInfoMem.Find() != nil {
-		return 0, false
-	}
-	hProc, _, _ := procGetCurrentProcessMem.Call()
-	if hProc == 0 {
-		return 0, false
-	}
-	var pmc processMemoryCountersBasic
-	pmc.CB = uint32(unsafe.Sizeof(pmc))
-	r, _, _ := procGetProcessMemoryInfoMem.Call(hProc, uintptr(unsafe.Pointer(&pmc)), uintptr(pmc.CB))
-	if r == 0 {
-		return 0, false
-	}
-	return pmc.PageFaultCount, true
 }

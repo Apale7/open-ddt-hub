@@ -11,24 +11,26 @@ import (
 	"unsafe"
 )
 
-// In-process Flash WMode="Window" render decoupler (artifact-free 60Hz foreground paint throttle +
-// zero-paint hidden background):
+// In-process Flash WMode="Window" render decoupler (artifact-free high-speed paint coalescer +
+// zero-paint hidden background + BeginPaint/EndPaint telemetry):
 //
 // When Flash runs in WMode="Window", ActionScript timeline stepping (AVM2 ENTER_FRAME, timers,
 // network, dungeon synchronization) is decoupled from visual rasterization (InvalidateRect +
-// UpdateWindow -> WM_PAINT -> CPU vector rasterizer -> BitBlt):
-//   1. Hidden background sessions (SW_HIDE, non-capturable): skip InvalidateRect/UpdateWindow
+// UpdateWindow / RedrawWindow -> WM_PAINT -> CPU vector rasterizer -> BitBlt):
+//   1. Hidden background sessions (SW_HIDE, non-capturable): skip InvalidateRect/UpdateWindow/RedrawWindow
 //      completely -> 0 WM_PAINT, 0 BitBlt, 0 rasterizer wakeups, while AVM2 runs at 100% speed.
-//   2. High-speed visible sessions (effRate > 2.4x, i.e. >60fps): accumulate the exact union of
-//      every skipped dirty RECT in user-space and flush ONE InvalidateRect + UpdateWindow every
-//      16.5ms (~60Hz). Zero ghost artifacts, full 10x/40x gameplay speed, 60%-80% lower CPU.
-//   3. Normal speeds (<= 2.4x, i.e. 1x..2x <= 60fps): 100% direct pass-through with zero delay.
+//   2. Normal speeds (<= 2.4x): 100% direct synchronous pass-through with 0.0ms latency (zero
+//      swallowed UpdateWindow calls and zero multi-rect frame-beating judder).
+//   3. High-speed visible sessions (effRate > 2.4x): accumulate the exact union of every skipped
+//      dirty RECT in user-space, pass all rects of a paintable frame through together, and commit
+//      lastPaintNs on UpdateWindow / EndPaint at 30-45Hz so multi-rect frames NEVER drop UpdateWindow.
 
 const (
 	paintThrottleRateThreshold     = 2.4
 	paintThrottleFastRateThreshold = 8.0
 	paintThrottleMidIntervalNs     = int64(22_000_000) // ~45 Hz visual refresh at 2.5x..7.9x
 	paintThrottleFastIntervalNs    = int64(33_000_000) // ~30 Hz visual refresh at >=8x (smoother than native 25fps)
+	paintFlushTimerIntervalMs      = 36                // event-driven trailing-edge flush timer (>33ms so 1 tick flushes cleanly)
 )
 
 func paintThrottleIntervalForRate(rate float64) int64 {
@@ -57,7 +59,7 @@ var (
 	gPaintHasPending atomic.Bool
 
 	// Single-host fast-path cache for --worker processes: zero syscalls / zero map lookups
-	// on every InvalidateRect/UpdateWindow call while hidden in background.
+	// on every InvalidateRect/UpdateWindow/RedrawWindow call while hidden in background.
 	gFastPaintHiddenHost      atomic.Pointer[Host]
 	gFastPaintHiddenRootHWND  atomic.Uintptr
 	gFastPaintHiddenChildHWND atomic.Uintptr
@@ -66,11 +68,23 @@ var (
 
 	origPaintInvalidateRect uintptr
 	origPaintUpdateWindow   uintptr
+	origPaintRedrawWindow   uintptr
+	origPaintBeginPaint     uintptr
+	origPaintEndPaint       uintptr
 	cbPaintInvalidateRect   uintptr
 	cbPaintUpdateWindow     uintptr
+	cbPaintRedrawWindow     uintptr
+	cbPaintBeginPaint       uintptr
+	cbPaintEndPaint         uintptr
+
+	// STA UI-thread paint duration tracker (BeginPaint -> EndPaint).
+	gPaintActiveDepth atomic.Int32
+	gPaintStartNs     atomic.Int64
 
 	procPaintInvalidateRect = modUser32.NewProc("InvalidateRect")
 	procPaintUpdateWindow   = modUser32.NewProc("UpdateWindow")
+	procPaintBeginPaint     = modUser32.NewProc("BeginPaint")
+	procPaintEndPaint       = modUser32.NewProc("EndPaint")
 )
 
 // SetPaintHidden controls whether hidden-window paint suppression is active for this Host.
@@ -226,7 +240,14 @@ func FlushPendingPaintOnUI() {
 }
 
 func hookedPaintInvalidateRect(hwnd, lpRect, bErase uintptr) uintptr {
+	perfOn := gPerfTelemetryEnabled.Load()
+	if perfOn {
+		gPerfInvalTotal.Add(1)
+	}
 	if isPaintHiddenWindow(hwnd) {
+		if perfOn {
+			gPerfInvalHidden.Add(1)
+		}
 		return 1
 	}
 	itv := paintThrottleIntervalForRate(currentEffRateAtomic())
@@ -281,10 +302,16 @@ func hookedPaintInvalidateRect(hwnd, lpRect, bErase uintptr) uintptr {
 		}
 		gPaintHasPending.Store(true)
 		gPaintState.mu.Unlock()
+		if perfOn {
+			gPerfInvalThrottled.Add(1)
+		}
+		armHostPaintFlushTimer(hwnd)
 		return 1
 	}
 
-	// Time to emit a fresh 60Hz paint: merge any accumulated skipped rects with incoming rect!
+	// Paint window is open (>= itv since last actual paint): merge any accumulated skipped rects
+	// with incoming rect and pass through WITHOUT advancing lastPaintNs yet so multi-rect frames
+	// (InvalidateRect #1 + #2 + UpdateWindow) emit ALL rects before UpdateWindow/EndPaint commits!
 	outFull := !hasIncoming
 	outRect := incoming
 	outErase := bErase
@@ -302,7 +329,6 @@ func hookedPaintInvalidateRect(hwnd, lpRect, bErase uintptr) uintptr {
 	gPaintState.pendingFull = false
 	gPaintState.pendingErase = false
 	gPaintState.pendingHWND = 0
-	gPaintState.lastPaintNs = now
 	gPaintHasPending.Store(false)
 	gPaintState.mu.Unlock()
 
@@ -314,35 +340,137 @@ func hookedPaintInvalidateRect(hwnd, lpRect, bErase uintptr) uintptr {
 }
 
 func hookedPaintUpdateWindow(hwnd uintptr) uintptr {
+	perfOn := gPerfTelemetryEnabled.Load()
+	if perfOn {
+		gPerfUpdateTotal.Add(1)
+	}
 	if isPaintHiddenWindow(hwnd) {
+		if perfOn {
+			gPerfUpdateHidden.Add(1)
+		}
 		return 1
 	}
-	if itv := paintThrottleIntervalForRate(currentEffRateAtomic()); itv > 0 && hwnd != 0 && gPaintHasPending.Load() {
+	if itv := paintThrottleIntervalForRate(currentEffRateAtomic()); itv > 0 && hwnd != 0 {
 		now := time.Now().UnixNano()
 		gPaintState.mu.Lock()
-		if gPaintState.hasPending {
-			if now-gPaintState.lastPaintNs < itv {
-				gPaintState.mu.Unlock()
-				return 1
-			}
-			pHWND, hasRect, rc, erase, flushed := flushPendingPaintLocked(now)
+		if now-gPaintState.lastPaintNs < itv {
 			gPaintState.mu.Unlock()
-			if flushed && pHWND != 0 && !isPaintHiddenWindow(pHWND) {
-				var pPtr uintptr
-				if hasRect {
-					pPtr = uintptr(unsafe.Pointer(&rc))
-				}
-				callOrigInvalidateRect(pHWND, pPtr, erase)
+			if perfOn {
+				gPerfUpdateThrottled.Add(1)
 			}
-			return callOrigUpdateWindow(hwnd)
+			return 1
+		}
+		var pHWND uintptr
+		var hasRect bool
+		var rc rect
+		var erase uintptr
+		var flushed bool
+		if gPaintState.hasPending {
+			pHWND, hasRect, rc, erase, flushed = flushPendingPaintLocked(now)
+		} else {
+			gPaintState.lastPaintNs = now
 		}
 		gPaintState.mu.Unlock()
+		if flushed && pHWND != 0 && !isPaintHiddenWindow(pHWND) {
+			var pPtr uintptr
+			if hasRect {
+				pPtr = uintptr(unsafe.Pointer(&rc))
+			}
+			callOrigInvalidateRect(pHWND, pPtr, erase)
+		}
+		return callOrigUpdateWindow(hwnd)
 	}
 	return callOrigUpdateWindow(hwnd)
 }
 
-// InstallFlashPaintIATHook patches USER32!InvalidateRect and USER32!UpdateWindow in Flash OCX's IAT
-// to enable zero-paint hidden background sync and artifact-free 60Hz visual throttling at >2.4x speeds.
+func hookedPaintBeginPaint(hwnd, lpPaint uintptr) uintptr {
+	if gPerfTelemetryEnabled.Load() {
+		gPerfPaintCount.Add(1)
+		if gPaintActiveDepth.Add(1) == 1 {
+			gPaintStartNs.Store(time.Now().UnixNano())
+		}
+	}
+	if origPaintBeginPaint != 0 {
+		r, _, _ := syscall.SyscallN(origPaintBeginPaint, hwnd, lpPaint)
+		return r
+	}
+	r, _, _ := procPaintBeginPaint.Call(hwnd, lpPaint)
+	return r
+}
+
+func hookedPaintEndPaint(hwnd, lpPaint uintptr) uintptr {
+	var r uintptr
+	if origPaintEndPaint != 0 {
+		r, _, _ = syscall.SyscallN(origPaintEndPaint, hwnd, lpPaint)
+	} else {
+		r, _, _ = procPaintEndPaint.Call(hwnd, lpPaint)
+	}
+	perfOn := gPerfTelemetryEnabled.Load()
+	throttled := paintThrottleIntervalForRate(currentEffRateAtomic()) > 0
+	if !perfOn && !throttled {
+		return r
+	}
+	now := time.Now().UnixNano()
+	if perfOn || gPaintActiveDepth.Load() > 0 {
+		if d := gPaintActiveDepth.Add(-1); d == 0 {
+			if st := gPaintStartNs.Swap(0); st > 0 && perfOn {
+				recordPaintDurationPerf(now - st)
+			}
+		} else if d < 0 {
+			gPaintActiveDepth.Store(0)
+			gPaintStartNs.Store(0)
+		}
+	}
+	// If an async WM_PAINT completed without UpdateWindow while high-speed coalescing is active,
+	// advance lastPaintNs so the next frame obeys the 30-45Hz ceiling cleanly.
+	if throttled {
+		gPaintState.mu.Lock()
+		if now > gPaintState.lastPaintNs {
+			gPaintState.lastPaintNs = now
+		}
+		gPaintState.mu.Unlock()
+	}
+	return r
+}
+
+func armHostPaintFlushTimer(flashHWND uintptr) {
+	if flashHWND == 0 {
+		return
+	}
+	var h *Host
+	if gTotalHostCount.Load() == 1 {
+		h = gSingleActiveHost.Load()
+	}
+	if h == nil {
+		h = hostForFlashWindow(flashHWND)
+	}
+	if h == nil || h.paintHidden.Load() {
+		return
+	}
+	hostHWND := h.hwndAtomic.Load()
+	if hostHWND == 0 {
+		return
+	}
+	if h.paintFlushTimerArmed.CompareAndSwap(false, true) {
+		procSetTimer.Call(hostHWND, timerIDPaintFlush, paintFlushTimerIntervalMs, 0)
+	}
+}
+
+func hookedPaintRedrawWindow(hwnd, lprcUpdate, hrgnUpdate, flags uintptr) uintptr {
+	if isPaintHiddenWindow(hwnd) {
+		return 1
+	}
+	if origPaintRedrawWindow != 0 {
+		r, _, _ := syscall.SyscallN(origPaintRedrawWindow, hwnd, lprcUpdate, hrgnUpdate, flags)
+		return r
+	}
+	r, _, _ := procRedrawWindow.Call(hwnd, lprcUpdate, hrgnUpdate, flags)
+	return r
+}
+
+// InstallFlashPaintIATHook patches USER32!InvalidateRect, UpdateWindow, RedrawWindow,
+// BeginPaint, and EndPaint in Flash OCX's IAT to enable zero-paint hidden background sync,
+// artifact-free high-speed paint coalescing, and non-intrusive paint duration telemetry.
 func InstallFlashPaintIATHook(ocxModuleHandle uintptr) (int, error) {
 	if ocxModuleHandle == 0 {
 		return 0, errors.New("nil OCX module handle")
@@ -350,6 +478,9 @@ func InstallFlashPaintIATHook(ocxModuleHandle uintptr) (int, error) {
 	paintInstallOnce.Do(func() {
 		cbPaintInvalidateRect = syscall.NewCallback(hookedPaintInvalidateRect)
 		cbPaintUpdateWindow = syscall.NewCallback(hookedPaintUpdateWindow)
+		cbPaintRedrawWindow = syscall.NewCallback(hookedPaintRedrawWindow)
+		cbPaintBeginPaint = syscall.NewCallback(hookedPaintBeginPaint)
+		cbPaintEndPaint = syscall.NewCallback(hookedPaintEndPaint)
 	})
 	return patchModuleIAT(ocxModuleHandle, "USER32.dll", map[string]struct {
 		hook uintptr
@@ -357,6 +488,9 @@ func InstallFlashPaintIATHook(ocxModuleHandle uintptr) (int, error) {
 	}{
 		"InvalidateRect": {hook: cbPaintInvalidateRect, orig: &origPaintInvalidateRect},
 		"UpdateWindow":   {hook: cbPaintUpdateWindow, orig: &origPaintUpdateWindow},
+		"RedrawWindow":   {hook: cbPaintRedrawWindow, orig: &origPaintRedrawWindow},
+		"BeginPaint":     {hook: cbPaintBeginPaint, orig: &origPaintBeginPaint},
+		"EndPaint":       {hook: cbPaintEndPaint, orig: &origPaintEndPaint},
 	})
 }
 
@@ -371,5 +505,8 @@ func RestoreFlashPaintIATHook(ocxModuleHandle uintptr) int {
 	}{
 		"InvalidateRect": {hook: cbPaintInvalidateRect, orig: &origPaintInvalidateRect},
 		"UpdateWindow":   {hook: cbPaintUpdateWindow, orig: &origPaintUpdateWindow},
+		"RedrawWindow":   {hook: cbPaintRedrawWindow, orig: &origPaintRedrawWindow},
+		"BeginPaint":     {hook: cbPaintBeginPaint, orig: &origPaintBeginPaint},
+		"EndPaint":       {hook: cbPaintEndPaint, orig: &origPaintEndPaint},
 	})
 }

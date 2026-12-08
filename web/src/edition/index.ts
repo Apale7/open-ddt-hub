@@ -1,5 +1,13 @@
 import type { Component } from 'vue'
-import type { AppState, ChannelOption, ClassicServerOption } from '../types'
+import type {
+  AccountOnlineStatusResult,
+  AccountView,
+  AppState,
+  ChannelOption,
+  ClassicServerOption,
+  Group,
+  Preferences,
+} from '../types'
 import type { SettingsSearchEntry } from '../utils/settingsSearch'
 import type { WorkbenchModuleDef } from '../utils/workbenchModules'
 
@@ -27,6 +35,22 @@ export interface EditionConfig {
   RuntimeSetupAction: Component | null
   RuntimeFooterSection: Component | null
   MeasureExtra: Component | null
+  supportsAccountOnlineCheck: boolean
+  isAccountOnlineCheckSupported: (acc: AccountView, group: Group | undefined) => boolean
+  isAccountOnlineGuarded: (prefs: Preferences | undefined, acc: AccountView, group: Group | undefined) => boolean
+  isAccountOnlineGuardMarked: (prefs: Preferences | undefined, acc: AccountView, group: Group | undefined) => boolean
+  isAccountOnlineGuardModeOff: (prefs: Preferences | undefined) => boolean
+  shouldCheckAccountBeforeLogin: (
+    prefs: Preferences | undefined,
+    acc: AccountView,
+    group: Group | undefined
+  ) => { shouldCheck: boolean; explicitMarked: boolean }
+  checkAccountOnlineStatus?: (accountId: string) => Promise<AccountOnlineStatusResult>
+  setAccountOnlineGuard?: (accountId: string, enabled: boolean) => Promise<{ ok: boolean; preferences: Preferences }>
+  GeneralSettingsExtra: Component | null
+  AccountGuardModal: Component | null
+  AccountContextMenuExtra: Component | null
+  AccountEditExtra: Component | null
 }
 
 export const edition: EditionConfig = {
@@ -91,4 +115,14 @@ export const edition: EditionConfig = {
   RuntimeSetupAction: null,
   RuntimeFooterSection: null,
   MeasureExtra: null,
+  supportsAccountOnlineCheck: false,
+  isAccountOnlineCheckSupported: () => false,
+  isAccountOnlineGuarded: () => false,
+  isAccountOnlineGuardMarked: () => false,
+  isAccountOnlineGuardModeOff: () => true,
+  shouldCheckAccountBeforeLogin: () => ({ shouldCheck: false, explicitMarked: false }),
+  GeneralSettingsExtra: null,
+  AccountGuardModal: null,
+  AccountContextMenuExtra: null,
+  AccountEditExtra: null,
 }

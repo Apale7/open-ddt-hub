@@ -50,6 +50,9 @@ func (h *themeTestHooks) PickTangoConfigFile() (string, error)       { return ""
 func (h *themeTestHooks) SaveErrorLogFile(string) (string, error)    { return "", nil }
 func (h *themeTestHooks) StageScreenLayout() StageLayoutInfo         { return StageLayoutInfo{} }
 func (h *themeTestHooks) RequestCloseWindow()                        {}
+func (h *themeTestHooks) MinimizeToTray()                            {}
+func (h *themeTestHooks) ForceCloseWindow()                          {}
+func (h *themeTestHooks) CancelCloseConfirm()                        {}
 func (h *themeTestHooks) OpenChannelBrowser(ChannelBrowserRequest)   {}
 func (h *themeTestHooks) ReloadChannelBrowser(string, string)        {}
 func (h *themeTestHooks) CloseChannelBrowser(string)                 {}

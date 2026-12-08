@@ -15,9 +15,15 @@ const (
 	HotkeyActionToggleSpeed      uintptr = 2
 	HotkeyActionPrevSession      uintptr = 3
 	HotkeyActionNextSession      uintptr = 4
-	HotkeyActionTogglePowerTable      uintptr = 5
-	HotkeyActionSpeedPreset           uintptr = 6
-	HotkeyActionPlaymodEmergencyReset uintptr = 7
+	HotkeyActionTogglePowerTable        uintptr = 5
+	HotkeyActionSpeedPreset             uintptr = 6
+	HotkeyActionPlaymodEmergencyReset   uintptr = 7
+	HotkeyActionCloseActiveSession      uintptr = 8
+	HotkeyActionReloadActiveSession     uintptr = 9
+	HotkeyActionRestartActiveSession    uintptr = 10
+	HotkeyActionReopenClosedSession     uintptr = 11
+	HotkeyActionToggleMuteActiveSession uintptr = 12
+	HotkeyActionToggleSidebar           uintptr = 13
 
 	CycleSessionNext uintptr = 1
 	CycleSessionPrev uintptr = 2
@@ -25,6 +31,8 @@ const (
 	vkTabKey   uint32 = 0x09
 	vkPriorKey uint32 = 0x21 // PageUp
 	vkNextKey  uint32 = 0x22 // PageDown
+	vkF4Key    uint32 = 0x73 // F4
+	vkF5Key    uint32 = 0x74 // F5
 )
 
 // HotkeyBindings packs user-configurable shortcuts forwarded from DirectNative Flash to the main shell.
@@ -58,6 +66,49 @@ func IsBuiltinCycleSessionKey(vk uint32, ctrlDown, altDown, shiftDown bool) (del
 		if !shiftDown {
 			return -1, true
 		}
+	}
+	return 0, false
+}
+
+// MatchBuiltinBrowserHotkey matches common unconfigurable mainstream browser shortcuts
+// (checked after user-configured hotkeys so custom user bindings always take precedence):
+//   - Ctrl+W / Ctrl+F4       -> close active account session
+//   - Ctrl+Shift+T           -> reopen most recently closed account
+//   - Ctrl+R / F5            -> reload active account session
+//   - Ctrl+Shift+R / Ctrl+F5 -> hard restart active account process
+//   - Ctrl+M                 -> toggle mute on active account
+//   - Ctrl+B                 -> toggle sidebar collapsed state
+func MatchBuiltinBrowserHotkey(vk uint32, ctrlDown, altDown, shiftDown bool) (action uintptr, ok bool) {
+	if altDown {
+		return 0, false
+	}
+	k := vk & 0xFFFF
+	if ctrlDown && !shiftDown {
+		switch k {
+		case 'W', vkF4Key:
+			return HotkeyActionCloseActiveSession, true
+		case 'R':
+			return HotkeyActionReloadActiveSession, true
+		case vkF5Key:
+			return HotkeyActionRestartActiveSession, true
+		case 'M':
+			return HotkeyActionToggleMuteActiveSession, true
+		case 'B':
+			return HotkeyActionToggleSidebar, true
+		}
+		return 0, false
+	}
+	if ctrlDown && shiftDown {
+		switch k {
+		case 'T':
+			return HotkeyActionReopenClosedSession, true
+		case 'R':
+			return HotkeyActionRestartActiveSession, true
+		}
+		return 0, false
+	}
+	if !ctrlDown && !shiftDown && k == vkF5Key {
+		return HotkeyActionReloadActiveSession, true
 	}
 	return 0, false
 }

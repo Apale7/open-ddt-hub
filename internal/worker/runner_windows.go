@@ -439,22 +439,24 @@ func RunWorker(shmName, reportURL, authToken string) int {
 	if payload.InitialSpeed > 0 && initSpeed == 1.0 {
 		initSpeed = flashhost.NormalizeSpeedMultiplier(payload.InitialSpeed)
 	}
+	initPerfTelemetry := fc.PerfTelemetry()
 
 	diaglog.SetBreadcrumb("worker:flash_start")
 	log.Printf("[worker] starting flashhost ocx=%s", filepath.Base(payload.OCXPath))
 	bgPolicy.ResetLoading(time.Now())
 	host, err := flashhost.Start(flashhost.Config{
-		OCXPath:         payload.OCXPath,
-		Title:           "DDT Hub Worker - " + payload.Username,
-		Movie:           targetMovie,
-		FlashVars:       targetFlashVars,
-		BaseURL:         targetBase,
-		WMode:           "Window",
-		Scale:           "ShowAll",
-		Quality:         initQuality,
-		FontEnhance:     &fontEnhance,
-		InitialSpeed:    initSpeed,
-		InitialBgSync:   true,
+		OCXPath:              payload.OCXPath,
+		Title:                "DDT Hub Worker - " + payload.Username,
+		Movie:                targetMovie,
+		FlashVars:            targetFlashVars,
+		BaseURL:              targetBase,
+		WMode:                "Window",
+		Scale:                "ShowAll",
+		Quality:              initQuality,
+		FontEnhance:          &fontEnhance,
+		InitialSpeed:         initSpeed,
+		InitialPerfTelemetry: initPerfTelemetry,
+		InitialBgSync:        true,
 		BGColor:         "000000",
 		Width:           FrameWidth,
 		Height:          FrameHeight,
@@ -512,6 +514,10 @@ func RunWorker(shmName, reportURL, authToken string) int {
 	childHWND := host.FlashChildHWND()
 	fc.SetWorkerHandles(uint32(os.Getpid()), host.HWND(), childHWND)
 
+	perfCol := newWorkerPerfCollector(payload.SessionID, payload.AccountID, reportURL, authToken, httpClient, host)
+	perfCol.SetEnabled(initPerfTelemetry)
+	defer perfCol.Close()
+
 	// Step 5: Event-driven layout, audio, reload, background sync, 1ms timer pacing & live Quality2 loop
 	lastMuted := payload.InitialMuted
 	lastReload := fc.ReloadSeq()
@@ -519,12 +525,25 @@ func RunWorker(shmName, reportURL, authToken string) int {
 	lastFocusSeq := uint32(0)
 	var lastHK flashhost.HotkeyBindings
 	lastSpeedCenti := flashhost.SpeedToCenti(initSpeed)
+	lastPerfTelemetry := initPerfTelemetry
 	const (
 		presentHidden int = iota
 		presentForeground
 		presentParkedBehind
 		presentParkedOffscreen
 	)
+	presentModeName := func(m int) string {
+		switch m {
+		case presentForeground:
+			return "fg"
+		case presentParkedBehind:
+			return "park_behind"
+		case presentParkedOffscreen:
+			return "park_off"
+		default:
+			return "hidden"
+		}
+	}
 	lastSettled := false
 	lastBgSync := true
 	hiddenCompacted := false
@@ -545,7 +564,12 @@ func RunWorker(shmName, reportURL, authToken string) int {
 	var lastMainHWND uintptr
 
 	syncState := func() {
-		now := time.Now()
+		syncStart := time.Now()
+		now := syncStart
+		lastFg := false
+		defer func() {
+			perfCol.UpdateState(lastFg, presentModeName(presentMode), hiddenCompacted, FlashQualityName(lastQuality), time.Since(syncStart).Nanoseconds())
+		}()
 		if childHWND == 0 {
 			if curChild := host.FlashChildHWND(); curChild != 0 {
 				childHWND = curChild
@@ -560,6 +584,12 @@ func RunWorker(shmName, reportURL, authToken string) int {
 		if wantSpeedCenti != lastSpeedCenti {
 			host.SetSpeedMultiplier(flashhost.SpeedFromCenti(wantSpeedCenti))
 			lastSpeedCenti = wantSpeedCenti
+		}
+		wantPerfTelemetry := fc.PerfTelemetry()
+		if wantPerfTelemetry != lastPerfTelemetry {
+			flashhost.SetPerfTelemetryEnabled(wantPerfTelemetry)
+			perfCol.SetEnabled(wantPerfTelemetry)
+			lastPerfTelemetry = wantPerfTelemetry
 		}
 
 		// Sync per-process WASAPI mute state
@@ -597,6 +627,7 @@ func RunWorker(shmName, reportURL, authToken string) int {
 		active := fc.IsActive()
 		focusSeq := fc.FocusSeq()
 		foreground := active && hostVisible
+		lastFg = foreground
 		bgCapture := fc.BackgroundCapture()
 		memTrimmer.OnPresentation(now, foreground, bgCapture, wantSettled)
 		memTrimmer.Tick(now)
@@ -720,7 +751,9 @@ func RunWorker(shmName, reportURL, authToken string) int {
 		PlaymodWorkerReport: pmBridge.OnlineReport(),
 	})
 
-	ticker := time.NewTicker(100 * time.Millisecond)
+	// WmHostSyncLayout wakes syncCh in 0ms on all layout/tab/speed/quality transitions;
+	// keep a gentle 500ms fallback ticker for background memory maintenance and Z-order self-repair.
+	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 
 	for {

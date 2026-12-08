@@ -120,6 +120,7 @@ type ShmHeader struct {
 	BackgroundSyncMode    int32
 	HotkeySpeedPresetMask uint32
 	BackgroundCapture     int32 // 0=off (HideOwned), 1=on (keep WS_VISIBLE behind main shell / off-screen pseudo-minimize)
+	PerfTelemetry         int32 // 0=off (default, zero telemetry overhead), 1=on (opt-in diagnostic sampling)
 }
 
 // FrameChannel is a lock-free 256-byte shared-memory control channel between the main shell and one worker.
@@ -467,4 +468,22 @@ func (c *FrameChannel) BackgroundCapture() bool {
 		return false
 	}
 	return atomic.LoadInt32(&c.hdr.BackgroundCapture) != 0
+}
+
+func (c *FrameChannel) SetPerfTelemetry(enabled bool) {
+	if c == nil || c.hdr == nil {
+		return
+	}
+	var v int32
+	if enabled {
+		v = 1
+	}
+	atomic.StoreInt32(&c.hdr.PerfTelemetry, v)
+}
+
+func (c *FrameChannel) PerfTelemetry() bool {
+	if c == nil || c.hdr == nil {
+		return false
+	}
+	return atomic.LoadInt32(&c.hdr.PerfTelemetry) != 0
 }

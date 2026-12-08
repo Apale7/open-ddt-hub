@@ -64,6 +64,14 @@ export function buildSettingsSearchIndex(opts: {
       keywords: ['窗口', '尺寸', '大小', '分辨率', '缩放', '最大化', '5:3'],
     },
     {
+      id: 'sec-close-action',
+      tab: 'general',
+      tabLabel: '画面与多开',
+      title: '点击右上角关闭按钮时',
+      desc: '设置每次询问、最小化到系统托盘或直接退出程序（防误触）',
+      keywords: ['关闭', '托盘', '系统托盘', '最小化', '退出', '误触', '询问', '不再询问'],
+    },
+    {
       id: 'sec-audio-control',
       tab: 'general',
       tabLabel: '画面与多开',
@@ -116,8 +124,8 @@ export function buildSettingsSearchIndex(opts: {
       title: '直播 / 录屏采集方案与独立「直播画布」',
       desc: liveCaptureDesc,
       keywords: opts.streamer
-        ? ['直播', '录屏', '抖音', '直播伴侣', 'obs', '画布', '窗口采集', '区域采集', '零开销', '上帝视角', '第一视角', 'gpu', '锁定账号', '鼠标', '推流']
-        : ['直播', '录屏', '抖音', '直播伴侣', 'obs', '画布', '窗口采集', '区域采集', '零开销', 'gpu', '锁定账号', '鼠标', '推流'],
+        ? ['直播', '录屏', '抖音', '直播伴侣', 'obs', '画布', '窗口采集', '区域采集', '零开销', '上帝视角', '第一视角', 'gpu', '锁定账号', '鼠标', '推流', 'bitblt', '兼容模式']
+        : ['直播', '录屏', '抖音', '直播伴侣', 'obs', '画布', '窗口采集', '区域采集', '零开销', 'gpu', '锁定账号', '鼠标', '推流', 'bitblt', '兼容模式'],
     },
 
     // --- 界面与模块 (modules) ---
@@ -171,9 +179,9 @@ export function buildSettingsSearchIndex(opts: {
       id: 'sec-diagnostics',
       tab: 'runtime',
       tabLabel: '系统与运维',
-      title: '问题排查与错误日志导出',
-      desc: '导出完整脱敏错误日志 (.txt) 或复制运行环境摘要',
-      keywords: ['日志', '报错', '崩溃', '闪退', '诊断', '排查', '反馈'],
+      title: '问题排查、性能诊断采集与错误日志导出',
+      desc: '按需开启性能诊断采集（默认关闭），导出完整脱敏错误日志 (.txt) 或复制运行环境摘要',
+      keywords: ['日志', '报错', '崩溃', '闪退', '诊断', '排查', '反馈', '性能', '采集', '卡顿', 'cpu', '内存', '帧率'],
     },
     {
       id: 'sec-version-update',

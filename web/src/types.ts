@@ -47,6 +47,7 @@ export interface AccountView {
   has_password: boolean
   has_secondary_password?: boolean
   remark: string
+  role_id?: string
   role_nick?: string
   role_grade?: number
   role_fight_power?: number
@@ -56,12 +57,14 @@ export interface AccountView {
 
 export type FlashQuality = 'low' | 'medium' | 'high' | 'best'
 export type BackgroundSyncMode = 'off' | 'smart' | 'always'
-export type HomeLayout = 'launchpad' | 'sidebar'
 export type SpeedScope = 'all' | 'active'
 export type PowerTableMode = 'dock' | 'float'
 export type PowerTableFloatLayout = 'split' | 'wide'
 
 export type LiveCaptureResolution = '1000x600' | '1250x750' | '1500x900'
+
+export type HomeLayout = 'launchpad' | 'sidebar'
+export type CloseAction = 'ask' | 'tray' | 'exit'
 
 export interface Preferences extends EditionPreferencesFields {
   flash_quality: FlashQuality
@@ -72,6 +75,7 @@ export interface Preferences extends EditionPreferencesFields {
   live_capture_resolution?: LiveCaptureResolution
   live_capture_cursor: boolean
   live_capture_backdrop: boolean
+  live_capture_compat?: boolean
   font_enhance: boolean
   window_preset: string
   window_width: number
@@ -80,6 +84,7 @@ export interface Preferences extends EditionPreferencesFields {
   sidebar_width: number
   sidebar_collapsed: boolean
   home_layout?: HomeLayout
+  close_action?: CloseAction
   active_pane_height: number
   sec_active_open: boolean
   sec_explorer_open: boolean
@@ -111,6 +116,7 @@ export interface Preferences extends EditionPreferencesFields {
   speed_presets: number[]
   speed_preset_hotkeys: boolean
   sec_speed_open: boolean
+  perf_telemetry_enabled: boolean
   hotkey_toggle_speed: string
   hotkey_prev_session: string
   hotkey_next_session: string
@@ -304,6 +310,8 @@ export interface LiveCaptureStatus {
   target_session_id?: string
   target_label?: string
   locked_session_id?: string
+  compat_mode?: boolean
+  compat_override?: boolean
   last_error?: string
 }
 
@@ -394,6 +402,40 @@ export interface TangoImportCommitRequest {
   skip_existing_in_group: boolean
   update_existing_password: boolean
   collapse_imported_groups: boolean
+}
+
+export type AccountOnlineStatusKind =
+  | 'online'
+  | 'offline'
+  | 'ambiguous'
+  | 'not_found'
+  | 'rate_limited'
+  | 'error'
+  | 'unsupported'
+  | 'missing_role_id'
+  | 'local_running'
+
+export interface AccountOnlineStatusResult {
+  account_id?: string
+  server_key?: string
+  area?: string
+  area_name?: string
+  role_id?: string
+  status: AccountOnlineStatusKind
+  online: boolean
+  nick_name?: string
+  grade?: string
+  fight_power?: string
+  consortia_name?: string
+  vip_level?: string
+  gender?: string
+  marriage?: string
+  total?: number
+  returned_count?: number
+  cached?: boolean
+  retry_after_sec?: number
+  message?: string
+  checked_at?: string
 }
 
 export interface TangoImportResult {

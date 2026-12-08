@@ -4,6 +4,7 @@ import App from './App.vue'
 import SettingsWindow from './components/SettingsWindow.vue'
 import PowerTable from './components/PowerTable.vue'
 import LabyrinthPanel from './components/LabyrinthPanel.vue'
+import CloseConfirmWindow from './components/CloseConfirmWindow.vue'
 import { STREAMER_ENABLED, StreamerPlaymodChoiceWindow, StreamerPvpPanel } from './edition/streamer'
 
 const params = new URLSearchParams(window.location.search)
@@ -15,6 +16,8 @@ const RootComponent =
       ? PowerTable
       : view === 'labyrinth'
         ? LabyrinthPanel
+        : view === 'close-confirm'
+          ? CloseConfirmWindow
         : view === 'pvp' && STREAMER_ENABLED
           ? StreamerPvpPanel
           : view === 'playmod-choice' && STREAMER_ENABLED

@@ -11,18 +11,19 @@ func TestWorkerMemoryTrimmerLifecycleAndCooldowns(t *testing.T) {
 	tr := newWorkerMemoryTrimmer()
 	base := time.Date(2026, 12, 7, 22, 0, 0, 0, time.UTC)
 
-	// 1. Settling schedules initial post-boot full trim + follow-up trim once hall SWFs settle.
+	// 1. Settling while hidden schedules initial post-boot full trim + follow-up trim once hall SWFs settle;
+	// foreground settling only uses light compaction so active UI pages never fault back in.
 	tr.OnSettled(base)
 	if got := tr.evaluateLocked(base.Add(memTrimBootDelay - time.Second)); got != memTrimNone {
 		t.Fatalf("expected no trim before boot delay, got %v", got)
 	}
 	if got := tr.evaluateLocked(base.Add(memTrimBootDelay)); got != memTrimFull {
-		t.Fatalf("expected initial post-boot full trim, got %v", got)
+		t.Fatalf("expected initial post-boot full trim while hidden, got %v", got)
 	}
 	// Boot follow-up runs right at memTrimBootFollowupDelay (must clear memTrimFullCooldown).
 	followupAt := base.Add(memTrimBootFollowupDelay)
 	if got := tr.evaluateLocked(followupAt); got != memTrimFull {
-		t.Fatalf("expected post-boot follow-up full trim, got %v", got)
+		t.Fatalf("expected post-boot follow-up full trim while hidden, got %v", got)
 	}
 
 	// 2. Entering battle and moving to background must NEVER trigger full working-set trim mid-battle.
@@ -53,70 +54,39 @@ func TestWorkerMemoryTrimmerLifecycleAndCooldowns(t *testing.T) {
 		t.Fatalf("expected cooldown to suppress rapid re-trim, got %v", got)
 	}
 
-	// 5. Idle hidden background sessions periodically maintain a lean working set when not in battle.
+	// 5. Idle hidden background sessions periodically run light compaction only (no 90s WS page-fault flush).
 	t4 := t2.Add(memTrimPostBattleDelay + memTrimIdleHiddenInterval)
-	if got := tr.evaluateLocked(t4); got != memTrimFull {
-		t.Fatalf("expected periodic idle hidden trim after interval, got %v", got)
+	if got := tr.evaluateLocked(t4); got != memTrimLight {
+		t.Fatalf("expected periodic idle hidden light trim after interval, got %v", got)
 	}
 }
 
-func TestWorkerMemoryTrimmerAdaptiveBgCapAndInstantForegroundRelease(t *testing.T) {
+func TestWorkerMemoryTrimmerForegroundAndPeriodicAvoidPageFaultFlush(t *testing.T) {
 	tr := newWorkerMemoryTrimmer()
-	var lastCap uintptr
-	var releases int
-	var fakeFaults uint32
 	tr.execFn = func(bool) {}
-	tr.setCapFn = func(maxBytes uintptr) bool {
-		lastCap = maxBytes
-		return true
-	}
-	tr.releaseCapFn = func() bool {
-		releases++
-		lastCap = 0
-		return true
-	}
-	tr.readFaultsFn = func() (uint32, bool) {
-		return fakeFaults, true
-	}
 
 	base := time.Date(2026, 12, 7, 23, 0, 0, 0, time.UTC)
-	tr.OnSettled(base)
-	tr.OnPresentation(base, false, false, true)
-
-	// Before memTrimBootCapDelay, cap must NOT activate (loading grace).
-	tr.syncBgWorkingSetCap(base.Add(memTrimBootCapDelay - time.Second))
-	if lastCap != 0 {
-		t.Fatalf("expected no cap during boot grace, got %d", lastCap)
+	// Foreground settle & follow-up must NEVER evict active UI working-set pages.
+	tr.OnPresentation(base, true, false, true)
+	if got := tr.evaluateLocked(base.Add(memTrimBootDelay)); got != memTrimLight {
+		t.Fatalf("expected light trim only for foreground boot settle, got %v", got)
+	}
+	tFollow := base.Add(memTrimBootFollowupDelay)
+	if got := tr.evaluateLocked(tFollow); got != memTrimLight {
+		t.Fatalf("expected light trim only for foreground boot follow-up, got %v", got)
 	}
 
-	// After memTrimBootCapDelay while hidden, normal cap activates cleanly.
-	tCap := base.Add(memTrimBootCapDelay)
-	tr.syncBgWorkingSetCap(tCap)
-	if lastCap != bgWSNormalMaxBytes {
-		t.Fatalf("expected bgWSNormalMaxBytes (%d), got %d", bgWSNormalMaxBytes, lastCap)
+	// Transitioning to hidden + 80x48 stage compaction reclaims cold full-size assets cleanly once.
+	tHide := tFollow.Add(time.Minute)
+	tr.OnPresentation(tHide, false, false, true)
+	tr.OnStageCompacted(tHide)
+	if got := tr.evaluateLocked(tHide.Add(memTrimBackgroundDelay)); got != memTrimFull {
+		t.Fatalf("expected full trim once after 80x48 OnStageCompacted, got %v", got)
 	}
 
-	// Entering battle widens cap automatically to bgWSBattleMaxBytes.
-	tBattle := tCap.Add(time.Second)
-	tr.OnBattleState(tBattle, true)
-	tr.syncBgWorkingSetCap(tBattle)
-	if lastCap != bgWSBattleMaxBytes {
-		t.Fatalf("expected bgWSBattleMaxBytes (%d), got %d", bgWSBattleMaxBytes, lastCap)
-	}
-
-	// Thrash guard: baseline sample then high fault spike (>4000/s) steps cap up by +32MB!
-	fakeFaults = 1000
-	tr.syncBgWorkingSetCap(tBattle.Add(bgWSFaultCheckInterval))
-	fakeFaults = 15000 // +14000 in 2s = 7000/s > 4000/s
-	tr.syncBgWorkingSetCap(tBattle.Add(2 * bgWSFaultCheckInterval))
-	wantStepped := bgWSBattleMaxBytes + bgWSAdaptiveStepBytes
-	if lastCap != wantStepped {
-		t.Fatalf("expected thrash guard step-up to %d, got %d", wantStepped, lastCap)
-	}
-
-	// Switching to foreground releases cap SYNCHRONOUSLY inside OnPresentation!
-	tr.OnPresentation(tBattle.Add(3*bgWSFaultCheckInterval), true, false, true)
-	if lastCap != 0 || releases == 0 {
-		t.Fatalf("expected immediate foreground cap release, lastCap=%d releases=%d", lastCap, releases)
+	// Periodic hidden maintenance stays light-only (zero 90s WS eviction stalls at both 1x and 40x).
+	tMaint := tHide.Add(memTrimBackgroundDelay + memTrimIdleHiddenInterval)
+	if got := tr.evaluateLocked(tMaint); got != memTrimLight {
+		t.Fatalf("expected light periodic hidden maintenance trim, got %v", got)
 	}
 }
