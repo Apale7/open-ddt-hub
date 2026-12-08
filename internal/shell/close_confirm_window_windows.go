@@ -152,6 +152,7 @@ func (w *Window) openCloseConfirmOnUI() {
 		return
 	}
 	w.closeConfirmCr = cr
+	w.applyWebView2ThemeBgOnUI(cr)
 	if settings, err := cr.GetSettings(); err == nil && settings != nil {
 		_ = settings.PutAreDefaultContextMenusEnabled(w.debugUI)
 		_ = settings.PutAreDevToolsEnabled(w.debugUI)
@@ -185,6 +186,19 @@ func closeConfirmWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 	}
 
 	switch m {
+	case wmEraseBkgnd:
+		if w != nil {
+			if handled := w.eraseThemeContainerOnUI(hwnd, wParam, w.closeConfirmCr != nil); handled != 0 {
+				return handled
+			}
+		}
+
+	case wmPaint:
+		if w != nil {
+			w.paintThemeContainerOnUI(hwnd)
+			return 0
+		}
+
 	case wmSize:
 		if w != nil && w.closeConfirmCr != nil {
 			w.closeConfirmCr.Resize()

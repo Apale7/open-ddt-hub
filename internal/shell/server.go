@@ -1304,6 +1304,7 @@ func (s *Server) handleRefreshRuntime(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	st := s.mgr.RefreshRuntime()
+	s.mgr.afterRuntimeRefreshEdition(st)
 	writeJSON(w, http.StatusOK, st)
 }
 

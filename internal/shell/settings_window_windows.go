@@ -213,6 +213,7 @@ func (w *Window) openSettingsOnUI(tab string) {
 		return
 	}
 	w.settingsCr = cr
+	w.applyWebView2ThemeBgOnUI(cr)
 	if settings, err := cr.GetSettings(); err == nil && settings != nil {
 		_ = settings.PutAreDefaultContextMenusEnabled(w.debugUI)
 		_ = settings.PutAreDevToolsEnabled(w.debugUI)
@@ -382,6 +383,19 @@ func settingsWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 			adjustRectForDPI(&rc, style, exStyle, dpi)
 			mmi.PtMinTrackSize.X = rc.Right - rc.Left
 			mmi.PtMinTrackSize.Y = rc.Bottom - rc.Top
+			return 0
+		}
+
+	case wmEraseBkgnd:
+		if w != nil {
+			if handled := w.eraseThemeContainerOnUI(hwnd, wParam, w.settingsCr != nil); handled != 0 {
+				return handled
+			}
+		}
+
+	case wmPaint:
+		if w != nil {
+			w.paintThemeContainerOnUI(hwnd)
 			return 0
 		}
 

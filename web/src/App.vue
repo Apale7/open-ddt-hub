@@ -203,8 +203,19 @@ let confirmTimer: number | undefined
 
 // Responsive width observer for hiding/showing secondary username hints
 const rootWidth = ref(244)
+const immediateCollapsed = ref<boolean | null>(null)
+let immediateCollapsedTimer: number | undefined
 const draggingH = ref(false)
 const localPaneHeight = ref(164)
+
+function syncSidebarCollapsedImmediate(collapsed: boolean) {
+  immediateCollapsed.value = collapsed
+  window.clearTimeout(immediateCollapsedTimer)
+  immediateCollapsedTimer = window.setTimeout(() => {
+    immediateCollapsed.value = null
+    immediateCollapsedTimer = undefined
+  }, 400)
+}
 
 // On-demand local clock (250ms) active ONLY when a background session is awaiting turn action
 const nowMs = ref(Date.now())
@@ -244,6 +255,11 @@ function applyIncomingState(next: AppState) {
     catalogGroups.value = next.groups || []
     catalogAccounts.value = next.accounts || []
     catalogRev.value = next.catalog_rev || 0
+  }
+  if (immediateCollapsed.value !== null && next.preferences?.sidebar_collapsed === immediateCollapsed.value) {
+    immediateCollapsed.value = null
+    window.clearTimeout(immediateCollapsedTimer)
+    immediateCollapsedTimer = undefined
   }
   state.value = next.catalog_unchanged
     ? { ...next, groups: catalogGroups.value, accounts: catalogAccounts.value }
@@ -415,6 +431,8 @@ function onGlobalKeydown(ev: KeyboardEvent) {
 
 onMounted(async () => {
   updateRootWidth()
+  ;(window as Window & { __ddtSyncSidebarCollapsed?: (c: boolean) => void }).__ddtSyncSidebarCollapsed =
+    syncSidebarCollapsedImmediate
   window.addEventListener('resize', updateRootWidth)
   window.addEventListener('click', closeContextMenu)
   window.addEventListener('keydown', onGlobalKeydown)
@@ -438,6 +456,8 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  delete (window as Window & { __ddtSyncSidebarCollapsed?: (c: boolean) => void }).__ddtSyncSidebarCollapsed
+  window.clearTimeout(immediateCollapsedTimer)
   window.removeEventListener('resize', updateRootWidth)
   window.removeEventListener('click', closeContextMenu)
   window.removeEventListener('keydown', onGlobalKeydown)
@@ -500,11 +520,14 @@ async function onCancelThemePreview() {
   }
 }
 
+const isMacOS = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform || navigator.userAgent || '')
 const prefs = computed(() => state.value?.preferences)
 const allWorkbenchModules = computed<WorkbenchModuleDef[]>(() =>
-  resolveAllWorkbenchModules(edition.extraWorkbenchModules, streamerWorkbenchModules)
+  resolveAllWorkbenchModules(edition.extraWorkbenchModules, streamerWorkbenchModules).filter(
+    (m) => !isMacOS || m.id !== 'speed'
+  )
 )
-const showSpeedModule = computed(() => isCoreModuleVisible(prefs.value, 'speed'))
+const showSpeedModule = computed(() => !isMacOS && isCoreModuleVisible(prefs.value, 'speed'))
 const showPowerTableModule = computed(() => isCoreModuleVisible(prefs.value, 'power_table'))
 const showLabyrinthModule = computed(() => isCoreModuleVisible(prefs.value, 'labyrinth'))
 const showFlashQualityModule = computed(() => isCoreModuleVisible(prefs.value, 'flash_quality'))
@@ -520,6 +543,7 @@ const isLaunchpad = computed(() => {
 })
 const isCollapsed = computed(() => {
   if (!state.value || isLaunchpad.value) return false
+  if (immediateCollapsed.value !== null) return immediateCollapsed.value
   return state.value.preferences.sidebar_collapsed || rootWidth.value < 100
 })
 
@@ -1397,9 +1421,12 @@ async function toggleSection(key: 'sec_active_open' | 'sec_explorer_open') {
 
 async function toggleCollapsed() {
   if (!prefs.value) return
+  const next = !isCollapsed.value
+  syncSidebarCollapsedImmediate(next)
   try {
-    await api.updatePreferences({ sidebar_collapsed: !isCollapsed.value })
+    await api.updatePreferences({ sidebar_collapsed: next })
   } catch (e) {
+    immediateCollapsed.value = null
     notify((e as Error).message, true)
   }
 }
@@ -2183,7 +2210,7 @@ async function togglePowerTable() {
 }
 
 const powerTableTitle = computed(() => {
-  const hk = prefs.value?.hotkey_toggle_power_table ? ` (${prefs.value.hotkey_toggle_power_table})` : ''
+  const hk = isMacOS ? ' (⌘P)' : prefs.value?.hotkey_toggle_power_table ? ` (${prefs.value.hotkey_toggle_power_table})` : ''
   const modeLbl = prefs.value?.power_table_mode === 'float' ? '独立置顶浮窗' : '底部贴靠栏'
   return prefs.value?.power_table_enabled
     ? `力度表：已开启 · ${modeLbl}${hk}（点击关闭）`
@@ -2265,7 +2292,7 @@ function openSessionContextMenu(ev: MouseEvent, s: SessionView) {
   ctxMenu.value.visible = false
   footerCtxMenu.value.visible = false
   const menuW = 160
-  const hasLiveAction = s.stage !== 'browser_login' && (state.value?.live_capture?.supported ?? true)
+  const hasLiveAction = !isMacOS && s.stage !== 'browser_login' && (state.value?.live_capture?.supported ?? true)
   const menuH =
     (state.value?.session_order_customized ? 160 : 128) +
     (s.has_secondary_password ? 30 : 0) +
@@ -2585,7 +2612,7 @@ async function openBatchImport(
     server_key: fallbackSrv,
     raw_text: '',
   }
-  batchImportTab.value = initialTab
+  batchImportTab.value = isMacOS && initialTab === 'tango' ? 'text' : initialTab
   tangoBusy.value = false
   drawer.value = 'batch-import'
 }
@@ -3107,18 +3134,28 @@ function stageDotClass(s: SessionView): string {
       <!-- Alert Banners (Missing OCX / Optional Extension Banners) -->
       <div
         v-if="state && !state.runtime.ocx_ready"
-        class="relative z-10 px-4 py-2 bg-[var(--ddt-warn-bg)] border-b border-[var(--ddt-warn-border)] text-[var(--ddt-warn-text)] flex items-center justify-between gap-2 shrink-0"
+        class="relative z-10 px-4 py-2 border-b flex items-center justify-between gap-2 shrink-0"
+        :class="
+          edition.isRuntimeSyncing(state)
+            ? 'bg-[var(--ddt-info-bg)] border-[var(--ddt-info-border)] text-[var(--ddt-info-text)]'
+            : 'bg-[var(--ddt-warn-bg)] border-[var(--ddt-warn-border)] text-[var(--ddt-warn-text)]'
+        "
       >
         <div class="flex items-center gap-2 min-w-0">
-          <Icon name="alert" :size="14" class="text-[var(--ddt-warn-text)]" />
-          <span class="truncate">{{ edition.missingOcxText }}</span>
+          <Icon
+            name="alert"
+            :size="14"
+            :class="edition.isRuntimeSyncing(state) ? 'text-[var(--ddt-info-text)]' : 'text-[var(--ddt-warn-text)]'"
+          />
+          <span class="truncate">{{ edition.getMissingOcxText(state) }}</span>
         </div>
         <button
           type="button"
-          class="px-2.5 py-1 bg-amber-600 hover:bg-amber-700 text-white rounded-[var(--ddt-radius-sm)] shrink-0 cursor-pointer"
+          class="px-2.5 py-1 text-white rounded-[var(--ddt-radius-sm)] shrink-0 cursor-pointer"
+          :class="edition.isRuntimeSyncing(state) ? 'bg-[#0066b8] hover:bg-[#005499]' : 'bg-amber-600 hover:bg-amber-700'"
           @click="openSettings('runtime')"
         >
-          配置运行时
+          {{ edition.isRuntimeSyncing(state) ? '查看状态' : '配置运行时' }}
         </button>
       </div>
 
@@ -3868,7 +3905,7 @@ function stageDotClass(s: SessionView): string {
       <div
         data-ddt-part="sidebar-rail"
         data-ddt-state="collapsed"
-        class="relative z-10 w-full h-full flex flex-col items-center justify-between py-2 px-1"
+        class="relative z-10 w-[54px] shrink-0 h-full flex flex-col items-center justify-between py-2 px-1"
       >
         <div
           data-ddt-guard="scroll"
@@ -4082,17 +4119,27 @@ function stageDotClass(s: SessionView): string {
       <!-- Missing OCX compact alert banner -->
       <div
         v-if="state && !state.runtime.ocx_ready"
-        class="relative z-10 px-2 py-1.5 bg-[var(--ddt-warn-bg)] border-b border-[var(--ddt-warn-border)] text-[var(--ddt-warn-text)] flex items-center justify-between gap-1 shrink-0"
+        class="relative z-10 px-2 py-1.5 border-b flex items-center justify-between gap-1 shrink-0"
+        :class="
+          edition.isRuntimeSyncing(state)
+            ? 'bg-[var(--ddt-info-bg)] border-[var(--ddt-info-border)] text-[var(--ddt-info-text)]'
+            : 'bg-[var(--ddt-warn-bg)] border-[var(--ddt-warn-border)] text-[var(--ddt-warn-text)]'
+        "
       >
         <div class="flex items-center gap-1 min-w-0">
-          <Icon name="alert" :size="13" class="text-[var(--ddt-warn-text)]" />
-          <span class="truncate">Flash 未就绪</span>
+          <Icon
+            name="alert"
+            :size="13"
+            :class="edition.isRuntimeSyncing(state) ? 'text-[var(--ddt-info-text)]' : 'text-[var(--ddt-warn-text)]'"
+          />
+          <span class="truncate">{{ edition.isRuntimeSyncing(state) ? '同步 Flash 19...' : 'Flash 未就绪' }}</span>
         </div>
         <button
-          class="px-1.5 py-0.5 bg-amber-600 hover:bg-amber-700 text-white rounded-[var(--ddt-radius-sm)] shrink-0 cursor-pointer"
+          class="px-1.5 py-0.5 text-white rounded-[var(--ddt-radius-sm)] shrink-0 cursor-pointer"
+          :class="edition.isRuntimeSyncing(state) ? 'bg-[#0066b8] hover:bg-[#005499]' : 'bg-amber-600 hover:bg-amber-700'"
           @click="openSettings('runtime')"
         >
-          导入
+          {{ edition.isRuntimeSyncing(state) ? '查看' : '配置' }}
         </button>
       </div>
 
@@ -5043,7 +5090,7 @@ function stageDotClass(s: SessionView): string {
       @click.stop
     >
       <button
-        v-if="sessCtxMenu.session.stage !== 'browser_login' && (state?.live_capture?.supported ?? true)"
+        v-if="!isMacOS && sessCtxMenu.session.stage !== 'browser_login' && (state?.live_capture?.supported ?? true)"
         type="button"
         class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-2 cursor-pointer"
         @click="onToggleLiveCaptureLock(sessCtxMenu.session)"
@@ -5799,6 +5846,7 @@ function stageDotClass(s: SessionView): string {
                 <span>文本批量</span>
               </button>
               <button
+                v-if="!isMacOS"
                 type="button"
                 class="flex-1 py-1 px-2 rounded-[var(--ddt-radius-sm)] text-[11px] flex items-center justify-center gap-1 cursor-pointer transition whitespace-nowrap"
                 :class="
@@ -5828,7 +5876,7 @@ function stageDotClass(s: SessionView): string {
           </div>
 
           <TangoImportPanel
-            v-if="batchImportTab === 'tango'"
+            v-if="!isMacOS && batchImportTab === 'tango'"
             @close="drawer = 'none'"
             @notify="notify"
             @busy="tangoBusy = $event"

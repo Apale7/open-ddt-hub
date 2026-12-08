@@ -22,13 +22,16 @@ const emit = defineEmits<{
   (e: 'select-tab', tab: string): void
 }>()
 
+const isMacOS = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform || navigator.userAgent || '')
 const prefs = computed(() => props.state?.preferences)
 const homeLayout = computed<'launchpad' | 'sidebar'>(() =>
   prefs.value?.home_layout === 'sidebar' ? 'sidebar' : 'launchpad'
 )
 
 const allModules = computed<WorkbenchModuleDef[]>(() =>
-  resolveAllWorkbenchModules(edition.extraWorkbenchModules, streamerWorkbenchModules)
+  resolveAllWorkbenchModules(edition.extraWorkbenchModules, streamerWorkbenchModules).filter(
+    (m) => !isMacOS || m.id !== 'speed'
+  )
 )
 
 const panelModules = computed(() => allModules.value.filter((m) => m.group === 'panel'))

@@ -1190,7 +1190,7 @@ func paintCanvasStatusCardOnDC(hdc uintptr, cw, ch int, dpi uint32, statusText s
 	title := "直播画布"
 	sub := statusText
 	if sub == "" {
-		sub = "等待游戏画面就绪 · 请在抖音直播伴侣或 OBS 中「窗口采集」此窗口"
+		sub = "等待游戏画面就绪 · 请在抖音直播伴侣「游戏进程」或 OBS（WGC 模式）中采集此窗口"
 	}
 
 	if hFont, _, _ := procCreateFontW.Call(uintptr(int32(titleH)), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, cleartypeQuality, 0, uintptr(unsafe.Pointer(fontFace))); hFont != 0 {

@@ -50,6 +50,9 @@ var (
 	procAdjustWindowRectEx       = modUser32.NewProc("AdjustWindowRectEx")
 	procAdjustWindowRectExForDpi = modUser32.NewProc("AdjustWindowRectExForDpi")
 	procSetWindowPos             = modUser32.NewProc("SetWindowPos")
+	procBeginDeferWindowPos      = modUser32.NewProc("BeginDeferWindowPos")
+	procDeferWindowPos           = modUser32.NewProc("DeferWindowPos")
+	procEndDeferWindowPos        = modUser32.NewProc("EndDeferWindowPos")
 	procGetWindowLongW           = modUser32.NewProc("GetWindowLongW")
 	procLoadCursorW              = modUser32.NewProc("LoadCursorW")
 	procSetCursor                = modUser32.NewProc("SetCursor")
@@ -126,6 +129,7 @@ const (
 	swpNoZOrder        = 0x0004
 	swpNoActivate      = 0x0010
 	swpNoMove          = 0x0002
+	swpNoCopyBits      = 0x0100
 	gwlStyle           = ^uintptr(15)
 	gwlExStyle         = ^uintptr(19)
 	monitorDefaultPrim = 1
@@ -260,8 +264,9 @@ var (
 	sideWndProcCB uintptr
 	sashWndProcCB uintptr
 
-	gWindows sync.Map // hwnd -> *Window
-	gSashes  sync.Map // hwnd -> *Window
+	gWindows        sync.Map // hwnd -> *Window
+	gSideContainers sync.Map // sideHWND -> *Window
+	gSashes         sync.Map // hwnd -> *Window
 	gRunID   atomic.Uintptr
 	gRunFns  sync.Map // id -> func()
 )
@@ -323,14 +328,24 @@ type Window struct {
 	transferringFocus bool
 
 	// Native sash drag state (UI thread only)
-	sashHovered  bool
-	sashDragging bool
-	dragStartX   int32
-	dragStartDIP int
-	nativeTheme  theme.NativeTheme
-	brushIdle    uintptr
-	brushHot     uintptr
-	brushCanvas  uintptr
+	sashHovered    bool
+	sashDragging   bool
+	dragStartX     int32
+	dragStartDIP   int
+	lastSashSync   time.Time
+	hasLaidOut     bool
+	prevSidePx     int
+	prevStageX     int
+	prevStageW     int
+	prevStageH     int
+	prevCollapsed  bool
+	sidebarSeq     atomic.Uint64
+	sidebarSaveMu  sync.Mutex
+	nativeTheme    theme.NativeTheme
+	brushApp       uintptr
+	brushIdle      uintptr
+	brushHot       uintptr
+	brushCanvas    uintptr
 	layoutMu     sync.RWMutex
 	stageX       int
 	stageW       int
@@ -376,10 +391,14 @@ func RunAppWindow(mgr *Manager, uiURL string, debugUI bool) error {
 		w.lastExpandedDIP = 244
 	}
 
+	w.brushApp, _, _ = procCreateSolidBrush.Call(parseHexColorBGR(nativeAppBgHex(initTheme), 0x00F3F3F3))
 	w.brushIdle, _, _ = procCreateSolidBrush.Call(parseHexColorBGR(initTheme.SashColor, 0x00DCDCDC))
 	w.brushHot, _, _ = procCreateSolidBrush.Call(parseHexColorBGR(initTheme.SashHotColor, 0x00B86600))
 	w.brushCanvas, _, _ = procCreateSolidBrush.Call(parseHexColorBGR(initTheme.StageBgColor, 0x00FAFAFA))
 	defer func() {
+		if w.brushApp != 0 {
+			procDeleteObject.Call(w.brushApp)
+		}
 		if w.brushIdle != 0 {
 			procDeleteObject.Call(w.brushIdle)
 		}
@@ -436,11 +455,11 @@ func (w *Window) createWindowsOnUI(prefs account.Preferences) error {
 
 	wcSide := wndClassExW{
 		CbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
-		Style:         csHRedraw | csVRedraw,
+		Style:         0,
 		LpfnWndProc:   sideWndProcCB,
 		HInstance:     hInst,
 		HCursor:       curArrow,
-		HbrBackground: bgLight,
+		HbrBackground: w.brushApp,
 		LpszClassName: clsSide,
 	}
 	procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wcSide)))
@@ -505,6 +524,7 @@ func (w *Window) createWindowsOnUI(prefs account.Preferences) error {
 		return fmt.Errorf("CreateWindowExW(sidebar) failed: %v", errSide)
 	}
 	w.sideHWND = sideHWND
+	gSideContainers.Store(sideHWND, w)
 
 	// 2. Native 5px draggable splitter sash (hidden while in 0-session launchpad mode)
 	sashStyle := uintptr(wsChild | wsClipSiblings)
@@ -547,6 +567,7 @@ func (w *Window) createWindowsOnUI(prefs account.Preferences) error {
 		return fmt.Errorf("WebView2 初始化失败，请确认系统已安装 Microsoft Edge WebView2 Runtime")
 	}
 	w.chromium = cr
+	w.applyWebView2ThemeBgOnUI(cr)
 	if settings, err := cr.GetSettings(); err == nil && settings != nil {
 		_ = settings.PutAreDefaultContextMenusEnabled(w.debugUI)
 		_ = settings.PutAreDevToolsEnabled(w.debugUI)
@@ -609,6 +630,13 @@ func (w *Window) layoutChildrenOnUI() {
 	}
 	stageH := max(60, ch-dockPx)
 
+	prevSidePx := w.prevSidePx
+	prevStageX := w.prevStageX
+	prevStageW := w.prevStageW
+	prevStageH := w.prevStageH
+	prevCollapsed := w.prevCollapsed
+	hadLayout := w.hasLaidOut
+
 	w.layoutMu.Lock()
 	w.stageX = stageX
 	w.stageW = stageW
@@ -619,6 +647,32 @@ func (w *Window) layoutChildrenOnUI() {
 	w.dockH = dockPx
 	w.layoutMu.Unlock()
 
+	w.hasLaidOut = true
+	w.prevSidePx = sidePx
+	w.prevStageX = stageX
+	w.prevStageW = stageW
+	w.prevStageH = stageH
+	w.prevCollapsed = w.collapsed
+
+	collapsedChanged := hadLayout && prevCollapsed != w.collapsed
+	geomChanged := !hadLayout || prevSidePx != sidePx || prevStageX != stageX || prevStageW != stageW || prevStageH != stageH
+	discreteJump := modeChanged || collapsedChanged || (!w.inSizeMove && !w.sashDragging && geomChanged)
+
+	// Push collapsed state directly to Vue BEFORE resizing WebView2 so the rail/sidebar DOM
+	// flips on the same UI turn instead of racing with the async HTTP SSE broadcast.
+	if !wantLaunchpad && collapsedChanged && w.chromium != nil {
+		if w.collapsed {
+			w.chromium.Eval("window.__ddtSyncSidebarCollapsed && window.__ddtSyncSidebarCollapsed(true)")
+		} else {
+			w.chromium.Eval("window.__ddtSyncSidebarCollapsed && window.__ddtSyncSidebarCollapsed(false)")
+		}
+	}
+
+	var copyFlag uintptr
+	if discreteJump {
+		copyFlag = swpNoCopyBits
+	}
+
 	if wantLaunchpad {
 		if w.sashDragging {
 			w.sashDragging = false
@@ -626,16 +680,27 @@ func (w *Window) layoutChildrenOnUI() {
 		}
 		w.sashHovered = false
 		w.hidePowerDockOnUI()
+		hdwp, _, _ := procBeginDeferWindowPos.Call(2)
 		if w.sashHWND != 0 {
 			if vis, _, _ := procIsWindowVisible.Call(w.sashHWND); vis != 0 {
-				procSetWindowPos.Call(
-					w.sashHWND, 0, 0, 0, 0, 0,
-					swpNoMove|swpNoSizeShell|swpNoZOrder|swpNoActivate|swpHideWindowShell,
-				)
+				sashHideFlags := uintptr(swpNoMove | swpNoSizeShell | swpNoZOrder | swpNoActivate | swpHideWindowShell)
+				if hdwp != 0 {
+					hdwp, _, _ = procDeferWindowPos.Call(hdwp, w.sashHWND, 0, 0, 0, 0, 0, sashHideFlags)
+				} else {
+					procSetWindowPos.Call(w.sashHWND, 0, 0, 0, 0, 0, sashHideFlags)
+				}
 			}
 		}
 		if w.sideHWND != 0 {
-			procSetWindowPos.Call(w.sideHWND, 0, 0, 0, uintptr(cw), uintptr(ch), swpNoZOrder|swpNoActivate)
+			sideFlags := uintptr(swpNoZOrder|swpNoActivate) | copyFlag
+			if hdwp != 0 {
+				hdwp, _, _ = procDeferWindowPos.Call(hdwp, w.sideHWND, 0, 0, 0, uintptr(cw), uintptr(ch), sideFlags)
+			} else {
+				procSetWindowPos.Call(w.sideHWND, 0, 0, 0, uintptr(cw), uintptr(ch), sideFlags)
+			}
+		}
+		if hdwp != 0 {
+			procEndDeferWindowPos.Call(hdwp)
 		}
 		if w.chromium != nil {
 			w.chromium.Resize()
@@ -649,30 +714,70 @@ func (w *Window) layoutChildrenOnUI() {
 		return
 	}
 
-	if w.sideHWND != 0 {
-		procSetWindowPos.Call(w.sideHWND, 0, 0, 0, uintptr(sidePx), uintptr(ch), swpNoZOrder|swpNoActivate)
+	var activeBV *channelBrowserView
+	if len(w.browserViews) > 0 && w.activeBrowserSessionID != "" {
+		if bv := w.browserViews[w.activeBrowserSessionID]; bv != nil && !bv.destroyed && bv.hostHWND != 0 {
+			activeBV = bv
+		}
 	}
+
+	// Atomically reposition sideHWND, sashHWND, powerDockHWND, and active channelBrowser in one
+	// Win32 DeferWindowPos transaction so intermediate frames never show detached sash or exposed gaps.
+	hdwp, _, _ := procBeginDeferWindowPos.Call(4)
+	if w.sideHWND != 0 {
+		sideFlags := uintptr(swpNoZOrder|swpNoActivate) | copyFlag
+		if hdwp != 0 {
+			hdwp, _, _ = procDeferWindowPos.Call(hdwp, w.sideHWND, 0, 0, 0, uintptr(sidePx), uintptr(ch), sideFlags)
+		} else {
+			procSetWindowPos.Call(w.sideHWND, 0, 0, 0, uintptr(sidePx), uintptr(ch), sideFlags)
+		}
+	}
+	sashWasHidden := false
 	if w.sashHWND != 0 {
-		sashFlags := uintptr(swpNoZOrder | swpNoActivate)
-		vis, _, _ := procIsWindowVisible.Call(w.sashHWND)
-		if vis == 0 {
+		sashFlags := uintptr(swpNoZOrder|swpNoActivate) | copyFlag
+		if vis, _, _ := procIsWindowVisible.Call(w.sashHWND); vis == 0 {
 			sashFlags |= swpShowWindowShell
+			sashWasHidden = true
 		}
-		procSetWindowPos.Call(w.sashHWND, 0, uintptr(sidePx), 0, uintptr(sashPx), uintptr(ch), sashFlags)
-		if vis == 0 || modeChanged {
-			procInvalidateRect.Call(w.sashHWND, 0, 0)
+		if hdwp != 0 {
+			hdwp, _, _ = procDeferWindowPos.Call(hdwp, w.sashHWND, 0, uintptr(sidePx), 0, uintptr(sashPx), uintptr(ch), sashFlags)
+		} else {
+			procSetWindowPos.Call(w.sashHWND, 0, uintptr(sidePx), 0, uintptr(sashPx), uintptr(ch), sashFlags)
 		}
+	}
+	dockUpdated := false
+	if dockPx > 0 && w.powerDockHWND != 0 {
+		dockFlags := uintptr(swpNoZOrder|swpNoActivate) | copyFlag
+		if vis, _, _ := procIsWindowVisible.Call(w.powerDockHWND); vis == 0 {
+			dockFlags |= swpShowWindowShell
+		}
+		if hdwp != 0 {
+			hdwp, _, _ = procDeferWindowPos.Call(hdwp, w.powerDockHWND, 0, uintptr(stageX), uintptr(stageH), uintptr(stageW), uintptr(dockPx), dockFlags)
+		} else {
+			procSetWindowPos.Call(w.powerDockHWND, 0, uintptr(stageX), uintptr(stageH), uintptr(stageW), uintptr(dockPx), dockFlags)
+		}
+		dockUpdated = true
+	}
+	if activeBV != nil && stageW > 0 && stageH > 0 {
+		bvFlags := uintptr(swpNoZOrder|swpNoActivate|swpShowWindowShell) | copyFlag
+		if hdwp != 0 {
+			hdwp, _, _ = procDeferWindowPos.Call(hdwp, activeBV.hostHWND, 0, uintptr(stageX), 0, uintptr(stageW), uintptr(stageH), bvFlags)
+		} else {
+			procSetWindowPos.Call(activeBV.hostHWND, 0, uintptr(stageX), 0, uintptr(stageW), uintptr(stageH), bvFlags)
+		}
+	}
+	if hdwp != 0 {
+		procEndDeferWindowPos.Call(hdwp)
+	}
+
+	if w.sashHWND != 0 && (sashWasHidden || modeChanged || prevSidePx != sidePx) {
+		procInvalidateRect.Call(w.sashHWND, 0, 0)
 	}
 	if w.chromium != nil {
 		w.chromium.Resize()
 	}
 	if dockPx > 0 {
-		if w.powerDockHWND != 0 {
-			dockFlags := uintptr(swpNoZOrder | swpNoActivate)
-			if vis, _, _ := procIsWindowVisible.Call(w.powerDockHWND); vis == 0 {
-				dockFlags |= swpShowWindowShell
-			}
-			procSetWindowPos.Call(w.powerDockHWND, 0, uintptr(stageX), uintptr(stageH), uintptr(stageW), uintptr(dockPx), dockFlags)
+		if dockUpdated {
 			if w.powerDockCr != nil {
 				_ = w.powerDockCr.Show()
 				w.powerDockCr.Resize()
@@ -685,12 +790,23 @@ func (w *Window) layoutChildrenOnUI() {
 	} else {
 		w.hidePowerDockOnUI()
 	}
-	w.layoutChannelBrowserOnUI()
-	// Always invalidate full right-hand client height (0..ch) so transitioning stageH never leaves ghost ruler pixels!
+	if activeBV != nil {
+		if activeBV.cr != nil {
+			activeBV.cr.Resize()
+		}
+	} else if len(w.browserViews) > 0 {
+		w.syncChannelBrowserVisibilityOnUI()
+	}
+
+	// Always invalidate full right-hand client height (0..ch) so transitioning stageX/stageH never leaves stale pixels,
+	// and synchronously commit WM_PAINT on discrete jumps (e.g. Ctrl+B collapse/expand) before waking workers!
 	stageRC := rect{Left: int32(stageX), Top: 0, Right: int32(cw), Bottom: int32(ch)}
 	procInvalidateRect.Call(w.mainHWND, uintptr(unsafe.Pointer(&stageRC)), 0)
-	if modeChanged {
+	if discreteJump {
 		procUpdateWindow.Call(w.mainHWND)
+		if w.sashHWND != 0 {
+			procUpdateWindow.Call(w.sashHWND)
+		}
 	}
 }
 
@@ -941,10 +1057,38 @@ func (w *Window) dispatchBuiltinBrowserHotkey(action uintptr, hasSess bool) bool
 		if w.launchpadMode {
 			return false
 		}
-		go w.mgr.ToggleSidebarCollapsedHotkey()
+		w.toggleSidebarCollapsedOnUI()
 		return true
 	}
 	return false
+}
+
+func (w *Window) toggleSidebarCollapsedOnUI() {
+	if w == nil || w.mainHWND == 0 || w.closingMain || w.launchpadMode {
+		return
+	}
+	w.collapsed = !w.collapsed
+	if !w.collapsed && w.sidebarDIP < minSidebarDIP {
+		w.sidebarDIP = w.lastExpandedDIP
+	}
+	w.layoutChildrenOnUI()
+	w.syncAnchorOnUI()
+	w.persistSidebarLayoutAsync(w.lastExpandedDIP, w.collapsed)
+}
+
+func (w *Window) persistSidebarLayoutAsync(widthDIP int, collapsed bool) {
+	if w == nil || w.mgr == nil {
+		return
+	}
+	seq := w.sidebarSeq.Add(1)
+	go func() {
+		w.sidebarSaveMu.Lock()
+		defer w.sidebarSaveMu.Unlock()
+		if w.sidebarSeq.Load() != seq {
+			return
+		}
+		_, _ = w.mgr.SetSidebarLayout(widthDIP, collapsed, false)
+	}()
 }
 
 func (w *Window) runOnUI(fn func()) {
@@ -1323,6 +1467,12 @@ func (w *Window) applyNativeThemeOnUI(nt theme.NativeTheme) {
 	}
 	w.nativeTheme = nt
 
+	if nb, _, _ := procCreateSolidBrush.Call(parseHexColorBGR(nativeAppBgHex(nt), 0x00F3F3F3)); nb != 0 {
+		if w.brushApp != 0 {
+			procDeleteObject.Call(w.brushApp)
+		}
+		w.brushApp = nb
+	}
 	if nb, _, _ := procCreateSolidBrush.Call(parseHexColorBGR(nt.SashColor, 0x00DCDCDC)); nb != 0 {
 		if w.brushIdle != 0 {
 			procDeleteObject.Call(w.brushIdle)
@@ -1346,6 +1496,9 @@ func (w *Window) applyNativeThemeOnUI(nt theme.NativeTheme) {
 	if w.settingsHWND != 0 {
 		applyWindowDarkTitlebar(w.settingsHWND, nt.DarkTitlebar)
 	}
+	if w.closeConfirmHWND != 0 {
+		applyWindowDarkTitlebar(w.closeConfirmHWND, nt.DarkTitlebar)
+	}
 	if w.powerFloatHWND != 0 {
 		applyWindowDarkTitlebar(w.powerFloatHWND, nt.DarkTitlebar)
 	}
@@ -1354,6 +1507,13 @@ func (w *Window) applyNativeThemeOnUI(nt theme.NativeTheme) {
 	}
 	w.applyRechargeDarkTitlebarOnUI(nt.DarkTitlebar)
 	w.applyStreamerDarkTitlebarOnUI(nt.DarkTitlebar)
+
+	w.applyWebView2ThemeBgOnUI(w.chromium)
+	w.applyWebView2ThemeBgOnUI(w.settingsCr)
+	w.applyWebView2ThemeBgOnUI(w.closeConfirmCr)
+	w.applyWebView2ThemeBgOnUI(w.powerDockCr)
+	w.applyWebView2ThemeBgOnUI(w.powerFloatCr)
+	w.applyWebView2ThemeBgOnUI(w.labyrinthFloatCr)
 
 	if w.sashHWND != 0 {
 		procInvalidateRect.Call(w.sashHWND, 0, 0)
@@ -1982,9 +2142,81 @@ func (w *Window) persistWindowBoundsOnClose() {
 	})
 }
 
-func sideContainerWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
-	if m == wmEraseBkgnd {
+func nativeAppBgHex(nt theme.NativeTheme) string {
+	stage := strings.TrimSpace(nt.StageBgColor)
+	if nt.DarkTitlebar {
+		if stage != "" {
+			return stage
+		}
+		return "#0D1017"
+	}
+	if stage == "" || strings.EqualFold(stage, "#fafafa") {
+		return "#F3F3F3"
+	}
+	return stage
+}
+
+func (w *Window) applyWebView2ThemeBgOnUI(cr *edge.Chromium) {
+	if w == nil || cr == nil {
+		return
+	}
+	w.applyWebView2BgHexOnUI(cr, nativeAppBgHex(w.nativeTheme))
+}
+
+func (w *Window) applyWebView2BgHexOnUI(cr *edge.Chromium, hexColor string) {
+	if cr == nil {
+		return
+	}
+	ctrl := cr.GetController()
+	if ctrl == nil {
+		return
+	}
+	r, g, b := parseHexRGB(hexColor)
+	wv2SetDefaultBackgroundColor(ctrl, r, g, b)
+}
+
+func (w *Window) eraseThemeContainerOnUI(hwnd, hdc uintptr, hasWebView bool) uintptr {
+	if hasWebView {
 		return 1
+	}
+	if w != nil && w.brushApp != 0 && hdc != 0 {
+		var rc rect
+		procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&rc)))
+		procFillRect.Call(hdc, uintptr(unsafe.Pointer(&rc)), w.brushApp)
+		return 1
+	}
+	return 0
+}
+
+func (w *Window) paintThemeContainerOnUI(hwnd uintptr) {
+	var ps paintStruct
+	hdc, _, _ := procBeginPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
+	if hdc != 0 && w != nil && w.brushApp != 0 {
+		procFillRect.Call(hdc, uintptr(unsafe.Pointer(&ps.RcPaint)), w.brushApp)
+	}
+	procEndPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
+}
+
+func sideContainerWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
+	var w *Window
+	if raw, ok := gSideContainers.Load(hwnd); ok {
+		w = raw.(*Window)
+	}
+	switch m {
+	case wmEraseBkgnd:
+		if w != nil {
+			if handled := w.eraseThemeContainerOnUI(hwnd, wParam, w.chromium != nil); handled != 0 {
+				return handled
+			}
+		}
+		return 1
+	case wmPaint:
+		if w != nil {
+			w.paintThemeContainerOnUI(hwnd)
+			return 0
+		}
+	case wmDestroy:
+		gSideContainers.Delete(hwnd)
 	}
 	r, _, _ := procDefWindowProcW.Call(hwnd, m, wParam, lParam)
 	return r
@@ -2048,12 +2280,13 @@ func sashWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 					w.lastExpandedDIP = clamped
 				}
 				w.layoutChildrenOnUI()
-				w.syncAnchorOnUI()
+				if prevCollapsed != w.collapsed || time.Since(w.lastSashSync) >= 16*time.Millisecond {
+					w.lastSashSync = time.Now()
+					w.syncAnchorOnUI()
+				}
 				if prevCollapsed != w.collapsed {
 					// Immediately inform Vue to flip between 2x2 four-char rail and full explorer
-					go func(wd int, col bool) {
-						_, _ = w.mgr.SetSidebarLayout(wd, col, false)
-					}(w.lastExpandedDIP, w.collapsed)
+					w.persistSidebarLayoutAsync(w.lastExpandedDIP, w.collapsed)
 				}
 			}
 		}
@@ -2088,23 +2321,13 @@ func sashWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 			procReleaseCapture.Call()
 			procInvalidateRect.Call(hwnd, 0, 0)
 			w.syncAnchorOnUI()
-			go func(wd int, col bool) {
-				_, _ = w.mgr.SetSidebarLayout(wd, col, false)
-			}(w.lastExpandedDIP, w.collapsed)
+			w.persistSidebarLayoutAsync(w.lastExpandedDIP, w.collapsed)
 		}
 		return 0
 
 	case wmLButtonDblClk:
 		if w != nil {
-			w.collapsed = !w.collapsed
-			if !w.collapsed && w.sidebarDIP < minSidebarDIP {
-				w.sidebarDIP = w.lastExpandedDIP
-			}
-			w.layoutChildrenOnUI()
-			w.syncAnchorOnUI()
-			go func(wd int, col bool) {
-				_, _ = w.mgr.SetSidebarLayout(wd, col, false)
-			}(w.lastExpandedDIP, w.collapsed)
+			w.toggleSidebarCollapsedOnUI()
 		}
 		return 0
 	}

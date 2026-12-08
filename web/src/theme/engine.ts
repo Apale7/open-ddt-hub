@@ -6,6 +6,7 @@ const RUNTIME_TWEAK_ID = 'ddt-runtime-tweaks'
 let lastLoadedCSSKey = ''
 let cachedUserCSS = ''
 let pendingFetchKey = ''
+let lastRuntimeTweaksKey = ''
 
 const SCALED_SURFACE_VARS = [
   '--ddt-bg-toolbar',
@@ -63,16 +64,26 @@ function applyRuntimeTweaks(state: AppState | null, allowWallpaper: boolean) {
   const inLaunchpad = (state?.sessions?.length ?? 0) === 0
   const hasWallpaper = Boolean(allowWallpaper && wall?.exists && !(scope === 'sidebar' && inLaunchpad))
 
-  document.documentElement.classList.toggle('has-ddt-wallpaper', hasWallpaper)
-
-  if (!hasWallpaper) {
-    tweakEl.textContent = ''
-    return
-  }
-
   const blurPx = Math.max(0, Math.min(24, prefs?.theme_wallpaper_blur ?? 0))
   const dimPct = Math.max(0, Math.min(85, prefs?.theme_wallpaper_dim ?? 25))
   const surfPct = Math.max(35, Math.min(100, prefs?.theme_surface_opacity ?? 86))
+  const tweaksKey = hasWallpaper
+    ? `1|${lastLoadedCSSKey}|${state?.theme?.active_id || 'light'}|${state?.theme?.active_mode || 'light'}|${state?.theme?.revision || 0}|${wall?.version || 1}|${blurPx}|${dimPct}|${surfPct}`
+    : '0'
+
+  if (tweaksKey === lastRuntimeTweaksKey) {
+    return
+  }
+  lastRuntimeTweaksKey = tweaksKey
+
+  document.documentElement.classList.toggle('has-ddt-wallpaper', hasWallpaper)
+
+  if (!hasWallpaper) {
+    if (tweakEl.textContent !== '') {
+      tweakEl.textContent = ''
+    }
+    return
+  }
 
   // Clear previous bg overrides before reading base theme colors so repeated slider moves don't compound alpha!
   tweakEl.textContent = ''

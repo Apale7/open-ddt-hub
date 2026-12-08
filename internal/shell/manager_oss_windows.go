@@ -32,6 +32,15 @@ func (m *Manager) checkLaunchAllowedPro() error {
 	return nil
 }
 
+func (m *Manager) ensureLaunchRuntimeEdition(rt appruntime.Status) (appruntime.Status, error) {
+	if !rt.OCXReady || rt.OCXPath == "" {
+		return rt, errors.New("未检测到可用的 64 位 Flash 运行时，请先安装系统级 Flash 或在设置中导入本地 .ocx 文件")
+	}
+	return rt, nil
+}
+
+func (m *Manager) afterRuntimeRefreshEdition(_ appruntime.Status) {}
+
 func (m *Manager) isAccountOnlineGuardedPro(_ string) bool {
 	return false
 }

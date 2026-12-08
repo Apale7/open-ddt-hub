@@ -4,6 +4,7 @@ import { api } from '../api'
 import { syncAppTheme } from '../theme/engine'
 import Icon from './Icon.vue'
 
+const isMacOS = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform || navigator.userAgent || '')
 const selectedAction = ref<'tray' | 'exit'>('tray')
 const rememberChoice = ref(false)
 const activeCount = ref(0)
@@ -59,10 +60,10 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="h-screen w-screen flex flex-col justify-between bg-[var(--ddt-bg-page)] text-[var(--ddt-text-primary)] p-4 select-none overflow-hidden">
+  <div class="h-screen w-screen flex flex-col justify-between bg-[var(--ddt-bg-app)] text-[var(--ddt-text-primary)] p-4 select-none overflow-hidden">
     <div class="space-y-3">
       <div class="flex items-start gap-2.5">
-        <div class="w-8 h-8 rounded-[var(--ddt-radius-md)] bg-[var(--ddt-accent-bg)] text-[var(--ddt-accent)] flex items-center justify-center shrink-0 mt-0.5">
+        <div class="w-8 h-8 rounded-[var(--ddt-radius-md)] bg-[var(--ddt-accent-soft)] text-[var(--ddt-accent)] flex items-center justify-center shrink-0 mt-0.5">
           <Icon name="close" :size="16" />
         </div>
         <div class="min-w-0">
@@ -85,7 +86,7 @@ onBeforeUnmount(() => {
           class="flex items-start gap-2.5 p-2.5 rounded-[var(--ddt-radius-md)] border cursor-pointer transition"
           :class="
             selectedAction === 'tray'
-              ? 'border-[var(--ddt-accent)] bg-[var(--ddt-accent-bg)]/70'
+              ? 'border-[var(--ddt-accent)] bg-[var(--ddt-accent-soft)]/70'
               : 'border-[var(--ddt-border)] bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)]'
           "
         >
@@ -98,10 +99,10 @@ onBeforeUnmount(() => {
           />
           <div class="min-w-0">
             <div class="text-[12.5px] font-medium text-[var(--ddt-text-primary)]">
-              最小化到系统托盘
+              {{ isMacOS ? '隐藏到后台（程序坞 / 菜单栏）' : '最小化到系统托盘' }}
             </div>
             <div class="text-[11px] text-[var(--ddt-text-muted)] mt-0.5">
-              隐藏主窗口，后台保持所有账号在线，可从右下角托盘图标恢复
+              {{ isMacOS ? '隐藏主窗口，后台保持所有账号在线，可从程序坞或顶部菜单栏图标恢复' : '隐藏主窗口，后台保持所有账号在线，可从右下角托盘图标恢复' }}
             </div>
           </div>
         </label>

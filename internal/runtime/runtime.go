@@ -160,12 +160,14 @@ func Inspect() Status {
 	return InspectWithPreference("")
 }
 
-// InspectWithPreference scans local and system 64-bit Flash ActiveX runtimes and resolves selectedOCX
-// ("" or "auto" selects the top candidate: builtin/local first, then system Flash ActiveX).
+// InspectWithPreference scans local and system 64-bit Flash ActiveX runtimes and resolves selectedOCX.
+// Explicit user selections are always honored when present; in automatic mode ("auto" / ""),
+// managed-builtin editions exclusively select the built-in 19.0.0.162 runtime rather than silently
+// falling back to system Flash, whereas non-managed editions prefer local imports then system Flash.
 func InspectWithPreference(selectedOCX string) Status {
 	dataDir, portable := ResolveDataDir()
 	roots := candidateRoots(dataDir)
-	return inspectWithOptions(dataDir, portable, roots, hasBundledOCX(), discoverSystemOCXCandidates(), selectedOCX)
+	return inspectWithPolicy(dataDir, portable, roots, hasBundledOCX(), managedBuiltinRuntime(), discoverSystemOCXCandidates(), selectedOCX)
 }
 
 func inspectWithOptions(
@@ -173,6 +175,18 @@ func inspectWithOptions(
 	portable bool,
 	roots []string,
 	bundled bool,
+	sysCandidates []OCXCandidate,
+	selectedOCX string,
+) Status {
+	return inspectWithPolicy(dataDir, portable, roots, bundled, false, sysCandidates, selectedOCX)
+}
+
+func inspectWithPolicy(
+	dataDir string,
+	portable bool,
+	roots []string,
+	bundled bool,
+	managedBuiltin bool,
 	sysCandidates []OCXCandidate,
 	selectedOCX string,
 ) Status {
@@ -186,9 +200,9 @@ func inspectWithOptions(
 	}
 
 	seen := make(map[string]bool)
-	localCandidates := discoverLocalOCXCandidates(roots, bundled, seen, ValidateOCXFile)
+	localCandidates := discoverLocalOCXCandidates(roots, bundled || managedBuiltin, seen, ValidateOCXFile)
 	for _, c := range localCandidates {
-		if c.Source == "builtin" || strings.EqualFold(filepath.Base(c.Path), ExpectedOCXFileName) {
+		if isBuiltinOCXCandidate(c) {
 			st.HasBuiltinOCX = true
 		}
 		st.Candidates = append(st.Candidates, c)
@@ -224,6 +238,19 @@ func inspectWithOptions(
 		}
 	}
 
+	if managedBuiltin {
+		for _, c := range st.Candidates {
+			if isBuiltinOCXCandidate(c) {
+				st.OCXReady = true
+				st.OCXPath = c.Path
+				st.OCXSource = c.Source
+				st.OCXVersion = c.Version
+				return st
+			}
+		}
+		return st
+	}
+
 	if len(st.Candidates) > 0 {
 		top := st.Candidates[0]
 		st.OCXReady = true
@@ -232,6 +259,10 @@ func inspectWithOptions(
 		st.OCXVersion = top.Version
 	}
 	return st
+}
+
+func isBuiltinOCXCandidate(c OCXCandidate) bool {
+	return c.Source == "builtin" || strings.EqualFold(filepath.Base(c.Path), ExpectedOCXFileName)
 }
 
 func discoverLocalOCXCandidates(roots []string, bundled bool, seen map[string]bool, validator func(string) error) []OCXCandidate {

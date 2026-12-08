@@ -203,6 +203,7 @@ func (w *Window) syncPowerDockOnUI() {
 	}
 	w.powerDockHWND = hwnd
 	w.powerDockCr = cr
+	w.applyWebView2ThemeBgOnUI(cr)
 	_ = cr.Show()
 	cr.Resize()
 	cr.Navigate(buildPowerTableURL(w.uiURL, "dock"))
@@ -327,6 +328,7 @@ func (w *Window) syncPowerFloatOnUI() {
 		}
 		w.powerFloatHWND = hwnd
 		w.powerFloatCr = cr
+		w.applyWebView2ThemeBgOnUI(cr)
 		_ = cr.Show()
 		cr.Resize()
 		cr.Navigate(buildPowerTableURL(w.uiURL, "float"))
@@ -520,9 +522,15 @@ func powerDockWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 
 	switch m {
 	case wmEraseBkgnd:
-		// Only suppress erase once WebView2 controller is attached; while initializing, paint clean class brush!
-		if w != nil && w.powerDockCr != nil {
-			return 1
+		if w != nil {
+			if handled := w.eraseThemeContainerOnUI(hwnd, wParam, w.powerDockCr != nil); handled != 0 {
+				return handled
+			}
+		}
+	case wmPaint:
+		if w != nil {
+			w.paintThemeContainerOnUI(hwnd)
+			return 0
 		}
 	case wmSize:
 		if w != nil && w.powerDockCr != nil {
@@ -566,8 +574,16 @@ func powerFloatWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 		}
 
 	case wmEraseBkgnd:
-		if w != nil && w.powerFloatCr != nil {
-			return 1
+		if w != nil {
+			if handled := w.eraseThemeContainerOnUI(hwnd, wParam, w.powerFloatCr != nil); handled != 0 {
+				return handled
+			}
+		}
+
+	case wmPaint:
+		if w != nil {
+			w.paintThemeContainerOnUI(hwnd)
+			return 0
 		}
 
 	case wmSize:

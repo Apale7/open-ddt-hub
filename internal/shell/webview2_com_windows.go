@@ -30,6 +30,9 @@ const (
 	vtblControllerClose           = 24
 	vtblControllerGetCoreWebView2 = 25
 
+	// ICoreWebView2Controller2 (IID {C979903E-D4CA-4228-92EB-47EE3FA96EAB})
+	vtblController2PutDefaultBackgroundColor = 27
+
 	// ICoreWebView2 (matching edge/corewebview2.go)
 	vtblWebViewNavigate              = 5
 	vtblWebViewAddNewWindowRequested = 44
@@ -80,7 +83,10 @@ const (
 	vtblCookiePutIsSecure    = 15
 )
 
-var iidICoreWebView2_2 = edge.NewGUID("{9E8F0CF8-E670-4B5E-B2BC-73E061E3184C}")
+var (
+	iidICoreWebView2_2          = edge.NewGUID("{9E8F0CF8-E670-4B5E-B2BC-73E061E3184C}")
+	iidICoreWebView2Controller2 = edge.NewGUID("{C979903E-D4CA-4228-92EB-47EE3FA96EAB}")
+)
 
 // wv2CookieEntry represents a single cookie retrieved from WebView2's ICoreWebView2CookieManager (including HttpOnly).
 type wv2CookieEntry struct {
@@ -229,6 +235,29 @@ func wv2CloseController(ctrl *edge.ICoreWebView2Controller) {
 	}
 	obj := uintptr(unsafe.Pointer(ctrl))
 	_, _, _ = syscall.SyscallN(comVtblFn(obj, vtblControllerClose), obj)
+}
+
+// wv2SetDefaultBackgroundColor sets ICoreWebView2Controller2::DefaultBackgroundColor to an
+// opaque theme-matched RGB color so cold opens, mode transitions, and resizes never flash white.
+func wv2SetDefaultBackgroundColor(ctrl *edge.ICoreWebView2Controller, r, g, b uint8) {
+	if ctrl == nil || iidICoreWebView2Controller2 == nil {
+		return
+	}
+	obj := uintptr(unsafe.Pointer(ctrl))
+	var ctrl2 uintptr
+	hr, _, _ := syscall.SyscallN(
+		comVtblFn(obj, vtblIUnknownQueryInterface),
+		obj,
+		uintptr(unsafe.Pointer(iidICoreWebView2Controller2)),
+		uintptr(unsafe.Pointer(&ctrl2)),
+	)
+	if int32(hr) < 0 || ctrl2 == 0 {
+		return
+	}
+	defer comRelease(ctrl2)
+	c := edge.COREWEBVIEW2_COLOR{A: 255, R: r, G: g, B: b}
+	col := *(*uint32)(unsafe.Pointer(&c))
+	_, _, _ = syscall.SyscallN(comVtblFn(ctrl2, vtblController2PutDefaultBackgroundColor), ctrl2, uintptr(col))
 }
 
 // wv2GetCoreWebView2 extracts an AddRef'd ICoreWebView2* from ICoreWebView2Controller.

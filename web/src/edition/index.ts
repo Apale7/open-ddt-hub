@@ -16,6 +16,9 @@ export interface EditionConfig {
   missingOcxText: string
   runtimeSubtitle: string
   runtimeAutoOptionLabel: string
+  isRuntimeSyncing: (state: AppState | null) => boolean
+  getMissingOcxText: (state: AppState | null) => string
+  getRuntimeNotice: (state: AppState | null) => { tone: 'info' | 'warn'; text: string } | null
   extraDrawerTitle: string
   extraSettingsTabs: Array<{ key: string; label: string; icon: 'monitor' | 'grid' | 'ruler' | 'keyboard' | 'crown' | 'folder-open'; insertBefore?: string }>
   extraSettingsSearchEntries: SettingsSearchEntry[]
@@ -58,6 +61,15 @@ export const edition: EditionConfig = {
   missingOcxText: '尚未检测到可用的 64 位 Flash 运行时，启动游戏前请先安装系统版 Flash 或在设置中导入本地 .ocx 文件。',
   runtimeSubtitle: '运行数据保存位置、Flash 缓存及本地 / 系统级 Flash 切换',
   runtimeAutoOptionLabel: '自动选择（优先本地导入，默认复用系统 Flash）',
+  isRuntimeSyncing: () => false,
+  getMissingOcxText: () => edition.missingOcxText,
+  getRuntimeNotice: (state: AppState | null) =>
+    state?.runtime.ocx_source === 'system'
+      ? {
+          tone: 'info',
+          text: '当前正在使用本机系统级 Flash。若进服画面只显示感叹号图标，说明系统安装的是已停更的海外旧版，请更换国内维护版或导入其他本地 Flash 控件。',
+        }
+      : null,
   extraDrawerTitle: '',
   extraSettingsTabs: [],
   extraSettingsSearchEntries: [],

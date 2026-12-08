@@ -290,9 +290,13 @@ func (m *Manager) BuildDiagnosticsText() string {
 		for _, c := range st.Runtime.Candidates {
 			candParts = append(candParts, fmt.Sprintf("%s(v%s)", c.Source, c.Version))
 		}
+		selDesc := sanitizeDiagText(st.Runtime.SelectedOCX)
+		if selDesc != "" && !strings.EqualFold(selDesc, "auto") {
+			selDesc = "手动(" + selDesc + ")"
+		}
 		fmt.Fprintf(&b, "候选OCX(%d): %s | 配置选择: %s | 内置包: %s\n",
 			len(st.Runtime.Candidates), strings.Join(candParts, ", "),
-			sanitizeDiagText(st.Runtime.SelectedOCX), boolCN(st.Runtime.BundledOCX))
+			selDesc, boolCN(st.Runtime.BundledOCX))
 	}
 	liveBackend := st.LiveCapture.Backend
 	if liveBackend == "" {

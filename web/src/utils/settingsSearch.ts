@@ -12,6 +12,7 @@ export interface SettingsSearchEntry {
 export function buildSettingsSearchIndex(opts: {
   streamer: boolean
   hasProCapture: boolean
+  isMacOS?: boolean
   streamerEntries?: SettingsSearchEntry[]
   extraEntries?: SettingsSearchEntry[]
 }): SettingsSearchEntry[] {
@@ -207,6 +208,36 @@ export function buildSettingsSearchIndex(opts: {
 
   if (opts.extraEntries?.length) {
     items.push(...opts.extraEntries)
+  }
+
+  if (opts.isMacOS) {
+    const macExcluded = new Set(['sec-bg-capture', 'sec-live-capture', 'sec-hotkeys-custom'])
+    return items
+      .filter((it) => !macExcluded.has(it.id))
+      .map((it) => {
+        if (it.id === 'sec-font-enhance') {
+          return {
+            ...it,
+            desc: '在苹方-简高清抗锯齿字体与 Flash 默认字体之间切换',
+            keywords: ['字体', '苹方', 'pingfang', '模糊', '发虚', '抗锯齿'],
+          }
+        }
+        if (it.id === 'sec-close-action') {
+          return {
+            ...it,
+            title: '点击左上角关闭按钮时',
+            desc: '设置每次询问、隐藏到后台（程序坞/菜单栏恢复）或直接退出程序',
+          }
+        }
+        if (it.id === 'sec-flash-runtime') {
+          return {
+            ...it,
+            title: 'Flash 本地缓存清理与内置运行时',
+            desc: '清理 Flash 本地存储缓存（解决白屏或资源卡加载），查看内置纯净版 Flash 状态',
+          }
+        }
+        return it
+      })
   }
 
   return items

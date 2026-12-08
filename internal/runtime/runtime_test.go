@@ -135,3 +135,76 @@ func TestRuntimeSelectionPriorityAndSystemFallback(t *testing.T) {
 		t.Fatalf("expected stale explicit path to fall back to auto top candidate, got %+v", stMissingSel)
 	}
 }
+
+func TestManagedBuiltinRuntimePolicy(t *testing.T) {
+	tmp := t.TempDir()
+	winDir := os.Getenv("SystemRoot")
+	if runtime.GOOS != "windows" || winDir == "" {
+		t.Skip("uses Windows SystemRoot")
+	}
+	sysCand := OCXCandidate{
+		ID:      "system:flash34",
+		Source:  "system",
+		Label:   "系统级 Flash 34.0.0.384（系统默认）",
+		Path:    filepath.Join(winDir, "System32", "ole32.dll"),
+		Version: "34.0.0.384",
+	}
+
+	// 1. Pro/managed-builtin edition in auto mode must NOT silently fall back to system Flash 34 when builtin 19 is missing.
+	stMissing := inspectWithPolicy(tmp, false, []string{tmp}, false, true, []OCXCandidate{sysCand}, "")
+	if stMissing.OCXReady || stMissing.OCXPath != "" || stMissing.OCXSource != "" {
+		t.Fatalf("expected auto mode in managed-builtin edition not to fall back to system Flash, got %+v", stMissing)
+	}
+	if !stMissing.HasSystemOCX || stMissing.HasBuiltinOCX || len(stMissing.Candidates) != 1 || stMissing.SelectedOCX != "auto" {
+		t.Fatalf("expected system Flash listed as candidate while builtin missing, got %+v", stMissing)
+	}
+
+	// 2. Explicit manual user selection of system Flash 34 MUST still be honored.
+	stManualSys := inspectWithPolicy(tmp, false, []string{tmp}, false, true, []OCXCandidate{sysCand}, sysCand.Path)
+	if !stManualSys.OCXReady || stManualSys.OCXSource != "system" || stManualSys.OCXPath != sysCand.Path || stManualSys.SelectedOCX != sysCand.Path {
+		t.Fatalf("expected explicit manual system Flash selection to be respected, got %+v", stManualSys)
+	}
+
+	// 3. Even when a custom local OCX exists, auto mode stays strict on builtin 19 while manual selection of custom OCX works.
+	localDir := filepath.Join(tmp, "runtime", "flash")
+	if err := os.MkdirAll(localDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	shellBytes, err := os.ReadFile(filepath.Join(winDir, "System32", "shell32.dll"))
+	if err != nil {
+		t.Skipf("unable to read shell32.dll: %v", err)
+	}
+	customOCX := filepath.Join(localDir, "Flash64_32_0_0_465.ocx")
+	if err := os.WriteFile(customOCX, shellBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stAutoCustomOnly := inspectWithPolicy(tmp, false, []string{tmp}, false, true, []OCXCandidate{sysCand}, "")
+	if stAutoCustomOnly.OCXReady {
+		t.Fatalf("expected managed-builtin auto mode not to auto-pick non-builtin local OCX, got %+v", stAutoCustomOnly)
+	}
+	stManualCustom := inspectWithPolicy(tmp, false, []string{tmp}, false, true, []OCXCandidate{sysCand}, customOCX)
+	if !stManualCustom.OCXReady || stManualCustom.OCXPath != customOCX || stManualCustom.SelectedOCX != customOCX {
+		t.Fatalf("expected explicit manual custom local OCX selection to work, got %+v", stManualCustom)
+	}
+
+	// 4. Once builtin 19 is present (even on a post-update lite EXE with bundled=false), auto mode selects it cleanly.
+	builtinOCX := filepath.Join(localDir, ExpectedOCXFileName)
+	if err := os.WriteFile(builtinOCX, shellBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stAutoReady := inspectWithPolicy(tmp, false, []string{tmp}, false, true, []OCXCandidate{sysCand}, "")
+	if !stAutoReady.OCXReady || !stAutoReady.HasBuiltinOCX || stAutoReady.OCXPath != builtinOCX || stAutoReady.SelectedOCX != "auto" {
+		t.Fatalf("expected auto mode to select builtin 19 once present, got %+v", stAutoReady)
+	}
+
+	// 5. With builtin 19 present, an explicit manual switch to system Flash 34 is still respected,
+	//    while a stale/deleted manual path safely falls back to builtin 19.
+	stManualWithBuiltin := inspectWithPolicy(tmp, false, []string{tmp}, false, true, []OCXCandidate{sysCand}, sysCand.Path)
+	if !stManualWithBuiltin.OCXReady || stManualWithBuiltin.OCXSource != "system" || !stManualWithBuiltin.HasBuiltinOCX {
+		t.Fatalf("expected manual system Flash override respected even when builtin 19 exists, got %+v", stManualWithBuiltin)
+	}
+	stStaleManual := inspectWithPolicy(tmp, false, []string{tmp}, false, true, []OCXCandidate{sysCand}, `C:\nonexistent\deleted.ocx`)
+	if !stStaleManual.OCXReady || stStaleManual.OCXPath != builtinOCX || stStaleManual.SelectedOCX != "auto" {
+		t.Fatalf("expected stale manual selection to fall back to builtin 19, got %+v", stStaleManual)
+	}
+}

@@ -33,6 +33,8 @@ interface NavGroup {
   items: NavItem[]
 }
 
+const isMacOS = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform || navigator.userAgent || '')
+
 const NAV_GROUPS = computed<NavGroup[]>(() => {
   const streamingItem: NavItem = {
     key: 'streaming',
@@ -45,7 +47,15 @@ const NAV_GROUPS = computed<NavGroup[]>(() => {
     label: t.label,
     icon: t.icon,
   }))
-  return [
+  const extGroupItems = isMacOS ? extraItems : [streamingItem, ...extraItems]
+  const uiGroupItems: NavItem[] = [
+    { key: 'modules', label: '界面与模块', icon: 'grid' },
+    { key: 'appearance', label: '外观与主题', icon: 'palette' },
+  ]
+  if (!isMacOS) {
+    uiGroupItems.push({ key: 'hotkeys', label: '快捷键', icon: 'keyboard' })
+  }
+  const groups: NavGroup[] = [
     {
       title: '游戏与实战',
       items: [
@@ -53,23 +63,24 @@ const NAV_GROUPS = computed<NavGroup[]>(() => {
         { key: 'measure', label: '实战辅助', icon: 'ruler' },
       ],
     },
-    {
-      title: '直播与扩展',
-      items: [streamingItem, ...extraItems],
-    },
+  ]
+  if (extGroupItems.length > 0) {
+    groups.push({
+      title: isMacOS ? '扩展服务' : '直播与扩展',
+      items: extGroupItems,
+    })
+  }
+  groups.push(
     {
       title: '界面与操作',
-      items: [
-        { key: 'modules', label: '界面与模块', icon: 'grid' },
-        { key: 'appearance', label: '外观与主题', icon: 'palette' },
-        { key: 'hotkeys', label: '快捷键', icon: 'keyboard' },
-      ],
+      items: uiGroupItems,
     },
     {
       title: '系统',
       items: [{ key: 'runtime', label: '系统与运维', icon: 'folder-open' }],
-    },
-  ]
+    }
+  )
+  return groups
 })
 
 const VALID_TABS = computed(() => NAV_GROUPS.value.flatMap((g) => g.items.map((i) => i.key)))
@@ -83,8 +94,9 @@ let highlightTimer: number | undefined
 const SEARCH_INDEX = computed(() =>
   buildSettingsSearchIndex({
     streamer: STREAMER_ENABLED,
-    hasProCapture: Boolean(edition.MeasureExtra),
-    streamerEntries: streamerSettingsSearchEntries,
+    hasProCapture: !isMacOS && Boolean(edition.MeasureExtra),
+    isMacOS,
+    streamerEntries: isMacOS ? [] : streamerSettingsSearchEntries,
     extraEntries: edition.extraSettingsSearchEntries,
   })
 )
@@ -346,7 +358,15 @@ async function setFontEnhance(enabled: boolean) {
     if ((state.value?.sessions.length || 0) > 0) {
       fontChangedWhileOnline.value = true
     }
-    notify(enabled ? '已切换为优化字体（新开或重启生效）' : '已切换为原生宋体（新开或重启生效）')
+    notify(
+      enabled
+        ? isMacOS
+          ? '已切换为苹方高清字体（新开或重启生效）'
+          : '已切换为优化字体（新开或重启生效）'
+        : isMacOS
+          ? '已切换为原生默认字体（新开或重启生效）'
+          : '已切换为原生宋体（新开或重启生效）'
+    )
   } catch (e) {
     notify((e as Error).message, true)
   }
@@ -572,7 +592,9 @@ async function onRefreshRuntime() {
 
 const ocxSourceBadge = computed(() => {
   const rt = state.value?.runtime
-  if (!rt?.ocx_ready) return '未就绪'
+  if (!rt?.ocx_ready) {
+    return edition.isRuntimeSyncing(state.value) ? '正在同步 19.0.0.162...' : '未就绪'
+  }
   const verSuffix = rt.ocx_version ? ` · ${rt.ocx_version}` : ''
   switch (rt.ocx_source) {
     case 'builtin':
@@ -583,6 +605,14 @@ const ocxSourceBadge = computed(() => {
       return `已就绪 · 本地导入版${verSuffix}`
   }
 })
+
+const runtimeNotice = computed(() => edition.getRuntimeNotice(state.value))
+
+function onRuntimeSwitched() {
+  if ((state.value?.sessions.length || 0) > 0) {
+    runtimeChangedWhileOnline.value = true
+  }
+}
 
 async function onOpenDataDir() {
   try {
@@ -757,9 +787,11 @@ async function onExportErrorLog() {
               {{
                 searchResults.length > 0
                   ? `共命中 ${searchResults.length} 项设置，点击直接跳转定位（按 Enter 直达首项）`
-                  : STREAMER_ENABLED
-                    ? '未找到匹配的设置项，试试搜索：直播、海克斯、上帝视角、防降帧、字体、辅助线、力度、快捷键、日志'
-                    : '未找到匹配的设置项，试试搜索：直播、防降帧、字体、辅助线、力度、快捷键、日志'
+                  : isMacOS
+                    ? '未找到匹配的设置项，试试搜索：防降帧、字体、辅助线、力度、主题、缓存、日志'
+                    : STREAMER_ENABLED
+                      ? '未找到匹配的设置项，试试搜索：直播、海克斯、上帝视角、防降帧、字体、辅助线、力度、快捷键、日志'
+                      : '未找到匹配的设置项，试试搜索：直播、防降帧、字体、辅助线、力度、快捷键、日志'
               }}
             </p>
           </div>
@@ -870,8 +902,8 @@ async function onExportErrorLog() {
           </p>
         </section>
 
-        <!-- Background Capture / Keep-Alive (Live Hot-Switch) -->
-        <section id="sec-bg-capture" class="space-y-2 pb-4 border-b border-[var(--ddt-border)]">
+        <!-- Background Capture / Keep-Alive (Live Hot-Switch, Windows only) -->
+        <section v-if="!isMacOS" id="sec-bg-capture" class="space-y-2 pb-4 border-b border-[var(--ddt-border)]">
           <label
             class="flex items-center justify-between gap-3 cursor-pointer"
             title="开启后后台与最小化账号会持续渲染画面，将增加 CPU/GPU 性能损耗与功耗，如无必要请勿开启。"
@@ -923,7 +955,9 @@ async function onExportErrorLog() {
                 <span>优化字体（推荐）</span>
                 <Icon v-if="prefs?.font_enhance ?? true" name="check" :size="13" class="text-[var(--ddt-accent)]" />
               </div>
-              <div class="text-[11px] text-[var(--ddt-text-muted)] mt-0.5">微软雅黑 UI 平滑抗锯齿，文字清晰</div>
+              <div class="text-[11px] text-[var(--ddt-text-muted)] mt-0.5">
+                {{ isMacOS ? '苹方-简 (PingFang SC) 平滑抗锯齿，Retina 文字清晰' : '微软雅黑 UI 平滑抗锯齿，文字清晰' }}
+              </div>
             </button>
 
             <button
@@ -940,7 +974,9 @@ async function onExportErrorLog() {
                 <span>原生字体</span>
                 <Icon v-if="!(prefs?.font_enhance ?? true)" name="check" :size="13" class="text-[var(--ddt-accent)]" />
               </div>
-              <div class="text-[11px] text-[var(--ddt-text-muted)] mt-0.5">保持原始点阵宋体，兼容图色脚本</div>
+              <div class="text-[11px] text-[var(--ddt-text-muted)] mt-0.5">
+                {{ isMacOS ? '保持 Flash 默认原始字体渲染' : '保持原始点阵宋体，兼容图色脚本' }}
+              </div>
             </button>
           </div>
           <div class="flex items-center justify-between gap-2">
@@ -987,14 +1023,16 @@ async function onExportErrorLog() {
 
           <div id="sec-close-action" class="pt-3 border-t border-[var(--ddt-border)] space-y-2">
             <div>
-              <div class="font-medium text-[var(--ddt-text-primary)]">点击右上角关闭按钮时</div>
-              <div class="text-[11px] text-[var(--ddt-text-muted)]">防止误触关闭游戏，可设为每次询问或直接最小化到右下角系统托盘</div>
+              <div class="font-medium text-[var(--ddt-text-primary)]">{{ isMacOS ? '点击左上角关闭按钮时' : '点击右上角关闭按钮时' }}</div>
+              <div class="text-[11px] text-[var(--ddt-text-muted)]">
+                {{ isMacOS ? '防止误触关闭游戏，可设为每次询问或隐藏到后台（程序坞/菜单栏恢复）' : '防止误触关闭游戏，可设为每次询问或直接最小化到右下角系统托盘' }}
+              </div>
             </div>
             <div class="grid grid-cols-3 gap-1.5">
               <button
                 v-for="opt in [
                   { key: 'ask', label: '每次询问', sub: '弹窗确认并可勾选不再询问' },
-                  { key: 'tray', label: '最小化到托盘', sub: '隐藏窗口，账号后台保持在线' },
+                  { key: 'tray', label: isMacOS ? '隐藏到后台' : '最小化到托盘', sub: '隐藏窗口，账号后台保持在线' },
                   { key: 'exit', label: '直接退出程序', sub: '关闭全部账号并退出' },
                 ]"
                 :key="opt.key"
@@ -1154,7 +1192,7 @@ async function onExportErrorLog() {
               {{
                 STREAMER_ENABLED
                   ? '集中管理单机海克斯与 AI 玩法、抖音伴侣 / OBS 直播画布采集及 PVP 赛事战报 HUD'
-                  : '在后台维护固定 5:3 纯净「直播画布」窗口，稳定对接抖音直播伴侣与 OBS 窗口采集'
+                  : '在后台维护固定 5:3 纯净「直播画布」窗口，稳定对接抖音直播伴侣与 OBS 采集'
               }}
             </p>
           </div>
@@ -1253,7 +1291,7 @@ async function onExportErrorLog() {
           >
             <div>
               <div class="flex items-center gap-1.5 flex-wrap">
-                <span class="font-medium text-[var(--ddt-text-primary)]">独立「直播画布」窗口采集（抖音伴侣 / OBS）</span>
+                <span class="font-medium text-[var(--ddt-text-primary)]">独立「直播画布」采集（抖音伴侣 / OBS）</span>
                 <span
                   v-if="liveCapture && !liveCapture.supported"
                   class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] text-[10px] font-normal bg-[var(--ddt-bg-subtle)] text-[var(--ddt-text-muted)]"
@@ -1293,7 +1331,7 @@ async function onExportErrorLog() {
               @change="
                 patchPref(
                   { live_capture_enabled: ($event.target as HTMLInputElement).checked },
-                  ($event.target as HTMLInputElement).checked ? '已开启直播窗口采集画布' : '已关闭直播窗口采集'
+                  ($event.target as HTMLInputElement).checked ? '已开启直播画布' : '已关闭直播画布'
                 )
               "
             />
@@ -1360,10 +1398,10 @@ async function onExportErrorLog() {
 
             <!-- Usage Guide for Douyin Live Companion & OBS -->
             <div class="rounded-[var(--ddt-radius-sm)] bg-[var(--ddt-bg-card)] border border-[var(--ddt-border)] p-2.5 space-y-1 text-[11px]">
-              <div class="font-medium text-[var(--ddt-text-primary)]">抖音直播伴侣 / OBS 窗口采集说明</div>
+              <div class="font-medium text-[var(--ddt-text-primary)]">抖音直播伴侣 / OBS 采集说明</div>
               <ol class="list-decimal pl-4 space-y-1 text-[var(--ddt-text-secondary)] leading-relaxed">
                 <li>
-                  打开抖音直播伴侣「添加素材 → 窗口」或 OBS「来源 → 窗口采集」，选择
+                  抖音直播伴侣请优先使用「添加素材 → 游戏进程」（Windows 10 / WGC 模式），OBS 请使用「窗口采集」并将采集方式设为「Windows 10 (1903 及以上)」，选择
                   <span class="font-semibold text-[var(--ddt-text-primary)]">「直播画布」</span>
                   <span class="text-[var(--ddt-text-muted)]">（若开启本开关前列表已打开，重开一次列表即可看到）</span>；
                 </li>
@@ -1448,7 +1486,7 @@ async function onExportErrorLog() {
               <div v-if="liveCapture?.locked_session_id && lockableSessions.length > 0" class="flex items-center gap-2 pt-0.5">
                 <span class="text-[11px] text-[var(--ddt-text-muted)] shrink-0">锁定目标</span>
                 <select
-                  class="flex-1 min-w-0 h-7 px-2 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-input)] text-[12px] text-[var(--ddt-text-primary)] outline-none focus:border-[var(--ddt-accent)]"
+                  class="flex-1 min-w-0 h-7 px-2 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-card)] text-[12px] text-[var(--ddt-text-primary)] outline-none focus:border-[var(--ddt-accent)]"
                   :value="liveCapture.locked_session_id"
                   @change="onSetLiveCaptureLock(($event.target as HTMLSelectElement).value)"
                 >
@@ -1493,7 +1531,7 @@ async function onExportErrorLog() {
                 <div>
                   <div class="flex items-center gap-1.5 flex-wrap">
                     <span class="text-[12px] font-medium text-[var(--ddt-text-primary)]">
-                      直播兼容模式（OBS BitBlt / 旧版采集兼容）
+                      直播兼容模式
                     </span>
                     <span
                       v-if="liveCapture?.compat_override"
@@ -1503,8 +1541,7 @@ async function onExportErrorLog() {
                     </span>
                   </div>
                   <p class="text-[10.5px] text-[var(--ddt-text-muted)] mt-0.5 leading-relaxed">
-                    默认关闭（保留高性能 DXGI Flip 模型）；开启后将画布 SwapChain 切换为 D3D11
-                    <code class="px-1 rounded bg-[var(--ddt-bg-card)]">DISCARD</code>（单缓冲），用于兼容 OBS「BitBlt」采集或自动退化到 BitBlt 的直播伴侣。
+                    默认关闭（保留高性能 DXGI Flip 模型，请优先使用 Windows 10 (WGC) 模式采集）。
                   </p>
                 </div>
                 <input
@@ -1662,7 +1699,7 @@ async function onExportErrorLog() {
             />
           </label>
 
-          <component :is="edition.MeasureExtra" v-if="edition.MeasureExtra" :state="state" @notify="notify" />
+          <component :is="edition.MeasureExtra" v-if="!isMacOS && edition.MeasureExtra" :state="state" @notify="notify" />
         </section>
 
         <section class="space-y-4">
@@ -2144,7 +2181,9 @@ async function onExportErrorLog() {
       <div v-else-if="activeTab === 'runtime'" class="max-w-[520px] space-y-5">
         <div>
           <h2 class="text-[14px] font-semibold text-[var(--ddt-text-primary)]">系统与运维</h2>
-          <p class="text-[11px] text-[var(--ddt-text-muted)] mt-0.5">{{ edition.runtimeSubtitle }}</p>
+          <p class="text-[11px] text-[var(--ddt-text-muted)] mt-0.5">
+            {{ isMacOS ? '问题排查日志、本地数据存储位置、Flash 缓存清理及内置运行时状态' : edition.runtimeSubtitle }}
+          </p>
         </div>
 
         <!-- Troubleshooting & Environment Diagnostics -->
@@ -2236,14 +2275,15 @@ async function onExportErrorLog() {
 
         <!-- Version Card -->
         <div id="sec-version-update" class="space-y-5">
-        <component :is="edition.SettingsVersionCard" v-if="edition.SettingsVersionCard" :state="state" @notify="notify" />
+        <component :is="edition.SettingsVersionCard" v-if="!isMacOS && edition.SettingsVersionCard" :state="state" @notify="notify" />
         <section v-else class="p-3.5 rounded-[var(--ddt-radius-md)] border border-[var(--ddt-border)] bg-[var(--ddt-bg-subtle)] flex items-center justify-between gap-2">
           <div class="flex items-center gap-2">
             <span class="font-medium text-[var(--ddt-text-primary)]">客户端版本</span>
             <span class="px-1.5 py-0.5 bg-[var(--ddt-bg-card)] border border-[var(--ddt-border)] rounded-[var(--ddt-radius-sm)] font-mono text-[11px] text-[var(--ddt-accent)]">
-              v{{ state?.app_version || '0.7.2' }}
+              v{{ state?.app_version || '1.0.1' }}
             </span>
             <span
+              v-if="!isMacOS"
               class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] text-[10px] border"
               :class="
                 state?.runtime.portable
@@ -2254,7 +2294,7 @@ async function onExportErrorLog() {
               {{ state?.runtime.portable ? '便携模式' : '标准模式' }}
             </span>
           </div>
-          <span class="text-[11px] text-[var(--ddt-text-muted)]">开源本地版</span>
+          <span class="text-[11px] text-[var(--ddt-text-muted)]">{{ isMacOS ? 'macOS 原生轻量版' : '开源本地版' }}</span>
         </section>
 
         <!-- Active Data Directory -->
@@ -2273,7 +2313,7 @@ async function onExportErrorLog() {
           <div class="font-mono text-[11px] text-[var(--ddt-text-secondary)] break-all">
             {{ state?.runtime.data_dir || '-' }}
           </div>
-          <div class="text-[10px] text-[var(--ddt-text-muted)]">
+          <div v-if="!isMacOS" class="text-[10px] text-[var(--ddt-text-muted)]">
             提示：在程序同级目录新建 <span class="font-mono">ddthub-data</span> 文件夹或 <span class="font-mono">.portable</span> 文件即可启用便携模式。
           </div>
         </section>
@@ -2306,14 +2346,19 @@ async function onExportErrorLog() {
                 :class="
                   state?.runtime.ocx_ready
                     ? state?.runtime.ocx_source === 'system'
-                      ? 'bg-[var(--ddt-info-bg)] text-[var(--ddt-info-text)] border-[var(--ddt-info-border)]'
+                      ? runtimeNotice?.tone === 'warn'
+                        ? 'bg-[var(--ddt-warn-bg)] text-[var(--ddt-warn-text)] border-[var(--ddt-warn-border)]'
+                        : 'bg-[var(--ddt-info-bg)] text-[var(--ddt-info-text)] border-[var(--ddt-info-border)]'
                       : 'bg-[var(--ddt-success-bg)] text-[var(--ddt-success-text)] border-[var(--ddt-success-border)]'
-                    : 'bg-[var(--ddt-warn-bg)] text-[var(--ddt-warn-text)] border-[var(--ddt-warn-border)]'
+                    : edition.isRuntimeSyncing(state)
+                      ? 'bg-[var(--ddt-info-bg)] text-[var(--ddt-info-text)] border-[var(--ddt-info-border)]'
+                      : 'bg-[var(--ddt-warn-bg)] text-[var(--ddt-warn-text)] border-[var(--ddt-warn-border)]'
                 "
               >
                 {{ ocxSourceBadge }}
               </span>
               <button
+                v-if="!isMacOS"
                 type="button"
                 :disabled="busyRefreshRuntime"
                 class="px-2 py-0.5 bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] border border-[var(--ddt-border-strong)] rounded-[var(--ddt-radius-sm)] text-[11px] flex items-center gap-1 text-[var(--ddt-text-secondary)] disabled:opacity-50 cursor-pointer"
@@ -2326,7 +2371,7 @@ async function onExportErrorLog() {
             </div>
           </div>
 
-          <div v-if="(state?.runtime.candidates?.length || 0) > 0" class="space-y-1">
+          <div v-if="!isMacOS && (state?.runtime.candidates?.length || 0) > 0" class="space-y-1">
             <div class="text-[11px] text-[var(--ddt-text-secondary)]">选择使用的运行时（共检测到 {{ state?.runtime.candidates.length }} 项）：</div>
             <select
               :disabled="busyOCX"
@@ -2348,15 +2393,23 @@ async function onExportErrorLog() {
           <div v-if="state?.runtime.ocx_path" class="font-mono text-[11px] text-[var(--ddt-text-secondary)] break-all">
             当前路径：{{ state.runtime.ocx_path }}
           </div>
-          <div v-else class="text-[11px] text-[var(--ddt-warn-text)] leading-relaxed">
-            未检测到可用的 64 位 Flash 控件。可先在本机安装系统级 Flash 后点击「重新检测」，或手动导入本地 64 位 *.ocx 文件。
+          <div
+            v-else-if="!runtimeNotice"
+            class="text-[11px] text-[var(--ddt-warn-text)] leading-relaxed"
+          >
+            {{ edition.getMissingOcxText(state) }}
           </div>
 
           <div
-            v-if="state?.runtime.ocx_source === 'system'"
-            class="px-2.5 py-1.5 rounded-[var(--ddt-radius-sm)] bg-[var(--ddt-info-bg)] border border-[var(--ddt-info-border)] text-[var(--ddt-info-text)] text-[11px] leading-relaxed"
+            v-if="runtimeNotice"
+            class="px-2.5 py-1.5 rounded-[var(--ddt-radius-sm)] border text-[11px] leading-relaxed"
+            :class="
+              runtimeNotice.tone === 'warn'
+                ? 'bg-[var(--ddt-warn-bg)] border-[var(--ddt-warn-border)] text-[var(--ddt-warn-text)]'
+                : 'bg-[var(--ddt-info-bg)] border-[var(--ddt-info-border)] text-[var(--ddt-info-text)]'
+            "
           >
-            当前正在使用本机系统级 Flash。若进服画面只显示感叹号图标，说明系统安装的是已停更的海外旧版，请更换国内维护版或导入其他本地 Flash 控件。
+            {{ runtimeNotice.text }}
           </div>
 
           <div
@@ -2373,12 +2426,14 @@ async function onExportErrorLog() {
             </button>
           </div>
 
-          <div class="flex items-center flex-wrap gap-2 pt-1">
+          <div v-if="!isMacOS" class="flex items-center flex-wrap gap-2 pt-1">
             <component
               :is="edition.RuntimeSetupAction"
-              v-if="edition.RuntimeSetupAction && !state?.runtime.has_builtin_ocx"
+              v-if="edition.RuntimeSetupAction && (!state?.runtime.has_builtin_ocx || state?.runtime.ocx_source !== 'builtin')"
               v-model:busy="busyOCX"
               :has-system="state?.runtime.has_system_ocx"
+              :state="state"
+              @switched="onRuntimeSwitched"
               @notify="notify"
             />
             <button
@@ -2387,7 +2442,7 @@ async function onExportErrorLog() {
               class="px-3 py-1.5 bg-[var(--ddt-accent)] hover:bg-[var(--ddt-accent-hover)] text-[var(--ddt-text-on-accent)] rounded-[var(--ddt-radius-sm)] disabled:opacity-50 cursor-pointer"
               @click="onPickOCXDialog"
             >
-              选择本地 Flash 控件 (.ocx)...
+              {{ isMacOS ? '选择本地 Flash 插件 (.plugin)...' : '选择本地 Flash 控件 (.ocx)...' }}
             </button>
             <button
               type="button"
@@ -2398,12 +2453,12 @@ async function onExportErrorLog() {
             </button>
           </div>
 
-          <form v-if="showManualOCX" class="flex gap-1.5 pt-1" @submit.prevent="onManualImportOCX">
+          <form v-if="!isMacOS && showManualOCX" class="flex gap-1.5 pt-1" @submit.prevent="onManualImportOCX">
             <input
               v-model="manualOCXPath"
               type="text"
               required
-              placeholder="C:\...\Flash64_*.ocx"
+              :placeholder="isMacOS ? '/Library/Internet Plug-Ins/Flash Player.plugin' : 'C:\\...\\Flash64_*.ocx'"
               class="flex-1 px-2 py-1 bg-[var(--ddt-bg-card)] border border-[var(--ddt-border-strong)] rounded-[var(--ddt-radius-sm)] text-[var(--ddt-text-primary)] focus:outline-none focus:border-[var(--ddt-accent)]"
             />
             <button

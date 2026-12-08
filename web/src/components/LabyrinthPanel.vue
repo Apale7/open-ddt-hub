@@ -259,7 +259,7 @@ const sourceBadge = computed(() => {
   const src = lab.value?.suit_count_source
   if (src === 'server_select') return { text: '实时直连', cls: 'bg-[var(--ddt-success-bg)] text-[var(--ddt-success-text)]' }
   if (src === 'exact_deduced') return { text: '精确还原', cls: 'bg-[var(--ddt-info-bg)] text-[var(--ddt-info-text)]' }
-  if (src === 'estimated') return { text: '估算校准中', cls: 'bg-[var(--ddt-warning-bg)] text-[var(--ddt-warning-text)]' }
+  if (src === 'estimated') return { text: '估算校准中', cls: 'bg-[var(--ddt-warn-bg)] text-[var(--ddt-warn-text)]' }
   return null
 })
 

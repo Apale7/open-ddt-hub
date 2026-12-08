@@ -341,7 +341,7 @@ func (m *Manager) RuntimeStatus() appruntime.Status {
 }
 
 func (m *Manager) RefreshRuntime() appruntime.Status {
-	st := appruntime.InspectWithPreference(m.store.Preferences().FlashOCXPath)
+	st := appruntime.EnsureRuntimeWithPreference(m.store.Preferences().FlashOCXPath)
 	m.mu.Lock()
 	m.rtStatus = st
 	m.mu.Unlock()
@@ -533,7 +533,11 @@ func (m *Manager) LaunchAccount(accountID string, focus bool) (*SessionView, err
 			rt = m.RefreshRuntime()
 		}
 		if !rt.OCXReady || rt.OCXPath == "" {
-			return nil, errors.New("未检测到可用的 64 位 Flash 运行时，请先安装系统级 Flash 或在设置中导入本地 .ocx 文件")
+			var rtErr error
+			rt, rtErr = m.ensureLaunchRuntimeEdition(rt)
+			if rtErr != nil {
+				return nil, rtErr
+			}
 		}
 		break
 	}
@@ -779,8 +783,12 @@ func (m *Manager) CompleteBrowserLogin(sessionID string, launch *protocol.GameLa
 		rt = m.RefreshRuntime()
 	}
 	if !rt.OCXReady || rt.OCXPath == "" {
-		m.FailBrowserLogin(sessionID, "未检测到可用的 64 位 Flash 运行时，请先安装系统级 Flash 或在设置中导入本地 .ocx 文件")
-		return
+		var rtErr error
+		rt, rtErr = m.ensureLaunchRuntimeEdition(rt)
+		if rtErr != nil {
+			m.FailBrowserLogin(sessionID, rtErr.Error())
+			return
+		}
 	}
 
 	prefs := m.store.Preferences()

@@ -173,6 +173,7 @@ func (w *Window) syncLabyrinthFloatOnUI() {
 		}
 		w.labyrinthFloatHWND = hwnd
 		w.labyrinthFloatCr = cr
+		w.applyWebView2ThemeBgOnUI(cr)
 		_ = cr.Show()
 		cr.Resize()
 		cr.Navigate(buildLabyrinthURL(w.uiURL))
@@ -298,8 +299,16 @@ func labyrinthFloatWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 		}
 
 	case wmEraseBkgnd:
-		if w != nil && w.labyrinthFloatCr != nil {
-			return 1
+		if w != nil {
+			if handled := w.eraseThemeContainerOnUI(hwnd, wParam, w.labyrinthFloatCr != nil); handled != 0 {
+				return handled
+			}
+		}
+
+	case wmPaint:
+		if w != nil {
+			w.paintThemeContainerOnUI(hwnd)
+			return 0
 		}
 
 	case wmSize:
