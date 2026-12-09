@@ -792,6 +792,7 @@ func (h *Host) HideOwned() {
 		}
 		h.hiddenOwned = true
 		h.parkedBackground = false
+		h.hiddenScaleTick = 0
 		// 1. Always hide at current dimensions FIRST (SWP_NOSIZE) before deactivating or changing styles/quality
 		//    so DWM removes the outgoing window cleanly with zero intermediate dimmed or shrinking frames.
 		procSetWindowPos.Call(
@@ -1052,6 +1053,7 @@ func (h *Host) CompactHiddenStage() bool {
 			return
 		}
 		h.hiddenOwned = true
+		h.hiddenScaleTick = 0
 		if !h.proportionalScale || h.offscreen {
 			h.proportionalScale = true
 			h.offscreen = false
@@ -1109,6 +1111,7 @@ func (h *Host) PrepareHiddenStageSize(screenX, screenY, width, height int) {
 		}
 		h.hiddenOwned = true
 		h.parkedBackground = false
+		h.hiddenScaleTick = 0
 		if !h.proportionalScale || h.offscreen {
 			h.proportionalScale = true
 			h.offscreen = false

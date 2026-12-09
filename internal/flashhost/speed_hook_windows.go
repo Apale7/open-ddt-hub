@@ -103,12 +103,24 @@ func EffectiveEngineMultiplier(uiMult float64) float64 {
 }
 
 type speedClockSnapshot struct {
-	baseQPC   int64
-	virtQPC   float64
-	virtTGT   float64
-	virtGTC   float64
-	virtGTC64 float64
-	rate      float64
+	baseQPC    int64
+	virtQPC    float64
+	virtQPCInt int64 // exact integer QPC at snapshot start for zero-float 1.0x fast path
+	virtTGT    float64
+	virtGTC    float64
+	virtGTC64  float64
+	rate       float64
+}
+
+type winTimerKey struct {
+	hwnd uintptr
+	id   uintptr
+}
+
+type winTimerEntry struct {
+	origElapse    uint32
+	appliedElapse uint32
+	lpTimerFunc   uintptr
 }
 
 var (
@@ -134,6 +146,7 @@ var (
 	origSpeedSetWaitableTimerEx uintptr
 	origSpeedGetProcAddress     uintptr
 	origSpeedSetTimer           uintptr
+	origSpeedKillTimer          uintptr
 
 	cbSpeedQPC                uintptr
 	cbSpeedGetTickCount       uintptr
@@ -143,6 +156,10 @@ var (
 	cbSpeedSetWaitableTimerEx uintptr
 	cbSpeedGetProcAddress     uintptr
 	cbSpeedSetTimer           uintptr
+	cbSpeedKillTimer          uintptr
+
+	gWinTimerMu      sync.Mutex
+	gScaledWinTimers = make(map[winTimerKey]winTimerEntry)
 
 	procSpeedQPF              = modKernel32.NewProc("QueryPerformanceFrequency")
 	procSpeedQPC              = modKernel32.NewProc("QueryPerformanceCounter")
@@ -153,15 +170,63 @@ var (
 	procSpeedSwitchToThread   = modKernel32.NewProc("SwitchToThread")
 	procSpeedGetProcAddress   = modKernel32.NewProc("GetProcAddress")
 	procSpeedSetTimer         = modUser32.NewProc("SetTimer")
+	procSpeedKillTimer        = modUser32.NewProc("KillTimer")
+	procSpeedIsWindow         = modUser32.NewProc("IsWindow")
+
+	// Cached native function addresses so hot IAT callbacks invoke syscall.SyscallN directly
+	// with zero LazyProc.Call variadic-slice heap escapes (eliminating up to 47k allocs/s on QPC).
+	addrSpeedQPC              uintptr
+	addrSpeedGetTickCount     uintptr
+	addrSpeedGetTickCount64   uintptr
+	addrSpeedTimeGetTime      uintptr
+	addrSpeedSetWaitableTimer uintptr
+	addrSpeedSwitchToThread   uintptr
+	addrSpeedGetProcAddress   uintptr
+	addrSpeedSetTimer         uintptr
+	addrSpeedKillTimer        uintptr
+	addrSpeedIsWindow         uintptr
 )
 
 func init() {
 	gSpeedUIBits.Store(math.Float64bits(1.0))
 	gSpeedEffBits.Store(math.Float64bits(1.0))
+	if procSpeedQPC.Find() == nil {
+		addrSpeedQPC = procSpeedQPC.Addr()
+	}
+	if procSpeedGetTickCount.Find() == nil {
+		addrSpeedGetTickCount = procSpeedGetTickCount.Addr()
+	}
+	if procSpeedGetTickCount64.Find() == nil {
+		addrSpeedGetTickCount64 = procSpeedGetTickCount64.Addr()
+	}
+	if procSpeedTimeGetTime.Find() == nil {
+		addrSpeedTimeGetTime = procSpeedTimeGetTime.Addr()
+	}
+	if procSpeedSetWaitableTimer.Find() == nil {
+		addrSpeedSetWaitableTimer = procSpeedSetWaitableTimer.Addr()
+	}
+	if procSpeedSwitchToThread.Find() == nil {
+		addrSpeedSwitchToThread = procSpeedSwitchToThread.Addr()
+	}
+	if procSpeedGetProcAddress.Find() == nil {
+		addrSpeedGetProcAddress = procSpeedGetProcAddress.Addr()
+	}
+	if procSpeedSetTimer.Find() == nil {
+		addrSpeedSetTimer = procSpeedSetTimer.Addr()
+	}
+	if procSpeedKillTimer.Find() == nil {
+		addrSpeedKillTimer = procSpeedKillTimer.Addr()
+	}
+	if procSpeedIsWindow.Find() == nil {
+		addrSpeedIsWindow = procSpeedIsWindow.Addr()
+	}
 	var freq int64
-	if r, _, _ := procSpeedQPF.Call(uintptr(unsafe.Pointer(&freq))); r != 0 && freq > 0 {
-		gQPCFreq = freq
-	} else {
+	if procSpeedQPF.Find() == nil {
+		if r, _, _ := syscall.SyscallN(procSpeedQPF.Addr(), uintptr(unsafe.Pointer(&freq))); r != 0 && freq > 0 {
+			gQPCFreq = freq
+		}
+	}
+	if gQPCFreq <= 0 {
 		gQPCFreq = 10_000_000
 	}
 	gMsPerQPC = 1000.0 / float64(gQPCFreq)
@@ -199,39 +264,48 @@ func currentEffRateAtomic() float64 {
 
 func rawQPC() (int64, uintptr) {
 	var raw int64
-	if origSpeedQPC != 0 {
-		r, _, _ := syscall.SyscallN(origSpeedQPC, uintptr(unsafe.Pointer(&raw)))
-		return raw, r
+	fn := origSpeedQPC
+	if fn == 0 {
+		fn = addrSpeedQPC
 	}
-	r, _, _ := procSpeedQPC.Call(uintptr(unsafe.Pointer(&raw)))
+	if fn == 0 {
+		return 0, 0
+	}
+	r, _, _ := syscall.SyscallN(fn, uintptr(unsafe.Pointer(&raw)))
 	return raw, r
 }
 
 func rawTimeGetTime() uint32 {
-	if origSpeedTimeGetTime != 0 {
-		r, _, _ := syscall.SyscallN(origSpeedTimeGetTime)
-		return uint32(r)
+	fn := origSpeedTimeGetTime
+	if fn == 0 {
+		fn = addrSpeedTimeGetTime
 	}
-	r, _, _ := procSpeedTimeGetTime.Call()
+	if fn == 0 {
+		return 0
+	}
+	r, _, _ := syscall.SyscallN(fn)
 	return uint32(r)
 }
 
 func rawGetTickCount() uint32 {
-	if origSpeedGetTickCount != 0 {
-		r, _, _ := syscall.SyscallN(origSpeedGetTickCount)
-		return uint32(r)
+	fn := origSpeedGetTickCount
+	if fn == 0 {
+		fn = addrSpeedGetTickCount
 	}
-	r, _, _ := procSpeedGetTickCount.Call()
+	if fn == 0 {
+		return 0
+	}
+	r, _, _ := syscall.SyscallN(fn)
 	return uint32(r)
 }
 
 func rawGetTickCount64() uint64 {
-	if origSpeedGetTickCount64 != 0 {
-		r, _, _ := syscall.SyscallN(origSpeedGetTickCount64)
-		return uint64(r)
+	fn := origSpeedGetTickCount64
+	if fn == 0 {
+		fn = addrSpeedGetTickCount64
 	}
-	if procSpeedGetTickCount64.Find() == nil {
-		r, _, _ := procSpeedGetTickCount64.Call()
+	if fn != 0 {
+		r, _, _ := syscall.SyscallN(fn)
 		return uint64(r)
 	}
 	return uint64(rawGetTickCount())
@@ -243,8 +317,7 @@ func SetSpeedMultiplier(uiMult float64) {
 	eff := EffectiveEngineMultiplier(norm)
 
 	gSpeedRateMu.Lock()
-	defer gSpeedRateMu.Unlock()
-
+	prevEff := currentEffRateAtomic()
 	if eff != 1.0 || gSpeedAdjusted.Load() {
 		raw, ok := rawQPC()
 		prev := gClockSnap.Load()
@@ -256,26 +329,38 @@ func SetSpeedMultiplier(uiMult float64) {
 				raw = 0
 			}
 			gClockSnap.Store(&speedClockSnapshot{
-				baseQPC:   raw,
-				virtQPC:   float64(raw),
-				virtTGT:   float64(tgt),
-				virtGTC:   float64(gtc),
-				virtGTC64: float64(gtc64),
-				rate:      eff,
+				baseQPC:    raw,
+				virtQPC:    float64(raw),
+				virtQPCInt: raw,
+				virtTGT:    float64(tgt),
+				virtGTC:    float64(gtc),
+				virtGTC64:  float64(gtc64),
+				rate:       eff,
 			})
 		} else {
 			if ok == 0 || raw < prev.baseQPC {
 				raw = prev.baseQPC
 			}
-			dq := float64(raw - prev.baseQPC)
+			dqInt := raw - prev.baseQPC
+			dq := float64(dqInt)
 			dms := dq * gMsPerQPC
+			var nextVirtQPC float64
+			var nextVirtQPCInt int64
+			if prev.rate == 1.0 {
+				nextVirtQPCInt = prev.virtQPCInt + dqInt
+				nextVirtQPC = float64(nextVirtQPCInt)
+			} else {
+				nextVirtQPC = prev.virtQPC + dq*prev.rate
+				nextVirtQPCInt = int64(math.Ceil(nextVirtQPC))
+			}
 			gClockSnap.Store(&speedClockSnapshot{
-				baseQPC:   raw,
-				virtQPC:   prev.virtQPC + dq*prev.rate,
-				virtTGT:   prev.virtTGT + dms*prev.rate,
-				virtGTC:   prev.virtGTC + dms*prev.rate,
-				virtGTC64: prev.virtGTC64 + dms*prev.rate,
-				rate:      eff,
+				baseQPC:    raw,
+				virtQPC:    nextVirtQPC,
+				virtQPCInt: nextVirtQPCInt,
+				virtTGT:    prev.virtTGT + dms*prev.rate,
+				virtGTC:    prev.virtGTC + dms*prev.rate,
+				virtGTC64:  prev.virtGTC64 + dms*prev.rate,
+				rate:       eff,
 			})
 		}
 		gSpeedAdjusted.Store(true)
@@ -283,6 +368,11 @@ func SetSpeedMultiplier(uiMult float64) {
 
 	gSpeedUIBits.Store(math.Float64bits(norm))
 	gSpeedEffBits.Store(math.Float64bits(eff))
+	gSpeedRateMu.Unlock()
+
+	if eff != prevEff {
+		reconcileTrackedWinTimers(eff, isNativeWindow, applyNativeWinTimer)
+	}
 }
 
 // CurrentSpeedMultiplier returns the active UI multiplier and effective engine multiplier for this process.
@@ -307,17 +397,31 @@ func hookedSpeedQPC(lpCount uintptr) uintptr {
 	if gPerfTelemetryEnabled.Load() {
 		gPerfQPC.Add(1)
 	}
-	raw, ok := rawQPC()
-	if ok == 0 || lpCount == 0 {
-		return ok
+	if lpCount == 0 {
+		return 0
 	}
-	if !gSpeedAdjusted.Load() {
-		*(*int64)(nativePtr(lpCount)) = raw
+	fn := origSpeedQPC
+	if fn == 0 {
+		fn = addrSpeedQPC
+	}
+	if fn == 0 {
+		return 0
+	}
+	ok, _, _ := syscall.SyscallN(fn, lpCount)
+	if ok == 0 || !gSpeedAdjusted.Load() {
 		return ok
 	}
 	snap := gClockSnap.Load()
 	if snap == nil {
-		*(*int64)(nativePtr(lpCount)) = raw
+		return ok
+	}
+	raw := *(*int64)(nativePtr(lpCount))
+	if snap.rate == 1.0 {
+		dqInt := raw - snap.baseQPC
+		if dqInt < 0 {
+			dqInt = 0
+		}
+		*(*int64)(nativePtr(lpCount)) = snap.virtQPCInt + dqInt
 		return ok
 	}
 	dq := float64(raw - snap.baseQPC)
@@ -402,6 +506,15 @@ func scaleWaitableTimerArgs(lpDueTime uintptr, lPeriod int32, tolerable uint32) 
 		useDue = true
 	}
 
+	// Never scale periodic waitable timers (lPeriod > 0). In Flash64_19_0_0_162.ocx,
+	// all periodic SetWaitableTimer calls belong to AudioThread/AudioInterface (2/30/50ms),
+	// whereas the timeline/frame scheduler exclusively uses one-shot SetWaitableTimerEx (lPeriod == 0).
+	// Scaling lPeriod > 0 leaves periodic kernel timers permanently stuck at 1~3ms (333~1000 Hz)
+	// even after SetSpeedMultiplier restores 1.0x.
+	if lPeriod > 0 {
+		return
+	}
+
 	rate := currentEffRateAtomic()
 	if rate == 1.0 || rate <= 0 {
 		if IsBackgroundSyncActive() {
@@ -430,18 +543,11 @@ func scaleWaitableTimerArgs(lpDueTime uintptr, lPeriod int32, tolerable uint32) 
 			}
 		}
 	}
-	if scaledPer > 0 {
-		sp := int32(math.Round(float64(scaledPer) / rate))
-		if sp < 1 {
-			sp = 1
-		}
-		scaledPer = sp
-	}
 	if rate > 1.0 {
 		// Disable Windows timer coalescing so sub-16ms frame ticks fire cleanly without 15ms batching.
 		scaledTol = 0
-		if gUIInputPending.Load() && rate > paintThrottleRateThreshold {
-			procSpeedSwitchToThread.Call()
+		if gUIInputPending.Load() && rate > paintThrottleRateThreshold && addrSpeedSwitchToThread != 0 {
+			syscall.SyscallN(addrSpeedSwitchToThread)
 		}
 	}
 	return
@@ -456,11 +562,14 @@ func hookedSpeedSetWaitableTimer(hTimer, lpDueTime, lPeriod, pfnCompletion, lpAr
 	if useDue {
 		duePtr = uintptr(unsafe.Pointer(&sd))
 	}
-	if origSpeedSetWaitableTimer != 0 {
-		r, _, _ := syscall.SyscallN(origSpeedSetWaitableTimer, hTimer, duePtr, uintptr(uint32(sp)), pfnCompletion, lpArg, fResume)
-		return r
+	fn := origSpeedSetWaitableTimer
+	if fn == 0 {
+		fn = addrSpeedSetWaitableTimer
 	}
-	r, _, _ := procSpeedSetWaitableTimer.Call(hTimer, duePtr, uintptr(uint32(sp)), pfnCompletion, lpArg, fResume)
+	if fn == 0 {
+		return 0
+	}
+	r, _, _ := syscall.SyscallN(fn, hTimer, duePtr, uintptr(uint32(sp)), pfnCompletion, lpArg, fResume)
 	return r
 }
 
@@ -482,10 +591,12 @@ func hookedSpeedSetWaitableTimerEx(hTimer, lpDueTime, lPeriod, pfnCompletion, lp
 
 func hookedSpeedGetProcAddress(hModule, lpProcName uintptr) uintptr {
 	var origAddr uintptr
-	if origSpeedGetProcAddress != 0 {
-		origAddr, _, _ = syscall.SyscallN(origSpeedGetProcAddress, hModule, lpProcName)
-	} else {
-		origAddr, _, _ = procSpeedGetProcAddress.Call(hModule, lpProcName)
+	fn := origSpeedGetProcAddress
+	if fn == 0 {
+		fn = addrSpeedGetProcAddress
+	}
+	if fn != 0 {
+		origAddr, _, _ = syscall.SyscallN(fn, hModule, lpProcName)
 	}
 	// Guard against ordinal imports (HIWORD(lpProcName) == 0).
 	if origAddr == 0 || lpProcName <= 0xFFFF {
@@ -507,25 +618,119 @@ func hookedSpeedGetProcAddress(hModule, lpProcName uintptr) uintptr {
 	return origAddr
 }
 
-func hookedSpeedSetTimer(hwnd, nIDEvent, uElapse, lpTimerFunc uintptr) uintptr {
-	rate := currentEffRateAtomic()
-
-	elapse := uint32(uElapse)
-	if rate != 1.0 && rate > 0 && elapse > 0 {
-		scaled := math.Round(float64(elapse) / rate)
-		if scaled < 10 {
-			// Win32 USER_TIMER_MINIMUM is 0x0A (10ms)
-			scaled = 10
-		} else if scaled > 0x7FFFFFFF {
-			scaled = 0x7FFFFFFF
-		}
-		elapse = uint32(scaled)
+func calcScaledWinTimerElapse(origElapse uint32, rate float64) uint32 {
+	if rate == 1.0 || rate <= 0 || origElapse == 0 {
+		return origElapse
 	}
-	if origSpeedSetTimer != 0 {
-		r, _, _ := syscall.SyscallN(origSpeedSetTimer, hwnd, nIDEvent, uintptr(elapse), lpTimerFunc)
+	scaled := math.Round(float64(origElapse) / rate)
+	if scaled < 10 {
+		// Win32 USER_TIMER_MINIMUM is 0x0A (10ms)
+		scaled = 10
+	} else if scaled > 0x7FFFFFFF {
+		scaled = 0x7FFFFFFF
+	}
+	return uint32(scaled)
+}
+
+func isNativeWindow(hwnd uintptr) bool {
+	if hwnd == 0 || addrSpeedIsWindow == 0 {
+		return false
+	}
+	r, _, _ := syscall.SyscallN(addrSpeedIsWindow, hwnd)
+	return r != 0
+}
+
+func applyNativeWinTimer(hwnd, id uintptr, elapse uint32, lpTimerFunc uintptr) bool {
+	fn := origSpeedSetTimer
+	if fn == 0 {
+		fn = addrSpeedSetTimer
+	}
+	if fn == 0 {
+		return false
+	}
+	r, _, _ := syscall.SyscallN(fn, hwnd, id, uintptr(elapse), lpTimerFunc)
+	return r != 0
+}
+
+func reconcileTrackedWinTimers(rate float64, isWindowFn func(uintptr) bool, applyFn func(hwnd, id uintptr, elapse uint32, lpTimerFunc uintptr) bool) {
+	gWinTimerMu.Lock()
+	defer gWinTimerMu.Unlock()
+	if len(gScaledWinTimers) == 0 {
+		return
+	}
+	for k, ent := range gScaledWinTimers {
+		if !isWindowFn(k.hwnd) {
+			delete(gScaledWinTimers, k)
+			continue
+		}
+		targetElapse := calcScaledWinTimerElapse(ent.origElapse, rate)
+		if targetElapse == ent.appliedElapse {
+			continue
+		}
+		if applyFn(k.hwnd, k.id, targetElapse, ent.lpTimerFunc) {
+			ent.appliedElapse = targetElapse
+			gScaledWinTimers[k] = ent
+		}
+	}
+}
+
+func hookedSpeedSetTimer(hwnd, nIDEvent, uElapse, lpTimerFunc uintptr) uintptr {
+	origElapse := uint32(uElapse)
+	fn := origSpeedSetTimer
+	if fn == 0 {
+		fn = addrSpeedSetTimer
+	}
+	if fn == 0 {
+		return 0
+	}
+	// Do not scale NULL-HWND timers: they bind to the calling thread's message queue and
+	// cannot be safely restored cross-thread when SetSpeedMultiplier returns to 1.0x.
+	if hwnd == 0 || origElapse == 0 {
+		r, _, _ := syscall.SyscallN(fn, hwnd, nIDEvent, uElapse, lpTimerFunc)
 		return r
 	}
-	r, _, _ := procSpeedSetTimer.Call(hwnd, nIDEvent, uintptr(elapse), lpTimerFunc)
+
+	gWinTimerMu.Lock()
+	rate := currentEffRateAtomic()
+	elapse := calcScaledWinTimerElapse(origElapse, rate)
+	r, _, _ := syscall.SyscallN(fn, hwnd, nIDEvent, uintptr(elapse), lpTimerFunc)
+	if r != 0 {
+		if len(gScaledWinTimers) >= 128 {
+			for k := range gScaledWinTimers {
+				if !isNativeWindow(k.hwnd) {
+					delete(gScaledWinTimers, k)
+				}
+			}
+		}
+		gScaledWinTimers[winTimerKey{hwnd: hwnd, id: nIDEvent}] = winTimerEntry{
+			origElapse:    origElapse,
+			appliedElapse: elapse,
+			lpTimerFunc:   lpTimerFunc,
+		}
+	}
+	gWinTimerMu.Unlock()
+	return r
+}
+
+func hookedSpeedKillTimer(hwnd, uIDEvent uintptr) uintptr {
+	fn := origSpeedKillTimer
+	if fn == 0 {
+		fn = addrSpeedKillTimer
+	}
+	if hwnd != 0 {
+		gWinTimerMu.Lock()
+		delete(gScaledWinTimers, winTimerKey{hwnd: hwnd, id: uIDEvent})
+		var r uintptr
+		if fn != 0 {
+			r, _, _ = syscall.SyscallN(fn, hwnd, uIDEvent)
+		}
+		gWinTimerMu.Unlock()
+		return r
+	}
+	if fn == 0 {
+		return 0
+	}
+	r, _, _ := syscall.SyscallN(fn, hwnd, uIDEvent)
 	return r
 }
 
@@ -545,6 +750,7 @@ func InstallFlashSpeedIATHook(ocxModuleHandle uintptr) (int, error) {
 		cbSpeedSetWaitableTimerEx = syscall.NewCallback(hookedSpeedSetWaitableTimerEx)
 		cbSpeedGetProcAddress = syscall.NewCallback(hookedSpeedGetProcAddress)
 		cbSpeedSetTimer = syscall.NewCallback(hookedSpeedSetTimer)
+		cbSpeedKillTimer = syscall.NewCallback(hookedSpeedKillTimer)
 	})
 
 	total := 0
@@ -579,7 +785,8 @@ func InstallFlashSpeedIATHook(ocxModuleHandle uintptr) (int, error) {
 		hook uintptr
 		orig *uintptr
 	}{
-		"SetTimer": {hook: cbSpeedSetTimer, orig: &origSpeedSetTimer},
+		"SetTimer":  {hook: cbSpeedSetTimer, orig: &origSpeedSetTimer},
+		"KillTimer": {hook: cbSpeedKillTimer, orig: &origSpeedKillTimer},
 	})
 	total += nU
 	if errU != nil {
@@ -615,7 +822,8 @@ func RestoreFlashSpeedIATHook(ocxModuleHandle uintptr) int {
 		hook uintptr
 		orig *uintptr
 	}{
-		"SetTimer": {hook: cbSpeedSetTimer, orig: &origSpeedSetTimer},
+		"SetTimer":  {hook: cbSpeedSetTimer, orig: &origSpeedSetTimer},
+		"KillTimer": {hook: cbSpeedKillTimer, orig: &origSpeedKillTimer},
 	})
 	return total
 }

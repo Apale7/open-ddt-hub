@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"ddt-hub/internal/account"
@@ -31,6 +32,9 @@ import (
 )
 
 const createNoWindowFlag = 0x08000000
+
+// ErrSessionNotFound is returned when an operation targets a session ID that is no longer active.
+var ErrSessionNotFound = errors.New("会话不存在")
 
 // SessionView is the UI-facing snapshot of one running multi-account worker or channel browser-login instance.
 type SessionView struct {
@@ -69,6 +73,8 @@ type SessionView struct {
 	SpeedMultiplier float64                  `json:"speed_multiplier"`
 	EffectiveSpeed  float64                  `json:"effective_speed"`
 	Labyrinth       *protocol.LabyrinthState `json:"labyrinth,omitempty"`
+	UnreadChatCount int                      `json:"unread_chat_count,omitempty"`
+	UnreadChats     []protocol.ChatMessage   `json:"unread_chats,omitempty"`
 }
 
 type managedSession struct {
@@ -79,6 +85,7 @@ type managedSession struct {
 	speedTarget  float64
 	movieHost    string
 	room         protocol.RoomState
+	unreadChats  []protocol.ChatMessage
 	perf         *worker.WorkerPerfSnapshot
 	shm          *worker.FrameChannel
 	cmd          *exec.Cmd
@@ -90,6 +97,7 @@ type managedSession struct {
 // AppState is the single unified state payload pushed over SSE and returned by GET /api/state.
 type AppState struct {
 	AppVersion             string                         `json:"app_version,omitempty"`
+	StateRev               uint64                         `json:"state_rev,omitempty"`
 	CatalogRev             uint64                         `json:"catalog_rev"`
 	Groups                 []account.Group                `json:"groups"`
 	Accounts               []account.AccountView          `json:"accounts"`
@@ -129,6 +137,7 @@ type LiveCaptureStatus struct {
 // when the catalog revision has not changed (or for auxiliary windows like Settings / PowerTable).
 type AppStateLite struct {
 	AppVersion             string                         `json:"app_version,omitempty"`
+	StateRev               uint64                         `json:"state_rev,omitempty"`
 	CatalogRev             uint64                         `json:"catalog_rev"`
 	CatalogUnchanged       bool                           `json:"catalog_unchanged"`
 	Servers                []protocol.ClassicServerOption `json:"servers"`
@@ -148,6 +157,7 @@ type AppStateLite struct {
 func (st AppState) Lite() AppStateLite {
 	return AppStateLite{
 		AppVersion:             st.AppVersion,
+		StateRev:               st.StateRev,
 		CatalogRev:             st.CatalogRev,
 		CatalogUnchanged:       true,
 		Servers:                st.Servers,
@@ -223,6 +233,7 @@ type Manager struct {
 	exePath   string
 	turnSound *turnSoundPlayer
 	themeMgr  *theme.Manager
+	chatAlert *chatAlertState
 	proManagerFields
 	playmodManagerFields
 
@@ -243,6 +254,9 @@ type Manager struct {
 	liveCanvas                 *liveCanvasHost
 	labyrinthSiteURL           string
 	hooks                      ShellHooks
+
+	broadcastMu sync.Mutex
+	stateRev    atomic.Uint64
 
 	subMu       sync.RWMutex
 	subscribers map[chan *StateBroadcast]struct{}
@@ -271,11 +285,13 @@ func NewManager(store *account.Store) (*Manager, error) {
 		launchingAccounts: make(map[string]chan struct{}),
 		subscribers:       make(map[chan *StateBroadcast]struct{}),
 	}
+	m.stateRev.Store(1)
 	m.liveCanvas = newLiveCanvasHost(m.BroadcastState)
 	if strings.TrimSpace(os.Getenv("DDTHUB_DISABLE_ASSET_CACHE")) != "1" {
 		m.assetCache = protocol.NewSharedAssetCache(filepath.Join(filepath.Dir(store.Path()), "cache", "game_assets"))
 	}
 	m.turnSound = newTurnSoundPlayer(filepath.Join(filepath.Dir(store.Path()), "cache"))
+	m.chatAlert = newChatAlertState()
 	themesDir := filepath.Join(filepath.Dir(store.Path()), "themes")
 	m.themeMgr = theme.NewManager(themesDir, store.Preferences().ThemeID, nil, nil)
 	if activeID := m.themeMgr.State().ActiveID; activeID != store.Preferences().ThemeID {
@@ -387,6 +403,9 @@ func (m *Manager) Close() {
 	if m.turnSound != nil {
 		m.turnSound.Close()
 	}
+	if m.chatAlert != nil {
+		m.chatAlert.close()
+	}
 	if m.themeMgr != nil {
 		m.themeMgr.Close()
 	}
@@ -396,6 +415,9 @@ func (m *Manager) Close() {
 	}
 	for _, ms := range list {
 		terminateSession(ms)
+	}
+	if m.assetCache != nil {
+		m.assetCache.FlushDiskWrites()
 	}
 	if m.job != nil {
 		m.job.Close()
@@ -476,6 +498,9 @@ func (m *Manager) snapshotSessionsLocked() (appruntime.Status, string, bool, []S
 			cpLab := ms.view.Labyrinth.Clone()
 			v.Labyrinth = &cpLab
 		}
+		if len(ms.unreadChats) > 0 {
+			v.UnreadChats = append([]protocol.ChatMessage(nil), ms.unreadChats...)
+		}
 		cloneStreamerSessionView(&ms.view, &v)
 		v.Active = (v.ID == activeID)
 		if v.Attention == "my_turn" && v.TurnDeadlineMs > 0 && nowMs > v.TurnDeadlineMs+3000 {
@@ -490,6 +515,7 @@ func (m *Manager) snapshotSessionsLocked() (appruntime.Status, string, bool, []S
 
 // State builds a thread-safe full snapshot for REST and initial/catalog-changed SSE consumers.
 func (m *Manager) State() AppState {
+	rev := m.stateRev.Load()
 	snap := m.store.Snapshot()
 	m.mu.RLock()
 	rt, activeID, orderCustomized, sessViews := m.snapshotSessionsLocked()
@@ -497,6 +523,7 @@ func (m *Manager) State() AppState {
 
 	st := AppState{
 		AppVersion:             version.Current(),
+		StateRev:               rev,
 		CatalogRev:             snap.CatalogRev,
 		Groups:                 snap.Groups,
 		Accounts:               snap.Accounts,
@@ -517,6 +544,7 @@ func (m *Manager) State() AppState {
 
 // StateLite builds a compact AppStateLite without cloning or sorting Groups/Accounts.
 func (m *Manager) StateLite() AppStateLite {
+	rev := m.stateRev.Load()
 	snap := m.store.LiteSnapshot()
 	m.mu.RLock()
 	rt, activeID, orderCustomized, sessViews := m.snapshotSessionsLocked()
@@ -524,6 +552,7 @@ func (m *Manager) StateLite() AppStateLite {
 
 	st := AppStateLite{
 		AppVersion:             version.Current(),
+		StateRev:               rev,
 		CatalogRev:             snap.CatalogRev,
 		CatalogUnchanged:       true,
 		Servers:                snap.Servers,
@@ -544,6 +573,7 @@ func (m *Manager) StateLite() AppStateLite {
 // StateBroadcast shares a single lazy JSON serialization across all concurrent SSE subscribers.
 type StateBroadcast struct {
 	mgr        *Manager
+	StateRev   uint64
 	CatalogRev uint64
 	lite       AppStateLite
 
@@ -580,10 +610,19 @@ func (b *StateBroadcast) LiteSSEFrame() []byte {
 func (b *StateBroadcast) FullSSEFrame() []byte {
 	b.fullOnce.Do(func() {
 		if b.mgr != nil {
-			b.fullFrame = marshalSSEStateFrame(b.mgr.State())
+			st := b.mgr.State()
+			if st.StateRev < b.StateRev {
+				st.StateRev = b.StateRev
+			}
+			b.fullFrame = marshalSSEStateFrame(st)
 		}
 	})
 	return b.fullFrame
+}
+
+// CurrentStateRev returns the latest monotonic state revision stamped on broadcasts.
+func (m *Manager) CurrentStateRev() uint64 {
+	return m.stateRev.Load()
 }
 
 func (m *Manager) Subscribe() (<-chan *StateBroadcast, func()) {
@@ -600,34 +639,44 @@ func (m *Manager) Subscribe() (<-chan *StateBroadcast, func()) {
 }
 
 func (m *Manager) BroadcastState() {
+	m.broadcastMu.Lock()
 	m.subMu.RLock()
 	hasSubs := len(m.subscribers) > 0
 	m.subMu.RUnlock()
-	if hasSubs {
-		lite := m.StateLite()
-		frame := &StateBroadcast{
-			mgr:        m,
-			CatalogRev: lite.CatalogRev,
-			lite:       lite,
-		}
-		m.subMu.RLock()
-		for ch := range m.subscribers {
+	if !hasSubs {
+		m.stateRev.Add(1)
+		m.broadcastMu.Unlock()
+		m.notifyExtPro()
+		return
+	}
+
+	lite := m.StateLite()
+	rev := m.stateRev.Add(1)
+	lite.StateRev = rev
+	frame := &StateBroadcast{
+		mgr:        m,
+		StateRev:   rev,
+		CatalogRev: lite.CatalogRev,
+		lite:       lite,
+	}
+	m.subMu.RLock()
+	for ch := range m.subscribers {
+		select {
+		case ch <- frame:
+		default:
+			// Drop stale frame if consumer is behind, push latest
+			select {
+			case <-ch:
+			default:
+			}
 			select {
 			case ch <- frame:
 			default:
-				// Drop stale frame if consumer is behind, push latest
-				select {
-				case <-ch:
-				default:
-				}
-				select {
-				case ch <- frame:
-				default:
-				}
 			}
 		}
-		m.subMu.RUnlock()
 	}
+	m.subMu.RUnlock()
+	m.broadcastMu.Unlock()
 	m.notifyExtPro()
 }
 
@@ -1412,24 +1461,29 @@ func (m *Manager) ResetSessionOrder() {
 func (m *Manager) ActivateSession(sessionID string) error {
 	prefs := m.store.Preferences()
 	m.mu.Lock()
-	found := false
+	var activated *managedSession
 	for _, ms := range m.sessions {
 		if ms.view.ID == sessionID {
-			found = true
+			activated = ms
 			break
 		}
 	}
-	if !found {
+	if activated == nil {
 		m.mu.Unlock()
-		return errors.New("会话不存在")
+		m.BroadcastState()
+		return ErrSessionNotFound
 	}
 	m.activeSessionID = sessionID
+	chatCleared := m.clearSessionChatsLocked(activated)
 	m.syncActiveAndAudioLocked(prefs.GlobalMute, prefs.AudioFollow, true)
 	m.syncWorkersBackgroundCaptureLocked(prefs)
 	m.mu.Unlock()
 
 	m.syncEditionSessionContext()
 	m.notifyActiveHooks(true)
+	if chatCleared {
+		m.notifyChatBubbleHooks()
+	}
 	m.pushLiveCanvasMetadata()
 	m.nudgeLiveCapture()
 	m.BroadcastState()
@@ -1639,7 +1693,8 @@ func (m *Manager) SetSessionMuted(sessionID string, muted bool) error {
 	}
 	m.mu.RUnlock()
 	if !exists {
-		return errors.New("会话不存在")
+		m.BroadcastState()
+		return ErrSessionNotFound
 	}
 
 	curPrefs := m.store.Preferences()
@@ -1685,7 +1740,8 @@ func (m *Manager) SetSessionMuted(sessionID string, muted bool) error {
 	}
 	m.mu.Unlock()
 	if !found {
-		return errors.New("会话不存在")
+		m.BroadcastState()
+		return ErrSessionNotFound
 	}
 	m.BroadcastState()
 	return nil
@@ -1811,11 +1867,13 @@ func (m *Manager) closeSessionInternal(sessionID string, recordClosed bool) erro
 	}
 	if idx < 0 {
 		m.mu.Unlock()
-		return errors.New("会话不存在")
+		m.BroadcastState()
+		return ErrSessionNotFound
 	}
 	closing := m.sessions[idx]
 	hooks := m.hooks
 	m.sessions = append(m.sessions[:idx], m.sessions[idx+1:]...)
+	m.clearSessionChatsLocked(closing)
 
 	if recordClosed && closing.view.AccountID != "" {
 		accID := closing.view.AccountID
@@ -1931,7 +1989,8 @@ func (m *Manager) ClearSessionLoginAndRelaunch(sessionID string) error {
 	}
 	m.mu.RUnlock()
 	if accID == "" {
-		return errors.New("会话不存在")
+		m.BroadcastState()
+		return ErrSessionNotFound
 	}
 	return m.ClearAccountLoginCache(accID, true)
 }
@@ -2091,7 +2150,7 @@ func (m *Manager) HandleWorkerReport(rep worker.WorkerReport) {
 			m.mu.Unlock()
 		}
 		if rep.MovieHost == "" && rep.Stage == "" && rep.Error == "" && rep.RoleNick == "" && rep.RoleGrade == 0 &&
-			rep.RoleFightPower == 0 && !rep.TCPKeyReady && rep.Room == nil && rep.Labyrinth == nil &&
+			rep.RoleFightPower == 0 && !rep.TCPKeyReady && rep.Room == nil && rep.Labyrinth == nil && rep.Chat == nil &&
 			!hasStreamerWorkerReport(rep) &&
 			rep.Attention == "" && rep.TurnDeadlineMs == 0 {
 			return
@@ -2111,7 +2170,9 @@ func (m *Manager) HandleWorkerReport(rep worker.WorkerReport) {
 	pvpAutoOpenTrigger := false
 	bgMutedNewTurn := false
 	bgMovieHost := ""
+	chatAlertTriggered := false
 	var funnelEvent any
+	chatPrefs := m.store.Preferences()
 	m.mu.Lock()
 	var found *managedSession
 	for _, ms := range m.sessions {
@@ -2235,7 +2296,12 @@ func (m *Manager) HandleWorkerReport(rep worker.WorkerReport) {
 			bgMutedNewTurn = true
 			bgMovieHost = found.movieHost
 		}
-		if extChanged && !stageOrBattleChanged && !pvpChanged && rep.Stage == "" && rep.Room == nil && rep.Labyrinth == nil {
+		if rep.Chat != nil {
+			if m.ingestChatMessageLocked(found, *rep.Chat, isAct, chatPrefs) {
+				chatAlertTriggered = true
+			}
+		}
+		if extChanged && !stageOrBattleChanged && !pvpChanged && !chatAlertTriggered && rep.Stage == "" && rep.Room == nil && rep.Labyrinth == nil && rep.Chat == nil {
 			m.mu.Unlock()
 			m.notifyExtPro()
 			return
@@ -2292,6 +2358,9 @@ func (m *Manager) HandleWorkerReport(rep worker.WorkerReport) {
 			hooks.OnSessionStateUpdated()
 		}
 		m.nudgeLiveCapture()
+	}
+	if chatAlertTriggered {
+		m.notifyChatBubbleHooks()
 	}
 	m.flushFunnelEventPro(funnelEvent)
 	m.BroadcastState()
@@ -3604,7 +3673,8 @@ func (m *Manager) CopySessionSecondaryPassword(sessionID string) error {
 	}
 	m.mu.RUnlock()
 	if accID == "" {
-		return errors.New("会话不存在")
+		m.BroadcastState()
+		return ErrSessionNotFound
 	}
 	return m.CopyAccountSecondaryPassword(accID)
 }

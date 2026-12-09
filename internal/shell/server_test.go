@@ -3294,3 +3294,278 @@ func TestShellAssetCacheRoutesNoCORSAndDiagnostics(t *testing.T) {
 		t.Fatalf("expected diagnostics text to include 资源缓存 summary, got:\n%s", diag)
 	}
 }
+
+type failingSSEWriter struct {
+	header      http.Header
+	writesLeft  int
+	writeErr    error
+	flushed     int
+	writtenBuf  bytes.Buffer
+}
+
+func (w *failingSSEWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = make(http.Header)
+	}
+	return w.header
+}
+
+func (w *failingSSEWriter) Write(p []byte) (int, error) {
+	if w.writesLeft <= 0 {
+		return 0, w.writeErr
+	}
+	w.writesLeft--
+	return w.writtenBuf.Write(p)
+}
+
+func (w *failingSSEWriter) WriteHeader(int) {}
+func (w *failingSSEWriter) Flush()          { w.flushed++ }
+
+func TestShellSSEHeartbeatWriteErrorAndMonotonicStateRev(t *testing.T) {
+	origInterval := sseHeartbeatInterval
+	sseHeartbeatInterval = 25 * time.Millisecond
+	t.Cleanup(func() { sseHeartbeatInterval = origInterval })
+
+	store, err := account.OpenStore(filepath.Join(t.TempDir(), "store.json"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	mgr, err := NewManager(store)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	srv, err := StartServer(mgr, nil)
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+
+	// 1. Live SSE stream delivers initial state_rev, periodic event: ping heartbeats,
+	//    and monotonically non-decreasing state_rev under concurrent BroadcastState() load.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL()+"/api/events?delta=1", nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET /api/events: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 from /api/events, got %d", resp.StatusCode)
+	}
+	if got := resp.Header.Get("X-Accel-Buffering"); got != "no" {
+		t.Fatalf("expected X-Accel-Buffering=no, got %q", got)
+	}
+
+	type sseMsg struct {
+		event string
+		data  string
+	}
+	msgCh := make(chan sseMsg, 64)
+	go func() {
+		sc := bufio.NewScanner(resp.Body)
+		sc.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
+		var curEvent, curData string
+		for sc.Scan() {
+			line := sc.Text()
+			if line == "" {
+				if curEvent != "" || curData != "" {
+					msgCh <- sseMsg{event: curEvent, data: curData}
+					curEvent, curData = "", ""
+				}
+				continue
+			}
+			if strings.HasPrefix(line, "event: ") {
+				curEvent = strings.TrimPrefix(line, "event: ")
+			} else if strings.HasPrefix(line, "data: ") {
+				curData = strings.TrimPrefix(line, "data: ")
+			}
+		}
+		close(msgCh)
+	}()
+
+	// Initial state frame
+	var lastRev uint64
+	select {
+	case msg, ok := <-msgCh:
+		if !ok || msg.event != "state" {
+			t.Fatalf("expected initial state event, got ok=%v msg=%+v", ok, msg)
+		}
+		var st AppState
+		if err := json.Unmarshal([]byte(msg.data), &st); err != nil {
+			t.Fatalf("unmarshal initial state: %v", err)
+		}
+		if st.StateRev == 0 {
+			t.Fatalf("expected positive initial state_rev, got 0")
+		}
+		lastRev = st.StateRev
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for initial state frame")
+	}
+
+	// Wait for heartbeat event: ping
+	sawPing := false
+	pingDeadline := time.After(2 * time.Second)
+	for !sawPing {
+		select {
+		case msg, ok := <-msgCh:
+			if !ok {
+				t.Fatalf("SSE stream closed before receiving heartbeat ping")
+			}
+			if msg.event == "ping" {
+				var p struct {
+					StateRev uint64 `json:"state_rev"`
+				}
+				if err := json.Unmarshal([]byte(msg.data), &p); err != nil {
+					t.Fatalf("unmarshal ping payload %q: %v", msg.data, err)
+				}
+				if p.StateRev < lastRev {
+					t.Fatalf("ping state_rev regressed: got %d < %d", p.StateRev, lastRev)
+				}
+				sawPing = true
+			}
+		case <-pingDeadline:
+			t.Fatalf("timed out waiting for SSE ping heartbeat")
+		}
+	}
+
+	// Burst concurrent BroadcastState calls and confirm monotonic state_rev on the subscriber
+	const burst = 20
+	startRev := mgr.CurrentStateRev()
+	var wg sync.WaitGroup
+	for i := 0; i < burst; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			mgr.BroadcastState()
+		}()
+	}
+	wg.Wait()
+	targetRev := startRev + burst
+	if cur := mgr.CurrentStateRev(); cur < targetRev {
+		t.Fatalf("expected CurrentStateRev >= %d after %d broadcasts, got %d", targetRev, burst, cur)
+	}
+
+	revDeadline := time.After(2 * time.Second)
+	for lastRev < targetRev {
+		select {
+		case msg, ok := <-msgCh:
+			if !ok {
+				t.Fatalf("SSE stream closed early at rev=%d (want %d)", lastRev, targetRev)
+			}
+			if msg.event != "state" {
+				continue
+			}
+			var st AppStateLite
+			if err := json.Unmarshal([]byte(msg.data), &st); err != nil {
+				t.Fatalf("unmarshal state frame: %v", err)
+			}
+			if st.StateRev < lastRev {
+				t.Fatalf("out-of-order SSE state_rev: got %d after %d", st.StateRev, lastRev)
+			}
+			lastRev = st.StateRev
+		case <-revDeadline:
+			t.Fatalf("timed out waiting for SSE to catch up to rev=%d (stuck at %d)", targetRev, lastRev)
+		}
+	}
+	cancel()
+
+	// 2. Dead SSE socket (failing Write on heartbeat) exits and unsubscribes immediately.
+	fw := &failingSSEWriter{
+		writesLeft: 1, // allow initial state frame, fail on subsequent heartbeat write
+		writeErr:   io.ErrClosedPipe,
+	}
+	reqDead := httptest.NewRequest(http.MethodGet, "/api/events?lite=1", nil)
+	done := make(chan struct{})
+	go func() {
+		srv.handleSSE(fw, reqDead)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("handleSSE did not terminate after write error on heartbeat")
+	}
+	mgr.subMu.Lock()
+	remainingSubs := len(mgr.subscribers)
+	mgr.subMu.Unlock()
+	if remainingSubs != 0 {
+		t.Fatalf("expected 0 remaining SSE subscribers after write failure, got %d", remainingSubs)
+	}
+}
+
+func TestShellSessionNotFoundIdempotentCloseAndReconcileBroadcast(t *testing.T) {
+	store, err := account.OpenStore(filepath.Join(t.TempDir(), "store.json"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	mgr, err := NewManager(store)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	srv, err := StartServer(mgr, nil)
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+
+	ch, unsub := mgr.Subscribe()
+	defer unsub()
+
+	// 1. Closing a non-existent (already exited) session is idempotent (HTTP 200 already_closed=true)
+	//    and broadcasts fresh state so stale UI clients reconcile.
+	revBeforeClose := mgr.CurrentStateRev()
+	closeResp, err := http.Post(srv.URL()+"/api/sessions/stale_session_999/close", "application/json", nil)
+	if err != nil {
+		t.Fatalf("POST /api/sessions/.../close: %v", err)
+	}
+	var closeBody struct {
+		OK            bool `json:"ok"`
+		AlreadyClosed bool `json:"already_closed"`
+	}
+	if err := json.NewDecoder(closeResp.Body).Decode(&closeBody); err != nil {
+		t.Fatalf("decode close response: %v", err)
+	}
+	_ = closeResp.Body.Close()
+	if closeResp.StatusCode != http.StatusOK || !closeBody.OK || !closeBody.AlreadyClosed {
+		t.Fatalf("expected HTTP 200 {ok:true, already_closed:true}, got status=%d body=%+v", closeResp.StatusCode, closeBody)
+	}
+	select {
+	case b := <-ch:
+		if b.StateRev <= revBeforeClose {
+			t.Fatalf("expected reconcile broadcast rev > %d, got %d", revBeforeClose, b.StateRev)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("expected state broadcast after idempotent close of missing session")
+	}
+
+	// 2. Activating a non-existent session still returns 400 "会话不存在" AND broadcasts fresh state.
+	revBeforeAct := mgr.CurrentStateRev()
+	actResp, err := http.Post(srv.URL()+"/api/sessions/stale_session_999/activate", "application/json", nil)
+	if err != nil {
+		t.Fatalf("POST /api/sessions/.../activate: %v", err)
+	}
+	var actBody struct {
+		Error string `json:"error"`
+	}
+	_ = json.NewDecoder(actResp.Body).Decode(&actBody)
+	_ = actResp.Body.Close()
+	if actResp.StatusCode != http.StatusBadRequest || !strings.Contains(actBody.Error, "会话不存在") {
+		t.Fatalf("expected 400 会话不存在, got status=%d body=%+v", actResp.StatusCode, actBody)
+	}
+	select {
+	case b := <-ch:
+		if b.StateRev <= revBeforeAct {
+			t.Fatalf("expected reconcile broadcast rev > %d, got %d", revBeforeAct, b.StateRev)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("expected state broadcast after missing-session activate error")
+	}
+}

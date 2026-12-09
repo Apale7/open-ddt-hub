@@ -5,6 +5,7 @@ package flashhost
 import (
 	"syscall"
 	"testing"
+	"unsafe"
 )
 
 func BenchmarkFontHookRemapAnsi(b *testing.B) {
@@ -57,4 +58,16 @@ func BenchmarkFlashChildOrigLookup(b *testing.B) {
 		}
 	}
 	_ = sink
+}
+
+func BenchmarkHookedSpeedQPCZeroAlloc(b *testing.B) {
+	SetSpeedMultiplier(2.0)
+	defer SetSpeedMultiplier(1.0)
+	var cnt int64
+	lp := uintptr(unsafe.Pointer(&cnt))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		hookedSpeedQPC(lp)
+	}
 }

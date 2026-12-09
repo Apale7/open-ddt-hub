@@ -299,6 +299,12 @@ type Window struct {
 	labyrinthFloatHWND     uintptr
 	labyrinthFloatCr       *edge.Chromium
 	labyrinthFloatCreating bool
+	chatBubbleHWND         uintptr
+	chatBubbleCr           *edge.Chromium
+	chatBubbleCreating     bool
+	chatBubbleVisible      bool
+	chatBubblePassthrough  bool
+	lastChatBubbleSide     string
 	lastFloatLayout        string
 	browserViews           map[string]*channelBrowserView
 	activeBrowserSessionID string
@@ -893,6 +899,7 @@ func (w *Window) syncAnchorOnUI() {
 		w.syncPowerFloatOnUI()
 		w.syncLabyrinthFloatOnUI()
 		w.syncPVPFloatOnUI()
+		w.syncChatBubbleWindowOnUI()
 		w.keepSettingsAboveStageOnUI()
 		w.keepRechargeWindowsAboveStageOnUI()
 		w.keepPowerFloatAboveStageOnUI()
@@ -909,6 +916,7 @@ func (w *Window) syncAnchorOnUI() {
 	w.syncPowerFloatOnUI()
 	w.syncLabyrinthFloatOnUI()
 	w.syncPVPFloatOnUI()
+	w.syncChatBubbleWindowOnUI()
 	w.keepSettingsAboveStageOnUI()
 	w.keepRechargeWindowsAboveStageOnUI()
 	w.keepPowerFloatAboveStageOnUI()
@@ -1151,6 +1159,9 @@ func (w *Window) canTransferFocusToStageOnUI(targetHostHWND uintptr) bool {
 		return true
 	}
 	if w.labyrinthFloatHWND != 0 && fg == w.labyrinthFloatHWND {
+		return true
+	}
+	if w.chatBubbleHWND != 0 && fg == w.chatBubbleHWND {
 		return true
 	}
 	if w.isStreamerAuxFloatHWND(fg) {
@@ -1527,6 +1538,7 @@ func (w *Window) applyNativeThemeOnUI(nt theme.NativeTheme) {
 	w.applyWebView2ThemeBgOnUI(w.powerDockCr)
 	w.applyWebView2ThemeBgOnUI(w.powerFloatCr)
 	w.applyWebView2ThemeBgOnUI(w.labyrinthFloatCr)
+	w.syncChatBubbleWindowOnUI()
 
 	if w.sashHWND != 0 {
 		procInvalidateRect.Call(w.sashHWND, 0, 0)
@@ -1797,6 +1809,7 @@ func mainWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 				procDestroyWindow.Call(w.powerDockHWND)
 				w.powerDockHWND = 0
 			}
+			w.destroyChatBubbleOnUI()
 			w.destroyStreamerWindowsOnUI()
 		}
 		procDestroyWindow.Call(hwnd)

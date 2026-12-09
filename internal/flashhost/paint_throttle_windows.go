@@ -19,15 +19,17 @@ import (
 // UpdateWindow / RedrawWindow -> WM_PAINT -> CPU vector rasterizer -> BitBlt):
 //   1. Hidden background sessions (SW_HIDE, non-capturable): skip InvalidateRect/UpdateWindow/RedrawWindow
 //      completely -> 0 WM_PAINT, 0 BitBlt, 0 rasterizer wakeups, while AVM2 runs at 100% speed.
-//   2. Normal speeds (<= 2.4x): 100% direct synchronous pass-through with 0.0ms latency (zero
-//      swallowed UpdateWindow calls and zero multi-rect frame-beating judder).
-//   3. High-speed visible sessions (effRate > 2.4x): accumulate the exact union of every skipped
-//      dirty RECT in user-space, pass all rects of a paintable frame through together, and commit
-//      lastPaintNs on UpdateWindow / EndPaint at 30-45Hz so multi-rect frames NEVER drop UpdateWindow.
+//   2. Normal/slowdown speeds (<= 1.2x): 100% direct synchronous pass-through with 0.0ms latency.
+//   3. Speedup visible sessions (> 1.2x): accumulate the exact union of every skipped dirty RECT in
+//      user-space, pass all rects of a paintable frame through together, and anchor lastPaintNs at
+//      frame start (UpdateWindow) so real-world high-tick SWFs (e.g. 75Hz*2 = 150Hz at 2x) coalesce
+//      cleanly to ~50-60Hz (1.3x..2.4x), ~45Hz (2.5x..7.9x), or ~30Hz (>=8x) without dropping multi-rect frames.
 
 const (
-	paintThrottleRateThreshold     = 2.4
-	paintThrottleFastRateThreshold = 8.0
+	paintThrottleRateThreshold       = 1.2
+	paintThrottleMidRateThreshold    = 2.4
+	paintThrottleFastRateThreshold   = 8.0
+	paintThrottleSmoothIntervalNs    = int64(16_500_000) // ~50-60 Hz visual refresh at 1.3x..2.4x (prevents 150Hz GDI raster storms at 2x)
 	paintThrottleMidIntervalNs       = int64(22_000_000) // ~45 Hz visual refresh at 2.5x..7.9x
 	paintThrottleFastIntervalNs      = int64(33_000_000) // ~30 Hz visual refresh at >=8x (smoother than native 25fps)
 	paintThrottleBgCaptureIntervalNs = int64(33_000_000) // ~30 Hz visual refresh cap for background-parked capturable windows
@@ -41,7 +43,10 @@ func paintThrottleIntervalForRate(rate float64) int64 {
 	if rate >= paintThrottleFastRateThreshold {
 		return paintThrottleFastIntervalNs
 	}
-	return paintThrottleMidIntervalNs
+	if rate > paintThrottleMidRateThreshold {
+		return paintThrottleMidIntervalNs
+	}
+	return paintThrottleSmoothIntervalNs
 }
 
 func paintThrottleIntervalForWindow(hwnd uintptr, rate float64) int64 {
@@ -230,8 +235,11 @@ func callOrigInvalidateRect(hwnd, lpRect, bErase uintptr) uintptr {
 		r, _, _ := syscall.SyscallN(origPaintInvalidateRect, hwnd, lpRect, bErase)
 		return r
 	}
-	r, _, _ := procPaintInvalidateRect.Call(hwnd, lpRect, bErase)
-	return r
+	if procPaintInvalidateRect.Find() == nil {
+		r, _, _ := syscall.SyscallN(procPaintInvalidateRect.Addr(), hwnd, lpRect, bErase)
+		return r
+	}
+	return 0
 }
 
 func callOrigUpdateWindow(hwnd uintptr) uintptr {
@@ -239,8 +247,11 @@ func callOrigUpdateWindow(hwnd uintptr) uintptr {
 		r, _, _ := syscall.SyscallN(origPaintUpdateWindow, hwnd)
 		return r
 	}
-	r, _, _ := procPaintUpdateWindow.Call(hwnd)
-	return r
+	if procPaintUpdateWindow.Find() == nil {
+		r, _, _ := syscall.SyscallN(procPaintUpdateWindow.Addr(), hwnd)
+		return r
+	}
+	return 0
 }
 
 func unionRect(a, b rect) rect {
@@ -328,7 +339,7 @@ func hookedPaintInvalidateRect(hwnd, lpRect, bErase uintptr) uintptr {
 	}
 	itv := paintThrottleIntervalForWindow(hwnd, currentEffRateAtomic())
 	if itv == 0 || hwnd == 0 {
-		// Flush any previously accumulated rect if speed just dropped back to <=2.4x.
+		// Flush any previously accumulated rect if speed just dropped back to <=1.2x.
 		if gPaintHasPending.Load() {
 			gPaintState.mu.Lock()
 			var prevHWND uintptr
@@ -470,20 +481,23 @@ func hookedPaintBeginPaint(hwnd, lpPaint uintptr) uintptr {
 		r, _, _ := syscall.SyscallN(origPaintBeginPaint, hwnd, lpPaint)
 		return r
 	}
-	r, _, _ := procPaintBeginPaint.Call(hwnd, lpPaint)
-	return r
+	if procPaintBeginPaint.Find() == nil {
+		r, _, _ := syscall.SyscallN(procPaintBeginPaint.Addr(), hwnd, lpPaint)
+		return r
+	}
+	return 0
 }
 
 func hookedPaintEndPaint(hwnd, lpPaint uintptr) uintptr {
 	var r uintptr
 	if origPaintEndPaint != 0 {
 		r, _, _ = syscall.SyscallN(origPaintEndPaint, hwnd, lpPaint)
-	} else {
-		r, _, _ = procPaintEndPaint.Call(hwnd, lpPaint)
+	} else if procPaintEndPaint.Find() == nil {
+		r, _, _ = syscall.SyscallN(procPaintEndPaint.Addr(), hwnd, lpPaint)
 	}
 	perfOn := gPerfTelemetryEnabled.Load()
-	throttled := paintThrottleIntervalForWindow(hwnd, currentEffRateAtomic()) > 0
-	if !perfOn && !throttled {
+	itv := paintThrottleIntervalForWindow(hwnd, currentEffRateAtomic())
+	if !perfOn && itv <= 0 {
 		return r
 	}
 	now := time.Now().UnixNano()
@@ -497,11 +511,12 @@ func hookedPaintEndPaint(hwnd, lpPaint uintptr) uintptr {
 			gPaintStartNs.Store(0)
 		}
 	}
-	// If an async WM_PAINT completed without UpdateWindow while high-speed coalescing is active,
-	// advance lastPaintNs so the next frame obeys the 30-45Hz ceiling cleanly.
-	if throttled {
+	// Keep lastPaintNs anchored to UpdateWindow frame-start for fast frames (avoiding interval+paintDur
+	// drift), while still advancing lastPaintNs on async WM_PAINT (no UpdateWindow) or when a single
+	// heavy frame exceeded the interval (automatic backpressure).
+	if itv > 0 {
 		gPaintState.mu.Lock()
-		if now > gPaintState.lastPaintNs {
+		if now-gPaintState.lastPaintNs >= itv {
 			gPaintState.lastPaintNs = now
 		}
 		gPaintState.mu.Unlock()
@@ -540,8 +555,11 @@ func hookedPaintRedrawWindow(hwnd, lprcUpdate, hrgnUpdate, flags uintptr) uintpt
 		r, _, _ := syscall.SyscallN(origPaintRedrawWindow, hwnd, lprcUpdate, hrgnUpdate, flags)
 		return r
 	}
-	r, _, _ := procRedrawWindow.Call(hwnd, lprcUpdate, hrgnUpdate, flags)
-	return r
+	if procRedrawWindow.Find() == nil {
+		r, _, _ := syscall.SyscallN(procRedrawWindow.Addr(), hwnd, lprcUpdate, hrgnUpdate, flags)
+		return r
+	}
+	return 0
 }
 
 // InstallFlashPaintIATHook patches USER32!InvalidateRect, UpdateWindow, RedrawWindow,

@@ -528,20 +528,23 @@ func TestLoading4WorkersRealisticWANBaseline(t *testing.T) {
 	c1, srv1, base1 := startShellCache(0)
 	_, _, coldReqs, _, coldBytes := runWave("AFTER_WAVE1_COLD", 4, base1, authTok)
 	_, _, warmReqs, _, warmBytes := runWave("AFTER_WAVE2_WARM_RAM", 4, base1, authTok)
+	c1.FlushDiskWrites()
 	st1 := c1.Stats()
 	t.Logf("[AFTER_CACHE_STATS] memHits=%d diskHits=%d reval304=%d coalesced=%d misses=%d saved=%.2f MB",
 		st1.MemHits, st1.DiskHits, st1.Revalidated304, st1.Coalesced, st1.Misses, float64(st1.SavedBytes)/1024/1024)
 	srv1.Close()
 
 	// Wave 3: Simulate app restart within TTL (empty RAM, warm Disk)
-	_, srv2, base2 := startShellCache(0)
+	c2, srv2, base2 := startShellCache(0)
 	_, _, restartFreshReqs, _, restartFreshBytes := runWave("AFTER_WAVE3_RESTART_DISK", 4, base2, authTok)
+	c2.FlushDiskWrites()
 	srv2.Close()
 
 	// Wave 4: Simulate next-day restart (24h later -> immutable versioned files stay 0-RTT disk hits;
 	// mutable files do ETag 304 revalidation with 0 payload download!)
-	_, srv3, base3 := startShellCache(24 * time.Hour)
+	c3, srv3, base3 := startShellCache(24 * time.Hour)
 	_, _, restartExpiredReqs, restartExpired304s, restartExpiredBytes := runWave("AFTER_WAVE4_NEXTDAY_304", 4, base3, authTok)
+	c3.FlushDiskWrites()
 	srv3.Close()
 
 	// Regression assertions:

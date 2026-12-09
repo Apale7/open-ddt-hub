@@ -39,11 +39,17 @@ const (
 	defaultAssetDiskCapBytes  = 256 << 20 // 256 MiB persistent disk cache
 	defaultAssetMaxEntryBytes = 32 << 20  // 32 MiB single-object ceiling
 
-	assetTTLConfig        = 60 * time.Second
-	assetTTLRequestStatic = 5 * time.Minute
-	assetTTLRequestShort  = 60 * time.Second
-	assetTTLFlashManifest = 60 * time.Second
-	assetTTLFlashStatic   = 10 * time.Minute
+	assetTTLConfig         = 60 * time.Second
+	assetTTLRequestStatic  = 5 * time.Minute
+	assetTTLRequestShort   = 60 * time.Second
+	assetTTLFlashManifest  = 60 * time.Second
+	assetTTLFlashLoader    = 5 * time.Minute
+	assetTTLFlashStatic    = 2 * time.Hour
+	assetTTLFlashVersioned = 24 * time.Hour
+
+	assetCapTokenFilename   = ".cap_token"
+	assetDiskTouchInterval  = 15 * time.Minute
+	maxPendingDiskWrites    = 256
 )
 
 var (
@@ -147,6 +153,12 @@ type SharedAssetCache struct {
 	evictMu      sync.Mutex
 	lastEvictRun time.Time
 
+	diskWriteMu     sync.Mutex
+	diskWriteCond   *sync.Cond
+	diskWriteOrder  []string
+	diskWriteMap    map[string]*assetCacheEntry
+	diskWriteActive bool
+
 	memHits        atomic.Uint64
 	diskHits       atomic.Uint64
 	revalidated304 atomic.Uint64
@@ -168,9 +180,6 @@ func NewSharedAssetCache(diskDir string) *SharedAssetCache {
 
 // NewSharedAssetCacheWithOptions constructs a SharedAssetCache with custom limits/transport.
 func NewSharedAssetCacheWithOptions(opts SharedAssetCacheOptions) *SharedAssetCache {
-	var tokBytes [16]byte
-	_, _ = rand.Read(tokBytes[:])
-
 	maxMem := opts.MaxMemBytes
 	if maxMem <= 0 {
 		maxMem = defaultAssetMemCapBytes
@@ -188,14 +197,15 @@ func NewSharedAssetCacheWithOptions(opts SharedAssetCacheOptions) *SharedAssetCa
 	if diskDir != "" {
 		_ = os.MkdirAll(diskDir, 0o755)
 	}
+	token := loadOrCreateAssetCapToken(diskDir)
 
 	hc := opts.HTTPClient
 	if hc == nil {
 		hc = newAssetCacheHTTPClient(opts.AllowLoopbackForTest)
 	}
 
-	return &SharedAssetCache{
-		token:                hex.EncodeToString(tokBytes[:]),
+	c := &SharedAssetCache{
+		token:                token,
 		diskDir:              diskDir,
 		maxMemBytes:          maxMem,
 		maxDiskBytes:         maxDisk,
@@ -206,8 +216,56 @@ func NewSharedAssetCacheWithOptions(opts SharedAssetCacheOptions) *SharedAssetCa
 		memList:              list.New(),
 		memMap:               make(map[string]*list.Element),
 		sfCalls:              make(map[string]*sfAssetCall),
+		diskWriteMap:         make(map[string]*assetCacheEntry),
 		nowFn:                time.Now,
 	}
+	c.diskWriteCond = sync.NewCond(&c.diskWriteMu)
+	return c
+}
+
+// loadOrCreateAssetCapToken returns a stable 16-hex-char (64-bit) capability token persisted
+// in diskDir/.cap_token so Flash's internal URL cache keys survive DDTHub restarts and stay
+// compact (well below Windows MAX_PATH). Memory-only instances use an ephemeral random token.
+func loadOrCreateAssetCapToken(diskDir string) string {
+	isValidHexToken := func(s string) bool {
+		if len(s) < 16 || len(s) > 64 || len(s)%2 != 0 {
+			return false
+		}
+		for i := 0; i < len(s); i++ {
+			ch := s[i]
+			if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')) {
+				return false
+			}
+		}
+		return true
+	}
+
+	if diskDir != "" {
+		tokPath := filepath.Join(diskDir, assetCapTokenFilename)
+		if raw, err := os.ReadFile(tokPath); err == nil {
+			tok := strings.ToLower(strings.TrimSpace(string(raw)))
+			if isValidHexToken(tok) {
+				return tok
+			}
+		}
+	}
+
+	var tokBytes [8]byte
+	_, _ = rand.Read(tokBytes[:])
+	tok := hex.EncodeToString(tokBytes[:])
+
+	if diskDir != "" {
+		tokPath := filepath.Join(diskDir, assetCapTokenFilename)
+		var suffix [4]byte
+		_, _ = rand.Read(suffix[:])
+		tmpPath := tokPath + "." + hex.EncodeToString(suffix[:]) + ".tmp"
+		if os.WriteFile(tmpPath, []byte(tok+"\n"), 0o600) == nil {
+			if os.Rename(tmpPath, tokPath) != nil {
+				_ = os.Remove(tmpPath)
+			}
+		}
+	}
+	return tok
 }
 
 func newAssetCacheHTTPClient(allowLoopback bool) *http.Client {
@@ -230,11 +288,23 @@ func newAssetCacheHTTPClient(allowLoopback bool) *http.Client {
 				if err != nil {
 					return nil, err
 				}
-				if err := validatePublicHost(ctx, host); err != nil {
+				ips, err := resolveValidatedPublicIPs(ctx, host)
+				if err != nil {
 					return nil, err
 				}
-				// Re-join cleanly after validation.
-				addr = net.JoinHostPort(host, port)
+				// Dial already-validated IPs in order (single DNS lookup + anti-rebinding + multi-IP CDN failover).
+				var lastErr error
+				for _, ip := range ips {
+					conn, dErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip, port))
+					if dErr == nil {
+						return conn, nil
+					}
+					lastErr = dErr
+					if ctx.Err() != nil {
+						break
+					}
+				}
+				return nil, lastErr
 			}
 			return dialer.DialContext(ctx, network, addr)
 		},
@@ -306,26 +376,87 @@ func NormalizeAssetOrigin(rawURL string) (string, bool) {
 	return scheme + "://" + strings.ToLower(u.Host), true
 }
 
-// EncodeProxyOrigin encodes an origin ("http://host") into a lowercase hex path segment
-// so ActionScript URL.toLowerCase() mutations never corrupt the encoded origin.
+// EncodeProxyOrigin encodes an origin ("http://host[:port]") into a compact, all-lowercase,
+// URL-safe & MAX_PATH-friendly path segment (`h-<host>` / `s-<host>`, `:` -> `_`) so
+// ActionScript URL.toLowerCase() never corrupts the encoded origin and Flash `.sol` paths stay
+// safely below Windows' 260-char MAX_PATH. Exotic origins (e.g. IPv6 literals) fall back to hex.
 func EncodeProxyOrigin(origin string) string {
-	return hex.EncodeToString([]byte(origin))
+	norm, ok := NormalizeAssetOrigin(origin)
+	if !ok {
+		return hex.EncodeToString([]byte(origin))
+	}
+	prefix := "h-"
+	rest := strings.TrimPrefix(norm, "http://")
+	if strings.HasPrefix(norm, "https://") {
+		prefix = "s-"
+		rest = strings.TrimPrefix(norm, "https://")
+	}
+	if isCompactProxyHost(rest) {
+		return prefix + strings.Replace(rest, ":", "_", 1)
+	}
+	return hex.EncodeToString([]byte(norm))
 }
 
-// DecodeProxyOrigin decodes a case-insensitive hex proxy path segment back into a normalized origin.
+func isCompactProxyHost(host string) bool {
+	if host == "" || strings.Contains(host, "..") {
+		return false
+	}
+	colons := 0
+	for i := 0; i < len(host); i++ {
+		ch := host[i]
+		switch {
+		case (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '-':
+		case ch == ':':
+			colons++
+			if colons > 1 {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// DecodeProxyOrigin decodes either the compact (`h-...` / `s-...`) or legacy hex proxy path
+// segment back into a normalized origin ("http(s)://host[:port]").
 func DecodeProxyOrigin(seg string) (string, bool) {
-	raw, err := hex.DecodeString(strings.ToLower(strings.TrimSpace(seg)))
-	if err != nil || len(raw) == 0 {
+	s := strings.ToLower(strings.TrimSpace(seg))
+	if s == "" || strings.ContainsAny(s, "/\\?#@%") || strings.Contains(s, "..") {
 		return "", false
 	}
-	u, err := url.Parse(string(raw))
+	var candidate string
+	if strings.HasPrefix(s, "h-") || strings.HasPrefix(s, "s-") {
+		hostSeg := s[2:]
+		if hostSeg == "" || strings.Contains(hostSeg, ":") || strings.Count(hostSeg, "_") > 1 {
+			return "", false
+		}
+		for i := 0; i < len(hostSeg); i++ {
+			ch := hostSeg[i]
+			if !((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '-' || ch == '_') {
+				return "", false
+			}
+		}
+		scheme := "http://"
+		if strings.HasPrefix(s, "s-") {
+			scheme = "https://"
+		}
+		candidate = scheme + strings.Replace(hostSeg, "_", ":", 1)
+	} else {
+		raw, err := hex.DecodeString(s)
+		if err != nil || len(raw) == 0 {
+			return "", false
+		}
+		candidate = string(raw)
+	}
+	u, err := url.Parse(candidate)
 	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return "", false
 	}
 	if u.Path != "" && u.Path != "/" {
 		return "", false
 	}
-	return NormalizeAssetOrigin(string(raw))
+	return NormalizeAssetOrigin(candidate)
 }
 
 // BuildFlashProxyURL rewrites an HTTP FLASHSITE/SITE URL onto the shared asset cache proxy endpoint.
@@ -527,7 +658,30 @@ func collapseSlashes(p string) string {
 	return b.String()
 }
 
-func assetPolicy(kind, pathLower string) (ttl time.Duration, immutable bool) {
+// hasIntegerLVParam reports whether query carries a DDTank integer version stamp such as ?lv=854
+// (and NOT a random float cache-buster like ?lv=0.3738545). Because canonicalAssetCacheKey preserves
+// integer ?lv= values, version upgrades automatically map to a new cache key and can safely use a
+// 24-hour fresh TTL without risk of serving stale icons/assets.
+func hasIntegerLVParam(q url.Values) bool {
+	for k, vals := range q {
+		if !strings.EqualFold(strings.TrimSpace(k), "lv") || len(vals) != 1 {
+			continue
+		}
+		v := strings.TrimSpace(vals[0])
+		if v == "" || len(v) > 10 {
+			return false
+		}
+		for i := 0; i < len(v); i++ {
+			if v[i] < '0' || v[i] > '9' {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func assetPolicy(kind, pathLower string, query url.Values) (ttl time.Duration, immutable bool) {
 	base := strings.ToLower(filepath.Base(pathLower))
 	switch kind {
 	case AssetKindConfig:
@@ -546,6 +700,12 @@ func assetPolicy(kind, pathLower string) (ttl time.Duration, immutable bool) {
 		if base == "resourceupfile.xml" {
 			return assetTTLFlashManifest, false
 		}
+		if base == "loading.swf" || base == "ddt_loading.swf" {
+			return assetTTLFlashLoader, false
+		}
+		if hasIntegerLVParam(query) {
+			return assetTTLFlashVersioned, false
+		}
 		return assetTTLFlashStatic, false
 	default:
 		return assetTTLConfig, false
@@ -553,32 +713,43 @@ func assetPolicy(kind, pathLower string) (ttl time.Duration, immutable bool) {
 }
 
 func validatePublicHost(ctx context.Context, host string) error {
+	_, err := resolveValidatedPublicIPs(ctx, host)
+	return err
+}
+
+func resolveValidatedPublicIPs(ctx context.Context, host string) ([]string, error) {
 	host = strings.TrimSpace(strings.Trim(host, "[]"))
 	if host == "" {
-		return errors.New("empty upstream host")
+		return nil, errors.New("empty upstream host")
 	}
 	if strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".localhost") {
-		return errors.New("loopback host blocked")
+		return nil, errors.New("loopback host blocked")
 	}
 	if ip := net.ParseIP(host); ip != nil {
 		if isBlockedIP(ip) {
-			return fmt.Errorf("non-public IP blocked: %s", ip.String())
+			return nil, fmt.Errorf("non-public IP blocked: %s", ip.String())
 		}
-		return nil
+		return []string{ip.String()}, nil
 	}
 	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if len(ips) == 0 {
-		return fmt.Errorf("no IP resolved for %s", host)
+		return nil, fmt.Errorf("no IP resolved for %s", host)
 	}
+	var v4, v6 []string
 	for _, ipa := range ips {
 		if isBlockedIP(ipa.IP) {
-			return fmt.Errorf("resolved non-public IP blocked: %s", ipa.IP.String())
+			return nil, fmt.Errorf("resolved non-public IP blocked: %s", ipa.IP.String())
+		}
+		if ipa.IP.To4() != nil {
+			v4 = append(v4, ipa.IP.String())
+		} else {
+			v6 = append(v6, ipa.IP.String())
 		}
 	}
-	return nil
+	return append(v4, v6...), nil
 }
 
 func isBlockedIP(ip net.IP) bool {
@@ -624,7 +795,7 @@ func (c *SharedAssetCache) Fetch(ctx context.Context, kind, upstreamURL, referer
 	}
 
 	key := canonicalAssetCacheKey(kind, u)
-	ttl, immutable := assetPolicy(kind, pathLower)
+	ttl, immutable := assetPolicy(kind, pathLower, u.Query())
 	now := c.nowFn()
 
 	// 1. Hot RAM LRU check
@@ -785,7 +956,7 @@ func (c *SharedAssetCache) resolveMissOrRevalidate(
 		}
 		c.putMem(refreshed)
 		if c.diskDir != "" {
-			_ = c.saveDisk(refreshed)
+			c.enqueueDiskWrite(refreshed)
 		}
 		c.revalidated304.Add(1)
 		return refreshed, "REVAL_304", 0, nil, nil, nil
@@ -823,8 +994,7 @@ func (c *SharedAssetCache) resolveMissOrRevalidate(
 	}
 	c.putMem(ent)
 	if c.diskDir != "" {
-		_ = c.saveDisk(ent)
-		c.maybeEvictDiskAsync()
+		c.enqueueDiskWrite(ent)
 	}
 	c.misses.Add(1)
 	return ent, "MISS", 0, nil, nil, nil
@@ -903,6 +1073,15 @@ func (c *SharedAssetCache) diskPathForKey(key string) string {
 }
 
 func (c *SharedAssetCache) loadDisk(key string) (*assetCacheEntry, bool) {
+	// Fast path: if an entry was evicted from RAM LRU while still waiting in the async disk queue,
+	// serve it directly from the pending write buffer without touching the filesystem.
+	c.diskWriteMu.Lock()
+	pending := c.diskWriteMap[key]
+	c.diskWriteMu.Unlock()
+	if pending != nil {
+		return pending, true
+	}
+
 	p := c.diskPathForKey(key)
 	f, err := os.Open(p)
 	if err != nil {
@@ -910,6 +1089,7 @@ func (c *SharedAssetCache) loadDisk(key string) (*assetCacheEntry, bool) {
 	}
 	defer f.Close()
 
+	info, statErr := f.Stat()
 	br := bufio.NewReaderSize(f, 64*1024)
 	metaLine, err := br.ReadBytes('\n')
 	if err != nil || len(metaLine) == 0 {
@@ -926,9 +1106,11 @@ func (c *SharedAssetCache) loadDisk(key string) (*assetCacheEntry, bool) {
 	if err != nil || len(body) != meta.Size {
 		return nil, false
 	}
-	// Best-effort touch mtime for LRU disk eviction accuracy.
+	// Throttled mtime touch for LRU disk eviction without incurring a synchronous NTFS write on every hit.
 	now := c.nowFn()
-	_ = os.Chtimes(p, now, now)
+	if statErr == nil && now.Sub(info.ModTime()) > assetDiskTouchInterval {
+		_ = os.Chtimes(p, now, now)
+	}
 	return &assetCacheEntry{
 		Key:          meta.Key,
 		ContentType:  meta.ContentType,
@@ -941,12 +1123,77 @@ func (c *SharedAssetCache) loadDisk(key string) (*assetCacheEntry, bool) {
 	}, true
 }
 
+// enqueueDiskWrite schedules ent for non-blocking background persistence on an on-demand worker
+// goroutine (exits cleanly once drained, zero leaked idle goroutines).
+func (c *SharedAssetCache) enqueueDiskWrite(ent *assetCacheEntry) {
+	if c == nil || c.diskDir == "" || ent == nil || len(ent.Body) == 0 {
+		return
+	}
+	c.diskWriteMu.Lock()
+	if _, exists := c.diskWriteMap[ent.Key]; exists {
+		c.diskWriteMap[ent.Key] = ent
+	} else {
+		if len(c.diskWriteOrder) >= maxPendingDiskWrites {
+			oldest := c.diskWriteOrder[0]
+			c.diskWriteOrder = c.diskWriteOrder[1:]
+			delete(c.diskWriteMap, oldest)
+		}
+		c.diskWriteOrder = append(c.diskWriteOrder, ent.Key)
+		c.diskWriteMap[ent.Key] = ent
+	}
+	if !c.diskWriteActive {
+		c.diskWriteActive = true
+		go c.drainDiskWrites()
+	}
+	c.diskWriteMu.Unlock()
+}
+
+func (c *SharedAssetCache) drainDiskWrites() {
+	wroteAny := false
+	for {
+		c.diskWriteMu.Lock()
+		if len(c.diskWriteOrder) == 0 {
+			if wroteAny {
+				wroteAny = false
+				c.diskWriteMu.Unlock()
+				c.maybeEvictDiskInline()
+				continue
+			}
+			c.diskWriteOrder = nil
+			c.diskWriteActive = false
+			c.diskWriteCond.Broadcast()
+			c.diskWriteMu.Unlock()
+			return
+		}
+		key := c.diskWriteOrder[0]
+		c.diskWriteOrder = c.diskWriteOrder[1:]
+		ent := c.diskWriteMap[key]
+		delete(c.diskWriteMap, key)
+		c.diskWriteMu.Unlock()
+
+		if ent != nil {
+			if c.saveDisk(ent) == nil {
+				wroteAny = true
+			}
+		}
+	}
+}
+
+// FlushDiskWrites blocks until all queued background disk writes have finished persisting.
+func (c *SharedAssetCache) FlushDiskWrites() {
+	if c == nil || c.diskWriteCond == nil {
+		return
+	}
+	c.diskWriteMu.Lock()
+	for c.diskWriteActive || len(c.diskWriteOrder) > 0 {
+		c.diskWriteCond.Wait()
+	}
+	c.diskWriteMu.Unlock()
+}
+
 func (c *SharedAssetCache) saveDisk(ent *assetCacheEntry) error {
 	if c.diskDir == "" || ent == nil || len(ent.Body) == 0 {
 		return nil
-	}
-	if err := os.MkdirAll(c.diskDir, 0o755); err != nil {
-		return err
 	}
 	meta := diskAssetMeta{
 		Key:           ent.Key,
@@ -997,7 +1244,7 @@ func (c *SharedAssetCache) saveDisk(ent *assetCacheEntry) error {
 	return nil
 }
 
-func (c *SharedAssetCache) maybeEvictDiskAsync() {
+func (c *SharedAssetCache) maybeEvictDiskInline() {
 	if c.diskDir == "" || c.maxDiskBytes <= 0 {
 		return
 	}
@@ -1009,7 +1256,7 @@ func (c *SharedAssetCache) maybeEvictDiskAsync() {
 	c.lastEvictRun = time.Now()
 	c.evictMu.Unlock()
 
-	go c.evictDiskIfOverCap()
+	c.evictDiskIfOverCap()
 }
 
 func (c *SharedAssetCache) evictDiskIfOverCap() {
@@ -1076,6 +1323,18 @@ func (c *SharedAssetCache) Clear() (int, error) {
 	c.memMap = make(map[string]*list.Element)
 	c.memBytes = 0
 	c.memMu.Unlock()
+
+	// Cancel pending queued writes and wait for any in-flight saveDisk to finish so
+	// a background writer cannot recreate a deleted .cache file after Clear returns.
+	if c.diskWriteCond != nil {
+		c.diskWriteMu.Lock()
+		c.diskWriteOrder = nil
+		clear(c.diskWriteMap)
+		for c.diskWriteActive {
+			c.diskWriteCond.Wait()
+		}
+		c.diskWriteMu.Unlock()
+	}
 
 	removed := 0
 	if c.diskDir != "" {
@@ -1260,12 +1519,17 @@ func (c *SharedAssetCache) Handler(prefix, internalAuthToken string) http.Handle
 			}
 			w.Header().Set("X-DDTHub-Cache", cacheSt)
 			if status == http.StatusOK {
+				baseLower := strings.ToLower(filepath.Base(relPath))
 				if IsImmutableFlashAsset(relPath) {
 					w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-				} else if strings.EqualFold(filepath.Base(relPath), "resourceupfile.xml") {
+				} else if baseLower == "resourceupfile.xml" {
 					w.Header().Set("Cache-Control", "no-cache")
+				} else if baseLower == "loading.swf" || baseLower == "ddt_loading.swf" {
+					w.Header().Set("Cache-Control", "public, max-age=300")
+				} else if hasIntegerLVParam(r.URL.Query()) {
+					w.Header().Set("Cache-Control", "public, max-age=86400")
 				} else {
-					w.Header().Set("Cache-Control", "public, max-age=600")
+					w.Header().Set("Cache-Control", "public, max-age=7200")
 				}
 			}
 			w.Header().Set("Content-Length", strconv.Itoa(len(body)))

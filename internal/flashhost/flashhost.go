@@ -540,6 +540,23 @@ func nativePtr(addr uintptr) unsafe.Pointer {
 }
 
 //go:uintptrescapes
+func comCall1(obj uintptr, slot int, arg1 uintptr) uintptr {
+	if obj == 0 {
+		return ePointer
+	}
+	vtbl := *(*uintptr)(nativePtr(obj))
+	if vtbl == 0 {
+		return ePointer
+	}
+	fn := *(*uintptr)(unsafe.Add(nativePtr(vtbl), uintptr(slot)*unsafe.Sizeof(uintptr(0))))
+	if fn == 0 {
+		return ePointer
+	}
+	r, _, _ := syscall.SyscallN(fn, obj, arg1)
+	return r
+}
+
+//go:uintptrescapes
 func comCall(obj uintptr, slot int, args ...uintptr) uintptr {
 	if obj == 0 {
 		return ePointer
@@ -1080,6 +1097,7 @@ type Host struct {
 	scaleHealing         bool
 	scaleHealTicks       int
 	scaleHealStartedAt   time.Time
+	hiddenScaleTick      uint32
 	salignCleared        bool
 	hasObjRect           bool
 	lastObjRect          rect
@@ -1359,7 +1377,7 @@ func (h *Host) getScaleModeOnUI() (int32, uintptr) {
 		return -1, ePointer
 	}
 	var mode int32
-	hr := comCall(h.flash, 13, uintptr(unsafe.Pointer(&mode))) // get_ScaleMode
+	hr := comCall1(h.flash, 13, uintptr(unsafe.Pointer(&mode))) // get_ScaleMode
 	if hrSucceeded(hr) {
 		h.lastScaleModeAtomic.Store(mode)
 	}
@@ -1873,21 +1891,39 @@ func Start(cfg Config) (*Host, error) {
 		}
 		initDone <- nil
 
+		// Resolve Win32 message-loop function addresses once so the hot STA loop uses zero-alloc syscall.SyscallN.
+		var fnGetMsg, fnPeekMsg, fnGetQS, fnTransMsg, fnDispMsg uintptr
+		if procGetMessageW.Find() == nil {
+			fnGetMsg = procGetMessageW.Addr()
+		}
+		if procPeekMessageW.Find() == nil {
+			fnPeekMsg = procPeekMessageW.Addr()
+		}
+		if procGetQueueStatus.Find() == nil {
+			fnGetQS = procGetQueueStatus.Addr()
+		}
+		if procTranslateMessage.Find() == nil {
+			fnTransMsg = procTranslateMessage.Addr()
+		}
+		if procDispatchMessageW.Find() == nil {
+			fnDispMsg = procDispatchMessageW.Addr()
+		}
+
 		var m msgStruct
 		for {
-			// Input-priority dequeue at high speeds (>2.4x): Win32 GetMessage prioritizes Posted messages
-			// (Flash frame ticks) ahead of hardware keyboard/mouse input (QS_INPUT). Pulling queued
-			// keyboard/mouse messages first keeps clicks and hotkeys 0ms-responsive under high speed.
+			// Input-priority dequeue during speedup (>1.2x, covering 1.5x/2x/5x+): Win32 GetMessage prioritizes
+			// Posted messages (Flash frame ticks) ahead of hardware keyboard/mouse input (QS_INPUT). Pulling queued
+			// keyboard/mouse messages first keeps clicks, aiming, and hotkeys 0ms-responsive under speedup.
 			gotInput := false
-			if currentEffRateAtomic() > paintThrottleRateThreshold {
-				if qs, _, _ := procGetQueueStatus.Call(qsInputPriority); (qs & qsInputPriorityMask) != 0 {
+			if currentEffRateAtomic() > paintThrottleRateThreshold && fnGetQS != 0 && fnPeekMsg != 0 {
+				if qs, _, _ := syscall.SyscallN(fnGetQS, qsInputPriority); (qs & qsInputPriorityMask) != 0 {
 					gUIInputPending.Store(true)
-					if pr, _, _ := procPeekMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, wmKeyFirstFH, wmKeyLastFH, pmRemoveFH); pr != 0 {
+					if pr, _, _ := syscall.SyscallN(fnPeekMsg, uintptr(unsafe.Pointer(&m)), 0, wmKeyFirstFH, wmKeyLastFH, pmRemoveFH); pr != 0 {
 						gotInput = true
 						if gPerfTelemetryEnabled.Load() {
 							gPerfInputPriorityHit.Add(1)
 						}
-					} else if pr, _, _ := procPeekMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, wmMouseFirstFH, wmMouseLastFH, pmRemoveFH); pr != 0 {
+					} else if pr, _, _ := syscall.SyscallN(fnPeekMsg, uintptr(unsafe.Pointer(&m)), 0, wmMouseFirstFH, wmMouseLastFH, pmRemoveFH); pr != 0 {
 						gotInput = true
 						if gPerfTelemetryEnabled.Load() {
 							gPerfInputPriorityHit.Add(1)
@@ -1903,7 +1939,7 @@ func Start(cfg Config) (*Host, error) {
 				gUIInputPending.Store(false)
 			}
 			if !gotInput {
-				r, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
+				r, _, _ := syscall.SyscallN(fnGetMsg, uintptr(unsafe.Pointer(&m)), 0, 0, 0)
 				if int32(r) <= 0 {
 					break
 				}
@@ -1987,29 +2023,34 @@ func Start(cfg Config) (*Host, error) {
 			if gPerfTelemetryEnabled.Load() {
 				tDisp := time.Now()
 				if h.site != nil && h.site.activeObj != 0 {
-					if comCall(h.site.activeObj, 5, uintptr(unsafe.Pointer(&m))) == sOK {
+					if comCall1(h.site.activeObj, 5, uintptr(unsafe.Pointer(&m))) == sOK {
 						recordUIDispatchPerf(m.Message, time.Since(tDisp).Nanoseconds())
 						continue
 					}
 				}
-				procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
-				procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
+				syscall.SyscallN(fnTransMsg, uintptr(unsafe.Pointer(&m)))
+				syscall.SyscallN(fnDispMsg, uintptr(unsafe.Pointer(&m)))
 				recordUIDispatchPerf(m.Message, time.Since(tDisp).Nanoseconds())
 			} else {
 				if h.site != nil && h.site.activeObj != 0 {
-					if comCall(h.site.activeObj, 5, uintptr(unsafe.Pointer(&m))) == sOK {
+					if comCall1(h.site.activeObj, 5, uintptr(unsafe.Pointer(&m))) == sOK {
 						continue
 					}
 				}
-				procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
-				procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
+				syscall.SyscallN(fnTransMsg, uintptr(unsafe.Pointer(&m)))
+				syscall.SyscallN(fnDispMsg, uintptr(unsafe.Pointer(&m)))
 			}
 			// During initial SWF boot/login or while hidden-owned (where ScaleGuard timer may be 0Hz when compacted),
-			// catch Loading.swf / 2.png flipping Stage.scaleMode = "noScale" immediately after a Flash frame tick (0x0401)
-			// in 0ms instead of waiting for the next timer tick.
-			if m.Message == 0x0401 && (!h.movieSettled.Load() || h.hiddenOwned) && h.proportionalScale && !h.scaleHealing && h.flash != 0 && h.hwnd != 0 {
-				if mode, hr := h.getScaleModeOnUI(); hrSucceeded(hr) && mode == ScaleModeNoScale {
-					h.checkScaleGuardOnUI()
+			// catch Loading.swf / 2.png flipping Stage.scaleMode = "noScale" after Flash frame ticks (0x0401).
+			// Once settled & hidden, sample every 8th 0x0401 tick to cut steady-state COM calls by 87.5%.
+			if m.Message == 0x0401 && h.proportionalScale && !h.scaleHealing && h.flash != 0 && h.hwnd != 0 {
+				if !h.movieSettled.Load() || (h.hiddenOwned && (h.hiddenScaleTick&7) == 0) {
+					if mode, hr := h.getScaleModeOnUI(); hrSucceeded(hr) && mode == ScaleModeNoScale {
+						h.checkScaleGuardOnUI()
+					}
+				}
+				if h.hiddenOwned {
+					h.hiddenScaleTick++
 				}
 			}
 		}

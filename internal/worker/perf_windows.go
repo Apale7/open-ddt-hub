@@ -20,29 +20,33 @@ import (
 	"unsafe"
 
 	"ddt-hub/internal/flashhost"
+
+	"golang.org/x/sys/windows"
 )
 
 const (
-	perfSampleInterval   = 5 * time.Second
-	perfLogEveryNSamples = 2 // log every 10s while enabled, immediately on transition/anomaly
-	perfUIProbeTimeoutMs = 500
-	perfUIProbeAlertMs   = 30.0
-	perfCPUAlertPct      = 4.0
-	smtoAbortIfHung      = 0x0002
-	wmNullPerf           = 0x0000
-	th32csSnapThreadPerf = 0x00000004
+	perfSampleInterval           = 5 * time.Second
+	perfLogEveryNSamples         = 2 // log every 10s while enabled, immediately on transition/anomaly
+	perfUIProbeTimeoutMs         = 500
+	perfUIProbeAlertMs           = 30.0
+	perfCPUAlertPct              = 4.0
+	smtoAbortIfHung              = 0x0002
+	wmNullPerf                   = 0x0000
+	ntStatusSuccessPerf          = 0x00000000
+	ntStatusNoMoreEntriesPerf    = 0x8000001A
+	threadQueryLimitedAccessPerf = 0x0800
+	maxProcessThreadsGuardPerf   = 4096
 )
 
 var (
 	modPsapiPerf                 = syscall.NewLazyDLL("psapi.dll")
 	modUser32Perf                = syscall.NewLazyDLL("user32.dll")
+	modNtdllPerf                 = syscall.NewLazyDLL("ntdll.dll")
 	procGetProcessMemoryInfoPerf = modPsapiPerf.NewProc("GetProcessMemoryInfo")
 	procGetProcessTimesPerf      = modKernel32W.NewProc("GetProcessTimes")
 	procGetProcessHandleCntPerf  = modKernel32W.NewProc("GetProcessHandleCount")
 	procGetCurrentProcessPerf    = modKernel32W.NewProc("GetCurrentProcess")
-	procCreateToolhelp32Perf     = modKernel32W.NewProc("CreateToolhelp32Snapshot")
-	procThread32FirstPerf        = modKernel32W.NewProc("Thread32First")
-	procThread32NextPerf         = modKernel32W.NewProc("Thread32Next")
+	procNtGetNextThreadPerf      = modNtdllPerf.NewProc("NtGetNextThread")
 	procSendMessageTimeoutWPerf  = modUser32Perf.NewProc("SendMessageTimeoutW")
 )
 
@@ -58,16 +62,6 @@ type processMemoryCountersEx struct {
 	PagefileUsage              uintptr
 	PeakPagefileUsage          uintptr
 	PrivateUsage               uintptr
-}
-
-type threadEntry32Perf struct {
-	Size           uint32
-	Usage          uint32
-	ThreadID       uint32
-	OwnerProcessID uint32
-	BasePri        int32
-	DeltaPri       int32
-	Flags          uint32
 }
 
 // WorkerPerfSnapshot is a compact, privacy-free runtime performance sample collected per worker process
@@ -148,7 +142,7 @@ func (s WorkerPerfSnapshot) FormatLogLine() string {
 		probeStr = fmt.Sprintf("HUNG(%.0fms)", s.UIProbeMs)
 	}
 	extra := ""
-	if s.UIStalls > 0 || s.UILastStallMs > 0 {
+	if s.UIStalls > 0 && s.UILastStallMs > 0 {
 		extra = fmt.Sprintf(" stallMsg=0x%X(%dms)", s.UILastStallMsg, s.UILastStallMs)
 	}
 	if s.ScaleHealing {
@@ -216,27 +210,103 @@ func readWorkerHandleCount() uint32 {
 	return cnt
 }
 
-func countProcessThreads(pid uint32) int {
-	if pid == 0 || procCreateToolhelp32Perf.Find() != nil {
-		return 0
+// countCurrentProcessThreadsFast enumerates ONLY the current worker's threads via ntdll!NtGetNextThread.
+// Unlike CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) — which maps a multi-megabyte system-wide thread
+// snapshot and injects ~1,650 artificial page faults/s into the worker's own PageFaultCount — this takes
+// zero buffer memory, zero page faults, and zero system-wide lock walks.
+func countCurrentProcessThreadsFast() (int, bool) {
+	if procNtGetNextThreadPerf.Find() != nil {
+		return 0, false
 	}
-	snap, _, _ := procCreateToolhelp32Perf.Call(th32csSnapThreadPerf, 0)
-	if snap == 0 || snap == invalidHandle {
-		return 0
+	hProc, _, _ := procGetCurrentProcessPerf.Call()
+	if hProc == 0 {
+		return 0, false
 	}
-	defer procCloseHandle.Call(snap)
-
-	var te threadEntry32Perf
-	te.Size = uint32(unsafe.Sizeof(te))
-	ok, _, _ := procThread32FirstPerf.Call(snap, uintptr(unsafe.Pointer(&te)))
-	n := 0
-	for ok != 0 {
-		if te.OwnerProcessID == pid {
-			n++
+	var cur uintptr
+	defer func() {
+		if cur != 0 {
+			procCloseHandle.Call(cur)
 		}
-		ok, _, _ = procThread32NextPerf.Call(snap, uintptr(unsafe.Pointer(&te)))
+	}()
+	count := 0
+	for count < maxProcessThreadsGuardPerf {
+		var next uintptr
+		status, _, _ := procNtGetNextThreadPerf.Call(
+			hProc,
+			cur,
+			threadQueryLimitedAccessPerf,
+			0,
+			0,
+			uintptr(unsafe.Pointer(&next)),
+		)
+		if cur != 0 {
+			procCloseHandle.Call(cur)
+			cur = 0
+		}
+		if uint32(status) == ntStatusNoMoreEntriesPerf {
+			return count, true
+		}
+		if uint32(status) != ntStatusSuccessPerf || next == 0 {
+			return 0, false
+		}
+		cur = next
+		count++
 	}
-	return n
+	return count, true
+}
+
+func countProcessThreadsFallback(pid uint32, buf *[]byte) int {
+	if pid == 0 {
+		return 0
+	}
+	if len(*buf) < 256*1024 {
+		*buf = make([]byte, 512*1024)
+	}
+	for attempt := 0; attempt < 4; attempt++ {
+		var retLen uint32
+		err := windows.NtQuerySystemInformation(
+			windows.SystemProcessInformation,
+			unsafe.Pointer(&(*buf)[0]),
+			uint32(len(*buf)),
+			&retLen,
+		)
+		if err == windows.STATUS_INFO_LENGTH_MISMATCH {
+			newSize := int(retLen) + 64*1024
+			if newSize < len(*buf)*2 {
+				newSize = len(*buf) * 2
+			}
+			if newSize > 32*1024*1024 {
+				return 0
+			}
+			*buf = make([]byte, newSize)
+			continue
+		}
+		if err != nil {
+			return 0
+		}
+		off := uintptr(0)
+		limit := uintptr(len(*buf))
+		hdrSize := unsafe.Sizeof(windows.SYSTEM_PROCESS_INFORMATION{})
+		for off+hdrSize <= limit {
+			spi := (*windows.SYSTEM_PROCESS_INFORMATION)(unsafe.Pointer(&(*buf)[off]))
+			if uint32(spi.UniqueProcessID) == pid {
+				return int(spi.NumberOfThreads)
+			}
+			if spi.NextEntryOffset == 0 {
+				break
+			}
+			off += uintptr(spi.NextEntryOffset)
+		}
+		return 0
+	}
+	return 0
+}
+
+func countProcessThreads(pid uint32, fallbackBuf *[]byte) int {
+	if n, ok := countCurrentProcessThreadsFast(); ok {
+		return n
+	}
+	return countProcessThreadsFallback(pid, fallbackBuf)
 }
 
 func probeWindowUIThreadLatency(hwnd uintptr) (ms float64, hung bool) {
@@ -428,6 +498,7 @@ func (c *workerPerfCollector) run(stopCh <-chan struct{}, doneCh chan<- struct{}
 	prevCtr := flashhost.ReadPerfCounters(true)
 
 	var lastLogSig string
+	var threadFallbackBuf []byte
 	sampleIdx := 0
 
 	ticker := time.NewTicker(perfSampleInterval)
@@ -505,7 +576,7 @@ func (c *workerPerfCollector) run(stopCh <-chan struct{}, doneCh chan<- struct{}
 				WorkingSetMB:    round1(float64(wsBytes) / (1024 * 1024)),
 				PrivateMB:       round1(float64(privBytes) / (1024 * 1024)),
 				PageFaultsPerS:  round1(float64(dPF) / dt),
-				ThreadCount:     countProcessThreads(c.pid),
+				ThreadCount:     countProcessThreads(c.pid, &threadFallbackBuf),
 				HandleCount:     readWorkerHandleCount(),
 				QPCPerS:         round1(float64(ctr.QPC-prevCtr.QPC) / dt),
 				TimeCallsPerS:   round1(float64(ctr.TimeCalls-prevCtr.TimeCalls) / dt),

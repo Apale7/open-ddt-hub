@@ -235,8 +235,17 @@ func TestPaintThrottleRatePolicyAndMultiRectUpdateWindow(t *testing.T) {
 	if got := paintThrottleIntervalForRate(1.0); got != 0 {
 		t.Fatalf("expected 1.0x direct pass-through (0), got %d", got)
 	}
-	if got := paintThrottleIntervalForRate(2.4); got != 0 {
-		t.Fatalf("expected 2.4x direct pass-through (0), got %d", got)
+	if got := paintThrottleIntervalForRate(1.2); got != 0 {
+		t.Fatalf("expected 1.2x direct pass-through (0), got %d", got)
+	}
+	if got := paintThrottleIntervalForRate(1.5); got != paintThrottleSmoothIntervalNs {
+		t.Fatalf("expected 1.5x smooth interval %d, got %d", paintThrottleSmoothIntervalNs, got)
+	}
+	if got := paintThrottleIntervalForRate(2.0); got != paintThrottleSmoothIntervalNs {
+		t.Fatalf("expected 2.0x smooth interval %d, got %d", paintThrottleSmoothIntervalNs, got)
+	}
+	if got := paintThrottleIntervalForRate(2.4); got != paintThrottleSmoothIntervalNs {
+		t.Fatalf("expected 2.4x smooth interval %d, got %d", paintThrottleSmoothIntervalNs, got)
 	}
 	if got := paintThrottleIntervalForRate(5.0); got != paintThrottleMidIntervalNs {
 		t.Fatalf("expected 5.0x mid interval %d, got %d", paintThrottleMidIntervalNs, got)
@@ -245,7 +254,7 @@ func TestPaintThrottleRatePolicyAndMultiRectUpdateWindow(t *testing.T) {
 		t.Fatalf("expected 10.0x fast interval %d, got %d", paintThrottleFastIntervalNs, got)
 	}
 
-	// Verify multi-rect frames at >2.4x emit ALL InvalidateRect calls before UpdateWindow commits lastPaintNs.
+	// Verify multi-rect frames at >1.2x emit ALL InvalidateRect calls before UpdateWindow commits lastPaintNs.
 	prevInv := origPaintInvalidateRect
 	prevUpd := origPaintUpdateWindow
 	defer func() {
@@ -526,6 +535,104 @@ func TestPaintThrottleLiveFlashOCX(t *testing.T) {
 	host.SetSpeedMultiplier(1.0)
 }
 
+func TestPaintThrottleLiveFlashOCXHighTick2x(t *testing.T) {
+	ocxPath := locateTestFlashOCX()
+	if ocxPath == "" {
+		t.Skip("Flash OCX not present")
+	}
+	defer SetSpeedMultiplier(1.0)
+	SetHighResTimer(true)
+	defer SetHighResTimer(false)
+
+	// Simulate real Classic DDTank's ~75Hz invalidation cadence -> ~150Hz at 2.0x speed.
+	swfPath := filepath.Join(t.TempDir(), "anim_vec_75fps.swf")
+	if err := os.WriteFile(swfPath, buildAnimatedDirtyVectorSWF(75), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	statCh := make(chan string, 8)
+	host, err := Start(Config{
+		OCXPath:         ocxPath,
+		Title:           "Paint Throttle 75Hz 2x Verify",
+		Movie:           swfPath,
+		WMode:           "Window",
+		Scale:           "ShowAll",
+		Quality:         "High",
+		InitialSpeed:    1.0,
+		InitialBgSync:   true,
+		Width:           1000,
+		Height:          600,
+		BorderlessPopup: true,
+		StartHidden:     false,
+		InitialMuted:    true,
+		OnEvent: func(h *Host, ev Event) {
+			if ev.Type == EventFSCommand && ev.Arg1 == "stat" {
+				select {
+				case statCh <- ev.Arg2:
+				default:
+				}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		host.SetBackgroundSyncActive(false)
+		host.Close()
+		host.Wait()
+	}()
+
+	readStat := func() (fc, gt int) {
+		for len(statCh) > 0 {
+			<-statCh
+		}
+		_ = host.ClickStage(200, 150)
+		select {
+		case raw := <-statCh:
+			parts := strings.Split(raw, "|")
+			fc, _ = strconv.Atoi(parts[0])
+			gt, _ = strconv.Atoi(parts[1])
+			return fc, gt
+		case <-time.After(2 * time.Second):
+			return -1, -1
+		}
+	}
+
+	host.ApplyDirectNativeRect(0, 100, 100, 1000, 600, false)
+	time.Sleep(150 * time.Millisecond)
+
+	SetPerfTelemetryEnabled(true)
+	defer SetPerfTelemetryEnabled(false)
+
+	host.SetSpeedMultiplier(2.0)
+	time.Sleep(150 * time.Millisecond)
+
+	p0 := ReadPerfCounters(true)
+	f0, t0 := readStat()
+	dur := 600 * time.Millisecond
+	time.Sleep(dur)
+	f1, t1 := readStat()
+	p1 := ReadPerfCounters(true)
+
+	sec := dur.Seconds()
+	fps := float64(f1-f0) / sec
+	bp := float64(p1.PaintCount-p0.PaintCount) / sec
+	inv := float64(p1.InvalTotal-p0.InvalTotal) / sec
+	thr := float64(p1.InvalThrottled-p0.InvalThrottled) / sec
+	t.Logf("75fps SWF @ 2.0x | avmFps=%.1f dt=%dms | bp=%.1f/s inv=%.1f/s thr=%.1f/s", fps, t1-t0, bp, inv, thr)
+
+	if fps < 90 {
+		t.Fatalf("expected 75fps SWF @ 2x AVM2 timeline >= 90fps, got %.1f", fps)
+	}
+	if bp > 68 {
+		t.Fatalf("expected 75fps SWF @ 2x BeginPaint coalesced to <= 68/s (~50-60Hz), got %.1f/s", bp)
+	}
+	if thr < 30 {
+		t.Fatalf("expected 75fps SWF @ 2x to coalesce excess invalidations, got thr=%.1f/s", thr)
+	}
+}
+
 func TestBackgroundCapturePaintCapPolicy(t *testing.T) {
 	const fakeHWND uintptr = 0x55AA1234
 	h := &Host{}
@@ -533,15 +640,15 @@ func TestBackgroundCapturePaintCapPolicy(t *testing.T) {
 	gHwndHost.Store(fakeHWND, h)
 	defer gHwndHost.Delete(fakeHWND)
 
-	// Foreground (uncapped): <=2.4x must stay 0 (direct 0.0ms pass-through).
+	// Foreground (uncapped): <=1.2x stays direct pass-through (0); 2.0x..2.4x uses smooth ~60Hz cap.
 	if got := paintThrottleIntervalForWindow(fakeHWND, 1.0); got != 0 {
 		t.Fatalf("foreground 1.0x expected 0, got %d", got)
 	}
-	if got := paintThrottleIntervalForWindow(fakeHWND, 2.0); got != 0 {
-		t.Fatalf("foreground 2.0x expected 0, got %d", got)
+	if got := paintThrottleIntervalForWindow(fakeHWND, 2.0); got != paintThrottleSmoothIntervalNs {
+		t.Fatalf("foreground 2.0x expected %d, got %d", paintThrottleSmoothIntervalNs, got)
 	}
-	if got := paintThrottleIntervalForWindow(fakeHWND, 2.4); got != 0 {
-		t.Fatalf("foreground 2.4x expected 0, got %d", got)
+	if got := paintThrottleIntervalForWindow(fakeHWND, 2.4); got != paintThrottleSmoothIntervalNs {
+		t.Fatalf("foreground 2.4x expected %d, got %d", paintThrottleSmoothIntervalNs, got)
 	}
 
 	// Background-parked capturable window: capped at 33ms (~30Hz) even at 1.0x-2.4x.
@@ -557,10 +664,13 @@ func TestBackgroundCapturePaintCapPolicy(t *testing.T) {
 		t.Fatalf("bg-parked 5.0x expected %d (strictest cap), got %d", paintThrottleBgCaptureIntervalNs, got)
 	}
 
-	// Returning to foreground clears cap cleanly.
+	// Returning to foreground clears bg cap cleanly back to foreground rate policy.
 	h.SetBackgroundCapturePaintCap(false)
-	if got := paintThrottleIntervalForWindow(fakeHWND, 2.0); got != 0 {
-		t.Fatalf("restored foreground 2.0x expected 0, got %d", got)
+	if got := paintThrottleIntervalForWindow(fakeHWND, 1.0); got != 0 {
+		t.Fatalf("restored foreground 1.0x expected 0, got %d", got)
+	}
+	if got := paintThrottleIntervalForWindow(fakeHWND, 2.0); got != paintThrottleSmoothIntervalNs {
+		t.Fatalf("restored foreground 2.0x expected %d, got %d", paintThrottleSmoothIntervalNs, got)
 	}
 }
 

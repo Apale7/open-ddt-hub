@@ -130,9 +130,13 @@ func ReadPerfCounters(resetPeaks bool) PerfCounterSnapshot {
 	if resetPeaks {
 		snap.PaintMaxNs = gPerfPaintMaxNs.Swap(0)
 		snap.UIDispatchMaxNs = gPerfUIDispatchMaxNs.Swap(0)
+		snap.UILastStallMsg = gPerfUILastStallMsg.Swap(0)
+		snap.UILastStallMs = gPerfUILastStallMs.Swap(0)
 	} else {
 		snap.PaintMaxNs = gPerfPaintMaxNs.Load()
 		snap.UIDispatchMaxNs = gPerfUIDispatchMaxNs.Load()
+		snap.UILastStallMsg = gPerfUILastStallMsg.Load()
+		snap.UILastStallMs = gPerfUILastStallMs.Load()
 	}
 	return snap
 }

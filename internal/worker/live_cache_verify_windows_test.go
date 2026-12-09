@@ -732,8 +732,8 @@ func TestRealFlash19Full13of13Timeline(t *testing.T) {
 	// 2. STANDARD MODE (Shared cache only, 1.0x, zero SWF touch) - cold & warm
 	stdColdMs, _, _, _ := runRealFlash("1a_STANDARD_COLD", true, false, false, false, false)
 	stdWarmMs, _, _, _ := runRealFlash("1b_STANDARD_WARM", true, false, false, false, false)
-	// 3. FAST MODE (Shared cache + 16x load boost + local Loading/DDT_Loading cache, zero SWF modification)
-	fastMs, fastBoosted, fastRestored, _ := runRealFlash("2_FAST_WARM", true, true, true, false, false)
+	// 3. FAST MODE (Shared cache + 16x load boost, real server host for Loading/DDT_Loading, zero SWF modification)
+	fastMs, fastBoosted, fastRestored, _ := runRealFlash("2_FAST_WARM", true, true, false, false, false)
 	// 4. TURBO MODE (Fast Mode + Go AMF3 precompile + DDT_Loading.swf CompressTextLoader injection)
 	turboMs, turboBoosted, turboRestored, turboReady := runRealFlash("3_TURBO_WARM", true, true, true, true, false)
 	// 5. TURBO AUTO-FALLBACK (Tampered AMF3 class guard -> triggers try/catch fallback to embedded raw zlib XML)

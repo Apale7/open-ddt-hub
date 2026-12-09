@@ -387,8 +387,13 @@ func TestScaleWaitableTimerArgsFloorsAndOptInTelemetry(t *testing.T) {
 		t.Fatalf("1.0x must pass through due40ms unchanged, got %d", sd)
 	}
 	SetSpeedMultiplier(40.0)
-	if sd, _, sp, st := scaleWaitableTimerArgs(uintptr(unsafe.Pointer(&due40ms)), 40, 16); sd != minFastRealWait100ns || sp != 1 || st != 0 {
-		t.Fatalf("40x due40ms expected (%d, 1, 0), got (%d, %d, %d)", minFastRealWait100ns, sd, sp, st)
+	// One-shot timeline timer (lPeriod == 0) MUST scale down to the 1ms floor with coalescing disabled.
+	if sd, _, sp, st := scaleWaitableTimerArgs(uintptr(unsafe.Pointer(&due40ms)), 0, 16); sd != minFastRealWait100ns || sp != 0 || st != 0 {
+		t.Fatalf("40x one-shot due40ms expected (%d, 0, 0), got (%d, %d, %d)", minFastRealWait100ns, sd, sp, st)
+	}
+	// Periodic audio timer (lPeriod > 0) MUST pass through completely untouched so it never gets stuck at 1ms after 1.0x restore!
+	if sd, _, sp, st := scaleWaitableTimerArgs(uintptr(unsafe.Pointer(&due40ms)), 30, 16); sd != due40ms || sp != 30 || st != 16 {
+		t.Fatalf("40x periodic timer (lPeriod=30) must pass through untouched, got (%d, %d, %d)", sd, sp, st)
 	}
 	if sd, _, _, _ := scaleWaitableTimerArgs(uintptr(unsafe.Pointer(&due1ms)), 0, 0); sd != minFastRealWait100ns {
 		t.Fatalf("40x short catch-up due1ms must obey 1ms floor, got %d", sd)
@@ -406,5 +411,78 @@ func TestScaleWaitableTimerArgsFloorsAndOptInTelemetry(t *testing.T) {
 	hookedSpeedQPC(uintptr(unsafe.Pointer(&qpc)))
 	if ReadPerfCounters(false).QPC != c0+1 {
 		t.Fatalf("expected QPC perf counter +1 while telemetry enabled")
+	}
+}
+
+func TestWinTimerReconcileAndRestoreOnSpeedChange(t *testing.T) {
+	gWinTimerMu.Lock()
+	gScaledWinTimers = make(map[winTimerKey]winTimerEntry)
+	gScaledWinTimers[winTimerKey{hwnd: 0x1001, id: 1}] = winTimerEntry{
+		origElapse:    40,
+		appliedElapse: calcScaledWinTimerElapse(40, 16.0), // 10ms during 16x load boost
+		lpTimerFunc:   0x2002,
+	}
+	gScaledWinTimers[winTimerKey{hwnd: 0xDEAD, id: 2}] = winTimerEntry{
+		origElapse:    50,
+		appliedElapse: 10,
+	}
+	gWinTimerMu.Unlock()
+	defer func() {
+		gWinTimerMu.Lock()
+		gScaledWinTimers = make(map[winTimerKey]winTimerEntry)
+		gWinTimerMu.Unlock()
+	}()
+
+	type appliedCall struct {
+		hwnd, id, fn uintptr
+		elapse       uint32
+	}
+	var calls []appliedCall
+	reconcileTrackedWinTimers(1.0,
+		func(hwnd uintptr) bool { return hwnd == 0x1001 },
+		func(hwnd, id uintptr, elapse uint32, lpTimerFunc uintptr) bool {
+			calls = append(calls, appliedCall{hwnd: hwnd, id: id, fn: lpTimerFunc, elapse: elapse})
+			return true
+		},
+	)
+
+	if len(calls) != 1 || calls[0].hwnd != 0x1001 || calls[0].id != 1 || calls[0].fn != 0x2002 || calls[0].elapse != 40 {
+		t.Fatalf("expected 1 restore call to 40ms for live HWND 0x1001, got %+v", calls)
+	}
+
+	gWinTimerMu.Lock()
+	defer gWinTimerMu.Unlock()
+	if _, exists := gScaledWinTimers[winTimerKey{hwnd: 0xDEAD, id: 2}]; exists {
+		t.Fatalf("expected dead HWND 0xDEAD to be pruned during reconcile")
+	}
+	ent := gScaledWinTimers[winTimerKey{hwnd: 0x1001, id: 1}]
+	if ent.appliedElapse != 40 {
+		t.Fatalf("expected tracked appliedElapse updated to 40, got %d", ent.appliedElapse)
+	}
+}
+
+func TestQPCExactIntegerAdvanceAfterSpeedRestore(t *testing.T) {
+	defer SetSpeedMultiplier(1.0)
+
+	SetSpeedMultiplier(16.0)
+	time.Sleep(15 * time.Millisecond)
+	var qBefore int64
+	hookedSpeedQPC(uintptr(unsafe.Pointer(&qBefore)))
+
+	SetSpeedMultiplier(1.0)
+	var q1, q2 int64
+	hookedSpeedQPC(uintptr(unsafe.Pointer(&q1)))
+	time.Sleep(20 * time.Millisecond)
+	hookedSpeedQPC(uintptr(unsafe.Pointer(&q2)))
+
+	if q1 < qBefore {
+		t.Fatalf("QPC jumped backward on 16x -> 1x restore: before=%d after=%d", qBefore, q1)
+	}
+	if q2 <= q1 {
+		t.Fatalf("QPC did not advance after restoring 1.0x: q1=%d q2=%d", q1, q2)
+	}
+	dtMs := float64(q2-q1) * gMsPerQPC
+	if dtMs < 5 || dtMs > 200 {
+		t.Fatalf("expected ~20ms QPC advance at 1.0x, got %.2fms", dtMs)
 	}
 }

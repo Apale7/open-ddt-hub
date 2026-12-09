@@ -30,6 +30,7 @@ import {
   type WorkbenchModuleDef,
 } from './utils/workbenchModules'
 import { useDragReorder } from './composables/useDragReorder'
+import { useStateStream } from './composables/useStateStream'
 
 const SAFE_LAUNCH_GROUP_LIMIT = 8
 const LAST_MULTI_LAUNCH_STORAGE_KEY = 'ddt_last_multi_launch'
@@ -226,8 +227,6 @@ const previewRemainSec = ref(0)
 let previewCountdownTimer: number | undefined
 let lastPreviewRev = 0
 
-let es: EventSource | null = null
-
 function notify(msg: string, isErr = false) {
   toastText.value = msg
   toastErr.value = isErr
@@ -269,25 +268,39 @@ function applyIncomingState(next: AppState) {
   }
 }
 
-function connectEvents() {
-  es?.close()
-  es = new EventSource('/api/events?delta=1')
-  es.addEventListener('state', (ev) => {
-    try {
-      const next = JSON.parse((ev as MessageEvent).data) as AppState
-      applyIncomingState(next)
-    } catch {
-      // ignore malformed frame
-    }
-  })
-  es.onerror = () => {
-    window.setTimeout(() => {
-      if (!state.value) {
-        api.getState().then((s) => applyIncomingState(s)).catch(() => {})
-      }
-    }, 1000)
-  }
+function isSessionNotFoundError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '')
+  return msg.includes('会话不存在') || msg.toLowerCase().includes('session not found') || msg.includes('不存在或已退出')
 }
+
+let sessionSyncVerifyTimer: number | undefined
+
+function scheduleSessionSyncVerify(isStillStale: () => boolean) {
+  window.clearTimeout(sessionSyncVerifyTimer)
+  sessionSyncVerifyTimer = window.setTimeout(() => {
+    sessionSyncVerifyTimer = undefined
+    if (isStillStale()) {
+      void stateStream.syncNow({ forceReconnect: true })
+    }
+  }, 350)
+}
+
+const stateStream = useStateStream({
+  url: '/api/events?delta=1',
+  disconnectWhenHidden: false,
+  onState: applyIncomingState,
+  onInitialState: (s) => {
+    localPaneHeight.value = s.preferences.active_pane_height || 164
+    const initLaunchpad = s.sessions.length === 0 && (s.preferences.home_layout || 'launchpad') !== 'sidebar'
+    const viewName =
+      initLaunchpad
+        ? 'launchpad'
+        : s.preferences.sidebar_collapsed || rootWidth.value < 100
+          ? 'sidebar_collapsed'
+          : 'sidebar_expanded'
+    edition.trackPV(viewName)
+  },
+})
 
 function setLaunchpadViewMode(mode: 'cards' | 'compact') {
   launchpadViewMode.value = mode
@@ -437,27 +450,13 @@ onMounted(async () => {
   window.addEventListener('click', closeContextMenu)
   window.addEventListener('keydown', onGlobalKeydown)
   window.addEventListener('ddt:focus-search', onFocusSearchShortcut)
-  try {
-    const s = await api.getState()
-    applyIncomingState(s)
-    localPaneHeight.value = s.preferences.active_pane_height || 164
-    const initLaunchpad = s.sessions.length === 0 && (s.preferences.home_layout || 'launchpad') !== 'sidebar'
-    const viewName =
-      initLaunchpad
-        ? 'launchpad'
-        : s.preferences.sidebar_collapsed || rootWidth.value < 100
-          ? 'sidebar_collapsed'
-          : 'sidebar_expanded'
-    edition.trackPV(viewName)
-  } catch {
-    // wait for SSE
-  }
-  connectEvents()
+  await stateStream.start()
 })
 
 onBeforeUnmount(() => {
   delete (window as Window & { __ddtSyncSidebarCollapsed?: (c: boolean) => void }).__ddtSyncSidebarCollapsed
   window.clearTimeout(immediateCollapsedTimer)
+  window.clearTimeout(sessionSyncVerifyTimer)
   window.removeEventListener('resize', updateRootWidth)
   window.removeEventListener('click', closeContextMenu)
   window.removeEventListener('keydown', onGlobalKeydown)
@@ -468,7 +467,7 @@ onBeforeUnmount(() => {
   window.clearTimeout(copiedSecTimer)
   explorerResizeObs?.disconnect()
   if (explorerScrollRaf !== undefined) window.cancelAnimationFrame(explorerScrollRaf)
-  es?.close()
+  stateStream.stop()
 })
 
 watch(
@@ -592,6 +591,87 @@ const activeSession = computed(() => sessions.value.find((s) => s.id === activeS
 const liveCapture = computed(() => state.value?.live_capture || null)
 const liveCanvasEnabled = computed(() => Boolean(prefs.value?.live_capture_enabled))
 const turnAlertEnabled = computed(() => prefs.value?.turn_alert_enabled ?? true)
+const chatAlertEnabled = computed(() => prefs.value?.chat_alert_enabled ?? true)
+
+function sessionUnreadChatCount(s: SessionView): number {
+  if (!chatAlertEnabled.value || s.active) return 0
+  return Math.max(0, s.unread_chat_count || 0)
+}
+
+const totalUnreadChats = computed(() => {
+  if (!chatAlertEnabled.value) return 0
+  let total = 0
+  for (const s of sessions.value) {
+    if (!s.active && s.unread_chat_count && s.unread_chat_count > 0) {
+      total += s.unread_chat_count
+    }
+  }
+  return total
+})
+
+let chatAnchorTimer: number | undefined
+let chatHoverLeaveTimer: number | undefined
+let lastChatHoverSent = ''
+
+function reportChatAnchorsNow() {
+  if (isMacOS || isLaunchpad.value) return
+  const collapsed = isCollapsed.value
+  const selector = collapsed ? '[data-rail-session-id]' : '[data-session-id]'
+  const nodes = document.querySelectorAll<HTMLElement>(selector)
+  const anchors: { session_id: string; top_dip: number; height_dip: number }[] = []
+  nodes.forEach((el) => {
+    const sid = collapsed ? el.dataset.railSessionId : el.dataset.sessionId
+    if (!sid) return
+    const r = el.getBoundingClientRect()
+    if (r.height <= 0) return
+    anchors.push({
+      session_id: sid,
+      top_dip: Math.max(0, Math.round(r.top)),
+      height_dip: Math.round(r.height),
+    })
+  })
+  void api.updateChatAnchors(collapsed, anchors).catch(() => {})
+}
+
+function scheduleChatAnchorSync() {
+  if (isMacOS) return
+  if (chatAnchorTimer) window.clearTimeout(chatAnchorTimer)
+  chatAnchorTimer = window.setTimeout(() => {
+    chatAnchorTimer = undefined
+    reportChatAnchorsNow()
+  }, 60)
+}
+
+function onChatRowEnter(s: SessionView) {
+  if (isMacOS || sessionUnreadChatCount(s) <= 0) return
+  if (chatHoverLeaveTimer) {
+    window.clearTimeout(chatHoverLeaveTimer)
+    chatHoverLeaveTimer = undefined
+  }
+  if (lastChatHoverSent !== s.id) {
+    lastChatHoverSent = s.id
+    void api.setChatHover(s.id, false).catch(() => {})
+  }
+}
+
+function onChatRowLeave(s: SessionView) {
+  if (isMacOS) return
+  if (lastChatHoverSent === s.id) {
+    if (chatHoverLeaveTimer) window.clearTimeout(chatHoverLeaveTimer)
+    chatHoverLeaveTimer = window.setTimeout(() => {
+      lastChatHoverSent = ''
+      void api.setChatHover('', false).catch(() => {})
+    }, 150)
+  }
+}
+
+async function onClearAllUnreadChats() {
+  try {
+    await api.clearChatUnread('')
+  } catch {
+    // Ignore transient failure
+  }
+}
 
 // O(1) lookup maps to eliminate linear scans across 1,000+ accounts
 const groupById = computed(() => {
@@ -865,6 +945,14 @@ watch(
   { immediate: true }
 )
 
+watch(
+  () => [sessions.value.map((s) => `${s.id}:${s.unread_chat_count || 0}`).join(','), isCollapsed.value, isLaunchpad.value, secActiveOpen.value],
+  () => {
+    void nextTick(() => scheduleChatAnchorSync())
+  },
+  { immediate: true }
+)
+
 const serverShortMap = computed(() => {
   const m: Record<string, string> = {}
   for (const s of servers.value) m[s.key] = s.short_name
@@ -1035,7 +1123,7 @@ async function commitGroupOrder(orderedIDs: string[]) {
     await api.reorderGroups(orderedIDs)
   } catch (e) {
     notify((e as Error).message, true)
-    api.getState().then((s) => applyIncomingState(s)).catch(() => {})
+    void stateStream.syncNow()
   }
 }
 
@@ -1064,7 +1152,7 @@ async function commitAccountOrder(groupId: string, orderedIDs: string[]) {
     await api.reorderAccounts(groupId, orderedIDs)
   } catch (e) {
     notify((e as Error).message, true)
-    api.getState().then((s) => applyIncomingState(s)).catch(() => {})
+    void stateStream.syncNow()
   }
 }
 
@@ -1110,7 +1198,7 @@ async function commitSessionOrder(orderedIDs: string[]) {
     await api.reorderSessions(orderedIDs)
   } catch (e) {
     notify((e as Error).message, true)
-    api.getState().then((s) => (state.value = s)).catch(() => {})
+    void stateStream.syncNow()
   }
 }
 
@@ -2103,15 +2191,27 @@ async function onActivateSession(sid: string) {
   releaseSidebarFocus()
   try {
     await api.activateSession(sid)
+    scheduleSessionSyncVerify(() => activeSessionId.value !== sid)
   } catch (e) {
+    if (isSessionNotFoundError(e)) {
+      void stateStream.syncNow({ forceReconnect: true })
+    }
     notify((e as Error).message, true)
   }
 }
 
 async function onToggleMute(s: SessionView) {
+  const nextMuted = !s.muted
   try {
-    await api.muteSession(s.id, !s.muted)
+    await api.muteSession(s.id, nextMuted)
+    scheduleSessionSyncVerify(() => {
+      const cur = sessions.value.find((item) => item.id === s.id)
+      return Boolean(cur && cur.muted !== nextMuted)
+    })
   } catch (e) {
+    if (isSessionNotFoundError(e)) {
+      void stateStream.syncNow({ forceReconnect: true })
+    }
     notify((e as Error).message, true)
   }
 }
@@ -2130,6 +2230,9 @@ async function onReloadSession(sid: string) {
       notify('已重载当前账号')
     }
   } catch (e) {
+    if (isSessionNotFoundError(e)) {
+      void stateStream.syncNow({ forceReconnect: true })
+    }
     notify((e as Error).message, true)
   }
 }
@@ -2141,6 +2244,9 @@ async function onClearSessionLogin(sid: string) {
     await api.clearSessionLogin(sid)
     notify('已清除登录态缓存并重新打开登录页')
   } catch (e) {
+    if (isSessionNotFoundError(e)) {
+      void stateStream.syncNow({ forceReconnect: true })
+    }
     notify((e as Error).message, true)
   }
 }
@@ -2159,8 +2265,17 @@ async function onClearAccountProfile(accId: string) {
 async function onCloseSession(sid: string) {
   closeContextMenu()
   try {
-    await api.closeSession(sid)
+    const res = await api.closeSession(sid)
+    if (res?.already_closed) {
+      await stateStream.syncNow({ forceReconnect: true })
+      return
+    }
+    scheduleSessionSyncVerify(() => sessions.value.some((s) => s.id === sid))
   } catch (e) {
+    if (isSessionNotFoundError(e)) {
+      await stateStream.syncNow({ forceReconnect: true })
+      return
+    }
     notify((e as Error).message, true)
   }
 }
@@ -2188,14 +2303,21 @@ async function onRestartSession(sid: string) {
     await api.restartSession(sid)
     notify('正在重启该账号...')
   } catch (e) {
+    if (isSessionNotFoundError(e)) {
+      void stateStream.syncNow({ forceReconnect: true })
+    }
     notify((e as Error).message, true)
   }
 }
 
 async function onCycleSession(delta: 1 | -1) {
   releaseSidebarFocus()
+  const prevId = activeSessionId.value
   try {
     await api.cycleSession(delta)
+    if (sessions.value.length > 1) {
+      scheduleSessionSyncVerify(() => activeSessionId.value === prevId)
+    }
   } catch (e) {
     notify((e as Error).message, true)
   }
@@ -2275,6 +2397,9 @@ async function onToggleLiveCaptureLock(s: SessionView) {
       notify(`已锁定直播画面：${accountLabel(s.remark, s.username)}`)
     }
   } catch (e) {
+    if (isSessionNotFoundError(e)) {
+      void stateStream.syncNow({ forceReconnect: true })
+    }
     notify((e as Error).message, true)
   }
 }
@@ -2829,6 +2954,9 @@ async function onCopySessionSecondaryPassword(s: SessionView) {
     markCopiedSec(`sess:${s.id}`)
     notify(`已复制「${accountLabel(s.remark, s.username)}」的二级密码`)
   } catch (e) {
+    if (isSessionNotFoundError(e)) {
+      void stateStream.syncNow({ forceReconnect: true })
+    }
     notify((e as Error).message, true)
   }
 }
@@ -3910,6 +4038,7 @@ function stageDotClass(s: SessionView): string {
         <div
           data-ddt-guard="scroll"
           class="flex flex-col items-center gap-1.5 w-full flex-1 min-h-0 overflow-y-auto thin-scroll"
+          @scroll="scheduleChatAnchorSync"
         >
           <button
             data-ddt-guard="keep"
@@ -3925,9 +4054,10 @@ function stageDotClass(s: SessionView): string {
           <button
             v-for="(s, idx) in displayedSessions"
             :key="s.id"
+            :data-rail-session-id="s.id"
             :data-ddt-part="isTurnAlert(s) ? 'turn-alert' : 'rail-session'"
             :data-ddt-state="isTurnAlert(s) ? 'turn-alert' : s.active ? 'active' : s.stage === 'error' ? 'error' : undefined"
-            :title="`${accountLabel(s.remark, s.username)} · ${s.server_name} (Ctrl+${idx + 1} · 中键退出)${s.stage === 'browser_login' ? ` · ${browserStageLabel(s.channel)}` : ''}${s.speed_enabled && s.effective_speed !== 1 ? ` · 变速 ${formatSpeedChip(s.effective_speed)}` : ''}${isLiveLockedSession(s.id) ? ' · 已锁定直播画面' : ''}${isTurnAlert(s) ? ` · 轮到出手 (${sessionTurnRemaining(s)}s)` : ''}`"
+            :title="`${accountLabel(s.remark, s.username)} · ${s.server_name} (Ctrl+${idx + 1} · 中键退出)${s.stage === 'browser_login' ? ` · ${browserStageLabel(s.channel)}` : ''}${s.speed_enabled && s.effective_speed !== 1 ? ` · 变速 ${formatSpeedChip(s.effective_speed)}` : ''}${isLiveLockedSession(s.id) ? ' · 已锁定直播画面' : ''}${isTurnAlert(s) ? ` · 轮到出手 (${sessionTurnRemaining(s)}s)` : ''}${sessionUnreadChatCount(s) > 0 ? ` · ${sessionUnreadChatCount(s)} 条未读消息` : ''}`"
             class="relative w-[40px] h-[38px] rounded-[var(--ddt-radius-sm)] flex flex-col items-center justify-center transition shrink-0 cursor-pointer"
             :class="[
               isTurnAlert(s)
@@ -3936,6 +4066,8 @@ function stageDotClass(s: SessionView): string {
                   ? 'bg-[var(--ddt-bg-card)] border-[1.5px] border-[var(--ddt-accent)] text-[var(--ddt-text-on-active)] font-semibold shadow-sm'
                   : 'bg-[var(--ddt-bg-subtle)] hover:bg-[var(--ddt-bg-card)] border border-[var(--ddt-border)] text-[var(--ddt-text-primary)]',
             ]"
+            @mouseenter="onChatRowEnter(s)"
+            @mouseleave="onChatRowLeave(s)"
             @click="onActivateSession(s.id)"
             @mousedown="onSessionMiddleDown"
             @auxclick="onSessionAuxClick($event, s.id)"
@@ -3974,6 +4106,12 @@ function stageDotClass(s: SessionView): string {
               v-else-if="s.stage !== 'online'"
               class="absolute -top-0.5 -right-0.5 w-2 h-2 bg-amber-500 animate-pulse"
             />
+            <span
+              v-if="sessionUnreadChatCount(s) > 0"
+              data-ddt-part="chat-red-dot"
+              class="absolute min-w-[16px] h-[16px] px-1 rounded-full bg-red-600 text-white text-[10px] leading-[16px] font-semibold text-center shadow chat-red-dot"
+              :class="isTurnAlert(s) ? '-bottom-1 -right-1' : '-top-1 -right-1'"
+            >{{ sessionUnreadChatCount(s) > 99 ? '99' : sessionUnreadChatCount(s) }}</span>
             <span
               v-if="isLiveLockedSession(s.id)"
               class="absolute -bottom-0.5 -right-0.5 w-2 h-2 rounded-full bg-rose-500 ring-1 ring-[var(--ddt-bg-card)]"
@@ -4153,6 +4291,16 @@ function stageDotClass(s: SessionView): string {
           <Icon :name="secActiveOpen ? 'chev-down' : 'chev-right'" :size="13" />
           <span>已登录</span>
           <span class="px-1.5 font-mono font-normal bg-[var(--ddt-bg-subtle)] text-[var(--ddt-text-secondary)] rounded-[var(--ddt-radius-sm)]">{{ sessions.length }}</span>
+          <button
+            v-if="totalUnreadChats > 0"
+            type="button"
+            data-ddt-part="chat-red-dot"
+            class="px-1.5 py-[1px] rounded-full bg-red-600 text-white text-[10px] font-semibold leading-tight cursor-pointer hover:bg-red-500 transition chat-red-dot"
+            title="未读聊天消息总数（点击全部标为已读）"
+            @click.stop="onClearAllUnreadChats"
+          >
+            {{ totalUnreadChats > 99 ? '99+' : totalUnreadChats }}
+          </button>
         </div>
         <div class="flex items-center gap-0.5" @click.stop>
           <button
@@ -4235,6 +4383,7 @@ function stageDotClass(s: SessionView): string {
             : { flex: '1 1 0%', minHeight: 0 }
         "
         class="relative z-10 overflow-y-auto thin-scroll py-0.5 border-b border-[var(--ddt-border)] shrink-0"
+        @scroll="scheduleChatAnchorSync"
       >
         <div
           v-if="displayedSessions.length === 0"
@@ -4273,7 +4422,9 @@ function stageDotClass(s: SessionView): string {
                     : 'hover:bg-[var(--ddt-bg-card-hover)]',
               displayedSessions.length > 1 ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer',
             ]"
-            :title="`${accountLabel(s.remark, s.username)} · ${s.server_name} (Ctrl+${idx + 1} · ${displayedSessions.length > 1 ? '拖拽调整顺序 · ' : ''}中键直接退出)${s.stage === 'browser_login' ? ` · ${browserStageLabel(s.channel)}` : ''}${isTurnAlert(s) ? ` · 轮到出手 (${sessionTurnRemaining(s)}s)` : ''}`"
+            :title="`${accountLabel(s.remark, s.username)} · ${s.server_name} (Ctrl+${idx + 1} · ${displayedSessions.length > 1 ? '拖拽调整顺序 · ' : ''}中键直接退出)${s.stage === 'browser_login' ? ` · ${browserStageLabel(s.channel)}` : ''}${isTurnAlert(s) ? ` · 轮到出手 (${sessionTurnRemaining(s)}s)` : ''}${sessionUnreadChatCount(s) > 0 ? ` · ${sessionUnreadChatCount(s)} 条未读消息（悬停预览）` : ''}`"
+            @mouseenter="onChatRowEnter(s)"
+            @mouseleave="onChatRowLeave(s)"
             @pointerdown="drag.onSessionPointerDown($event, s.id, accountLabel(s.remark, s.username))"
             @click="onActivateSession(s.id)"
             @mousedown="onSessionMiddleDown"
@@ -4323,6 +4474,12 @@ function stageDotClass(s: SessionView): string {
                     : 'bg-[var(--ddt-accent-soft)] text-[var(--ddt-text-on-active)]'
                 "
               >{{ formatSpeedChip(s.effective_speed) }}</span>
+              <span
+                v-if="sessionUnreadChatCount(s) > 0"
+                data-ddt-part="chat-red-dot"
+                class="ddt-no-halo min-w-[16px] h-[16px] px-1 rounded-full bg-red-600 text-white text-[10px] leading-[16px] font-semibold text-center chat-red-dot"
+                title="有未读聊天消息（悬停预览，点击账号查看）"
+              >{{ sessionUnreadChatCount(s) > 99 ? '99+' : sessionUnreadChatCount(s) }}</span>
               <span
                 v-if="isTurnAlert(s)"
                 data-ddt-part="turn-alert"

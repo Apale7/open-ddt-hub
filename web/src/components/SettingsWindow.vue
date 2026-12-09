@@ -12,10 +12,21 @@ import ThemeSettingsTab from './ThemeSettingsTab.vue'
 import { api } from '../api'
 import { edition } from '../edition'
 import { syncAppTheme } from '../theme/engine'
-import type { AppState, BackgroundSyncMode, FlashQuality, LoadingAccelMode } from '../types'
+import { STYLE_TAG_OPTIONS, buildAIChatBubblePrompt, type PromptBaseMode } from '../theme/prompt'
+import type {
+  AppState,
+  BackgroundSyncMode,
+  ChatAlertClickMode,
+  ChatAlertDirection,
+  ChatAlertStyle,
+  FlashQuality,
+  LoadingAccelMode,
+  Preferences,
+} from '../types'
 import { DEFAULT_POWER_METHODS, POWER_METHODS } from '../utils/powerTable'
 import { buildSettingsSearchIndex, filterSettingsSearch, type SettingsSearchEntry } from '../utils/settingsSearch'
 import { DEFAULT_SPEED_PRESETS, getSpeedPresetHotkeyConflicts } from '../utils/speed'
+import { useStateStream } from '../composables/useStateStream'
 
 type SettingsTab = string
 type StreamingSubTab = 'playmod' | 'capture' | 'pvp'
@@ -154,7 +165,7 @@ const LOADING_ACCEL_MODES: { key: LoadingAccelMode; label: string; sub: string; 
     key: 'fast',
     label: '高速',
     sub: '加载提速 + 预载',
-    desc: '开启加载期 16× 帧率加速（进服自动恢复）、本地加载器缓存与并发预载 Flash 组件，零侵入，约 4~5 秒进服。',
+    desc: '开启加载期 16× 帧率加速（进服自动恢复）与并发预载 Flash 组件，保持原服加载器域名零侵入，约 4~5 秒进服。',
   },
   {
     key: 'turbo',
@@ -212,11 +223,122 @@ const activeTab = ref<SettingsTab>('general')
 const toastText = ref('')
 const toastErr = ref(false)
 let toastTimer: number | undefined
-let es: EventSource | null = null
 
 const fontChangedWhileOnline = ref(false)
 const runtimeChangedWhileOnline = ref(false)
 const localOpacity = ref(65)
+const localChatWidth = ref(236)
+const localChatOpacity = ref(92)
+const localChatBlur = ref(12)
+const localChatContrast = ref(100)
+const showChatSkinStudio = ref(false)
+const chatSkinTags = ref<string[]>(['glass'])
+const chatSkinBaseMode = ref<PromptBaseMode>('custom')
+const chatSkinPromptNote = ref('')
+const chatSkinCSSDraft = ref('')
+const busyChatSkin = ref(false)
+const copiedChatPrompt = ref(false)
+let copiedChatPromptTimer: number | undefined
+
+const CHAT_ALERT_DIRECTIONS: { key: ChatAlertDirection; label: string; sub: string }[] = [
+  { key: 'auto', label: '自动 (D→A)', sub: '左侧有空向外弹，贴边切向右' },
+  { key: 'right', label: '固定向右 (A)', sub: '贴侧栏半透覆盖左上角' },
+  { key: 'left', label: '固定向左 (D)', sub: '始终向主窗左侧桌面弹出' },
+]
+
+const CHAT_ALERT_STYLES: { key: ChatAlertStyle; label: string; sub: string }[] = [
+  { key: 'native', label: '原生侧条', sub: '跟随主题 + 3px 红条' },
+  { key: 'graphite', label: '智能石墨', sub: '浅壳暗泡 · 暗壳亮泡' },
+  { key: 'slim', label: '单行极简', sub: '34px 轻薄条，悬停展开' },
+  { key: 'fluent', label: '首字微卡', sub: '首字徽章 + 顶部倒计时' },
+]
+
+const CHAT_WIDTH_PRESETS = [
+  { px: 200, label: '紧凑 200px' },
+  { px: 236, label: '标准 236px' },
+  { px: 290, label: '宽敞 290px' },
+]
+
+const CHAT_DURATION_OPTIONS = [
+  { sec: 4, label: '4 秒' },
+  { sec: 7, label: '7 秒' },
+  { sec: 12, label: '12 秒' },
+  { sec: 0, label: '常驻' },
+]
+
+function syncChatAlertLocalRefs(p?: Preferences | null) {
+  if (!p) return
+  if (typeof p.chat_alert_width === 'number' && p.chat_alert_width > 0) {
+    localChatWidth.value = p.chat_alert_width
+  }
+  if (typeof p.chat_alert_opacity === 'number' && p.chat_alert_opacity > 0) {
+    localChatOpacity.value = p.chat_alert_opacity
+  }
+  if (typeof p.chat_alert_blur === 'number') {
+    localChatBlur.value = p.chat_alert_blur
+  }
+  if (typeof p.chat_alert_contrast === 'number' && p.chat_alert_contrast > 0) {
+    localChatContrast.value = p.chat_alert_contrast
+  }
+  if (typeof p.chat_alert_custom_css === 'string' && !busyChatSkin.value) {
+    chatSkinCSSDraft.value = p.chat_alert_custom_css
+  }
+}
+
+function toggleChatSkinTag(id: string) {
+  const idx = chatSkinTags.value.indexOf(id)
+  if (idx >= 0) chatSkinTags.value.splice(idx, 1)
+  else chatSkinTags.value.push(id)
+}
+
+async function onTestChatBubble() {
+  try {
+    await api.testChatAlert('')
+    notify('已弹出测试气泡，可直接点击或悬停体验')
+  } catch (e: unknown) {
+    notify(e instanceof Error ? e.message : '测试气泡弹出失败', true)
+  }
+}
+
+async function onCopyChatBubblePrompt() {
+  const promptText = buildAIChatBubblePrompt({
+    stylePresets: chatSkinTags.value,
+    customStyles: [],
+    baseMode: chatSkinBaseMode.value,
+    opacity: localChatOpacity.value,
+    blur: localChatBlur.value,
+    widthDIP: localChatWidth.value,
+    customRequest: chatSkinPromptNote.value,
+  })
+  try {
+    await navigator.clipboard.writeText(promptText)
+    copiedChatPrompt.value = true
+    window.clearTimeout(copiedChatPromptTimer)
+    copiedChatPromptTimer = window.setTimeout(() => {
+      copiedChatPrompt.value = false
+    }, 2200)
+    notify('已复制 AI 气泡皮肤指令，粘贴给 DeepSeek / 豆包 / ChatGPT 即可生成')
+  } catch {
+    notify('复制失败，请检查剪贴板权限', true)
+  }
+}
+
+async function onApplyChatBubbleCSS() {
+  busyChatSkin.value = true
+  try {
+    await api.setChatAlertCustomCSS(chatSkinCSSDraft.value)
+    notify(chatSkinCSSDraft.value.trim() ? '已应用自定义气泡皮肤' : '已恢复默认气泡样式')
+  } catch (e: unknown) {
+    notify(e instanceof Error ? e.message : 'CSS 校验未通过', true)
+  } finally {
+    busyChatSkin.value = false
+  }
+}
+
+async function onResetChatBubbleCSS() {
+  chatSkinCSSDraft.value = ''
+  await onApplyChatBubbleCSS()
+}
 const showManualOCX = ref(false)
 const manualOCXPath = ref('')
 const busyOCX = ref(false)
@@ -262,33 +384,15 @@ function selectTab(raw: string) {
   }
 }
 
-function disconnectEvents() {
-  es?.close()
-  es = null
-}
-
-function connectEvents() {
-  if (document.hidden) return
-  disconnectEvents()
-  es = new EventSource('/api/events?lite=1')
-  es.addEventListener('state', (ev) => {
-    try {
-      const next = JSON.parse((ev as MessageEvent).data) as AppState
-      state.value = next
-      localOpacity.value = next.preferences.guides_opacity || 65
-    } catch {
-      // ignore
-    }
-  })
-}
-
-function onSettingsVisibilityChange() {
-  if (document.hidden) {
-    disconnectEvents()
-  } else {
-    connectEvents()
-  }
-}
+const stateStream = useStateStream({
+  url: '/api/events?lite=1',
+  disconnectWhenHidden: true,
+  onState: (next) => {
+    state.value = next
+    localOpacity.value = next.preferences.guides_opacity || 65
+    syncChatAlertLocalRefs(next.preferences)
+  },
+})
 
 onMounted(async () => {
   const initTab = new URLSearchParams(window.location.search).get('tab') || ''
@@ -299,25 +403,15 @@ onMounted(async () => {
   }
 
   window.addEventListener('keydown', onGlobalKeyDown, true)
-  document.addEventListener('visibilitychange', onSettingsVisibilityChange)
-
-  try {
-    const s = await api.getState()
-    state.value = s
-    localOpacity.value = s.preferences.guides_opacity || 65
-  } catch {
-    // wait for SSE
-  }
-  connectEvents()
+  await stateStream.start()
   edition.trackPV(`settings_${activeTab.value}`)
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onGlobalKeyDown, true)
-  document.removeEventListener('visibilitychange', onSettingsVisibilityChange)
   window.clearTimeout(copiedDiagTimer)
   window.clearTimeout(highlightTimer)
-  disconnectEvents()
+  stateStream.stop()
 })
 
 const prefs = computed(() => state.value?.preferences)
@@ -1254,6 +1348,341 @@ async function onExportErrorLog() {
             >
               试听
             </button>
+          </div>
+        </section>
+
+        <!-- Multi-Account Chat Red-Dot & Floating Bubble Alert -->
+        <section id="sec-chat-alert" class="space-y-3 pt-4 border-t border-[var(--ddt-border)]">
+          <div class="flex items-center justify-between gap-2">
+            <div class="font-medium text-[var(--ddt-text-primary)] flex items-center gap-1.5">
+              <span>多开聊天与私聊气泡提示</span>
+              <span
+                v-if="prefs?.chat_alert_custom_css"
+                class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] text-[10px] font-normal bg-[var(--ddt-accent-soft)] text-[var(--ddt-text-on-active)] border border-[var(--ddt-accent-border)]"
+              >
+                已启用自定义皮肤
+              </span>
+            </div>
+            <button
+              v-if="!isMacOS"
+              type="button"
+              class="h-[24px] px-2.5 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-subtle)] hover:bg-[var(--ddt-bg-card)] text-[11px] text-[var(--ddt-text-primary)] shrink-0 cursor-pointer"
+              title="在侧栏旁弹出一条模拟私聊气泡，便于实时调参预览"
+              @click="onTestChatBubble"
+            >
+              测试气泡
+            </button>
+          </div>
+
+          <label class="flex items-center justify-between cursor-pointer">
+            <div>
+              <div class="font-medium text-[var(--ddt-text-primary)]">后台账号收到私聊 / 好友消息时显示红点与弹出气泡</div>
+              <div class="text-[11px] text-[var(--ddt-text-muted)]">
+                气泡锚定在已登录账号行或折叠矩形框旁，收起后保留红点且悬停可回看（默认开启，可随时关闭）
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              class="w-4 h-4 accent-[var(--ddt-accent)] cursor-pointer shrink-0 ml-3"
+              :checked="prefs?.chat_alert_enabled ?? true"
+              @change="patchPref({ chat_alert_enabled: ($event.target as HTMLInputElement).checked })"
+            />
+          </label>
+
+          <div
+            v-if="!isMacOS"
+            class="space-y-3"
+            :class="(prefs?.chat_alert_enabled ?? true) ? '' : 'opacity-45 pointer-events-none'"
+          >
+            <!-- Direction (A+D adaptive) -->
+            <div class="space-y-1.5">
+              <div class="text-[11px] text-[var(--ddt-text-secondary)] font-medium">气泡弹出方向</div>
+              <div class="grid grid-cols-3 gap-1.5">
+                <button
+                  v-for="d in CHAT_ALERT_DIRECTIONS"
+                  :key="d.key"
+                  type="button"
+                  class="px-2 py-1.5 rounded-[var(--ddt-radius-sm)] border text-left cursor-pointer transition"
+                  :class="
+                    (prefs?.chat_alert_direction || 'auto') === d.key
+                      ? 'bg-[var(--ddt-bg-active)] border-[var(--ddt-accent)] text-[var(--ddt-text-on-active)]'
+                      : 'bg-[var(--ddt-bg-card)] border-[var(--ddt-border)] text-[var(--ddt-text-primary)] hover:bg-[var(--ddt-bg-card-hover)]'
+                  "
+                  @click="patchPref({ chat_alert_direction: d.key })"
+                >
+                  <div class="text-[11.5px] font-medium leading-tight">{{ d.label }}</div>
+                  <div class="text-[10px] text-[var(--ddt-text-muted)] mt-0.5 leading-tight">{{ d.sub }}</div>
+                </button>
+              </div>
+            </div>
+
+            <!-- Built-in Native Styles -->
+            <div class="space-y-1.5">
+              <div class="text-[11px] text-[var(--ddt-text-secondary)] font-medium">默认气泡风格</div>
+              <div class="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                <button
+                  v-for="st in CHAT_ALERT_STYLES"
+                  :key="st.key"
+                  type="button"
+                  class="px-2 py-1.5 rounded-[var(--ddt-radius-sm)] border text-left cursor-pointer transition"
+                  :class="
+                    (prefs?.chat_alert_style || 'native') === st.key
+                      ? 'bg-[var(--ddt-bg-active)] border-[var(--ddt-accent)] text-[var(--ddt-text-on-active)]'
+                      : 'bg-[var(--ddt-bg-card)] border-[var(--ddt-border)] text-[var(--ddt-text-primary)] hover:bg-[var(--ddt-bg-card-hover)]'
+                  "
+                  @click="patchPref({ chat_alert_style: st.key })"
+                >
+                  <div class="text-[11.5px] font-medium leading-tight">{{ st.label }}</div>
+                  <div class="text-[10px] text-[var(--ddt-text-muted)] mt-0.5 leading-tight">{{ st.sub }}</div>
+                </button>
+              </div>
+            </div>
+
+            <!-- Bubble Width Size -->
+            <div class="space-y-1.5">
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-[11px] text-[var(--ddt-text-secondary)] font-medium">气泡宽度尺寸</span>
+                <div class="flex items-center gap-1">
+                  <button
+                    v-for="wp in CHAT_WIDTH_PRESETS"
+                    :key="wp.px"
+                    type="button"
+                    class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] border text-[10px] cursor-pointer transition"
+                    :class="
+                      localChatWidth === wp.px
+                        ? 'bg-[var(--ddt-bg-active)] border-[var(--ddt-accent)] text-[var(--ddt-text-on-active)] font-medium'
+                        : 'bg-[var(--ddt-bg-subtle)] border-[var(--ddt-border)] text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card)]'
+                    "
+                    @click="localChatWidth = wp.px; patchPref({ chat_alert_width: wp.px })"
+                  >
+                    {{ wp.label }}
+                  </button>
+                  <span class="text-[11px] font-mono text-[var(--ddt-text-primary)] ml-1 w-[40px] text-right">{{ localChatWidth }}px</span>
+                </div>
+              </div>
+              <input
+                type="range"
+                min="180"
+                max="360"
+                step="4"
+                class="w-full accent-[var(--ddt-accent)] cursor-pointer"
+                :value="localChatWidth"
+                @input="localChatWidth = Number(($event.target as HTMLInputElement).value)"
+                @change="patchPref({ chat_alert_width: localChatWidth })"
+              />
+            </div>
+
+            <!-- Opacity / Blur / Contrast Sliders -->
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5 p-2.5 rounded-[var(--ddt-radius-md)] bg-[var(--ddt-bg-subtle)] border border-[var(--ddt-border)]">
+              <div class="space-y-1">
+                <div class="flex justify-between text-[11px]">
+                  <span class="text-[var(--ddt-text-secondary)]">不透明度</span>
+                  <span class="font-mono text-[var(--ddt-text-primary)]">{{ localChatOpacity }}%</span>
+                </div>
+                <input
+                  type="range"
+                  min="45"
+                  max="100"
+                  step="1"
+                  class="w-full accent-[var(--ddt-accent)] cursor-pointer"
+                  :value="localChatOpacity"
+                  @input="localChatOpacity = Number(($event.target as HTMLInputElement).value)"
+                  @change="patchPref({ chat_alert_opacity: localChatOpacity })"
+                />
+              </div>
+
+              <div class="space-y-1">
+                <div class="flex justify-between text-[11px]">
+                  <span class="text-[var(--ddt-text-secondary)]">毛玻璃</span>
+                  <span class="font-mono text-[var(--ddt-text-primary)]">{{ localChatBlur }}px</span>
+                </div>
+                <input
+                  type="range"
+                  min="0"
+                  max="18"
+                  step="1"
+                  class="w-full accent-[var(--ddt-accent)] cursor-pointer"
+                  :value="localChatBlur"
+                  @input="localChatBlur = Number(($event.target as HTMLInputElement).value)"
+                  @change="patchPref({ chat_alert_blur: localChatBlur })"
+                />
+              </div>
+
+              <div class="space-y-1">
+                <div class="flex justify-between text-[11px]">
+                  <span class="text-[var(--ddt-text-secondary)]">对比度</span>
+                  <span class="font-mono text-[var(--ddt-text-primary)]">{{ localChatContrast }}%</span>
+                </div>
+                <input
+                  type="range"
+                  min="90"
+                  max="130"
+                  step="2"
+                  class="w-full accent-[var(--ddt-accent)] cursor-pointer"
+                  :value="localChatContrast"
+                  @input="localChatContrast = Number(($event.target as HTMLInputElement).value)"
+                  @change="patchPref({ chat_alert_contrast: localChatContrast })"
+                />
+              </div>
+            </div>
+
+            <!-- Duration & Click Behavior -->
+            <div class="flex flex-wrap items-center justify-between gap-2.5">
+              <div class="flex items-center gap-1.5">
+                <span class="text-[11px] text-[var(--ddt-text-secondary)]">自动收为红点</span>
+                <div class="flex items-center gap-1">
+                  <button
+                    v-for="opt in CHAT_DURATION_OPTIONS"
+                    :key="opt.sec"
+                    type="button"
+                    class="px-2 py-0.5 rounded-[var(--ddt-radius-sm)] border text-[11px] cursor-pointer transition"
+                    :class="
+                      (prefs?.chat_alert_duration_sec ?? 7) === opt.sec
+                        ? 'bg-[var(--ddt-bg-active)] border-[var(--ddt-accent)] text-[var(--ddt-text-on-active)] font-medium'
+                        : 'bg-[var(--ddt-bg-card)] border-[var(--ddt-border)] text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card-hover)]'
+                    "
+                    @click="patchPref({ chat_alert_duration_sec: opt.sec })"
+                  >
+                    {{ opt.label }}
+                  </button>
+                </div>
+              </div>
+
+              <div class="flex items-center gap-1.5">
+                <span class="text-[11px] text-[var(--ddt-text-secondary)]">点击气泡</span>
+                <div class="flex items-center gap-1">
+                  <button
+                    type="button"
+                    class="px-2 py-0.5 rounded-[var(--ddt-radius-sm)] border text-[11px] cursor-pointer transition"
+                    :class="
+                      (prefs?.chat_alert_click_mode || 'switch') === 'switch'
+                        ? 'bg-[var(--ddt-bg-active)] border-[var(--ddt-accent)] text-[var(--ddt-text-on-active)] font-medium'
+                        : 'bg-[var(--ddt-bg-card)] border-[var(--ddt-border)] text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card-hover)]'
+                    "
+                    @click="patchPref({ chat_alert_click_mode: 'switch' as ChatAlertClickMode })"
+                  >
+                    秒切该号
+                  </button>
+                  <button
+                    type="button"
+                    class="px-2 py-0.5 rounded-[var(--ddt-radius-sm)] border text-[11px] cursor-pointer transition"
+                    :class="
+                      (prefs?.chat_alert_click_mode || 'switch') === 'passthrough'
+                        ? 'bg-[var(--ddt-bg-active)] border-[var(--ddt-accent)] text-[var(--ddt-text-on-active)] font-medium'
+                        : 'bg-[var(--ddt-bg-card)] border-[var(--ddt-border)] text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card-hover)]'
+                    "
+                    @click="patchPref({ chat_alert_click_mode: 'passthrough' as ChatAlertClickMode })"
+                  >
+                    穿透防误触
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Extra Monitored Channels -->
+            <div class="flex flex-wrap items-center gap-4 text-[11px] text-[var(--ddt-text-secondary)]">
+              <span class="text-[var(--ddt-text-muted)]">附加监听频道（私聊与好友默认开启）：</span>
+              <label class="flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  class="accent-[var(--ddt-accent)] cursor-pointer"
+                  :checked="Boolean(prefs?.chat_alert_include_room)"
+                  @change="patchPref({ chat_alert_include_room: ($event.target as HTMLInputElement).checked })"
+                />
+                <span>房间 / 队伍</span>
+              </label>
+              <label class="flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  class="accent-[var(--ddt-accent)] cursor-pointer"
+                  :checked="Boolean(prefs?.chat_alert_include_guild)"
+                  @change="patchPref({ chat_alert_include_guild: ($event.target as HTMLInputElement).checked })"
+                />
+                <span>公会频道</span>
+              </label>
+            </div>
+
+            <!-- AI Custom Bubble Skin Studio (Reuses DDT Hub AI Theme Generator) -->
+            <div class="rounded-[var(--ddt-radius-md)] border border-[var(--ddt-border)] bg-[var(--ddt-bg-card)] overflow-hidden">
+              <button
+                type="button"
+                class="w-full px-3 py-2 flex items-center justify-between text-left hover:bg-[var(--ddt-bg-card-hover)] cursor-pointer transition"
+                @click="showChatSkinStudio = !showChatSkinStudio"
+              >
+                <div class="flex items-center gap-1.5">
+                  <Icon :name="showChatSkinStudio ? 'chev-down' : 'chev-right'" :size="12" />
+                  <span class="font-medium text-[var(--ddt-text-primary)]">自定义气泡皮肤（AI 生成器）</span>
+                </div>
+                <span class="text-[10.5px] text-[var(--ddt-text-muted)]">
+                  {{ prefs?.chat_alert_custom_css ? '已自定义 CSS' : '复用换肤 CSS 引擎' }}
+                </span>
+              </button>
+
+              <div v-if="showChatSkinStudio" class="px-3 pb-3 pt-1.5 border-t border-[var(--ddt-border)] space-y-2.5">
+                <div class="space-y-1.5">
+                  <div class="text-[11px] text-[var(--ddt-text-muted)]">选择想要的气泡风格标签，一键复制指令发给 AI 生成 CSS：</div>
+                  <div class="flex flex-wrap gap-1.5">
+                    <button
+                      v-for="tag in STYLE_TAG_OPTIONS"
+                      :key="tag.id"
+                      type="button"
+                      class="px-2 py-0.5 rounded-[var(--ddt-radius-sm)] border text-[11px] cursor-pointer transition"
+                      :class="
+                        chatSkinTags.includes(tag.id)
+                          ? 'bg-[var(--ddt-bg-active)] border-[var(--ddt-accent)] text-[var(--ddt-text-on-active)] font-medium'
+                          : 'bg-[var(--ddt-bg-subtle)] border-[var(--ddt-border)] text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card-hover)]'
+                      "
+                      @click="toggleChatSkinTag(tag.id)"
+                    >
+                      {{ tag.label }}
+                    </button>
+                  </div>
+                  <div class="flex items-center gap-1.5">
+                    <input
+                      v-model="chatSkinPromptNote"
+                      type="text"
+                      placeholder="可选补充要求，如：黑金细边、角落微星装饰、字体稍紧凑"
+                      class="flex-1 h-[26px] px-2 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-subtle)] text-[11px] text-[var(--ddt-text-primary)] focus:outline-none focus:border-[var(--ddt-accent)]"
+                    />
+                    <button
+                      type="button"
+                      class="h-[26px] px-2.5 rounded-[var(--ddt-radius-sm)] bg-[var(--ddt-accent)] hover:bg-[var(--ddt-accent-hover)] text-[var(--ddt-text-on-accent)] text-[11px] font-medium shrink-0 cursor-pointer transition"
+                      @click="onCopyChatBubblePrompt"
+                    >
+                      {{ copiedChatPrompt ? '已复制指令' : '复制 AI 指令' }}
+                    </button>
+                  </div>
+                </div>
+
+                <div class="space-y-1.5">
+                  <textarea
+                    v-model="chatSkinCSSDraft"
+                    rows="5"
+                    spellcheck="false"
+                    placeholder="将 AI 返回的 ```css ... ``` 代码直接粘贴到这里（会自动提取并安全校验）"
+                    class="w-full p-2 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-subtle)] font-mono text-[11px] text-[var(--ddt-text-primary)] focus:outline-none focus:border-[var(--ddt-accent)]"
+                  />
+                  <div class="flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      class="text-[11px] text-[var(--ddt-text-muted)] hover:text-[var(--ddt-text-primary)] underline cursor-pointer"
+                      :disabled="busyChatSkin"
+                      @click="onResetChatBubbleCSS"
+                    >
+                      恢复默认样式
+                    </button>
+                    <button
+                      type="button"
+                      class="h-[26px] px-3 rounded-[var(--ddt-radius-sm)] bg-[var(--ddt-accent)] hover:bg-[var(--ddt-accent-hover)] text-[var(--ddt-text-on-accent)] text-[11px] font-medium cursor-pointer transition disabled:opacity-50"
+                      :disabled="busyChatSkin"
+                      @click="onApplyChatBubbleCSS"
+                    >
+                      应用气泡皮肤
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
           </div>
         </section>
 

@@ -63,20 +63,42 @@ func TestSharedAssetCacheImmutableAndCrossRestartDiskReuse(t *testing.T) {
 		t.Fatalf("expected exactly 1 upstream hit, got %d", hits.Load())
 	}
 
-	// Verify EncodeProxyOrigin is completely immune to AS3 URL.toLowerCase()!
+	// Verify EncodeProxyOrigin is compact, all-lowercase, MAX_PATH-safe, and immune to AS3 URL.toLowerCase()!
 	enc := EncodeProxyOrigin("http://ddts-cdnres.aiykj.com")
-	if enc != strings.ToLower(enc) {
-		t.Fatalf("EncodeProxyOrigin must be all-lowercase, got %q", enc)
+	if enc != strings.ToLower(enc) || len(enc) > 32 {
+		t.Fatalf("EncodeProxyOrigin must be compact & all-lowercase, got %q (len=%d)", enc, len(enc))
 	}
 	if dec, ok := DecodeProxyOrigin(strings.ToLower(enc)); !ok || dec != "http://ddts-cdnres.aiykj.com" {
 		t.Fatalf("DecodeProxyOrigin failed after toLowerCase: ok=%v dec=%q", ok, dec)
 	}
+	// Backwards compatibility: legacy hex-encoded origins still decode cleanly.
+	if dec, ok := DecodeProxyOrigin("687474703a2f2f646474732d63646e7265732e6169796b6a2e636f6d"); !ok || dec != "http://ddts-cdnres.aiykj.com" {
+		t.Fatalf("legacy hex DecodeProxyOrigin failed: ok=%v dec=%q", ok, dec)
+	}
+	// Port origins round-trip compactly too (':' -> '_').
+	encPort := EncodeProxyOrigin("http://127.0.0.1:54321")
+	if dec, ok := DecodeProxyOrigin(encPort); !ok || dec != "http://127.0.0.1:54321" {
+		t.Fatalf("port origin round-trip failed: enc=%q dec=%q ok=%v", encPort, dec, ok)
+	}
+	// Reject traversal/injection attempts in compact origin segment.
+	for _, bad := range []string{"h-example.com/evil", "h-user@example.com", "h-..example.com", "h-example.com:80", "h-"} {
+		if _, ok := DecodeProxyOrigin(bad); ok {
+			t.Fatalf("expected invalid origin segment %q to be rejected", bad)
+		}
+	}
+
+	// Flush async disk writes before simulating cold application restart
+	c1.FlushDiskWrites()
 
 	// Simulate cold application restart (fresh SharedAssetCache pointing to same DiskDir, 10 days later)
 	c2 := NewSharedAssetCacheWithOptions(SharedAssetCacheOptions{
 		DiskDir:              dir,
 		AllowLoopbackForTest: true,
 	})
+	// Capability token must persist stably across restarts for same DiskDir (preserving Flash .sol keys)!
+	if c2.Token() != c1.Token() || len(c2.Token()) != 16 {
+		t.Fatalf("expected stable 16-hex persistent token across restart, c1=%q c2=%q", c1.Token(), c2.Token())
+	}
 	c2.nowFn = func() time.Time { return time.Now().Add(10 * 24 * time.Hour) }
 	c2.RegisterOrigin(up.URL)
 
@@ -113,6 +135,7 @@ func TestSharedAssetCacheSingleflightCoalescing(t *testing.T) {
 		DiskDir:              t.TempDir(),
 		AllowLoopbackForTest: true,
 	})
+	defer c.FlushDiskWrites()
 	c.RegisterOrigin(up.URL)
 
 	const workers = 8
@@ -158,6 +181,7 @@ func TestSharedAssetCachePerHostIsolation(t *testing.T) {
 		DiskDir:              t.TempDir(),
 		AllowLoopbackForTest: true,
 	})
+	defer c.FlushDiskWrites()
 	c.RegisterOrigin(s1.URL)
 	c.RegisterOrigin(s2.URL)
 
@@ -202,31 +226,65 @@ func TestSharedAssetCacheETag304AndInvalidation(t *testing.T) {
 		DiskDir:              t.TempDir(),
 		AllowLoopbackForTest: true,
 	})
+	defer c.FlushDiskWrites()
 	c.nowFn = func() time.Time { return now }
 	c.RegisterOrigin(up.URL)
 
-	target := up.URL + "/flash/DDT_Loading.swf?rnd=0.123"
-	b1, _, _, cs1, err := c.Fetch(context.Background(), AssetKindFlashSite, target, "")
+	// Loader SWF (DDT_Loading.swf) keeps a short 5-minute TTL so turbo mode picks up game hotfixes quickly!
+	loaderTarget := up.URL + "/flash/DDT_Loading.swf?rnd=0.123"
+	b1, _, _, cs1, err := c.Fetch(context.Background(), AssetKindFlashSite, loaderTarget, "")
 	if err != nil || cs1 != "MISS" || string(b1) != "VERSION_1_DATA" {
 		t.Fatalf("initial fetch: cs=%s body=%q err=%v", cs1, string(b1), err)
 	}
-
-	// Advance past 10-minute TTL -> expect 304 revalidation!
-	now = now.Add(15 * time.Minute)
-	b2, _, _, cs2, err := c.Fetch(context.Background(), AssetKindFlashSite, target, "")
+	now = now.Add(6 * time.Minute)
+	b2, _, _, cs2, err := c.Fetch(context.Background(), AssetKindFlashSite, loaderTarget, "")
 	if err != nil || cs2 != "REVAL_304" || string(b2) != "VERSION_1_DATA" {
-		t.Fatalf("expected REVAL_304, got cs=%s body=%q err=%v", cs2, string(b2), err)
+		t.Fatalf("expected REVAL_304 for DDT_Loading.swf past 5m, got cs=%s body=%q err=%v", cs2, string(b2), err)
 	}
 	if hits200.Load() != 1 || hits304.Load() != 1 {
 		t.Fatalf("expected 200=1 304=1, got 200=%d 304=%d", hits200.Load(), hits304.Load())
 	}
 
-	// Server updates ETag to v2, advance past TTL -> expect fresh 200!
+	// Server updates ETag to v2, advance past 5-minute loader TTL -> expect fresh 200!
 	version.Store(2)
-	now = now.Add(15 * time.Minute)
-	b3, _, _, cs3, err := c.Fetch(context.Background(), AssetKindFlashSite, target, "")
+	now = now.Add(6 * time.Minute)
+	b3, _, _, cs3, err := c.Fetch(context.Background(), AssetKindFlashSite, loaderTarget, "")
 	if err != nil || cs3 != "MISS" || string(b3) != "VERSION_2_UPDATED_DATA" {
 		t.Fatalf("expected updated v2 MISS, got cs=%s body=%q err=%v", cs3, string(b3), err)
+	}
+
+	// Unversioned static Flash asset (e.g. language.txt) stays fresh within 2h TTL and revalidates past 2h!
+	staticTarget := up.URL + "/flash/ui/zh_cn/language.txt"
+	if _, _, _, cs, err := c.Fetch(context.Background(), AssetKindFlashSite, staticTarget, ""); err != nil || cs != "MISS" {
+		t.Fatalf("initial language.txt fetch: cs=%s err=%v", cs, err)
+	}
+	now = now.Add(90 * time.Minute)
+	if _, _, _, cs, err := c.Fetch(context.Background(), AssetKindFlashSite, staticTarget, ""); err != nil || cs != "HIT_MEM" {
+		t.Fatalf("expected language.txt HIT_MEM at +90m, got cs=%s err=%v", cs, err)
+	}
+	now = now.Add(45 * time.Minute)
+	if _, _, _, cs, err := c.Fetch(context.Background(), AssetKindFlashSite, staticTarget, ""); err != nil || cs != "REVAL_304" {
+		t.Fatalf("expected language.txt REVAL_304 past +2h, got cs=%s err=%v", cs, err)
+	}
+
+	// Version-stamped ?lv=854 icon stays fresh for 24h (zero 304 storms across logins),
+	// while bumping ?lv=855 immediately produces a distinct cache key!
+	icon854 := up.URL + "/image/equip/f/head/face1/icon_1.png?lv=854"
+	if _, _, _, cs, err := c.Fetch(context.Background(), AssetKindFlashSite, icon854, ""); err != nil || cs != "MISS" {
+		t.Fatalf("initial ?lv=854 fetch: cs=%s err=%v", cs, err)
+	}
+	now = now.Add(12 * time.Hour)
+	if _, _, _, cs, err := c.Fetch(context.Background(), AssetKindFlashSite, icon854, ""); err != nil || cs != "HIT_MEM" {
+		t.Fatalf("expected ?lv=854 HIT_MEM at +12h, got cs=%s err=%v", cs, err)
+	}
+	icon855 := up.URL + "/image/equip/f/head/face1/icon_1.png?lv=855"
+	if _, _, _, cs, err := c.Fetch(context.Background(), AssetKindFlashSite, icon855, ""); err != nil || cs != "MISS" {
+		t.Fatalf("expected ?lv=855 to miss immediately on version bump, got cs=%s err=%v", cs, err)
+	}
+	// Advance ?lv=854 past 24h -> revalidates via 304.
+	now = now.Add(13 * time.Hour)
+	if _, _, _, cs, err := c.Fetch(context.Background(), AssetKindFlashSite, icon854, ""); err != nil || cs != "REVAL_304" {
+		t.Fatalf("expected ?lv=854 REVAL_304 past +24h, got cs=%s err=%v", cs, err)
 	}
 }
 
@@ -326,6 +384,7 @@ func TestClassicBridgeThreeTierCacheAndAllowlistTap(t *testing.T) {
 		DiskDir:              t.TempDir(),
 		AllowLoopbackForTest: true,
 	})
+	defer cache.FlushDiskWrites()
 	const authTok = "shell-auth-tok"
 	shellMux := http.NewServeMux()
 	shellMux.Handle("/asset-cache/", cache.Handler("/asset-cache", authTok))

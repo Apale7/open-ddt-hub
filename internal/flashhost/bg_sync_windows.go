@@ -121,7 +121,10 @@ func hostForFlashWindow(hwnd uintptr) *Host {
 	if v, ok := gHwndHost.Load(hwnd); ok {
 		return v.(*Host)
 	}
-	root, _, _ := procGetAncestor.Call(hwnd, gaRoot)
+	var root uintptr
+	if procGetAncestor.Find() == nil {
+		root, _, _ = syscall.SyscallN(procGetAncestor.Addr(), hwnd, gaRoot)
+	}
 	if root != 0 && root != hwnd {
 		if v, ok := gHwndHost.Load(root); ok {
 			h := v.(*Host)
@@ -144,8 +147,11 @@ func hookedBgIsWindowVisible(hwnd uintptr) uintptr {
 		r, _, _ := syscall.SyscallN(origBgIsWindowVisible, hwnd)
 		return r
 	}
-	r, _, _ := procBgIsWindowVisible.Call(hwnd)
-	return r
+	if procBgIsWindowVisible.Find() == nil {
+		r, _, _ := syscall.SyscallN(procBgIsWindowVisible.Addr(), hwnd)
+		return r
+	}
+	return 0
 }
 
 func hookedBgIsIconic(hwnd uintptr) uintptr {
@@ -158,8 +164,11 @@ func hookedBgIsIconic(hwnd uintptr) uintptr {
 		r, _, _ := syscall.SyscallN(origBgIsIconic, hwnd)
 		return r
 	}
-	r, _, _ := procBgIsIconic.Call(hwnd)
-	return r
+	if procBgIsIconic.Find() == nil {
+		r, _, _ := syscall.SyscallN(procBgIsIconic.Addr(), hwnd)
+		return r
+	}
+	return 0
 }
 
 func hookedBgRectVisible(hdc, lprect uintptr) uintptr {
@@ -170,7 +179,10 @@ func hookedBgRectVisible(hdc, lprect uintptr) uintptr {
 				return 1
 			}
 		}
-		hwnd, _, _ := procWindowFromDC.Call(hdc)
+		var hwnd uintptr
+		if procWindowFromDC.Find() == nil {
+			hwnd, _, _ = syscall.SyscallN(procWindowFromDC.Addr(), hdc)
+		}
 		if h := hostForFlashWindow(hwnd); h != nil && h.bgSync.Load() {
 			return 1
 		}
@@ -179,8 +191,11 @@ func hookedBgRectVisible(hdc, lprect uintptr) uintptr {
 		r, _, _ := syscall.SyscallN(origBgRectVisible, hdc, lprect)
 		return r
 	}
-	r, _, _ := procBgRectVisible.Call(hdc, lprect)
-	return r
+	if procBgRectVisible.Find() == nil {
+		r, _, _ := syscall.SyscallN(procBgRectVisible.Addr(), hdc, lprect)
+		return r
+	}
+	return 0
 }
 
 // InstallFlashBgSyncIATHook patches ONLY the in-process PE64 IAT of Flash64_19_0_0_162.ocx for

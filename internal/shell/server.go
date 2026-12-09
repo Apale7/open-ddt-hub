@@ -5,6 +5,7 @@ package shell
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"net"
@@ -76,6 +77,13 @@ func StartServer(mgr *Manager, uiFS fs.FS) (*Server, error) {
 	mux.HandleFunc("/api/actions/clear-cache", s.handleClearCache)
 	mux.HandleFunc("/api/actions/open-url", s.handleOpenURL)
 	mux.HandleFunc("/api/actions/test-turn-sound", s.handleTestTurnSound)
+	mux.HandleFunc("/api/chat-alert/state", s.handleChatAlertState)
+	mux.HandleFunc("/api/chat-alert/anchors", s.handleChatAlertAnchors)
+	mux.HandleFunc("/api/chat-alert/hover", s.handleChatAlertHover)
+	mux.HandleFunc("/api/chat-alert/dismiss", s.handleChatAlertDismiss)
+	mux.HandleFunc("/api/chat-alert/clear", s.handleChatAlertClear)
+	mux.HandleFunc("/api/chat-alert/test", s.handleChatAlertTest)
+	mux.HandleFunc("/api/chat-alert/custom-css", s.handleChatAlertCustomCSS)
 	mux.HandleFunc("/api/diagnostics", s.handleDiagnostics)
 	mux.HandleFunc("/api/diagnostics/report", s.handleDiagnosticsReport)
 	mux.HandleFunc("/api/diagnostics/export", s.handleExportErrorLog)
@@ -146,6 +154,10 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.mgr.State())
 }
 
+// sseHeartbeatInterval controls keepalive comment frames for /api/events.
+// Exported as a package var so unit tests can shorten it deterministically.
+var sseHeartbeatInterval = 15 * time.Second
+
 func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -155,18 +167,23 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
 
 	q := r.URL.Query()
 	liteMode := q.Get("lite") == "1"
 	deltaMode := q.Get("delta") == "1"
 	var lastCatalogRev uint64
+	var lastStateRev uint64
 
-	writeRawFrame := func(raw []byte) {
+	writeRawFrame := func(raw []byte) bool {
 		if len(raw) == 0 {
-			return
+			return true
 		}
-		_, _ = w.Write(raw)
+		if _, err := w.Write(raw); err != nil {
+			return false
+		}
 		flusher.Flush()
+		return true
 	}
 
 	ch, unsub := s.mgr.Subscribe()
@@ -174,31 +191,60 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 
 	// Send initial state immediately
 	if liteMode {
-		writeRawFrame(marshalSSEStateFrame(s.mgr.StateLite()))
+		st := s.mgr.StateLite()
+		lastStateRev = st.StateRev
+		if !writeRawFrame(marshalSSEStateFrame(st)) {
+			return
+		}
 	} else {
 		st := s.mgr.State()
+		lastStateRev = st.StateRev
 		if deltaMode {
 			lastCatalogRev = st.CatalogRev
 		}
-		writeRawFrame(marshalSSEStateFrame(st))
+		if !writeRawFrame(marshalSSEStateFrame(st)) {
+			return
+		}
 	}
+
+	hbInterval := sseHeartbeatInterval
+	if hbInterval <= 0 {
+		hbInterval = 15 * time.Second
+	}
+	heartbeat := time.NewTicker(hbInterval)
+	defer heartbeat.Stop()
 
 	ctx := r.Context()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-heartbeat.C:
+			if _, err := fmt.Fprintf(w, "event: ping\ndata: {\"state_rev\":%d}\n\n", s.mgr.CurrentStateRev()); err != nil {
+				return
+			}
+			flusher.Flush()
 		case frame, ok := <-ch:
 			if !ok {
 				return
 			}
+			if frame.StateRev > 0 && frame.StateRev < lastStateRev {
+				continue
+			}
+			if frame.StateRev > lastStateRev {
+				lastStateRev = frame.StateRev
+			}
 			if liteMode || (deltaMode && lastCatalogRev != 0 && frame.CatalogRev == lastCatalogRev) {
-				writeRawFrame(frame.LiteSSEFrame())
+				if !writeRawFrame(frame.LiteSSEFrame()) {
+					return
+				}
 			} else {
 				if deltaMode {
 					lastCatalogRev = frame.CatalogRev
 				}
-				writeRawFrame(frame.FullSSEFrame())
+				if !writeRawFrame(frame.FullSSEFrame()) {
+					return
+				}
 			}
 		}
 	}
@@ -790,6 +836,10 @@ func (s *Server) handleSessionAction(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	case "close":
 		if err := s.mgr.CloseSession(sid); err != nil {
+			if errors.Is(err, ErrSessionNotFound) {
+				writeJSON(w, http.StatusOK, map[string]any{"ok": true, "already_closed": true})
+				return
+			}
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -849,6 +899,18 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 		AudioFollow        *bool   `json:"audio_follow"`
 		TurnAlertEnabled   *bool   `json:"turn_alert_enabled"`
 		TurnAlertSound     *bool   `json:"turn_alert_sound"`
+		ChatAlertEnabled      *bool   `json:"chat_alert_enabled"`
+		ChatAlertDirection    *string `json:"chat_alert_direction"`
+		ChatAlertStyle        *string `json:"chat_alert_style"`
+		ChatAlertWidth        *int    `json:"chat_alert_width"`
+		ChatAlertOpacity      *int    `json:"chat_alert_opacity"`
+		ChatAlertBlur         *int    `json:"chat_alert_blur"`
+		ChatAlertContrast     *int    `json:"chat_alert_contrast"`
+		ChatAlertDurationSec  *int    `json:"chat_alert_duration_sec"`
+		ChatAlertClickMode    *string `json:"chat_alert_click_mode"`
+		ChatAlertIncludeRoom  *bool   `json:"chat_alert_include_room"`
+		ChatAlertIncludeGuild *bool   `json:"chat_alert_include_guild"`
+		ChatAlertCustomCSS    *string `json:"chat_alert_custom_css"`
 		RulerEnabled          *bool   `json:"ruler_enabled"`
 		GuidesEnabled         *bool   `json:"guides_enabled"`
 		GuidesShowLabels      *bool   `json:"guides_show_labels"`
@@ -1082,6 +1144,17 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	chatAlertChanged := req.ChatAlertEnabled != nil || req.ChatAlertDirection != nil || req.ChatAlertStyle != nil ||
+		req.ChatAlertWidth != nil || req.ChatAlertOpacity != nil || req.ChatAlertBlur != nil ||
+		req.ChatAlertContrast != nil || req.ChatAlertDurationSec != nil || req.ChatAlertClickMode != nil ||
+		req.ChatAlertIncludeRoom != nil || req.ChatAlertIncludeGuild != nil
+	if req.ChatAlertCustomCSS != nil {
+		if _, err := s.mgr.SetChatAlertCustomCSS(*req.ChatAlertCustomCSS); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+
 	visualChanged := req.HomeLayout != nil ||
 		req.RulerEnabled != nil || req.GuidesEnabled != nil || req.GuidesShowLabels != nil || req.GuidesColor != nil || req.GuidesOpacity != nil ||
 		req.HeightGuidesEnabled != nil || req.HeightGuidesDivisions != nil ||
@@ -1093,6 +1166,7 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 		req.SpeedPresets != nil || req.SpeedPresetHotkeys != nil
 	miscChanged := req.FlashOCXPath != nil || req.CloseAction != nil || req.ActivePaneHeight != nil || req.SecActiveOpen != nil || req.SecExplorerOpen != nil ||
 		req.TurnAlertEnabled != nil || req.TurnAlertSound != nil ||
+		chatAlertChanged ||
 		req.SpeedPresets != nil || req.SpeedPresetHotkeys != nil || req.SecSpeedOpen != nil ||
 		req.ThemeWallpaperScope != nil || req.ThemeWallpaperBlur != nil || req.ThemeWallpaperDim != nil || req.ThemeSurfaceOpacity != nil ||
 		req.SidebarModules != nil ||
@@ -1129,6 +1203,39 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 			}
 			if req.TurnAlertSound != nil {
 				p.TurnAlertSound = *req.TurnAlertSound
+			}
+			if req.ChatAlertEnabled != nil {
+				p.ChatAlertEnabled = *req.ChatAlertEnabled
+			}
+			if req.ChatAlertDirection != nil {
+				p.ChatAlertDirection = *req.ChatAlertDirection
+			}
+			if req.ChatAlertStyle != nil {
+				p.ChatAlertStyle = *req.ChatAlertStyle
+			}
+			if req.ChatAlertWidth != nil {
+				p.ChatAlertWidth = *req.ChatAlertWidth
+			}
+			if req.ChatAlertOpacity != nil {
+				p.ChatAlertOpacity = *req.ChatAlertOpacity
+			}
+			if req.ChatAlertBlur != nil {
+				p.ChatAlertBlur = *req.ChatAlertBlur
+			}
+			if req.ChatAlertContrast != nil {
+				p.ChatAlertContrast = *req.ChatAlertContrast
+			}
+			if req.ChatAlertDurationSec != nil {
+				p.ChatAlertDurationSec = *req.ChatAlertDurationSec
+			}
+			if req.ChatAlertClickMode != nil {
+				p.ChatAlertClickMode = *req.ChatAlertClickMode
+			}
+			if req.ChatAlertIncludeRoom != nil {
+				p.ChatAlertIncludeRoom = *req.ChatAlertIncludeRoom
+			}
+			if req.ChatAlertIncludeGuild != nil {
+				p.ChatAlertIncludeGuild = *req.ChatAlertIncludeGuild
 			}
 			if req.RulerEnabled != nil {
 				p.RulerEnabled = *req.RulerEnabled
@@ -1234,6 +1341,12 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 		}
 		if visualChanged {
 			s.mgr.NotifyVisualPrefsChanged()
+		}
+		if chatAlertChanged {
+			if req.ChatAlertEnabled != nil && !*req.ChatAlertEnabled {
+				s.mgr.DismissChatBubble("")
+			}
+			s.mgr.notifyChatBubbleHooks()
 		}
 		afterProPreferencesUpdate(s.mgr, cur, req.proPreferencesPatch)
 		afterStreamerPreferencesUpdate(s.mgr, req.streamerPreferencesPatch)
@@ -1518,6 +1631,107 @@ func (s *Server) handleOpenDataDir(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleChatAlertState(w http.ResponseWriter, r *http.Request) {
+	side := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("side")))
+	writeJSON(w, http.StatusOK, s.mgr.ChatBubbleState(side))
+}
+
+func (s *Server) handleChatAlertAnchors(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req struct {
+		Collapsed bool             `json:"collapsed"`
+		Anchors   []ChatAnchorRect `json:"anchors"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.mgr.UpdateChatAnchors(req.Collapsed, req.Anchors)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleChatAlertHover(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req struct {
+		SessionID  string `json:"session_id"`
+		FromBubble bool   `json:"from_bubble"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.mgr.SetChatHover(req.SessionID, req.FromBubble)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleChatAlertDismiss(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req struct {
+		SessionID string `json:"session_id"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	s.mgr.DismissChatBubble(req.SessionID)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleChatAlertClear(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req struct {
+		SessionID string `json:"session_id"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	s.mgr.ClearChatUnread(req.SessionID)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleChatAlertTest(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req struct {
+		SessionID string `json:"session_id"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	item := s.mgr.TriggerTestChatAlert(req.SessionID)
+	writeJSON(w, http.StatusOK, item)
+}
+
+func (s *Server) handleChatAlertCustomCSS(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req struct {
+		CSS string `json:"css"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	prefs, err := s.mgr.SetChatAlertCustomCSS(req.CSS)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"preferences": prefs,
+	})
 }
 
 func withCORS(next http.Handler) http.Handler {

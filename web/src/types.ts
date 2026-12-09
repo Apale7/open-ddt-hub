@@ -66,6 +66,9 @@ export type LiveCaptureResolution = '1000x600' | '1250x750' | '1500x900'
 
 export type HomeLayout = 'launchpad' | 'sidebar'
 export type CloseAction = 'ask' | 'tray' | 'exit'
+export type ChatAlertDirection = 'auto' | 'right' | 'left'
+export type ChatAlertStyle = 'native' | 'graphite' | 'slim' | 'fluent'
+export type ChatAlertClickMode = 'switch' | 'passthrough'
 
 export interface Preferences extends EditionPreferencesFields {
   flash_quality: FlashQuality
@@ -94,6 +97,18 @@ export interface Preferences extends EditionPreferencesFields {
   audio_follow: boolean
   turn_alert_enabled: boolean
   turn_alert_sound: boolean
+  chat_alert_enabled: boolean
+  chat_alert_direction?: ChatAlertDirection
+  chat_alert_style?: ChatAlertStyle
+  chat_alert_width?: number
+  chat_alert_opacity?: number
+  chat_alert_blur?: number
+  chat_alert_contrast?: number
+  chat_alert_duration_sec?: number
+  chat_alert_click_mode?: ChatAlertClickMode
+  chat_alert_include_room?: boolean
+  chat_alert_include_guild?: boolean
+  chat_alert_custom_css?: string
   ruler_enabled: boolean
   guides_enabled: boolean
   guides_show_labels: boolean
@@ -233,6 +248,54 @@ export interface SessionView extends EditionSessionViewFields {
   speed_multiplier: number
   effective_speed: number
   labyrinth?: LabyrinthState
+  unread_chat_count?: number
+  unread_chats?: ChatMessage[]
+}
+
+export interface ChatMessage {
+  id: string
+  channel: 'private' | 'friend' | 'room' | 'guild' | string
+  sender_id?: number
+  sender: string
+  content: string
+  timestamp_ms: number
+}
+
+export interface ChatAnchorRect {
+  session_id: string
+  top_dip: number
+  height_dip: number
+}
+
+export interface ChatBubbleItem {
+  session_id: string
+  account_label: string
+  server_short?: string
+  unread_count: number
+  messages: ChatMessage[]
+  anchor_top_dip: number
+  is_hover_peek?: boolean
+  is_test?: boolean
+  opened_at_ms: number
+  expires_at_ms?: number
+  duration_ms?: number
+}
+
+export interface ChatBubbleSnapshot {
+  rev: number
+  enabled: boolean
+  direction: 'left' | 'right'
+  collapsed: boolean
+  style: ChatAlertStyle
+  width_dip: number
+  opacity: number
+  blur: number
+  contrast: number
+  duration_sec: number
+  click_mode: ChatAlertClickMode
+  theme_mode: 'light' | 'dark'
+  custom_css?: string
+  items: ChatBubbleItem[]
 }
 
 export interface LabyrinthBuffSpec {
@@ -319,6 +382,7 @@ export interface LiveCaptureStatus {
 
 export interface AppState extends EditionAppStateFields {
   app_version?: string
+  state_rev?: number
   catalog_rev?: number
   catalog_unchanged?: boolean
   groups: Group[]

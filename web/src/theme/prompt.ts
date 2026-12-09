@@ -105,6 +105,7 @@ ${wallpaperInstruction}
 - 边框与强调：\`--ddt-border\`、\`--ddt-border-strong\`、\`--ddt-border-subtle\`、\`--ddt-accent\`、\`--ddt-accent-hover\`、\`--ddt-accent-soft\`、\`--ddt-accent-border\`
 - 战斗出手提醒脉冲：\`--ddt-turn-bg-from\`、\`--ddt-turn-bg-to\`、\`--ddt-turn-border\`、\`--ddt-turn-text\`
 - 渠道标签与状态：\`--ddt-badge-7road-bg/text/border\`、\`--ddt-badge-qq-bg/text/border\`、\`--ddt-badge-4399-bg/text/border\`、\`--ddt-danger-bg/border/text\`、\`--ddt-warn-bg/border/text\`、\`--ddt-success-bg/border/text\`
+- 力度表专用（可选，未设时自动按主色与卡片底色高对比派生）：\`--ddt-pt-row-even\`、\`--ddt-pt-row-odd\`、\`--ddt-pt-row-hover\`、\`--ddt-pt-row-border\`、\`--ddt-pt-col-border\`、\`--ddt-pt-row-accent\`、\`--ddt-pt-milestone-tint\`、\`--ddt-pt-milestone-border\`、\`--ddt-pt-col-hover\`、\`--ddt-pt-cell-hover\`
 - 动效与圆角：\`--ddt-radius-sm\`、\`--ddt-radius-md\`、\`--ddt-card-blur\`、\`--ddt-shadow-card\`、\`--ddt-shadow-menu\`、\`--ddt-scrollbar-thumb\`
 
 ### 3) 语义化 DOM 选择器（可写渐变、发光描边、悬停微动效、圆角等）
@@ -118,8 +119,65 @@ ${wallpaperInstruction}
 - \`[data-ddt-part="session-item"]\`：侧栏运行中账号行（状态：\`[data-ddt-state="active"]\`、\`[data-ddt-state="turn-alert"]\`、\`[data-ddt-state="error"]\`）
 - \`[data-ddt-part="account-row"]\`：侧栏账号树节点（\`[data-ddt-state="selected"]\`、\`[data-ddt-state="active"]\`）
 - \`[data-ddt-part="speed-panel"]\` / \`[data-ddt-part="sidebar-footer"]\`：变速控制区与底部控制条
-- \`[data-ddt-part="powertable"]\` / \`[data-ddt-part="powertable-toolbar"]\`：平地力度速查表
+- \`[data-ddt-part="powertable"]\`（属性 \`[data-ddt-mode="dock" | "float"]\`、\`[data-ddt-layout="wide" | "split"]\`）及其内部 \`powertable-toolbar\`、\`powertable-table\`、\`powertable-row\`（\`[data-ddt-stripe="even" | "odd"]\`）、\`powertable-label\`、\`powertable-cell\`（\`[data-ddt-milestone="true"]\`）、\`powertable-note\`：平地力度速查表（修改行底色时请保持相邻奇偶行足够对比度，避免玩家看串行）
 - \`[data-ddt-part="drawer-panel"]\` / \`[data-ddt-part="context-menu"]\`：弹窗/抽屉与右键菜单
+- \`[data-ddt-part="chat-bubble"]\`（可选，属性 \`[data-ddt-side="left" | "right"]\`）：多开聊天气泡浮窗（支持变量 \`--ddt-bubble-bg\`、\`--ddt-bubble-border\`、\`--ddt-bubble-accent\`、\`--ddt-bubble-text\`、\`--ddt-bubble-sender\`、\`--ddt-bubble-muted\`、\`--ddt-bubble-radius\`、\`--ddt-bubble-shadow\`）
 
 请现在直接输出完整的单文件 CSS 代码块。`
+}
+
+export interface ChatBubblePromptOptions {
+  stylePresets: string[]
+  customStyles: string[]
+  baseMode: PromptBaseMode
+  opacity: number
+  blur: number
+  widthDIP: number
+  customRequest: string
+}
+
+export function buildAIChatBubblePrompt(opts: ChatBubblePromptOptions): string {
+  const presetLabels = STYLE_TAG_OPTIONS.filter((s) => opts.stylePresets.includes(s.id)).map(
+    (s) => `${s.label}（${s.hint}）`
+  )
+  const extraStyles = opts.customStyles.map((s) => s.trim()).filter(Boolean)
+  const allStyles = [...presetLabels, ...extraStyles]
+  const styleLine =
+    allStyles.length > 0
+      ? allStyles.join('、')
+      : opts.customRequest.trim()
+        ? '完全按下方具体要求自由发挥'
+        : '克制高对比、与桌面工作台协调且一眼醒目'
+  const modeLine =
+    opts.baseMode === 'dark'
+      ? '深色系（高对比暗底亮字）'
+      : opts.baseMode === 'light'
+        ? '浅色系（干净亮底深字）'
+        : '自动匹配当前主壳深浅色（可分别写默认态与 [data-ddt-mode="dark"]）'
+  const userDesc =
+    opts.customRequest.trim() || '保持桌面端精致质感，在色彩复杂的游戏左上角和桌面空白处都清晰可读，不与橙色出手提示混淆'
+
+  return `你现在是桌面端游戏工具「DDT Hub」的高级 UI/CSS 设计师。请为我的**多开聊天提醒气泡**编写一份**单文件 CSS 气泡皮肤**。
+
+## 我的气泡皮肤需求
+- 风格倾向：${styleLine}
+- 明暗基调：${modeLine}
+- 当前预设尺寸与透视：宽度约 ${opts.widthDIP}px，默认不透明度 ${opts.opacity}%，毛玻璃 ${opts.blur}px
+- 具体要求：${userDesc}
+
+## 严格输出格式（必须遵守）
+1. **只能输出 1 个完整的 \`\`\`css ... \`\`\` 代码块**，顶部加上 \`/* @name 气泡皮肤名 */\` 与 \`/* @author AI */\`。
+2. **禁止使用 \`@import\`** 与外网 \`http://\` / \`https://\` 资源链接（矢量纹样或徽章请用 \`data:image/svg+xml\` 内联）。
+3. **禁止**把气泡或正文设为 \`display: none\` / \`visibility: hidden\` / \`opacity: 0\`，不要给 \`html, body\` 设置不透明底色（必须保持透明底）。
+
+## DDT Hub 聊天气泡官方 CSS 变量与选择器
+- 气泡主容器：\`[data-ddt-part="chat-bubble"]\`（属性：\`[data-ddt-side="left" | "right"]\`、\`[data-ddt-bubble-style="native" | "graphite" | "slim" | "fluent"]\`、\`[data-ddt-mode="light" | "dark"]\`）
+- 气泡卡片盒：\`[data-ddt-part="chat-bubble-box"]\`
+- 左侧/右侧语义强调条：\`[data-ddt-part="chat-bubble-rail"]\`
+- 频道微标（私聊/好友/房间/公会）：\`[data-ddt-part="chat-bubble-tag"]\`
+- 发信人 / 正文 / 时间戳 / 倒计时条：\`[data-ddt-part="chat-bubble-sender"]\` / \`[data-ddt-part="chat-bubble-body"]\` / \`[data-ddt-part="chat-bubble-time"]\` / \`[data-ddt-part="chat-bubble-ttl"]\`
+- 推荐覆盖的 CSS 变量（写在 \`[data-ddt-part="chat-bubble"]\` 中）：
+  \`--ddt-bubble-bg\`、\`--ddt-bubble-border\`、\`--ddt-bubble-accent\`、\`--ddt-bubble-text\`、\`--ddt-bubble-sender\`、\`--ddt-bubble-muted\`、\`--ddt-bubble-tag-bg\`、\`--ddt-bubble-tag-text\`、\`--ddt-bubble-tag-border\`、\`--ddt-bubble-radius\`、\`--ddt-bubble-shadow\`
+
+请直接输出完整单文件 CSS 代码块。`
 }

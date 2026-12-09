@@ -1010,3 +1010,54 @@ func TestStoreRoleIDPersistenceAndCleanup(t *testing.T) {
 		}
 	}
 }
+
+func TestChatAlertPreferencesDefaultOnAndNormalization(t *testing.T) {
+	dir := t.TempDir()
+
+	// Legacy store.json missing chat_alert_* keys must inherit ChatAlertEnabled = true.
+	legacyPath := filepath.Join(dir, "legacy.json")
+	legacyJSON := `{"version":3,"default_groups_seeded":true,"preferences":{"flash_quality":"high"}}`
+	if err := os.WriteFile(legacyPath, []byte(legacyJSON), 0o600); err != nil {
+		t.Fatalf("write legacy json: %v", err)
+	}
+	st, err := OpenStore(legacyPath)
+	if err != nil {
+		t.Fatalf("OpenStore legacy: %v", err)
+	}
+	p := st.Preferences()
+	if !p.ChatAlertEnabled || p.ChatAlertDirection != "auto" || p.ChatAlertStyle != "native" || p.ChatAlertWidth != 236 || p.ChatAlertOpacity != 92 || p.ChatAlertBlur != 12 || p.ChatAlertDurationSec != 7 {
+		t.Fatalf("unexpected legacy-migrated chat alert defaults: %+v", p)
+	}
+
+	// Explicit disable & out-of-range values persist & clamp cleanly.
+	updated, err := st.UpdatePreferences(func(pf *Preferences) {
+		pf.ChatAlertEnabled = false
+		pf.ChatAlertDirection = "LEFT"
+		pf.ChatAlertStyle = "slim"
+		pf.ChatAlertWidth = 999
+		pf.ChatAlertOpacity = 20
+		pf.ChatAlertBlur = 99
+		pf.ChatAlertContrast = 500
+		pf.ChatAlertDurationSec = 1
+		pf.ChatAlertClickMode = "passthrough"
+		pf.ChatAlertIncludeRoom = true
+		pf.ChatAlertIncludeGuild = true
+	})
+	if err != nil {
+		t.Fatalf("UpdatePreferences: %v", err)
+	}
+	if updated.ChatAlertEnabled || updated.ChatAlertDirection != "left" || updated.ChatAlertStyle != "slim" ||
+		updated.ChatAlertWidth != 360 || updated.ChatAlertOpacity != 45 || updated.ChatAlertBlur != 18 ||
+		updated.ChatAlertContrast != 130 || updated.ChatAlertDurationSec != 3 || updated.ChatAlertClickMode != "passthrough" ||
+		!updated.ChatAlertIncludeRoom || !updated.ChatAlertIncludeGuild {
+		t.Fatalf("unexpected clamped chat alert prefs: %+v", updated)
+	}
+
+	st2, err := OpenStore(legacyPath)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	if st2.Preferences().ChatAlertEnabled {
+		t.Fatalf("expected persisted ChatAlertEnabled=false to survive reload")
+	}
+}

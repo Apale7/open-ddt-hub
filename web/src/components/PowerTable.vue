@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import Icon from './Icon.vue'
 import { api } from '../api'
+import { useStateStream } from '../composables/useStateStream'
 import { syncAppTheme } from '../theme/engine'
 import type { AppState, Preferences } from '../types'
 import {
@@ -19,7 +20,13 @@ const props = defineProps<{
 }>()
 
 const standaloneState = ref<AppState | null>(null)
-let es: EventSource | null = null
+const standaloneStateStream = useStateStream({
+  url: '/api/events?lite=1',
+  disconnectWhenHidden: true,
+  onState: (next) => {
+    standaloneState.value = next
+  },
+})
 
 const queryMode = new URLSearchParams(window.location.search).get('mode')
 const viewMode = computed<'dock' | 'float'>(() => {
@@ -45,53 +52,18 @@ const methodsWithNotes = computed(() => selectedMethods.value.filter((m) => m.wi
 const hasVisibleNotes = computed(() => showNotes.value && methodsWithNotes.value.length > 0)
 
 const pickerOpen = ref(false)
+const hoveredDist = ref<number | null>(null)
+const activeLayout = computed<'wide' | 'split'>(() =>
+  viewMode.value === 'dock' || floatLayout.value === 'wide' ? 'wide' : 'split'
+)
 
 const ALL_DISTS = Array.from({ length: 20 }, (_, i) => i + 1)
 const DISTS_1_10 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
 const DISTS_11_20 = [11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
 
-function disconnectStandaloneSSE() {
-  es?.close()
-  es = null
-}
-
-function connectStandaloneSSE() {
-  if (document.hidden) return
-  disconnectStandaloneSSE()
-  es = new EventSource('/api/events?lite=1')
-  es.addEventListener('state', (ev) => {
-    try {
-      standaloneState.value = JSON.parse((ev as MessageEvent).data) as AppState
-    } catch {
-      // ignore malformed event
-    }
-  })
-  es.onerror = () => {
-    window.setTimeout(() => {
-      if (!document.hidden && !standaloneState.value) {
-        api.getState().then((s) => (standaloneState.value = s)).catch(() => {})
-      }
-    }, 1000)
-  }
-}
-
-function onPowerTableVisibilityChange() {
-  if (document.hidden) {
-    disconnectStandaloneSSE()
-  } else {
-    connectStandaloneSSE()
-  }
-}
-
 onMounted(async () => {
   if (props.state === undefined) {
-    document.addEventListener('visibilitychange', onPowerTableVisibilityChange)
-    try {
-      standaloneState.value = await api.getState()
-    } catch {
-      // wait for SSE
-    }
-    connectStandaloneSSE()
+    await standaloneStateStream.start()
   }
 })
 
@@ -106,8 +78,7 @@ watch(
 )
 
 onBeforeUnmount(() => {
-  document.removeEventListener('visibilitychange', onPowerTableVisibilityChange)
-  disconnectStandaloneSSE()
+  standaloneStateStream.stop()
 })
 
 async function patchPref(patch: Partial<Preferences>) {
@@ -165,6 +136,8 @@ function toggleFloatLayout() {
 <template>
   <div
     data-ddt-part="powertable"
+    :data-ddt-mode="viewMode"
+    :data-ddt-layout="activeLayout"
     class="w-full flex flex-col bg-[var(--ddt-bg-panel)] text-[var(--ddt-text-primary)] select-none overflow-hidden"
     :class="viewMode === 'dock' ? 'border-t border-[var(--ddt-border)]' : 'h-full'"
     :style="props.state !== undefined ? undefined : { height: '100%' }"
@@ -327,66 +300,66 @@ function toggleFloatLayout() {
 
     <!-- Layout 1: 1~20 Full Horizontal Strip (Mode A Dock & Mode C Wide) -->
     <div
-      v-else-if="viewMode === 'dock' || floatLayout === 'wide'"
+      v-else-if="activeLayout === 'wide'"
       class="flex-1 min-h-0 overflow-auto thin-scroll bg-[var(--ddt-bg-card)]"
     >
-      <table class="w-full border-collapse text-[12px] tabular-nums">
-        <thead class="sticky top-0 z-10 bg-[var(--ddt-bg-toolbar)] border-b border-[var(--ddt-border)]">
+      <table data-ddt-part="powertable-table" class="w-full border-collapse text-[12px] tabular-nums">
+        <thead class="sticky top-0 z-10 ddt-pt-head">
           <tr>
             <th
-              class="h-[23px] px-2 text-left font-semibold text-[var(--ddt-text-secondary)] border-r border-[var(--ddt-border)] whitespace-nowrap w-[52px]"
+              class="h-[23px] pl-2.5 pr-2 text-left font-semibold text-[var(--ddt-text-secondary)] border-r border-[var(--ddt-border-strong)] whitespace-nowrap w-[54px]"
             >
               打法
             </th>
             <th
               v-for="d in ALL_DISTS"
               :key="d"
-              class="h-[23px] px-1 text-center font-mono min-w-[32px]"
-              :class="
-                d % 5 === 0
-                  ? 'bg-[var(--ddt-bg-section-header)] text-[var(--ddt-text-primary)] font-bold border-r border-[var(--ddt-border)]'
-                  : 'text-[var(--ddt-text-secondary)]'
-              "
+              class="h-[23px] px-1 text-center font-mono min-w-[32px] ddt-pt-th"
+              :data-ddt-milestone="d % 5 === 0 ? 'true' : undefined"
+              :data-ddt-col-hover="hoveredDist === d ? 'true' : undefined"
             >
               {{ d }}
             </th>
             <th
               v-if="hasVisibleNotes"
-              class="h-[23px] px-2.5 text-left font-semibold text-[var(--ddt-text-secondary)] border-l border-[var(--ddt-border)] whitespace-nowrap w-[128px]"
+              class="h-[23px] px-2.5 text-left font-semibold text-[var(--ddt-text-secondary)] border-l border-[var(--ddt-border-strong)] whitespace-nowrap w-[128px]"
             >
               风力变角
             </th>
           </tr>
         </thead>
-        <tbody>
+        <tbody @mouseleave="hoveredDist = null">
           <tr
             v-for="(m, idx) in selectedMethods"
             :key="m.id"
-            class="border-b border-[var(--ddt-border-subtle)] hover:bg-[var(--ddt-bg-active-soft)]"
-            :class="idx % 2 === 1 ? 'bg-[var(--ddt-bg-subtle)]' : 'bg-[var(--ddt-bg-card)]'"
+            data-ddt-part="powertable-row"
+            :data-ddt-stripe="idx % 2 === 1 ? 'odd' : 'even'"
+            class="ddt-pt-row"
           >
             <td
-              class="h-[22px] px-2 font-mono font-bold text-[var(--ddt-text-primary)] border-r border-[var(--ddt-border)] whitespace-nowrap"
+              data-ddt-part="powertable-label"
+              class="h-[22px] pl-2.5 pr-2 font-mono font-bold whitespace-nowrap ddt-pt-label"
+              @mouseenter="hoveredDist = null"
             >
               {{ m.label }}
             </td>
             <td
               v-for="d in ALL_DISTS"
               :key="d"
-              class="h-[22px] px-1 text-center font-mono"
-              :class="
-                d % 5 === 0
-                  ? 'bg-[var(--ddt-bg-subtle)] font-semibold text-[var(--ddt-text-primary)] border-r border-[var(--ddt-border)]'
-                  : m.powers[d - 1] === null
-                    ? 'text-[var(--ddt-text-muted)] opacity-45'
-                    : 'text-[var(--ddt-text-primary)]'
-              "
+              data-ddt-part="powertable-cell"
+              :data-ddt-milestone="d % 5 === 0 ? 'true' : undefined"
+              :data-ddt-col-hover="hoveredDist === d ? 'true' : undefined"
+              :data-ddt-empty="m.powers[d - 1] === null ? 'true' : undefined"
+              class="h-[22px] px-1 text-center font-mono ddt-pt-cell"
+              @mouseenter="hoveredDist = d"
             >
               {{ formatPowerCell(m.powers[d - 1]) }}
             </td>
             <td
               v-if="hasVisibleNotes"
-              class="h-[22px] px-2.5 text-[11px] font-mono text-[var(--ddt-text-secondary)] border-l border-[var(--ddt-border)] whitespace-nowrap"
+              data-ddt-part="powertable-note"
+              class="h-[22px] px-2.5 text-[11px] font-mono whitespace-nowrap ddt-pt-note"
+              @mouseenter="hoveredDist = null"
             >
               {{ m.windNote }}
             </td>
@@ -402,51 +375,49 @@ function toggleFloatLayout() {
         :key="sIdx"
         class="border border-[var(--ddt-border)] rounded-[var(--ddt-radius-sm)] overflow-hidden bg-[var(--ddt-bg-card)]"
       >
-        <table class="w-full border-collapse text-[12px] tabular-nums">
+        <table data-ddt-part="powertable-table" class="w-full table-fixed border-collapse text-[12px] tabular-nums">
           <thead>
-            <tr class="bg-[var(--ddt-bg-toolbar)] border-b border-[var(--ddt-border)]">
+            <tr class="ddt-pt-head">
               <th
-                class="h-[22px] px-2 text-left font-semibold text-[var(--ddt-text-secondary)] border-r border-[var(--ddt-border)] w-[50px]"
+                class="h-[22px] pl-2.5 pr-1.5 text-left font-semibold text-[var(--ddt-text-secondary)] border-r border-[var(--ddt-border-strong)] w-[54px]"
               >
                 {{ sIdx === 0 ? '1–10' : '11–20' }}
               </th>
               <th
                 v-for="d in slice"
                 :key="d"
-                class="h-[22px] px-1 text-center font-mono"
-                :class="
-                  d % 5 === 0
-                    ? 'bg-[var(--ddt-bg-section-header)] text-[var(--ddt-text-primary)] font-bold'
-                    : 'text-[var(--ddt-text-secondary)]'
-                "
+                class="h-[22px] px-1 text-center font-mono ddt-pt-th"
+                :data-ddt-milestone="d % 5 === 0 ? 'true' : undefined"
+                :data-ddt-col-hover="hoveredDist === d ? 'true' : undefined"
               >
                 {{ d }}
               </th>
             </tr>
           </thead>
-          <tbody>
+          <tbody @mouseleave="hoveredDist = null">
             <tr
               v-for="(m, idx) in selectedMethods"
               :key="m.id"
-              class="border-b last:border-b-0 border-[var(--ddt-border-subtle)] hover:bg-[var(--ddt-bg-active-soft)]"
-              :class="idx % 2 === 1 ? 'bg-[var(--ddt-bg-subtle)]' : 'bg-[var(--ddt-bg-card)]'"
+              data-ddt-part="powertable-row"
+              :data-ddt-stripe="idx % 2 === 1 ? 'odd' : 'even'"
+              class="ddt-pt-row last:border-b-0"
             >
               <td
-                class="h-[22px] px-2 font-mono font-bold text-[var(--ddt-text-primary)] border-r border-[var(--ddt-border)] whitespace-nowrap"
+                data-ddt-part="powertable-label"
+                class="h-[22px] pl-2.5 pr-1.5 font-mono font-bold whitespace-nowrap ddt-pt-label"
+                @mouseenter="hoveredDist = null"
               >
                 {{ m.label }}
               </td>
               <td
                 v-for="d in slice"
                 :key="d"
-                class="h-[22px] px-1 text-center font-mono"
-                :class="
-                  d % 5 === 0
-                    ? 'bg-[var(--ddt-bg-subtle)] font-semibold text-[var(--ddt-text-primary)]'
-                    : m.powers[d - 1] === null
-                      ? 'text-[var(--ddt-text-muted)] opacity-45'
-                      : 'text-[var(--ddt-text-primary)]'
-                "
+                data-ddt-part="powertable-cell"
+                :data-ddt-milestone="d % 5 === 0 ? 'true' : undefined"
+                :data-ddt-col-hover="hoveredDist === d ? 'true' : undefined"
+                :data-ddt-empty="m.powers[d - 1] === null ? 'true' : undefined"
+                class="h-[22px] px-1 text-center font-mono ddt-pt-cell"
+                @mouseenter="hoveredDist = d"
               >
                 {{ formatPowerCell(m.powers[d - 1]) }}
               </td>

@@ -66,6 +66,7 @@ type WorkerReport struct {
 	MovieHost      string                   `json:"movie_host,omitempty"`
 	Room           *protocol.RoomState      `json:"room,omitempty"`
 	Labyrinth      *protocol.LabyrinthState `json:"labyrinth,omitempty"`
+	Chat           *protocol.ChatMessage    `json:"chat,omitempty"`
 	// Battle turn detection fields (event-driven deadline timestamp avoids per-second IPC traffic)
 	Attention         string `json:"attention,omitempty"`          // "" | "my_turn"
 	AttentionExplicit bool   `json:"attention_explicit,omitempty"` // true when fallback explicitly sets or clears Attention without Room
@@ -101,9 +102,15 @@ func normalizeWorkerLoadingAccelMode(mode string) string {
 
 // RunWorker executes inside `ddthub.exe --worker ...` as an isolated pure DirectNative Flash 19 host process.
 func RunWorker(shmName, reportURL, authToken string) int {
-	// Cap Go scheduler OS threads per worker so 4+ accounts don't spawn 4×NumCPU threads and
-	// thrash 6C/6T CPUs; Flash 19 STA runs on a dedicated LockOSThread unaffected by GOMAXPROCS.
-	if runtime.NumCPU() > 2 {
+	// Balance Go scheduler Ps per worker: Flash OCX threads (STA UI + Timer + Audio) enter
+	// Go IAT callbacks (QPC/SetWaitableTimer/Paint) tens of thousands of times/sec and each
+	// cgocallback needs a P. Allowing 4 Ps on >=8-core CPUs (3 on 6-core, 2 on <=4-core) prevents
+	// P contention against ClassicBridge/GC while still avoiding 4×NumCPU thread oversubscription.
+	if nCPU := runtime.NumCPU(); nCPU >= 8 {
+		runtime.GOMAXPROCS(4)
+	} else if nCPU >= 6 {
+		runtime.GOMAXPROCS(3)
+	} else if nCPU > 2 {
 		runtime.GOMAXPROCS(2)
 	}
 	diaglog.SetBreadcrumb("worker:dpi_init")
@@ -299,7 +306,11 @@ func RunWorker(shmName, reportURL, authToken string) int {
 		SharedAssetCacheURL:      payload.SharedAssetCacheURL,
 		SharedAssetCacheToken:    authToken,
 		EnableFlashSiteCache:     hasSharedCache,
-		EnableMovieProxy:         hasSharedCache && accelMode != "standard",
+		// Only proxy Loading.swf/DDT_Loading.swf onto 127.0.0.1 in turbo mode (where
+		// DDT_Loading.swf is patched in-memory for AMF3 + SharedObject leak prevention).
+		// Fast mode keeps the real game host so Flash SharedObject (road.sol / files.sol)
+		// stays per-server and never triggers 127.0.0.1's 100 KB flush(20MB) stall loop.
+		EnableMovieProxy:         hasSharedCache && accelMode == "turbo",
 		EnableTurboAMF3:          hasSharedCache && accelMode == "turbo",
 	})
 	if err != nil {
@@ -332,6 +343,7 @@ func RunWorker(shmName, reportURL, authToken string) int {
 	var tcpConnectedAtNano atomic.Int64
 	roomTracker := protocol.NewRoomTracker()
 	labyrinthTracker := protocol.NewLabyrinthTracker()
+	chatTracker := protocol.NewChatTracker()
 	pvpBridge := startWorkerPVPBridge(sendReport)
 	defer pvpBridge.Close()
 	pmBridge := startWorkerPlaymodBridge(payload.SessionID, authToken, sendReport)
@@ -387,10 +399,16 @@ func RunWorker(shmName, reportURL, authToken string) int {
 			pmBridge.ObserveProtocol(ev)
 			roomSt, roomChanged := roomTracker.HandleEvent(ev)
 			labSt, labChanged := labyrinthTracker.HandleEvent(ev)
+			chatMsg, hasChat := chatTracker.HandleEvent(ev, roomSt.InRoom)
 			var labPtr *protocol.LabyrinthState
 			if labChanged {
 				cpLab := labSt
 				labPtr = &cpLab
+			}
+			var chatPtr *protocol.ChatMessage
+			if hasChat {
+				cpChat := chatMsg
+				chatPtr = &cpChat
 			}
 			switch ev.Type {
 			case protocol.EventLoadBoostHint:
@@ -408,12 +426,14 @@ func RunWorker(shmName, reportURL, authToken string) int {
 				tcpConnectedAtNano.Store(now.UnixNano())
 				turnFallback.SetTCPConnected()
 				bgPolicy.UpdateRoom(now, roomSt.InRoom, roomSt.InBattle)
+				memTrimmer.OnRoomBattleState(now, roomSt.InRoom, roomSt.InBattle)
 				nudgeSync()
 			case protocol.EventTCPClosed:
 				tcpKeyReady.Store(false)
 				tcpConnectedAtNano.Store(0)
 				turnFallback.SetTCPClosed()
 				bgPolicy.UpdateRoom(now, roomSt.InRoom, roomSt.InBattle)
+				memTrimmer.OnRoomBattleState(now, roomSt.InRoom, roomSt.InBattle)
 				nudgeSync()
 			case protocol.EventTCPPacket:
 				if pkt, ok := ev.Payload.(protocol.TCPPacket); ok {
@@ -489,15 +509,16 @@ func RunWorker(shmName, reportURL, authToken string) int {
 				sendReport(rep)
 				continue
 			}
-			if roomChanged || labChanged {
+			if roomChanged || labChanged || chatPtr != nil {
 				rep := WorkerReport{
 					Stage:       "online",
 					TCPKeyReady: tcpKeyReady.Load(),
 					Labyrinth:   labPtr,
+					Chat:        chatPtr,
 				}
 				if roomChanged {
 					bgPolicy.UpdateRoom(now, roomSt.InRoom, roomSt.InBattle)
-					memTrimmer.OnBattleState(now, roomSt.InBattle)
+					memTrimmer.OnRoomBattleState(now, roomSt.InRoom, roomSt.InBattle)
 					nudgeSync()
 					cpRoom := roomSt
 					rep.Room = &cpRoom
@@ -827,10 +848,10 @@ func RunWorker(shmName, reportURL, authToken string) int {
 
 		hiddenCompacted = false
 		// Upgrade Flash Quality2 BEFORE presenting foreground window.
-		// During high-speed fast-forward (>2.4x), temporarily step Best -> High to keep 4x4 vector
-		// anti-aliasing crisp while avoiding costly forced animated bitmap resampling.
+		// During speedup (>1.5x, including 2x dungeon grinding), temporarily step Best -> High to keep
+		// 4x4 vector anti-aliasing crisp while avoiding costly forced animated bitmap resampling.
 		wantQuality := fc.FlashQuality()
-		if wantQuality == FlashQualityBest && flashhost.EffectiveEngineMultiplier(flashhost.SpeedFromCenti(wantSpeedCenti)) > 2.4 {
+		if wantQuality == FlashQualityBest && flashhost.EffectiveEngineMultiplier(flashhost.SpeedFromCenti(wantSpeedCenti)) > 1.5 {
 			wantQuality = FlashQualityHigh
 		}
 		if wantQuality != lastQuality {

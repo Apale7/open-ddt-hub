@@ -113,6 +113,18 @@ type Preferences struct {
 	AudioFollow        bool   `json:"audio_follow"`
 	TurnAlertEnabled   bool   `json:"turn_alert_enabled"`   // Highlight background accounts when it's their battle turn
 	TurnAlertSound     bool   `json:"turn_alert_sound"`     // Play original game chime when background account is muted by audio_follow
+	ChatAlertEnabled      bool   `json:"chat_alert_enabled"`                // Master switch for multi-account chat red-dot + bubble alerts (default true)
+	ChatAlertDirection    string `json:"chat_alert_direction,omitempty"`    // "auto" (prefer left outside window, fallback right over top-left) | "right" | "left"
+	ChatAlertStyle        string `json:"chat_alert_style,omitempty"`        // "native" | "graphite" | "slim" | "fluent"
+	ChatAlertWidth        int    `json:"chat_alert_width,omitempty"`        // Bubble width in logical DIP (180..360, default 236)
+	ChatAlertOpacity      int    `json:"chat_alert_opacity,omitempty"`      // Idle opacity 45..100 (hover raises to 100, default 92)
+	ChatAlertBlur         int    `json:"chat_alert_blur,omitempty"`         // Backdrop blur 0..18 px (default 12)
+	ChatAlertContrast     int    `json:"chat_alert_contrast,omitempty"`     // Visual contrast percentage 90..130 (default 100)
+	ChatAlertDurationSec  int    `json:"chat_alert_duration_sec"`           // Auto-collapse bubble to red dot in seconds (0 = stay open, default 7)
+	ChatAlertClickMode    string `json:"chat_alert_click_mode,omitempty"`   // "switch" (click bubble to focus session) | "passthrough" (mouse click-through)
+	ChatAlertIncludeRoom  bool   `json:"chat_alert_include_room,omitempty"` // Also alert on in-room/team chat
+	ChatAlertIncludeGuild bool   `json:"chat_alert_include_guild,omitempty"` // Also alert on guild chat
+	ChatAlertCustomCSS    string `json:"chat_alert_custom_css,omitempty"`   // Optional AI/user single-file CSS skin overriding bubble tokens
 	RulerEnabled          bool   `json:"ruler_enabled"`
 	GuidesEnabled         bool   `json:"guides_enabled"`
 	GuidesShowLabels      bool   `json:"guides_show_labels"`
@@ -220,8 +232,20 @@ func DefaultPreferences() Preferences {
 		SecExplorerOpen:    true,
 		GlobalMute:         false,
 		AudioFollow:        true,
-		TurnAlertEnabled:   true,
-		TurnAlertSound:     true,
+		TurnAlertEnabled:      true,
+		TurnAlertSound:        true,
+		ChatAlertEnabled:      true,
+		ChatAlertDirection:    "auto",
+		ChatAlertStyle:        "native",
+		ChatAlertWidth:        236,
+		ChatAlertOpacity:      92,
+		ChatAlertBlur:         12,
+		ChatAlertContrast:     100,
+		ChatAlertDurationSec:  7,
+		ChatAlertClickMode:    "switch",
+		ChatAlertIncludeRoom:  false,
+		ChatAlertIncludeGuild: false,
+		ChatAlertCustomCSS:    "",
 		RulerEnabled:          false,
 		GuidesEnabled:         false,
 		GuidesShowLabels:      true,
@@ -812,7 +836,67 @@ func normalizePreferences(p Preferences) Preferences {
 		p.ThemeSurfaceOpacity = 100
 	}
 	p.SidebarModules = NormalizeSidebarModules(p.SidebarModules)
+	p = normalizeChatAlertPreferences(p, def)
 	return normalizeStreamerPreferences(normalizeProPreferences(p))
+}
+
+func normalizeChatAlertPreferences(p, def Preferences) Preferences {
+	switch strings.ToLower(strings.TrimSpace(p.ChatAlertDirection)) {
+	case "auto", "right", "left":
+		p.ChatAlertDirection = strings.ToLower(strings.TrimSpace(p.ChatAlertDirection))
+	default:
+		p.ChatAlertDirection = def.ChatAlertDirection
+	}
+	switch strings.ToLower(strings.TrimSpace(p.ChatAlertStyle)) {
+	case "native", "graphite", "slim", "fluent":
+		p.ChatAlertStyle = strings.ToLower(strings.TrimSpace(p.ChatAlertStyle))
+	default:
+		p.ChatAlertStyle = def.ChatAlertStyle
+	}
+	if p.ChatAlertWidth <= 0 {
+		p.ChatAlertWidth = def.ChatAlertWidth
+	} else if p.ChatAlertWidth < 180 {
+		p.ChatAlertWidth = 180
+	} else if p.ChatAlertWidth > 360 {
+		p.ChatAlertWidth = 360
+	}
+	if p.ChatAlertOpacity <= 0 {
+		p.ChatAlertOpacity = def.ChatAlertOpacity
+	} else if p.ChatAlertOpacity < 45 {
+		p.ChatAlertOpacity = 45
+	} else if p.ChatAlertOpacity > 100 {
+		p.ChatAlertOpacity = 100
+	}
+	if p.ChatAlertBlur < 0 {
+		p.ChatAlertBlur = 0
+	} else if p.ChatAlertBlur > 18 {
+		p.ChatAlertBlur = 18
+	}
+	if p.ChatAlertContrast <= 0 {
+		p.ChatAlertContrast = def.ChatAlertContrast
+	} else if p.ChatAlertContrast < 90 {
+		p.ChatAlertContrast = 90
+	} else if p.ChatAlertContrast > 130 {
+		p.ChatAlertContrast = 130
+	}
+	if p.ChatAlertDurationSec < 0 {
+		p.ChatAlertDurationSec = 0
+	} else if p.ChatAlertDurationSec > 0 && p.ChatAlertDurationSec < 3 {
+		p.ChatAlertDurationSec = 3
+	} else if p.ChatAlertDurationSec > 30 {
+		p.ChatAlertDurationSec = 30
+	}
+	switch strings.ToLower(strings.TrimSpace(p.ChatAlertClickMode)) {
+	case "passthrough":
+		p.ChatAlertClickMode = "passthrough"
+	default:
+		p.ChatAlertClickMode = "switch"
+	}
+	p.ChatAlertCustomCSS = strings.TrimSpace(p.ChatAlertCustomCSS)
+	if len(p.ChatAlertCustomCSS) > 64*1024 {
+		p.ChatAlertCustomCSS = p.ChatAlertCustomCSS[:64*1024]
+	}
+	return p
 }
 
 // NormalizeSidebarModules cleans and bounds the optional workbench module visibility map.

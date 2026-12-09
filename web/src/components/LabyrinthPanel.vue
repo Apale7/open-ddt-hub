@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import Icon from './Icon.vue'
 import { api } from '../api'
+import { useStateStream } from '../composables/useStateStream'
 import { syncAppTheme } from '../theme/engine'
 import type { AppState, LabyrinthBuffSpec, LabyrinthState, Preferences, SessionView } from '../types'
 import {
@@ -23,49 +24,16 @@ const showZeroSingles = ref(false)
 const singlesExpanded = ref(true)
 const brokenIcons = ref<Record<number, boolean>>({})
 
-let es: EventSource | null = null
-
-function disconnectSSE() {
-  es?.close()
-  es = null
-}
-
-function connectSSE() {
-  if (document.hidden) return
-  disconnectSSE()
-  es = new EventSource('/api/events?lite=1')
-  es.addEventListener('state', (ev) => {
-    try {
-      state.value = JSON.parse((ev as MessageEvent).data) as AppState
-    } catch {
-      // ignore malformed event
-    }
-  })
-  es.onerror = () => {
-    window.setTimeout(() => {
-      if (!document.hidden && !state.value) {
-        api.getState().then((s) => (state.value = s)).catch(() => {})
-      }
-    }, 1000)
-  }
-}
-
-function onLabyrinthVisibilityChange() {
-  if (document.hidden) {
-    disconnectSSE()
-  } else {
-    connectSSE()
-  }
-}
+const stateStream = useStateStream({
+  url: '/api/events?lite=1',
+  disconnectWhenHidden: true,
+  onState: (next) => {
+    state.value = next
+  },
+})
 
 onMounted(async () => {
-  document.addEventListener('visibilitychange', onLabyrinthVisibilityChange)
-  try {
-    state.value = await api.getState()
-  } catch {
-    // wait for SSE
-  }
-  connectSSE()
+  await stateStream.start()
 })
 
 watch(
@@ -79,8 +47,7 @@ watch(
 )
 
 onBeforeUnmount(() => {
-  document.removeEventListener('visibilitychange', onLabyrinthVisibilityChange)
-  disconnectSSE()
+  stateStream.stop()
 })
 
 const prefs = computed<Preferences | undefined>(() => state.value?.preferences)

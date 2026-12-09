@@ -171,6 +171,9 @@ func (w *Window) restoreFromTrayOnUI() {
 	procSetForegroundWindow.Call(w.mainHWND)
 	w.ensureTrayIconOnUI()
 	w.syncAnchorOnUI()
+	if w.mgr != nil {
+		go w.mgr.BroadcastState()
+	}
 }
 
 func (w *Window) MinimizeToTray() {

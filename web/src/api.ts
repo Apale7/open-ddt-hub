@@ -3,6 +3,9 @@ import type {
   AppState,
   ChannelImportItem,
   ChannelImportResult,
+  ChatAnchorRect,
+  ChatBubbleItem,
+  ChatBubbleSnapshot,
   LiveCaptureStatus,
   Preferences,
   RuntimeStatus,
@@ -165,7 +168,7 @@ export const api = {
     req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}/copy-secondary-password`, { method: 'POST' }),
 
   closeSession: (id: string) =>
-    req(`/api/sessions/${encodeURIComponent(id)}/close`, { method: 'POST' }),
+    req<{ ok: boolean; already_closed?: boolean }>(`/api/sessions/${encodeURIComponent(id)}/close`, { method: 'POST' }),
 
   cycleSession: (delta: 1 | -1) =>
     req<{ ok: boolean }>('/api/sessions/cycle', { method: 'POST', body: JSON.stringify({ delta }) }),
@@ -218,6 +221,45 @@ export const api = {
       volume_source?: 'game' | 'default'
       game_sound_muted?: boolean
     }>('/api/actions/test-turn-sound', { method: 'POST' }),
+
+  getChatAlertState: (side = '') =>
+    req<ChatBubbleSnapshot>(`/api/chat-alert/state${side ? `?side=${encodeURIComponent(side)}` : ''}`),
+
+  updateChatAnchors: (collapsed: boolean, anchors: ChatAnchorRect[]) =>
+    req<{ ok: boolean }>('/api/chat-alert/anchors', {
+      method: 'POST',
+      body: JSON.stringify({ collapsed, anchors }),
+    }),
+
+  setChatHover: (session_id: string, from_bubble = false) =>
+    req<{ ok: boolean }>('/api/chat-alert/hover', {
+      method: 'POST',
+      body: JSON.stringify({ session_id, from_bubble }),
+    }),
+
+  dismissChatBubble: (session_id = '') =>
+    req<{ ok: boolean }>('/api/chat-alert/dismiss', {
+      method: 'POST',
+      body: JSON.stringify({ session_id }),
+    }),
+
+  clearChatUnread: (session_id = '') =>
+    req<{ ok: boolean }>('/api/chat-alert/clear', {
+      method: 'POST',
+      body: JSON.stringify({ session_id }),
+    }),
+
+  testChatAlert: (session_id = '') =>
+    req<ChatBubbleItem>('/api/chat-alert/test', {
+      method: 'POST',
+      body: JSON.stringify({ session_id }),
+    }),
+
+  setChatAlertCustomCSS: (css: string) =>
+    req<{ ok: boolean; preferences: Preferences }>('/api/chat-alert/custom-css', {
+      method: 'POST',
+      body: JSON.stringify({ css }),
+    }),
 
   clearCache: () => req<{ removed: number }>('/api/actions/clear-cache', { method: 'POST' }),
 

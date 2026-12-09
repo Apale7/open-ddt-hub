@@ -23,7 +23,11 @@ var (
 //  1. Adding a tiny public bridge `DataAnalyzer.__ddtTurboDone():void` calling protected `onAnalyzeComplete()`;
 //  2. Extending `CompressTextLoader.__onDataLoadComplete` to detect the 4-byte "DDT3" AMF3 magic header,
 //     execute C++ AMF3 deserialization (Mode 1 native typed Array / Mode 2 constructor-safe flat rows),
-//     and automatically fall back via try/catch to the embedded raw zlib XML on ANY mismatch or runtime error.
+//     and automatically fall back via try/catch to the embedded raw zlib XML on ANY mismatch or runtime error;
+//  3. Best-effort neutralizing `LoaderSavingManager` local `.sol` caching (`cacheFile`, `saveFilesToLocal`,
+//     `loadCachedFile`, `hasFileToSave`) while keeping `Version`/`parseUpdate`/`applyUpdate` intact, so running
+//     DDT_Loading.swf from `127.0.0.1` never hits Flash's 100 KB SharedObject flush(20MB) ENTER_FRAME stall loop
+//     or cross-server `files.sol` pollution (all static assets already hit SharedAssetCache over loopback RAM).
 //
 // Never modifies 2_v3_6_2_u81.png; results are cached by SHA-256 across all workers.
 func PatchDDTLoadingForTurbo(rawSWF []byte) ([]byte, error) {
@@ -103,6 +107,14 @@ func PatchDDTLoadingForTurbo(rawSWF []byte) ([]byte, error) {
 					writeSWFLongTag(&out, 82, newBody)
 					patchedLoader = true
 					continue
+				case "com/pickgliss/loader/LoaderSavingManager":
+					// Best-effort: prevent 127.0.0.1 SharedObject 100KB flush(20MB) ENTER_FRAME stall loop
+					// and unbounded _save ByteArray RAM growth without breaking turbo if layout differs.
+					if newABC, pErr := patchLoaderSavingManagerABC(body[abcOff:]); pErr == nil {
+						newBody := append(append([]byte(nil), body[:abcOff]...), newABC...)
+						writeSWFLongTag(&out, 82, newBody)
+						continue
+					}
 				}
 			}
 		}
@@ -1430,5 +1442,132 @@ func patchCompressTextLoaderABC(rawABC []byte) ([]byte, error) {
 		a.bodies[0].maxScopeDepth = a.bodies[0].initScopeDepth + 1
 	}
 	a.bodies[0].exceptionsRaw = exc.Bytes()
+	return a.encode(), nil
+}
+
+// ---------------- Patch 3: LoaderSavingManager (127.0.0.1 SOL Loop Guard) ----------------
+
+// patchLoaderSavingManagerABC replaces the four `.sol` local-cache read/write entry points on
+// `com.pickgliss.loader::LoaderSavingManager` while preserving `setup`, `loadFilesInLocal`,
+// `parseUpdate`, `applyUpdate`, `Version`, and `VersionStr` completely untouched:
+//   - `cacheFile(url, data, ...) : void`       -> `returnvoid` (prevents unbounded `_save` ByteArray RAM retention)
+//   - `saveFilesToLocal() : void`              -> `returnvoid` (prevents `ENTER_FRAME -> _so.flush(20MB)` UI stall loop)
+//   - `loadCachedFile(url, ...) : ByteArray`   -> `pushnull; returnvalue` (bypasses slow/cross-server 127.0.0.1 `.sol` I/O)
+//   - `get hasFileToSave() : Boolean`          -> `pushfalse; returnvalue` (never reports dirty pending `.sol` writes)
+func patchLoaderSavingManagerABC(rawABC []byte) ([]byte, error) {
+	a, err := parseABC(rawABC)
+	if err != nil {
+		return nil, err
+	}
+	cc, _, err := abcReadU30(a.instancesRaw, 0)
+	if err != nil || cc == 0 {
+		return nil, errors.New("LoaderSavingManager missing class_count")
+	}
+
+	type traitKey struct {
+		name string
+		kind byte // 1=Method, 2=Getter, 3=Setter
+	}
+	staticMethods := make(map[traitKey]uint32, 32)
+
+	b := a.classesRaw
+	p := 0
+	for i := uint32(0); i < cc; i++ {
+		// Skip cinit
+		if _, p, err = abcReadU30(b, p); err != nil {
+			return nil, err
+		}
+		var tc uint32
+		if tc, p, err = abcReadU30(b, p); err != nil {
+			return nil, err
+		}
+		for t := uint32(0); t < tc; t++ {
+			var mnIdx uint32
+			if mnIdx, p, err = abcReadU30(b, p); err != nil {
+				return nil, err
+			}
+			if p >= len(b) {
+				return nil, errors.New("class trait kind eof")
+			}
+			k := b[p]
+			p++
+			kt := k & 0x0F
+			switch kt {
+			case 0, 6: // Slot, Const
+				if _, p, err = abcReadU30(b, p); err != nil {
+					return nil, err
+				}
+				if _, p, err = abcReadU30(b, p); err != nil {
+					return nil, err
+				}
+				var vi uint32
+				if vi, p, err = abcReadU30(b, p); err != nil {
+					return nil, err
+				}
+				if vi != 0 {
+					p++
+				}
+			case 1, 2, 3, 4, 5: // Method, Getter, Setter, Class, Function
+				if _, p, err = abcReadU30(b, p); err != nil {
+					return nil, err
+				}
+				var idx uint32
+				if idx, p, err = abcReadU30(b, p); err != nil {
+					return nil, err
+				}
+				if (kt == 1 || kt == 2) && mnIdx > 0 && int(mnIdx) <= len(a.mns) {
+					mn := a.mns[mnIdx-1]
+					if mn.kind == 0x07 && mn.nameIdx > 0 && int(mn.nameIdx) <= len(a.strs) {
+						staticMethods[traitKey{name: a.strs[mn.nameIdx-1], kind: kt}] = idx
+					}
+				}
+			default:
+				return nil, fmt.Errorf("unknown class trait kind %d", kt)
+			}
+			if k&0x40 != 0 {
+				var mc uint32
+				if mc, p, err = abcReadU30(b, p); err != nil {
+					return nil, err
+				}
+				for j := uint32(0); j < mc; j++ {
+					if _, p, err = abcReadU30(b, p); err != nil {
+						return nil, err
+					}
+				}
+			}
+		}
+	}
+
+	bodyByMethod := make(map[uint32]int, len(a.bodies))
+	for i := range a.bodies {
+		bodyByMethod[a.bodies[i].methodIdx] = i
+	}
+
+	patchBody := func(name string, kind byte, code []byte) bool {
+		midx, ok := staticMethods[traitKey{name: name, kind: kind}]
+		if !ok {
+			return false
+		}
+		bi, ok := bodyByMethod[midx]
+		if !ok {
+			return false
+		}
+		a.bodies[bi].code = append([]byte(nil), code...)
+		if a.bodies[bi].maxStack < 1 {
+			a.bodies[bi].maxStack = 1
+		}
+		a.bodies[bi].exceptionsRaw = []byte{0x00}
+		a.bodies[bi].traitsRaw = []byte{0x00}
+		return true
+	}
+
+	patchedCache := patchBody("cacheFile", 1, []byte{0x47})              // returnvoid
+	patchedSave := patchBody("saveFilesToLocal", 1, []byte{0x47})      // returnvoid
+	_ = patchBody("loadCachedFile", 1, []byte{0x20, 0x48})             // pushnull; returnvalue
+	_ = patchBody("hasFileToSave", 2, []byte{0x27, 0x48})              // pushfalse; returnvalue
+
+	if !patchedCache || !patchedSave {
+		return nil, fmt.Errorf("LoaderSavingManager expected methods missing (cacheFile=%v saveFilesToLocal=%v)", patchedCache, patchedSave)
+	}
 	return a.encode(), nil
 }

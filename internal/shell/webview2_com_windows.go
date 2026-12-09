@@ -240,6 +240,12 @@ func wv2CloseController(ctrl *edge.ICoreWebView2Controller) {
 // wv2SetDefaultBackgroundColor sets ICoreWebView2Controller2::DefaultBackgroundColor to an
 // opaque theme-matched RGB color so cold opens, mode transitions, and resizes never flash white.
 func wv2SetDefaultBackgroundColor(ctrl *edge.ICoreWebView2Controller, r, g, b uint8) {
+	wv2SetDefaultBackgroundColorRGBA(ctrl, 255, r, g, b)
+}
+
+// wv2SetDefaultBackgroundColorRGBA sets ICoreWebView2Controller2::DefaultBackgroundColor with
+// explicit alpha (pass a=0 over a DWM-extended glass WS_POPUP for true per-pixel transparency).
+func wv2SetDefaultBackgroundColorRGBA(ctrl *edge.ICoreWebView2Controller, a, r, g, b uint8) {
 	if ctrl == nil || iidICoreWebView2Controller2 == nil {
 		return
 	}
@@ -255,7 +261,7 @@ func wv2SetDefaultBackgroundColor(ctrl *edge.ICoreWebView2Controller, r, g, b ui
 		return
 	}
 	defer comRelease(ctrl2)
-	c := edge.COREWEBVIEW2_COLOR{A: 255, R: r, G: g, B: b}
+	c := edge.COREWEBVIEW2_COLOR{A: a, R: r, G: g, B: b}
 	col := *(*uint32)(unsafe.Pointer(&c))
 	_, _, _ = syscall.SyscallN(comVtblFn(ctrl2, vtblController2PutDefaultBackgroundColor), ctrl2, uintptr(col))
 }
