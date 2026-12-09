@@ -1,8 +1,6 @@
 package protocol
 
 import (
-	"bytes"
-	"encoding/base64"
 	"encoding/binary"
 	"io"
 	"strconv"
@@ -197,11 +195,8 @@ func (t *RoomTracker) applyTCPPacketLocked(pkt TCPPacket, now time.Time) {
 	if pkt.Code != ddtCodeGameRoom && pkt.Code != ddtCodeGameCmd {
 		return
 	}
-	if pkt.PayloadB64 == "" {
-		return
-	}
-	raw, err := base64.StdEncoding.DecodeString(pkt.PayloadB64)
-	if err != nil || len(raw) == 0 {
+	raw, ok := pkt.PayloadBytes()
+	if !ok {
 		return
 	}
 
@@ -628,36 +623,72 @@ func (t *RoomTracker) clearRoomOnlyLocked() {
 }
 
 type pktReader struct {
-	*bytes.Reader
+	buf []byte
+	off int
 	err error
 }
 
 func newPktReader(b []byte) *pktReader {
-	return &pktReader{Reader: bytes.NewReader(b)}
+	return &pktReader{buf: b}
+}
+
+func (r *pktReader) Len() int {
+	if r.off >= len(r.buf) {
+		return 0
+	}
+	return len(r.buf) - r.off
+}
+
+func (r *pktReader) Size() int64 {
+	return int64(len(r.buf))
+}
+
+func (r *pktReader) Seek(offset int64, whence int) (int64, error) {
+	var abs int64
+	switch whence {
+	case io.SeekStart:
+		abs = offset
+	case io.SeekCurrent:
+		abs = int64(r.off) + offset
+	case io.SeekEnd:
+		abs = int64(len(r.buf)) + offset
+	default:
+		return 0, io.ErrUnexpectedEOF
+	}
+	if abs < 0 {
+		return 0, io.ErrUnexpectedEOF
+	}
+	if abs > int64(len(r.buf)) {
+		abs = int64(len(r.buf))
+	}
+	r.off = int(abs)
+	return abs, nil
 }
 
 func (r *pktReader) take(n int) []byte {
 	if r.err != nil {
 		return nil
 	}
-	if n < 0 || n > r.Len() {
+	if n < 0 || n > len(r.buf)-r.off {
 		r.err = io.ErrUnexpectedEOF
 		return nil
 	}
-	out := make([]byte, n)
-	if _, err := io.ReadFull(r.Reader, out); err != nil {
-		r.err = err
-		return nil
-	}
+	out := r.buf[r.off : r.off+n]
+	r.off += n
 	return out
 }
 
 func (r *pktReader) byte() byte {
-	b := r.take(1)
-	if len(b) == 0 {
+	if r.err != nil {
 		return 0
 	}
-	return b[0]
+	if r.off >= len(r.buf) {
+		r.err = io.ErrUnexpectedEOF
+		return 0
+	}
+	v := r.buf[r.off]
+	r.off++
+	return v
 }
 
 func (r *pktReader) bool() bool {
@@ -670,28 +701,34 @@ func (r *pktReader) bool() bool {
 }
 
 func (r *pktReader) uint16() uint16 {
-	b := r.take(2)
-	if len(b) < 2 {
+	if r.err != nil {
 		return 0
 	}
-	return binary.BigEndian.Uint16(b)
+	if len(r.buf)-r.off < 2 {
+		r.err = io.ErrUnexpectedEOF
+		return 0
+	}
+	v := binary.BigEndian.Uint16(r.buf[r.off : r.off+2])
+	r.off += 2
+	return v
 }
 
 func (r *pktReader) int32() int32 {
-	b := r.take(4)
-	if len(b) < 4 {
+	if r.err != nil {
 		return 0
 	}
-	return int32(binary.BigEndian.Uint32(b))
+	if len(r.buf)-r.off < 4 {
+		r.err = io.ErrUnexpectedEOF
+		return 0
+	}
+	v := int32(binary.BigEndian.Uint32(r.buf[r.off : r.off+4]))
+	r.off += 4
+	return v
 }
 
 func (r *pktReader) utf() string {
-	b := r.take(2)
-	if len(b) < 2 {
-		return ""
-	}
-	n := int(binary.BigEndian.Uint16(b))
-	if n == 0 {
+	n := int(r.uint16())
+	if r.err != nil || n == 0 {
 		return ""
 	}
 	strBytes := r.take(n)

@@ -14,6 +14,7 @@ import (
 
 	"ddt-hub/internal/account"
 	"ddt-hub/internal/flashhost"
+	"ddt-hub/internal/protocol"
 	appruntime "ddt-hub/internal/runtime"
 	"ddt-hub/internal/worker"
 )
@@ -102,6 +103,14 @@ func StartServer(mgr *Manager, uiFS fs.FS) (*Server, error) {
 	mux.HandleFunc("/internal/worker/report", s.handleWorkerReport)
 	mux.HandleFunc("/internal/worker/navigate", s.handleWorkerNavigate)
 	mux.HandleFunc("/internal/worker/perf", s.handleWorkerPerf)
+	mux.HandleFunc("/crossdomain.xml", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+		_, _ = w.Write([]byte(protocol.FlashCrossDomainPolicyXML))
+	})
+	if ac := mgr.AssetCache(); ac != nil {
+		mux.Handle("/asset-cache/", ac.Handler("/asset-cache", mgr.AuthToken()))
+		mgr.SetAssetCacheBaseURL(s.url + "/asset-cache/" + ac.Token())
+	}
 
 	if uiFS != nil {
 		fileSrv := http.FileServer(http.FS(uiFS))
@@ -152,37 +161,45 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	deltaMode := q.Get("delta") == "1"
 	var lastCatalogRev uint64
 
-	sendFrame := func(st AppState) {
-		var payload any = st
-		if liteMode {
-			payload = st.Lite()
-		} else if deltaMode && lastCatalogRev != 0 && st.CatalogRev == lastCatalogRev {
-			payload = st.Lite()
-		} else if deltaMode {
-			lastCatalogRev = st.CatalogRev
+	writeRawFrame := func(raw []byte) {
+		if len(raw) == 0 {
+			return
 		}
-		if raw, err := json.Marshal(payload); err == nil {
-			_, _ = fmt.Fprintf(w, "event: state\ndata: %s\n\n", raw)
-			flusher.Flush()
-		}
+		_, _ = w.Write(raw)
+		flusher.Flush()
 	}
 
 	ch, unsub := s.mgr.Subscribe()
 	defer unsub()
 
 	// Send initial state immediately
-	sendFrame(s.mgr.State())
+	if liteMode {
+		writeRawFrame(marshalSSEStateFrame(s.mgr.StateLite()))
+	} else {
+		st := s.mgr.State()
+		if deltaMode {
+			lastCatalogRev = st.CatalogRev
+		}
+		writeRawFrame(marshalSSEStateFrame(st))
+	}
 
 	ctx := r.Context()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case st, ok := <-ch:
+		case frame, ok := <-ch:
 			if !ok {
 				return
 			}
-			sendFrame(st)
+			if liteMode || (deltaMode && lastCatalogRev != 0 && frame.CatalogRev == lastCatalogRev) {
+				writeRawFrame(frame.LiteSSEFrame())
+			} else {
+				if deltaMode {
+					lastCatalogRev = frame.CatalogRev
+				}
+				writeRawFrame(frame.FullSSEFrame())
+			}
 		}
 	}
 }
@@ -812,6 +829,7 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		FlashQuality       *string `json:"flash_quality"`
 		FlashOCXPath       *string `json:"flash_ocx_path"`
+		LoadingAccelMode   *string `json:"loading_accel_mode"`
 		BackgroundSyncMode *string `json:"background_sync_mode"`
 		BackgroundCapture  *bool   `json:"background_capture"`
 		LiveCaptureEnabled    *bool   `json:"live_capture_enabled"`
@@ -984,6 +1002,12 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 
 	if req.FlashQuality != nil {
 		if _, err := s.mgr.SetFlashQuality(*req.FlashQuality); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	if req.LoadingAccelMode != nil {
+		if _, err := s.mgr.SetLoadingAccelMode(*req.LoadingAccelMode); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -1498,6 +1522,11 @@ func (s *Server) handleOpenDataDir(w http.ResponseWriter, r *http.Request) {
 
 func withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Never expose /asset-cache/ or /crossdomain.xml via browser CORS.
+		if strings.HasPrefix(r.URL.Path, "/asset-cache/") || r.URL.Path == "/crossdomain.xml" {
+			next.ServeHTTP(w, r)
+			return
+		}
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-DDTHub-Token")

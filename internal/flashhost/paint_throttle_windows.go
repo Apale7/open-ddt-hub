@@ -28,9 +28,10 @@ import (
 const (
 	paintThrottleRateThreshold     = 2.4
 	paintThrottleFastRateThreshold = 8.0
-	paintThrottleMidIntervalNs     = int64(22_000_000) // ~45 Hz visual refresh at 2.5x..7.9x
-	paintThrottleFastIntervalNs    = int64(33_000_000) // ~30 Hz visual refresh at >=8x (smoother than native 25fps)
-	paintFlushTimerIntervalMs      = 36                // event-driven trailing-edge flush timer (>33ms so 1 tick flushes cleanly)
+	paintThrottleMidIntervalNs       = int64(22_000_000) // ~45 Hz visual refresh at 2.5x..7.9x
+	paintThrottleFastIntervalNs      = int64(33_000_000) // ~30 Hz visual refresh at >=8x (smoother than native 25fps)
+	paintThrottleBgCaptureIntervalNs = int64(33_000_000) // ~30 Hz visual refresh cap for background-parked capturable windows
+	paintFlushTimerIntervalMs        = 36                // event-driven trailing-edge flush timer (>33ms so 1 tick flushes cleanly)
 )
 
 func paintThrottleIntervalForRate(rate float64) int64 {
@@ -41,6 +42,16 @@ func paintThrottleIntervalForRate(rate float64) int64 {
 		return paintThrottleFastIntervalNs
 	}
 	return paintThrottleMidIntervalNs
+}
+
+func paintThrottleIntervalForWindow(hwnd uintptr, rate float64) int64 {
+	itv := paintThrottleIntervalForRate(rate)
+	if hwnd != 0 && isBgCapturePaintCappedWindow(hwnd) {
+		if itv == 0 || itv < paintThrottleBgCaptureIntervalNs {
+			return paintThrottleBgCaptureIntervalNs
+		}
+	}
+	return itv
 }
 
 type paintThrottleState struct {
@@ -54,15 +65,19 @@ type paintThrottleState struct {
 }
 
 var (
-	paintInstallOnce sync.Once
-	gPaintHiddenCnt  atomic.Int32
-	gPaintHasPending atomic.Bool
+	paintInstallOnce     sync.Once
+	gPaintHiddenCnt      atomic.Int32
+	gBgCapturePaintCapCnt atomic.Int32
+	gPaintHasPending     atomic.Bool
 
 	// Single-host fast-path cache for --worker processes: zero syscalls / zero map lookups
-	// on every InvalidateRect/UpdateWindow/RedrawWindow call while hidden in background.
+	// on every InvalidateRect/UpdateWindow/RedrawWindow call while hidden or parked in background.
 	gFastPaintHiddenHost      atomic.Pointer[Host]
 	gFastPaintHiddenRootHWND  atomic.Uintptr
 	gFastPaintHiddenChildHWND atomic.Uintptr
+	gFastBgCapHost            atomic.Pointer[Host]
+	gFastBgCapRootHWND        atomic.Uintptr
+	gFastBgCapChildHWND       atomic.Uintptr
 
 	gPaintState paintThrottleState
 
@@ -154,6 +169,62 @@ func isPaintHiddenWindow(hwnd uintptr) bool {
 	return true
 }
 
+// SetBackgroundCapturePaintCap caps software GDI paint frequency to ~30Hz on background-parked
+// capturable windows (WS_VISIBLE behind main shell or off-screen), keeping 1.0x (25fps) untouched
+// while preventing 1.5x-2.4x background-captured accounts from burning CPU on 50-60fps rasterization.
+// Foreground windows always clear this flag so <=2.4x retains 0.0ms direct pass-through.
+func (h *Host) SetBackgroundCapturePaintCap(capped bool) {
+	if h == nil {
+		return
+	}
+	prev := h.bgCapturePaintCap.Swap(capped)
+	if prev == capped {
+		return
+	}
+	if capped {
+		if gBgCapturePaintCapCnt.Add(1) == 1 {
+			if hw := h.hwndAtomic.Load(); hw != 0 {
+				gFastBgCapHost.Store(h)
+				gFastBgCapRootHWND.Store(hw)
+				gFastBgCapChildHWND.Store(0)
+			}
+		} else {
+			gFastBgCapHost.Store(nil)
+			gFastBgCapRootHWND.Store(0)
+			gFastBgCapChildHWND.Store(0)
+		}
+	} else {
+		gBgCapturePaintCapCnt.Add(-1)
+		if gFastBgCapHost.Load() == h {
+			gFastBgCapHost.Store(nil)
+			gFastBgCapRootHWND.Store(0)
+			gFastBgCapChildHWND.Store(0)
+		}
+		gPaintState.mu.Lock()
+		gPaintState.lastPaintNs = 0
+		gPaintState.mu.Unlock()
+	}
+}
+
+func isBgCapturePaintCappedWindow(hwnd uintptr) bool {
+	if hwnd == 0 || gBgCapturePaintCapCnt.Load() <= 0 {
+		return false
+	}
+	if fh := gFastBgCapHost.Load(); fh != nil {
+		if gTotalHostCount.Load() == 1 || hwnd == gFastBgCapChildHWND.Load() || hwnd == gFastBgCapRootHWND.Load() {
+			return fh.bgCapturePaintCap.Load()
+		}
+	}
+	h := hostForFlashWindow(hwnd)
+	if h == nil || !h.bgCapturePaintCap.Load() {
+		return false
+	}
+	if gFastBgCapHost.Load() == h && gFastBgCapRootHWND.Load() != 0 && hwnd != gFastBgCapRootHWND.Load() {
+		gFastBgCapChildHWND.Store(hwnd)
+	}
+	return true
+}
+
 func callOrigInvalidateRect(hwnd, lpRect, bErase uintptr) uintptr {
 	if origPaintInvalidateRect != 0 {
 		r, _, _ := syscall.SyscallN(origPaintInvalidateRect, hwnd, lpRect, bErase)
@@ -216,9 +287,14 @@ func FlushPendingPaintOnUI() {
 		return
 	}
 	now := time.Now().UnixNano()
-	itv := paintThrottleIntervalForRate(currentEffRateAtomic())
+	rate := currentEffRateAtomic()
 	gPaintState.mu.Lock()
-	if !gPaintState.hasPending || (itv > 0 && now-gPaintState.lastPaintNs < itv) {
+	if !gPaintState.hasPending {
+		gPaintState.mu.Unlock()
+		return
+	}
+	itv := paintThrottleIntervalForWindow(gPaintState.pendingHWND, rate)
+	if itv > 0 && now-gPaintState.lastPaintNs < itv {
 		gPaintState.mu.Unlock()
 		return
 	}
@@ -250,7 +326,7 @@ func hookedPaintInvalidateRect(hwnd, lpRect, bErase uintptr) uintptr {
 		}
 		return 1
 	}
-	itv := paintThrottleIntervalForRate(currentEffRateAtomic())
+	itv := paintThrottleIntervalForWindow(hwnd, currentEffRateAtomic())
 	if itv == 0 || hwnd == 0 {
 		// Flush any previously accumulated rect if speed just dropped back to <=2.4x.
 		if gPaintHasPending.Load() {
@@ -350,7 +426,7 @@ func hookedPaintUpdateWindow(hwnd uintptr) uintptr {
 		}
 		return 1
 	}
-	if itv := paintThrottleIntervalForRate(currentEffRateAtomic()); itv > 0 && hwnd != 0 {
+	if itv := paintThrottleIntervalForWindow(hwnd, currentEffRateAtomic()); itv > 0 && hwnd != 0 {
 		now := time.Now().UnixNano()
 		gPaintState.mu.Lock()
 		if now-gPaintState.lastPaintNs < itv {
@@ -406,7 +482,7 @@ func hookedPaintEndPaint(hwnd, lpPaint uintptr) uintptr {
 		r, _, _ = procPaintEndPaint.Call(hwnd, lpPaint)
 	}
 	perfOn := gPerfTelemetryEnabled.Load()
-	throttled := paintThrottleIntervalForRate(currentEffRateAtomic()) > 0
+	throttled := paintThrottleIntervalForWindow(hwnd, currentEffRateAtomic()) > 0
 	if !perfOn && !throttled {
 		return r
 	}

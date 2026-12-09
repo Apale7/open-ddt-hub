@@ -572,3 +572,279 @@ func TestWGCWarpDriverInit(t *testing.T) {
 		t.Fatalf("WARP WGC init failed: %v", err)
 	}
 }
+
+func TestShouldPreStripWGCWindowStyles(t *testing.T) {
+	for _, tc := range []struct {
+		build uint32
+		want  bool
+	}{
+		{0, true},
+		{18362, true}, // Win10 1903
+		{19041, true}, // Win10 2004
+		{19043, true}, // Win10 21H1
+		{19045, true}, // Win10 22H2
+		{22000, false}, // Win11 21H2
+		{26100, false}, // Win11 24H2
+	} {
+		if got := shouldPreStripWGCWindowStyles(tc.build); got != tc.want {
+			t.Fatalf("shouldPreStripWGCWindowStyles(%d) = %v, want %v", tc.build, got, tc.want)
+		}
+	}
+}
+
+func TestWGCGuardLayoutAndUncaughtCXXRecovery(t *testing.T) {
+	if runtime.GOARCH != "amd64" {
+		t.Skip("amd64-specific VCH guard test")
+	}
+	// Verify Go struct offsets match wgc_guard_windows_amd64.s hard-coded displacements.
+	var s wgcGuardState
+	checks := []struct {
+		name string
+		got  uintptr
+		want uintptr
+	}{
+		{"savedCtx", unsafe.Offsetof(s.savedCtx), 0},
+		{"activeTID", unsafe.Offsetof(s.activeTID), 1232},
+		{"rtlCaptureCtx", unsafe.Offsetof(s.rtlCaptureCtx), 1240},
+		{"rtlRestoreCtx", unsafe.Offsetof(s.rtlRestoreCtx), 1248},
+		{"caughtCode", unsafe.Offsetof(s.caughtCode), 1256},
+		{"caughtParam0", unsafe.Offsetof(s.caughtParam0), 1264},
+		{"caughtParam1", unsafe.Offsetof(s.caughtParam1), 1272},
+		{"vchHits", unsafe.Offsetof(s.vchHits), 1280},
+		{"callFn", unsafe.Offsetof(s.callFn), 1288},
+		{"callArg0", unsafe.Offsetof(s.callArg0), 1296},
+		{"callArg1", unsafe.Offsetof(s.callArg1), 1304},
+		{"callArg2", unsafe.Offsetof(s.callArg2), 1312},
+		{"callArg3", unsafe.Offsetof(s.callArg3), 1320},
+	}
+	for _, c := range checks {
+		if c.got != c.want {
+			t.Fatalf("wgcGuardState.%s offset = %d, want %d", c.name, c.got, c.want)
+		}
+	}
+
+	procRaiseException := modKernel32.NewProc("RaiseException")
+	if err := procRaiseException.Find(); err != nil {
+		t.Fatalf("RaiseException unavailable: %v", err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+
+		// 1. Repeated uncaught MSVC C++ exception (0xE06D7363, EXCEPTION_NONCONTINUABLE) must recover cleanly.
+		hitsBefore := wgcGuardVCHHits()
+		args := [4]uintptr{0x19930520, 0xCAFEBABE, 0x1234, 0x5678}
+		const iters = 20
+		for i := 0; i < iters; i++ {
+			hr, caught, p0, p1 := wgcGuardedCall4Raw(
+				procRaiseException.Addr(),
+				wgcMSVCExceptionCode,
+				1, // EXCEPTION_NONCONTINUABLE
+				4,
+				uintptr(unsafe.Pointer(&args[0])),
+			)
+			if !caught || uint32(hr) != eInvalidArgHR || p0 != 0x19930520 || p1 != 0xCAFEBABE {
+				done <- fmt.Errorf("iter %d: hr=0x%08X caught=%v p0=0x%X p1=0x%X", i, uint32(hr), caught, p0, p1)
+				return
+			}
+		}
+		if delta := wgcGuardVCHHits() - hitsBefore; delta != iters {
+			done <- fmt.Errorf("expected vchHits delta=%d, got %d", iters, delta)
+			return
+		}
+
+		// 2. Caught C++ exception inside GraphicsCapture.dll (CreateForWindow(0)) must NOT trigger VCH.
+		if ProbeWGCCapabilities().Supported {
+			eng, err := newWGCEngineOnMTA()
+			if err != nil {
+				done <- fmt.Errorf("newWGCEngineOnMTA: %w", err)
+				return
+			}
+			defer eng.Close()
+			beforeCaught := wgcGuardVCHHits()
+			var item uintptr
+			hr, caught, _, _ := wgcComCallGuarded4(
+				eng.itemInterop,
+				3,
+				0,
+				uintptr(unsafe.Pointer(&iidIGraphicsCaptureItem)),
+				uintptr(unsafe.Pointer(&item)),
+			)
+			if uint32(hr) != eInvalidArgHR || item != 0 {
+				done <- fmt.Errorf("CreateForWindow(0): hr=0x%08X item=0x%X", uint32(hr), item)
+				return
+			}
+			// On Windows 11 / patched Win10, GraphicsCapture.dll catches its own throw so VCH stays untouched.
+			if getWindowsBuildNumber() >= 22000 && (caught || wgcGuardVCHHits() != beforeCaught) {
+				done <- fmt.Errorf("VCH unexpectedly triggered on Win11 caught CreateForWindow(0): caught=%v delta=%d",
+					caught, wgcGuardVCHHits()-beforeCaught)
+				return
+			}
+		}
+
+		// 3. Standard Go nil-pointer panic must continue to be handled by Go runtime & recover().
+		var rec any
+		func() {
+			defer func() { rec = recover() }()
+			var p *int
+			*p = 1
+		}()
+		if rec == nil {
+			done <- fmt.Errorf("expected Go nil-pointer panic to recover")
+			return
+		}
+		done <- nil
+	}()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestIsHWNDUsableForWGCRejectsChildAndCloaked(t *testing.T) {
+	topHW, cleanupTop := createSolidTestWindow(t, "UsableTop", wsPopupShell|wsVisible, wsExToolWindowShell|wsExNoActivateShell, 0, 120, 120, 200, 140, 0x00224466)
+	defer cleanupTop()
+
+	if !isHWNDUsableForWGC(topHW) {
+		t.Fatalf("expected visible uncloaked top-level window 0x%X to be usable for WGC", topHW)
+	}
+
+	// Child window (WS_CHILD) must be rejected.
+	clsStatic, _ := syscall.UTF16PtrFromString("STATIC")
+	childHW, _, _ := procCreateWindowExW.Call(0, uintptr(unsafe.Pointer(clsStatic)), 0, wsChildWGC|wsVisible, 10, 10, 100, 80, topHW, 0, 0, 0)
+	if childHW == 0 {
+		t.Fatalf("failed to create child test window")
+	}
+	defer procDestroyWindow.Call(childHW)
+	if isHWNDUsableForWGC(childHW) {
+		t.Fatalf("expected WS_CHILD window 0x%X to be rejected by isHWNDUsableForWGC", childHW)
+	}
+
+	// DWM-cloaked top-level window must be rejected until uncloaked.
+	const dwmwaCloak = 13
+	if procDwmSetWindowAttrib.Find() == nil && procDwmGetWindowAttributeWGC.Find() == nil {
+		var cloakOn uint32 = 1
+		hr, _, _ := procDwmSetWindowAttrib.Call(topHW, dwmwaCloak, uintptr(unsafe.Pointer(&cloakOn)), unsafe.Sizeof(cloakOn))
+		if wgcHRSucceeded(hr) && isWindowCloakedForWGC(topHW) {
+			if isHWNDUsableForWGC(topHW) {
+				t.Fatalf("expected DWM-cloaked window 0x%X to be rejected by isHWNDUsableForWGC", topHW)
+			}
+			var cloakOff uint32
+			procDwmSetWindowAttrib.Call(topHW, dwmwaCloak, uintptr(unsafe.Pointer(&cloakOff)), unsafe.Sizeof(cloakOff))
+			if !isHWNDUsableForWGC(topHW) {
+				t.Fatalf("expected uncloaked window 0x%X to become usable again", topHW)
+			}
+		}
+	}
+}
+
+func TestCreateItemForWindowRestoresStylesAndOwner(t *testing.T) {
+	if !ProbeWGCCapabilities().Supported {
+		t.Skip("WGC not supported on this OS")
+	}
+	ownerHW, cleanupOwner := createSolidTestWindow(t, "RestoreOwner", wsOverlappedWindow|wsVisible, 0, 0, 80, 80, 240, 180, 0x00102030)
+	defer cleanupOwner()
+
+	targetEx := uintptr(wsExToolWindowShell | wsExNoActivateShell)
+	targetHW, cleanupTarget := createSolidTestWindow(t, "RestoreTarget", wsPopupShell|wsVisible, targetEx, ownerHW, 100, 100, 200, 140, 0x00304050)
+	defer cleanupTarget()
+
+	origEx, _, _ := procGetWindowLongPtrShell.Call(targetHW, gwlExStyle)
+	origOwner := getWindowOwnerForWGC(targetHW)
+	if (origEx&wsExToolWindowShell) == 0 || (origEx&wsExNoActivateShell) == 0 || origOwner != ownerHW {
+		t.Fatalf("unexpected initial target state: ex=0x%X owner=0x%X wantOwner=0x%X", origEx, origOwner, ownerHW)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+
+		eng, err := newWGCEngineOnMTA()
+		if err != nil {
+			done <- err
+			return
+		}
+		defer eng.Close()
+
+		// Exercise both Win10 2004 (Build 19041) pre-strip path and Win11 (Build 26100) direct path.
+		for _, simBuild := range []uint32{19041, 26100} {
+			item, hr := eng.createItemForWindowWithBuild(targetHW, simBuild)
+			if item != 0 {
+				wgcRelease(item)
+			} else if isRunningOnInputDesktop() {
+				done <- fmt.Errorf("createItemForWindowWithBuild(build=%d) failed: hr=0x%08X", simBuild, uint32(hr))
+				return
+			}
+			afterEx, _, _ := procGetWindowLongPtrShell.Call(targetHW, gwlExStyle)
+			afterOwner := getWindowOwnerForWGC(targetHW)
+			if afterEx != origEx || afterOwner != origOwner {
+				done <- fmt.Errorf("build=%d mutated styles/owner: got ex=0x%X owner=0x%X, want ex=0x%X owner=0x%X",
+					simBuild, afterEx, afterOwner, origEx, origOwner)
+				return
+			}
+		}
+		done <- nil
+	}()
+	if err := <-done; err != nil {
+		t.Fatalf("createItemForWindow test failed: %v", err)
+	}
+
+	afterEx, _, _ := procGetWindowLongPtrShell.Call(targetHW, gwlExStyle)
+	afterOwner := getWindowOwnerForWGC(targetHW)
+	if afterEx != origEx || afterOwner != origOwner {
+		t.Fatalf("createItemForWindow mutated styles/owner: got ex=0x%X owner=0x%X, want ex=0x%X owner=0x%X",
+			afterEx, afterOwner, origEx, origOwner)
+	}
+}
+
+func TestLivePresentPacerCoalescingAndCompatCap(t *testing.T) {
+	// Simulate 1 second of 50fps WGC frames + 60Hz cursor moves (110 raw triggers/sec).
+	sim := func(compat bool) (presents, coalesced int) {
+		var p livePresentPacer
+		t0 := time.Unix(1700000000, 0)
+		// Generate raw event timestamps across 1000ms at 1ms granularity.
+		for ms := 0; ms < 1000; ms++ {
+			now := t0.Add(time.Duration(ms) * time.Millisecond)
+			if ms%20 == 0 { // 50 Hz game frames
+				p.RecordWGCFrame()
+				if ready, _ := p.ShouldPresentNow(now, compat); ready {
+					p.RecordPresent(now, 200*time.Microsecond)
+					presents++
+				} else {
+					p.RecordCoalesced()
+					coalesced++
+				}
+			}
+			if ms%16 == 0 { // 62.5 Hz cursor ticks
+				if ready, _ := p.ShouldPresentNow(now, compat); ready {
+					p.RecordPresent(now, 200*time.Microsecond)
+					presents++
+				} else {
+					p.RecordCoalesced()
+					coalesced++
+				}
+			}
+		}
+		return presents, coalesced
+	}
+
+	flipPresents, flipCoalesced := sim(false)
+	compatPresents, compatCoalesced := sim(true)
+	t.Logf("1s burst (50Hz game + 62.5Hz cursor = 113 raw events): flip=%d presents (%d coalesced), compat=%d presents (%d coalesced)",
+		flipPresents, flipCoalesced, compatPresents, compatCoalesced)
+
+	if flipPresents > 63 || flipPresents < 50 {
+		t.Fatalf("expected flip paced presents in [50..63], got %d", flipPresents)
+	}
+	if flipCoalesced < 40 {
+		t.Fatalf("expected flip pacer to coalesce >=40 redundant events, got %d", flipCoalesced)
+	}
+	if compatPresents > 31 || compatPresents < 25 {
+		t.Fatalf("expected compat paced presents in [25..31], got %d", compatPresents)
+	}
+	if compatCoalesced < 75 {
+		t.Fatalf("expected compat pacer to coalesce >=75 redundant events, got %d", compatCoalesced)
+	}
+}

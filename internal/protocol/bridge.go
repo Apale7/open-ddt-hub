@@ -3,6 +3,7 @@ package protocol
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,11 +14,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 const (
 	EventConfigLoaded    = "config_loaded"
+	EventLoadBoostHint   = "load_boost_hint"
 	EventPlayerProfile   = "player_profile"
 	EventChannelList     = "channel_list"
 	EventSessionCaptured = "session_captured"
@@ -31,14 +34,31 @@ const (
 const flashSocketPolicyXML = `<?xml version="1.0"?><!DOCTYPE cross-domain-policy SYSTEM "http://www.adobe.com/xml/dtds/cross-domain-policy.dtd"><cross-domain-policy><allow-access-from domain="*" to-ports="*" secure="false" /></cross-domain-policy>` + "\x00"
 
 var (
-	reBridgeConfigParam    = regexp.MustCompile(`(?i)([?&]|^)config=[^&]*`)
-	reBridgeRequestPathTag = regexp.MustCompile(`(?i)(<REQUEST_PATH\b[^>]*\bvalue\s*=\s*["'])([^"']+)(["'])`)
-	reBridgePolicyFilesTag = regexp.MustCompile(`(?i)(<POLICY_FILES\s*>)`)
-	reBridgeServerItemTag  = regexp.MustCompile(`(?i)<Item\b[^>]*>`)
-	reBridgeAttrIP         = regexp.MustCompile(`(?i)\bIP\s*=\s*["']([^"']+)["']`)
-	reBridgeAttrPort       = regexp.MustCompile(`(?i)\bPort\s*=\s*["'](\d+)["']`)
-	reBridgeAttrName       = regexp.MustCompile(`(?i)\bName\s*=\s*["']([^"']+)["']`)
+	reBridgeConfigParam     = regexp.MustCompile(`(?i)([?&]|^)config=[^&]*`)
+	reBridgeRequestPathTag  = regexp.MustCompile(`(?i)(<REQUEST_PATH\b[^>]*\bvalue\s*=\s*["'])([^"']+)(["'])`)
+	reBridgeFlashSiteTag    = regexp.MustCompile(`(?i)(<FLASHSITE\b[^>]*\bvalue\s*=\s*["'])([^"']+)(["'])`)
+	reBridgeSiteTag         = regexp.MustCompile(`(?i)(<SITE\b[^>]*\bvalue\s*=\s*["'])([^"']+)(["'])`)
+	reBridgeResourceSiteTag = regexp.MustCompile(`(?i)(<RESOURCE_SITE\b[^>]*\bvalue\s*=\s*["'])([^"']+)(["'])`)
+	reBridgePolicyFilesTag  = regexp.MustCompile(`(?i)(<POLICY_FILES\s*>)`)
+	reBridgeServerItemTag   = regexp.MustCompile(`(?i)<Item\b[^>]*>`)
+	reBridgeAttrIP          = regexp.MustCompile(`(?i)\bIP\s*=\s*["']([^"']+)["']`)
+	reBridgeAttrPort        = regexp.MustCompile(`(?i)\bPort\s*=\s*["'](\d+)["']`)
+	reBridgeAttrName        = regexp.MustCompile(`(?i)\bName\s*=\s*["']([^"']+)["']`)
 )
+
+type httpTapMode uint8
+
+const (
+	tapModeSkip httpTapMode = iota
+	tapModeFull
+	tapModeTemplateLight
+)
+
+type httpTapJob struct {
+	rel     string
+	rawBody []byte
+	mode    httpTapMode
+}
 
 // StreamEvent is the unified real-time protocol event pushed from ClassicBridge to the external GUI shell.
 type StreamEvent struct {
@@ -69,17 +89,39 @@ type BridgeSnapshot struct {
 // for 7road Classic DDTank (怀旧版弹弹堂). It never modifies game wire payloads, never touches
 // Flash memory or OS drivers, and streams all decoded HTTP and TCP protocol data to subscribers.
 type ClassicBridge struct {
-	ln              net.Listener
-	srv             *http.Server
-	httpClient      *http.Client
-	listenURL       string
-	enableTCP       bool
-	stopPolicy843   func()
-	upstreamCookies map[string]string // optional channel URL/domain -> Cookie header (never logged or serialized)
-	upstreamReferer string            // optional channel Referer for anti-hotlink config.xml/.ashx requests
+	ln                       net.Listener
+	srv                      *http.Server
+	httpClient               *http.Client
+	cacheClient              *http.Client
+	listenURL                string
+	enableTCP                bool
+	stopPolicy843            func()
+	upstreamCookies          map[string]string // optional channel URL/domain -> Cookie header (never logged or serialized)
+	upstreamReferer          string            // optional channel Referer for anti-hotlink config.xml/.ashx requests
+	sharedCacheURL           string            // e.g. http://127.0.0.1:<shellPort>/asset-cache/<capToken>
+	sharedCacheOrigin        string            // e.g. http://127.0.0.1:<shellPort> (for /crossdomain.xml)
+	sharedCacheToken         string            // X-DDTHub-Token for internal register/fetch calls
+	enableFlashSiteCache     bool
+	enableMovieProxy         bool
+	enableTurboAMF3          bool
+	turboSWFReady            atomic.Bool
+	httpXMLTapAll            bool
+	enableStreamerCatalogTap bool
+	rawStreamTapCount        atomic.Int32
+	configFetchCount         atomic.Int32
+
+	regMu             sync.Mutex
+	registeredOrigins map[string]bool
+
+	tapMu     sync.Mutex
+	tapClosed bool
+	tapCh     chan httpTapJob
+	tapDone   chan struct{}
 
 	mu                  sync.RWMutex
 	upstreamConfigURL   string
+	upstreamMovieBase   string
+	movieIsHTTPS        bool
 	upstreamRequestPath string
 	serverConfig        *ServerConfig
 	channels            *ChannelList
@@ -92,26 +134,67 @@ type ClassicBridge struct {
 	tcpKeyRecovered     bool
 	tcpPacketCount      uint64
 
-	relayMu   sync.Mutex
-	relays    map[string]int          // "realIP:realPort" -> localPort
-	relayLns  []net.Listener
+	relayMu  sync.Mutex
+	relays   map[string]int // "realIP:realPort" -> localPort
+	relayLns []net.Listener
 
 	subMu       sync.RWMutex
 	subscribers map[chan StreamEvent]struct{}
 }
 
 type BridgeOptions struct {
-	HTTPClient        *http.Client
-	EnableTCPRelay    bool              // default true when using StartClassicBridge
-	BindPolicyPort843 bool              // best-effort bind 127.0.0.1:843 (inline port policy is always active)
-	UpstreamCookies   map[string]string // optional URL/origin/host -> "k1=v1; k2=v2" captured from browser login
-	UpstreamReferer   string            // optional Referer forwarded to upstream config.xml / .ashx
+	HTTPClient               *http.Client
+	EnableTCPRelay           bool              // default true when using StartClassicBridge
+	BindPolicyPort843        bool              // best-effort bind 127.0.0.1:843 (inline port policy is always active)
+	UpstreamCookies          map[string]string // optional URL/origin/host -> "k1=v1; k2=v2" captured from browser login
+	UpstreamReferer          string            // optional Referer forwarded to upstream config.xml / .ashx
+	HTTPXMLTapAll            bool              // if true, parse every .xml/.ashx for EventHTTPData (legacy behavior); default false uses allowlist
+	EnableStreamerCatalogTap bool              // if true, also parse loadmapsitems/loadallmaps/balllist & lightweight templatealllist
+	SharedAssetCacheURL      string            // optional main-shell /asset-cache/<token> base URL for cross-worker reuse
+	SharedAssetCacheToken    string            // optional X-DDTHub-Token for internal /register & /fetch calls
+	EnableFlashSiteCache     bool              // if true and SharedAssetCacheURL is set, proxy HTTP FLASHSITE/SITE via main shell cache
+	EnableMovieProxy         bool              // if true and SharedAssetCacheURL is set, proxy & cache HTTP Loading.swf / DDT_Loading.swf locally
+	EnableTurboAMF3          bool              // experimental: patch DDT_Loading.swf CompressTextLoader in memory & serve AMF3 for heavy XMLs (with automatic fallback)
+}
+
+func newBridgeHTTPClient() *http.Client {
+	tr := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		ForceAttemptHTTP2:     false,
+		MaxIdleConns:          64,
+		MaxIdleConnsPerHost:   16,
+		MaxConnsPerHost:       32,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+	return &http.Client{
+		Transport: tr,
+		Timeout:   15 * time.Second,
+	}
+}
+
+func newLocalCacheHTTPClient() *http.Client {
+	tr := &http.Transport{
+		Proxy:                 nil, // NEVER route 127.0.0.1 IPC through system proxy
+		DialContext:           (&net.Dialer{Timeout: 3 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		ForceAttemptHTTP2:     false,
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   32,
+		IdleConnTimeout:       90 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+	return &http.Client{
+		Transport: tr,
+		Timeout:   30 * time.Second,
+	}
 }
 
 func StartClassicBridge(opts BridgeOptions) (*ClassicBridge, error) {
 	hc := opts.HTTPClient
 	if hc == nil {
-		hc = &http.Client{Timeout: 15 * time.Second}
+		hc = newBridgeHTTPClient()
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -128,16 +211,40 @@ func StartClassicBridge(opts BridgeOptions) (*ClassicBridge, error) {
 			}
 		}
 	}
-	b := &ClassicBridge{
-		ln:              ln,
-		httpClient:      hc,
-		listenURL:       "http://" + ln.Addr().String(),
-		enableTCP:       opts.EnableTCPRelay,
-		upstreamCookies: ckCopy,
-		upstreamReferer: strings.TrimSpace(opts.UpstreamReferer),
-		relays:          make(map[string]int),
-		subscribers:     make(map[chan StreamEvent]struct{}),
+	cacheURL := strings.TrimRight(strings.TrimSpace(opts.SharedAssetCacheURL), "/")
+	cacheOrigin := ""
+	if cacheURL != "" {
+		if orig, ok := NormalizeAssetOrigin(cacheURL); ok {
+			cacheOrigin = orig
+		} else {
+			cacheURL = ""
+		}
 	}
+	b := &ClassicBridge{
+		ln:                       ln,
+		httpClient:               hc,
+		listenURL:                "http://" + ln.Addr().String(),
+		enableTCP:                opts.EnableTCPRelay,
+		upstreamCookies:          ckCopy,
+		upstreamReferer:          strings.TrimSpace(opts.UpstreamReferer),
+		sharedCacheURL:           cacheURL,
+		sharedCacheOrigin:        cacheOrigin,
+		sharedCacheToken:         strings.TrimSpace(opts.SharedAssetCacheToken),
+		enableFlashSiteCache:     opts.EnableFlashSiteCache && cacheURL != "",
+		enableMovieProxy:         (opts.EnableMovieProxy || opts.EnableTurboAMF3) && cacheURL != "",
+		enableTurboAMF3:          opts.EnableTurboAMF3 && cacheURL != "",
+		httpXMLTapAll:            opts.HTTPXMLTapAll,
+		enableStreamerCatalogTap: opts.EnableStreamerCatalogTap,
+		registeredOrigins:        make(map[string]bool),
+		tapCh:                    make(chan httpTapJob, 64),
+		tapDone:                  make(chan struct{}),
+		relays:                   make(map[string]int),
+		subscribers:              make(map[chan StreamEvent]struct{}),
+	}
+	if cacheURL != "" {
+		b.cacheClient = newLocalCacheHTTPClient()
+	}
+	go b.tapLoop()
 
 	if opts.EnableTCPRelay && opts.BindPolicyPort843 {
 		if stopFn, err := startLocalSocketPolicy843(); err == nil {
@@ -148,11 +255,50 @@ func StartClassicBridge(opts BridgeOptions) (*ClassicBridge, error) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/crossdomain.xml", b.handleCrossDomain)
 	mux.HandleFunc("/config.xml", b.handleConfigXML)
+	mux.HandleFunc("/movie/", b.handleMovieProxy)
 	mux.HandleFunc("/req/", b.handleReqProxy)
 	b.srv = &http.Server{Handler: mux}
 	go func() { _ = b.srv.Serve(ln) }()
 
 	return b, nil
+}
+
+// TurboSWFActive reports whether the experimental Turbo AMF3 SWF patch succeeded for this bridge session.
+func (b *ClassicBridge) TurboSWFActive() bool {
+	if b == nil {
+		return false
+	}
+	return b.turboSWFReady.Load()
+}
+
+// ResetLoadCycle clears per-boot counters (e.g. on explicit movie reload) so load-phase hints re-arm cleanly.
+func (b *ClassicBridge) ResetLoadCycle() {
+	if b == nil {
+		return
+	}
+	b.configFetchCount.Store(0)
+	b.turboSWFReady.Store(false)
+}
+
+// SetRawStreamTap increments or decrements the reference count of external raw-stream listeners.
+// When > 0, ClassicBridge temporarily enables full EventHTTPData XML parsing for external consumers.
+func (b *ClassicBridge) SetRawStreamTap(active bool) {
+	if b == nil {
+		return
+	}
+	if active {
+		b.rawStreamTapCount.Add(1)
+		return
+	}
+	for {
+		cur := b.rawStreamTapCount.Load()
+		if cur <= 0 {
+			return
+		}
+		if b.rawStreamTapCount.CompareAndSwap(cur, cur-1) {
+			return
+		}
+	}
 }
 
 func (b *ClassicBridge) ListenURL() string { return b.listenURL }
@@ -169,12 +315,23 @@ func (b *ClassicBridge) Close() error {
 	b.relayLns = nil
 	b.relayMu.Unlock()
 
-	if b.srv == nil {
-		return nil
+	var srvErr error
+	if b.srv != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		srvErr = b.srv.Shutdown(ctx)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	return b.srv.Shutdown(ctx)
+
+	b.tapMu.Lock()
+	if !b.tapClosed {
+		b.tapClosed = true
+		close(b.tapCh)
+	}
+	b.tapMu.Unlock()
+	if b.tapDone != nil {
+		<-b.tapDone
+	}
+	return srvErr
 }
 
 // RewriteLaunchParams extracts the upstream config.xml URL from launch params, configures the bridge,
@@ -187,11 +344,38 @@ func (b *ClassicBridge) RewriteLaunchParams(launch *GameLaunchParams) (*GameLaun
 	if upCfg == "" {
 		return nil, errors.New("could not extract config.xml URL from launch params")
 	}
+	movieHTTPS := strings.HasPrefix(strings.ToLower(strings.TrimSpace(launch.MovieURL)), "https://")
+	var movieBase string
+	var rewrittenMovieURL string
+	if b.enableMovieProxy && !movieHTTPS && b.lookupUpstreamCookie(launch.MovieURL) == "" {
+		if mu, mErr := url.Parse(strings.TrimSpace(launch.MovieURL)); mErr == nil && strings.EqualFold(mu.Scheme, "http") && mu.Host != "" {
+			lowPath := strings.ToLower(mu.Path)
+			if strings.HasSuffix(lowPath, "/loading.swf") || lowPath == "loading.swf" {
+				lastSlash := strings.LastIndexByte(mu.Path, '/')
+				dirPath := "/"
+				fileName := "Loading.swf"
+				if lastSlash >= 0 {
+					dirPath = mu.Path[:lastSlash+1]
+					fileName = mu.Path[lastSlash+1:]
+				}
+				movieBase = "http://" + mu.Host + dirPath
+				rewrittenMovieURL = b.listenURL + "/movie/" + fileName
+				if mu.RawQuery != "" {
+					rewrittenMovieURL += "?" + mu.RawQuery
+				}
+			}
+		}
+	}
 	b.mu.Lock()
 	b.upstreamConfigURL = upCfg
+	b.upstreamMovieBase = movieBase
+	b.movieIsHTTPS = movieHTTPS
 	b.mu.Unlock()
 
 	cp := *launch
+	if rewrittenMovieURL != "" {
+		cp.MovieURL = rewrittenMovieURL
+	}
 	localCfg := b.ConfigURL()
 	cp.MovieURL = replaceBridgeConfigParam(cp.MovieURL, localCfg)
 	cp.FlashVars = replaceBridgeConfigParam(cp.FlashVars, localCfg)
@@ -265,7 +449,7 @@ func (b *ClassicBridge) emit(ev StreamEvent) {
 
 func (b *ClassicBridge) handleCrossDomain(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/xml; charset=utf-8")
-	_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><cross-domain-policy><site-control permitted-cross-domain-policies="all"/><allow-access-from domain="*" secure="false" /><allow-http-request-headers-from domain="*" headers="*" secure="false" /></cross-domain-policy>`))
+	_, _ = w.Write([]byte(FlashCrossDomainPolicyXML))
 }
 
 func (b *ClassicBridge) lookupUpstreamCookie(targetURL string) string {
@@ -324,40 +508,137 @@ func (b *ClassicBridge) lookupUpstreamCookie(targetURL string) string {
 	return strings.Join(pairs, "; ")
 }
 
+func (b *ClassicBridge) registerSharedCacheOrigins(ctx context.Context, rawURLs ...string) bool {
+	if b.sharedCacheURL == "" || b.cacheClient == nil {
+		return false
+	}
+	var toReg []string
+	b.regMu.Lock()
+	for _, raw := range rawURLs {
+		orig, ok := NormalizeAssetOrigin(raw)
+		if !ok {
+			continue
+		}
+		if !b.registeredOrigins[orig] {
+			toReg = append(toReg, orig)
+		}
+	}
+	b.regMu.Unlock()
+	if len(toReg) == 0 {
+		return true
+	}
+
+	payload, err := json.Marshal(struct {
+		Origins []string `json:"origins"`
+	}{Origins: toReg})
+	if err != nil {
+		return false
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, b.sharedCacheURL+"/register", bytes.NewReader(payload))
+	if err != nil {
+		return false
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if b.sharedCacheToken != "" {
+		req.Header.Set("X-DDTHub-Token", b.sharedCacheToken)
+	}
+	resp, err := b.cacheClient.Do(req)
+	if err != nil {
+		return false
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	b.regMu.Lock()
+	for _, orig := range toReg {
+		b.registeredOrigins[orig] = true
+	}
+	b.regMu.Unlock()
+	return true
+}
+
+func (b *ClassicBridge) fetchViaSharedCache(ctx context.Context, kind, upstreamURL, referer string) (body []byte, contentType string, cacheStatus string, statusCode int, ok bool) {
+	if b.sharedCacheURL == "" || b.cacheClient == nil {
+		return nil, "", "", 0, false
+	}
+	endpoint := b.sharedCacheURL + "/fetch?kind=" + url.QueryEscape(kind) + "&url=" + url.QueryEscape(upstreamURL)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, "", "", 0, false
+	}
+	if b.sharedCacheToken != "" {
+		req.Header.Set("X-DDTHub-Token", b.sharedCacheToken)
+	}
+	if referer != "" {
+		req.Header.Set("X-DDTHub-Referer", referer)
+	}
+	resp, err := b.cacheClient.Do(req)
+	if err != nil {
+		return nil, "", "", 0, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return nil, "", "", resp.StatusCode, false
+	}
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil || len(raw) == 0 {
+		return nil, "", "", resp.StatusCode, false
+	}
+	return raw, resp.Header.Get("Content-Type"), resp.Header.Get("X-DDTHub-Cache"), resp.StatusCode, true
+}
+
 func (b *ClassicBridge) handleConfigXML(w http.ResponseWriter, r *http.Request) {
 	b.mu.RLock()
 	upCfg := b.upstreamConfigURL
+	movieIsHTTPS := b.movieIsHTTPS
 	b.mu.RUnlock()
 	if upCfg == "" {
 		http.Error(w, "upstream config.xml not set", http.StatusServiceUnavailable)
 		return
 	}
 
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, upCfg, nil)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
-		return
+	var raw []byte
+	ck := b.lookupUpstreamCookie(upCfg)
+	if b.sharedCacheURL != "" && ck == "" && b.registerSharedCacheOrigins(r.Context(), upCfg) {
+		if cached, _, _, _, ok := b.fetchViaSharedCache(r.Context(), AssetKindConfig, upCfg, b.upstreamReferer); ok {
+			raw = cached
+		}
 	}
-	req.Header.Set("User-Agent", DefaultUserAgent)
-	if b.upstreamReferer != "" {
-		req.Header.Set("Referer", b.upstreamReferer)
-	}
-	if ck := b.lookupUpstreamCookie(upCfg); ck != "" {
-		req.Header.Set("Cookie", ck)
-	}
-	resp, err := b.httpClient.Do(req)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
-		return
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(resp.Body)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
-		return
+	if len(raw) == 0 {
+		req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, upCfg, nil)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		req.Header.Set("User-Agent", DefaultUserAgent)
+		if b.upstreamReferer != "" {
+			req.Header.Set("Referer", b.upstreamReferer)
+		}
+		if ck != "" {
+			req.Header.Set("Cookie", ck)
+		}
+		resp, err := b.httpClient.Do(req)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		var readErr error
+		raw, readErr = io.ReadAll(resp.Body)
+		if readErr != nil {
+			http.Error(w, readErr.Error(), http.StatusBadGateway)
+			return
+		}
 	}
 
+	var parsedCfg *ServerConfig
 	if cfg, err := ParseServerConfigXML(upCfg, raw); err == nil {
+		parsedCfg = cfg
 		b.mu.Lock()
 		b.upstreamRequestPath = cfg.RequestPath
 		b.serverConfig = cfg
@@ -378,12 +659,156 @@ func (b *ClassicBridge) handleConfigXML(w http.ResponseWriter, r *http.Request) 
 	localReq := b.listenURL + "/req/"
 	txt := string(raw)
 	rewritten := reBridgeRequestPathTag.ReplaceAllString(txt, "${1}"+localReq+"${3}")
-	policyTag := fmt.Sprintf(`<file value="%s/crossdomain.xml"/>`, b.listenURL)
-	if !strings.Contains(rewritten, policyTag) {
-		rewritten = reBridgePolicyFilesTag.ReplaceAllString(rewritten, "${1}\n      "+policyTag)
+
+	// Pre-register REQUEST_PATH (Layer 2) and optionally FLASHSITE/SITE/RESOURCE_SITE (Layer 3)
+	// synchronously before replying so Flash's immediate asset requests are authorized with zero race.
+	rewriteFlashSite := false
+	if b.sharedCacheURL != "" && parsedCfg != nil {
+		if parsedCfg.RequestPath != "" && b.lookupUpstreamCookie(parsedCfg.RequestPath) == "" {
+			b.registerSharedCacheOrigins(r.Context(), parsedCfg.RequestPath)
+		}
+		if b.enableFlashSiteCache && !movieIsHTTPS &&
+			strings.HasPrefix(strings.ToLower(parsedCfg.FlashSite), "http://") &&
+			b.lookupUpstreamCookie(parsedCfg.FlashSite) == "" {
+			var flashOrigins []string
+			flashOrigins = append(flashOrigins, parsedCfg.FlashSite)
+			if strings.HasPrefix(strings.ToLower(parsedCfg.Site), "http://") && b.lookupUpstreamCookie(parsedCfg.Site) == "" {
+				flashOrigins = append(flashOrigins, parsedCfg.Site)
+			}
+			if strings.HasPrefix(strings.ToLower(parsedCfg.ResourceSite), "http://") && b.lookupUpstreamCookie(parsedCfg.ResourceSite) == "" {
+				flashOrigins = append(flashOrigins, parsedCfg.ResourceSite)
+			}
+			if b.registerSharedCacheOrigins(r.Context(), flashOrigins...) {
+				rewriteFlashSite = true
+			}
+		}
+	}
+
+	if rewriteFlashSite {
+		rewriteTag := func(re *regexp.Regexp, src string) string {
+			return re.ReplaceAllStringFunc(src, func(match string) string {
+				sub := re.FindStringSubmatch(match)
+				if len(sub) != 4 {
+					return match
+				}
+				if b.lookupUpstreamCookie(sub[2]) != "" {
+					return match
+				}
+				if proxied, ok := BuildFlashProxyURL(b.sharedCacheURL, sub[2]); ok {
+					return sub[1] + proxied + sub[3]
+				}
+				return match
+			})
+		}
+		// Rewrite FLASHSITE / SITE / RESOURCE_SITE while intentionally leaving BACKUP_FLASHSITE
+		// pointing at the real CDN for automatic client-side fallback.
+		rewritten = rewriteTag(reBridgeFlashSiteTag, rewritten)
+		rewritten = rewriteTag(reBridgeSiteTag, rewritten)
+		rewritten = rewriteTag(reBridgeResourceSiteTag, rewritten)
+	}
+
+	policyTags := []string{fmt.Sprintf(`<file value="%s/crossdomain.xml"/>`, b.listenURL)}
+	if rewriteFlashSite && b.sharedCacheOrigin != "" {
+		policyTags = append(policyTags, fmt.Sprintf(`<file value="%s/crossdomain.xml"/>`, b.sharedCacheOrigin))
+	}
+	for _, pt := range policyTags {
+		if !strings.Contains(rewritten, pt) {
+			rewritten = reBridgePolicyFilesTag.ReplaceAllString(rewritten, "${1}\n      "+pt)
+		}
 	}
 	w.Header().Set("Content-Type", "application/xml; charset=utf-8")
 	_, _ = w.Write([]byte(rewritten))
+	if b.configFetchCount.Add(1) >= 2 {
+		b.emit(StreamEvent{
+			Source:   "http",
+			Type:     EventLoadBoostHint,
+			Endpoint: "config.xml",
+		})
+	}
+}
+
+func (b *ClassicBridge) handleMovieProxy(w http.ResponseWriter, r *http.Request) {
+	b.mu.RLock()
+	upBase := b.upstreamMovieBase
+	b.mu.RUnlock()
+	if upBase == "" {
+		http.NotFound(w, r)
+		return
+	}
+	rel := strings.TrimPrefix(r.URL.Path, "/movie/")
+	if rel == "" || strings.Contains(rel, "..") || strings.Contains(rel, "\\") {
+		http.Error(w, "invalid movie path", http.StatusBadRequest)
+		return
+	}
+	lowRel := strings.ToLower(rel)
+	isStaticLoaderSWF := lowRel == "loading.swf" || lowRel == "ddt_loading.swf"
+
+	var raw []byte
+	var ct string
+	if isStaticLoaderSWF && b.sharedCacheURL != "" && b.registerSharedCacheOrigins(r.Context(), upBase) {
+		// Fetch static Loading.swf / DDT_Loading.swf WITHOUT user/key/config query params so
+		// credentials never hit cache keys and all accounts reuse one cached copy at 0ms.
+		cleanTarget := upBase + rel
+		if cached, ctype, _, _, ok := b.fetchViaSharedCache(r.Context(), AssetKindFlashSite, cleanTarget, b.upstreamReferer); ok {
+			raw = cached
+			ct = ctype
+		}
+	}
+	if len(raw) == 0 {
+		target := upBase + rel
+		if !isStaticLoaderSWF && r.URL.RawQuery != "" {
+			target += "?" + r.URL.RawQuery
+		}
+		req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, target, nil)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		req.Header.Set("User-Agent", DefaultUserAgent)
+		if b.upstreamReferer != "" {
+			req.Header.Set("Referer", b.upstreamReferer)
+		}
+		resp, err := b.httpClient.Do(req)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		bBytes, rErr := io.ReadAll(resp.Body)
+		if rErr != nil {
+			http.Error(w, rErr.Error(), http.StatusBadGateway)
+			return
+		}
+		if resp.StatusCode != http.StatusOK {
+			w.WriteHeader(resp.StatusCode)
+			_, _ = w.Write(bBytes)
+			return
+		}
+		raw = bBytes
+		ct = resp.Header.Get("Content-Type")
+	}
+
+	outBody := raw
+	if b.enableTurboAMF3 && lowRel == "ddt_loading.swf" {
+		if patched, pErr := PatchDDTLoadingForTurbo(raw); pErr == nil && len(patched) > 0 {
+			outBody = patched
+			b.turboSWFReady.Store(true)
+			w.Header().Set("X-DDTHub-Turbo", "SWF_PATCHED")
+		} else {
+			b.turboSWFReady.Store(false)
+		}
+	}
+	if ct == "" && strings.HasSuffix(lowRel, ".swf") {
+		ct = "application/x-shockwave-flash"
+	}
+	if ct != "" {
+		w.Header().Set("Content-Type", ct)
+	}
+	// Never let WinINet cache patched vs stock DDT_Loading.swf across mode switches.
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Length", strconv.Itoa(len(outBody)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(outBody)
 }
 
 func (b *ClassicBridge) handleReqProxy(w http.ResponseWriter, r *http.Request) {
@@ -409,6 +834,43 @@ func (b *ClassicBridge) handleReqProxy(w http.ResponseWriter, r *http.Request) {
 
 	// Passively capture live .ashx session credentials (selfid/userid/key)
 	b.captureSessionFromRequest(r.URL.Query(), reqBody, r.Header.Get("Cookie"))
+
+	// Layer 2: Serve static, credential-free REQUEST_PATH/*.xml via Main Shell SharedAssetCache
+	// (strictly host-isolated, singleflight-coalesced, memory LRU + disk 304).
+	// Note: Do NOT gate on r.Header.Get("Cookie") — WinINet shares 127.0.0.1 cookies across all
+	// local requests and upstream CLB/IIS responses (e.g. tgw_l7_route, ASP.NET_SessionId) pollute
+	// every /req/*.xml request with a harmless loopback cookie. Static *.xml assets never require cookies;
+	// channel-specific authenticated hosts remain protected by b.lookupUpstreamCookie(target) == "".
+	if b.sharedCacheURL != "" && r.Method == http.MethodGet &&
+		IsCacheableRequestXML(rel, r.URL.Query()) &&
+		b.lookupUpstreamCookie(target) == "" {
+		ref := r.Header.Get("Referer")
+		if ref == "" {
+			ref = b.upstreamReferer
+		}
+		if respBody, ct, cacheSt, _, ok := b.fetchViaSharedCache(r.Context(), AssetKindRequestXML, target, ref); ok {
+			outBody := respBody
+			if b.enableTurboAMF3 && b.turboSWFReady.Load() {
+				if amfBody, turboOK := CompileTurboXMLForEndpoint(rel, respBody); turboOK {
+					outBody = amfBody
+					ct = "application/octet-stream"
+					w.Header().Set("X-DDTHub-Turbo", "AMF3")
+					w.Header().Set("Cache-Control", "no-store")
+				}
+			}
+			if ct != "" {
+				w.Header().Set("Content-Type", ct)
+			}
+			if cacheSt != "" {
+				w.Header().Set("X-DDTHub-Cache", cacheSt)
+			}
+			w.Header().Set("Content-Length", strconv.Itoa(len(outBody)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(outBody)
+			b.tapHTTPResponse(rel, http.StatusOK, respBody)
+			return
+		}
+	}
 
 	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, target, bytes.NewReader(reqBody))
 	if err != nil {
@@ -447,6 +909,7 @@ func (b *ClassicBridge) handleReqProxy(w http.ResponseWriter, r *http.Request) {
 
 	outBody := respBody
 	lowRel := strings.ToLower(rel)
+	turboEncoded := false
 
 	// Rewrite ServerList.ashx channel IP/Port to local transparent TCP relays
 	if b.enableTCP && strings.HasSuffix(lowRel, "serverlist.ashx") && resp.StatusCode == http.StatusOK {
@@ -458,6 +921,12 @@ func (b *ClassicBridge) handleReqProxy(w http.ResponseWriter, r *http.Request) {
 				outBody = []byte(rewritten)
 			}
 		}
+	} else if b.enableTurboAMF3 && b.turboSWFReady.Load() && resp.StatusCode == http.StatusOK &&
+		r.Method == http.MethodGet && IsCacheableRequestXML(rel, r.URL.Query()) {
+		if amfBody, turboOK := CompileTurboXMLForEndpoint(rel, respBody); turboOK {
+			outBody = amfBody
+			turboEncoded = true
+		}
 	}
 
 	for k, vals := range resp.Header {
@@ -465,9 +934,17 @@ func (b *ClassicBridge) handleReqProxy(w http.ResponseWriter, r *http.Request) {
 		if low == "content-length" || low == "transfer-encoding" || low == "connection" {
 			continue
 		}
+		if turboEncoded && (low == "content-type" || low == "cache-control" || low == "etag" || low == "last-modified") {
+			continue
+		}
 		for _, v := range vals {
 			w.Header().Add(k, v)
 		}
+	}
+	if turboEncoded {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("X-DDTHub-Turbo", "AMF3")
+		w.Header().Set("Cache-Control", "no-store")
 	}
 	w.Header().Set("Content-Length", strconv.Itoa(len(outBody)))
 	w.WriteHeader(resp.StatusCode)
@@ -535,6 +1012,58 @@ func (b *ClassicBridge) captureSessionFromRequest(query url.Values, body []byte,
 	}
 }
 
+func (b *ClassicBridge) httpXMLTapMode(lowRel string) httpTapMode {
+	if !strings.HasSuffix(lowRel, ".ashx") && !strings.HasSuffix(lowRel, ".xml") {
+		return tapModeSkip
+	}
+	if b.httpXMLTapAll || b.rawStreamTapCount.Load() > 0 {
+		return tapModeFull
+	}
+	// Core allowlist consumed across Standard / Pro / OSS trackers:
+	// - WarriorFamSkillList.xml (LabyrinthTracker)
+	// - LoadUserMail.ashx / *mail* (GameObserver)
+	if strings.Contains(lowRel, "warriorfamskilllist") ||
+		strings.Contains(lowRel, "loadusermail") ||
+		strings.Contains(lowRel, "mail") {
+		return tapModeFull
+	}
+	// Streamer-only catalog allowlist (PVPTracker & FactTracker):
+	if b.enableStreamerCatalogTap {
+		if strings.Contains(lowRel, "loadmapsitems") ||
+			strings.Contains(lowRel, "loadallmaps") ||
+			strings.Contains(lowRel, "balllist") {
+			return tapModeFull
+		}
+		if strings.Contains(lowRel, "templatealllist") {
+			return tapModeTemplateLight
+		}
+	}
+	return tapModeSkip
+}
+
+func (b *ClassicBridge) tapLoop() {
+	defer close(b.tapDone)
+	for job := range b.tapCh {
+		var (
+			rec *XMLRecordResult
+			err error
+		)
+		if job.mode == tapModeTemplateLight {
+			rec, err = ParseTemplateLightXMLRecords(job.rel, job.rawBody)
+		} else {
+			rec, err = ParseGenericXMLRecords(job.rel, job.rawBody)
+		}
+		if err == nil && rec != nil && (len(rec.Items) > 0 || len(rec.RootAttrs) > 0) {
+			b.emit(StreamEvent{
+				Source:   "http",
+				Type:     EventHTTPData,
+				Endpoint: job.rel,
+				Payload:  rec,
+			})
+		}
+	}
+}
+
 func (b *ClassicBridge) tapHTTPResponse(rel string, status int, rawBody []byte) {
 	b.mu.Lock()
 	b.httpCount++
@@ -583,16 +1112,48 @@ func (b *ClassicBridge) tapHTTPResponse(rel string, status int, rawBody []byte) 
 		}
 	}
 
-	if strings.HasSuffix(low, ".ashx") || strings.HasSuffix(low, ".xml") {
-		if rec, err := ParseGenericXMLRecords(rel, rawBody); err == nil && (len(rec.Items) > 0 || len(rec.RootAttrs) > 0) {
-			b.emit(StreamEvent{
-				Source:   "http",
-				Type:     EventHTTPData,
-				Endpoint: rel,
-				Payload:  rec,
-			})
+	if strings.Contains(low, "activelist.xml") ||
+		strings.Contains(low, "templatealllist.xml") ||
+		strings.Contains(low, "shopitemlist.xml") ||
+		strings.Contains(low, "questlist.xml") {
+		b.emit(StreamEvent{
+			Source:   "http",
+			Type:     EventLoadBoostHint,
+			Endpoint: rel,
+		})
+	}
+
+	mode := b.httpXMLTapMode(low)
+	if mode == tapModeSkip {
+		return
+	}
+	// Dispatch allowlisted XML parsing asynchronously off the HTTP Keep-Alive handler goroutine.
+	b.tapMu.Lock()
+	if !b.tapClosed {
+		select {
+		case b.tapCh <- httpTapJob{rel: rel, rawBody: rawBody, mode: mode}:
+		default:
+			// Extremely rare backpressure fallback: parse inline without blocking the lock.
+			b.tapMu.Unlock()
+			var rec *XMLRecordResult
+			var err error
+			if mode == tapModeTemplateLight {
+				rec, err = ParseTemplateLightXMLRecords(rel, rawBody)
+			} else {
+				rec, err = ParseGenericXMLRecords(rel, rawBody)
+			}
+			if err == nil && rec != nil && (len(rec.Items) > 0 || len(rec.RootAttrs) > 0) {
+				b.emit(StreamEvent{
+					Source:   "http",
+					Type:     EventHTTPData,
+					Endpoint: rel,
+					Payload:  rec,
+				})
+			}
+			return
 		}
 	}
+	b.tapMu.Unlock()
 }
 
 func (b *ClassicBridge) rewriteServerListForTCP(xmlText string) string {
@@ -708,6 +1269,7 @@ func (b *ClassicBridge) handleTCPConn(clientConn net.Conn, realAddr, channelName
 			})
 		},
 	)
+	decoder.SetSkipBase64(true)
 
 	if _, err := upConn.Write(initial); err != nil {
 		return
@@ -723,11 +1285,10 @@ func (b *ClassicBridge) handleTCPConn(clientConn net.Conn, realAddr, channelName
 		for {
 			rn, rerr := clientConn.Read(buf)
 			if rn > 0 {
-				chunk := append([]byte(nil), buf[:rn]...)
-				if _, werr := upConn.Write(chunk); werr != nil {
+				if _, werr := upConn.Write(buf[:rn]); werr != nil {
 					return
 				}
-				decoder.FeedCS(chunk)
+				decoder.FeedCS(buf[:rn])
 			}
 			if rerr != nil {
 				return
@@ -741,11 +1302,10 @@ func (b *ClassicBridge) handleTCPConn(clientConn net.Conn, realAddr, channelName
 		for {
 			rn, rerr := upConn.Read(buf)
 			if rn > 0 {
-				chunk := append([]byte(nil), buf[:rn]...)
-				if _, werr := clientConn.Write(chunk); werr != nil {
+				if _, werr := clientConn.Write(buf[:rn]); werr != nil {
 					return
 				}
-				decoder.FeedSC(chunk)
+				decoder.FeedSC(buf[:rn])
 			}
 			if rerr != nil {
 				return

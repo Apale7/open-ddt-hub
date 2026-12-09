@@ -13,9 +13,23 @@ var (
 	procCreatePopupMenu = modUser32.NewProc("CreatePopupMenu")
 	procAppendMenuW     = modUser32.NewProc("AppendMenuW")
 	procTrackPopupMenu  = modUser32.NewProc("TrackPopupMenu")
-	procDestroyMenu     = modUser32.NewProc("DestroyMenu")
-	procGetCursorPos    = modUser32.NewProc("GetCursorPos")
+	procDestroyMenu            = modUser32.NewProc("DestroyMenu")
+	procGetCursorPos           = modUser32.NewProc("GetCursorPos")
+	procRegisterWindowMessageW = modUser32.NewProc("RegisterWindowMessageW")
+
+	wmTaskbarCreatedMsg uint32
 )
+
+func initTaskbarCreatedMsg() {
+	if wmTaskbarCreatedMsg != 0 {
+		return
+	}
+	if name, err := syscall.UTF16PtrFromString("TaskbarCreated"); err == nil {
+		if id, _, _ := procRegisterWindowMessageW.Call(uintptr(unsafe.Pointer(name))); id != 0 {
+			wmTaskbarCreatedMsg = uint32(id)
+		}
+	}
+}
 
 const (
 	nimAdd    = 0x00000000
@@ -85,6 +99,14 @@ func (w *Window) ensureTrayIconOnUI() {
 	}
 }
 
+func (w *Window) readdTrayIconOnUI() {
+	if w == nil || w.mainHWND == 0 || w.closingMain {
+		return
+	}
+	w.trayAdded = false
+	w.ensureTrayIconOnUI()
+}
+
 func (w *Window) removeTrayIconOnUI() {
 	if w == nil || w.mainHWND == 0 || !w.trayAdded {
 		return
@@ -147,7 +169,7 @@ func (w *Window) restoreFromTrayOnUI() {
 		procShowWindow.Call(w.mainHWND, swRestore)
 	}
 	procSetForegroundWindow.Call(w.mainHWND)
-	w.removeTrayIconOnUI()
+	w.ensureTrayIconOnUI()
 	w.syncAnchorOnUI()
 }
 

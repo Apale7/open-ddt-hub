@@ -26,7 +26,7 @@ func (m *Manager) closeProBeforeWorkers() {}
 
 func (m *Manager) closeProAfterWorkers() {}
 
-func (m *Manager) fillProAppState(st *AppState) {}
+func (m *Manager) fillProAppState(_ *ProAppState, _ bool, _, _ int) {}
 
 func (m *Manager) checkLaunchAllowedPro() error {
 	return nil
@@ -86,6 +86,8 @@ func (m *Manager) syncEditionSessionContext() {}
 func (ms *managedSession) applyExtReportPro(rep worker.WorkerReport) bool { return false }
 
 func (m *Manager) notifyExtPro() {}
+
+func (m *Manager) isExtObserverDemandedPro() bool { return false }
 
 func (m *Manager) prepareSevenRoadRechargeSessionPro(
 	_ context.Context,

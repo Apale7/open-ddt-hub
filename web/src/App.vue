@@ -3186,7 +3186,7 @@ function stageDotClass(s: SessionView): string {
               liveCapture?.last_error
                 ? 'bg-rose-500'
                 : liveCapture?.running
-                  ? 'bg-emerald-500 animate-pulse'
+                  ? 'bg-emerald-500 ring-2 ring-emerald-500/30'
                   : 'bg-sky-500'
             "
           />
@@ -4079,7 +4079,7 @@ function stageDotClass(s: SessionView): string {
             <Icon name="video" :size="13" />
             <span
               class="absolute top-1 right-1.5 w-[5px] h-[5px] rounded-full"
-              :class="liveCapture?.last_error ? 'bg-rose-500' : liveCapture?.running ? 'bg-emerald-500 animate-pulse' : 'bg-sky-500'"
+              :class="liveCapture?.last_error ? 'bg-rose-500' : liveCapture?.running ? 'bg-emerald-500' : 'bg-sky-500'"
             />
           </button>
 
@@ -4901,7 +4901,7 @@ function stageDotClass(s: SessionView): string {
               liveCapture?.last_error
                 ? 'bg-rose-500'
                 : liveCapture?.running
-                  ? 'bg-emerald-500 animate-pulse'
+                  ? 'bg-emerald-500 ring-2 ring-emerald-500/30'
                   : liveCapture?.canvas_ready
                     ? 'bg-sky-500'
                     : 'bg-amber-500'

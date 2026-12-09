@@ -1,7 +1,6 @@
 package protocol
 
 import (
-	"encoding/base64"
 	"sort"
 	"strconv"
 	"strings"
@@ -322,11 +321,8 @@ func (t *LabyrinthTracker) applyTCPPacketLocked(pkt TCPPacket, now time.Time) bo
 		pkt.Code != ddtCodeLabyrinth {
 		return false
 	}
-	if pkt.PayloadB64 == "" {
-		return false
-	}
-	raw, err := base64.StdEncoding.DecodeString(pkt.PayloadB64)
-	if err != nil || len(raw) == 0 {
+	raw, ok := pkt.PayloadBytes()
+	if !ok {
 		return false
 	}
 

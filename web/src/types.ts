@@ -56,6 +56,7 @@ export interface AccountView {
 }
 
 export type FlashQuality = 'low' | 'medium' | 'high' | 'best'
+export type LoadingAccelMode = 'standard' | 'fast' | 'turbo'
 export type BackgroundSyncMode = 'off' | 'smart' | 'always'
 export type SpeedScope = 'all' | 'active'
 export type PowerTableMode = 'dock' | 'float'
@@ -69,6 +70,7 @@ export type CloseAction = 'ask' | 'tray' | 'exit'
 export interface Preferences extends EditionPreferencesFields {
   flash_quality: FlashQuality
   flash_ocx_path?: string
+  loading_accel_mode?: LoadingAccelMode
   background_sync_mode: BackgroundSyncMode
   background_capture: boolean
   live_capture_enabled: boolean

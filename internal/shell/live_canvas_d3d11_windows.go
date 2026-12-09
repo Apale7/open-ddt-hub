@@ -384,6 +384,15 @@ type d3d11CanvasRenderer struct {
 	cursorHotX  int
 	cursorHotY  int
 	cursorReady bool
+
+	// Cached system cursor metrics & reusable scratch structs (0 heap allocations per RenderAndPresent).
+	sysCursorW int
+	sysCursorH int
+	vp         d3d11Viewport
+	clearCol   [4]float32
+	quadCB     d3d11QuadCB
+	tmpSRV     uintptr
+	nullSRV    uintptr
 }
 
 func newD3D11CanvasRenderer(d3dDevice, d3dCtx, hwnd uintptr, initW, initH int, compatCapture bool) (*d3d11CanvasRenderer, error) {
@@ -718,7 +727,7 @@ func (r *d3d11CanvasRenderer) UpdateGameTexture(srcTex uintptr, texW, texH uint3
 		r.gameTexW = texW
 		r.gameTexH = texH
 	}
-	wgcComCall(r.d3dCtx, 47, r.gameTex, srcTex) // ID3D11DeviceContext::CopyResource (VRAM -> VRAM async)
+	wgcComCall2(r.d3dCtx, 47, r.gameTex, srcTex) // ID3D11DeviceContext::CopyResource (VRAM -> VRAM async)
 	if contentW <= 0 || contentW > int(texW) {
 		contentW = int(texW)
 	}
@@ -796,14 +805,20 @@ func (r *d3d11CanvasRenderer) ensureCursorTexture(hCursor uintptr, scale float64
 	} else if scale > 2.0 {
 		scale = 2.0
 	}
-	baseW, _, _ := procGetSystemMetricsLC.Call(smCxCursorMetric)
-	baseH, _, _ := procGetSystemMetricsLC.Call(smCyCursorMetric)
-	if baseW == 0 {
-		baseW = 32
+	if r.sysCursorW <= 0 || r.sysCursorH <= 0 {
+		baseW, _, _ := procGetSystemMetricsLC.Call(smCxCursorMetric)
+		baseH, _, _ := procGetSystemMetricsLC.Call(smCyCursorMetric)
+		if baseW == 0 {
+			baseW = 32
+		}
+		if baseH == 0 {
+			baseH = 32
+		}
+		r.sysCursorW = int(baseW)
+		r.sysCursorH = int(baseH)
 	}
-	if baseH == 0 {
-		baseH = 32
-	}
+	baseW := r.sysCursorW
+	baseH := r.sysCursorH
 	drawW = int(float64(baseW)*scale + 0.5)
 	drawH = int(float64(baseH)*scale + 0.5)
 	if drawW < 20 {
@@ -849,20 +864,20 @@ func (r *d3d11CanvasRenderer) drawQuad(srv uintptr, ps uintptr, blendState uintp
 	}
 	invW := 2.0 / float32(canvasW)
 	invH := 2.0 / float32(canvasH)
-	cb := d3d11QuadCB{
-		DstRect: [4]float32{
-			-1.0 + dstL*invW,
-			1.0 - dstT*invH,
-			(dstR - dstL) * invW,
-			-(dstB - dstT) * invH,
-		},
-		SrcRect: [4]float32{srcU0, srcV0, srcUW, srcVH},
-	}
-	wgcComCall(r.d3dCtx, 48, r.cbQuad, 0, 0, uintptr(unsafe.Pointer(&cb)), 0, 0) // UpdateSubresource
-	wgcComCall(r.d3dCtx, 35, blendState, 0, 0xFFFFFFFF)                          // OMSetBlendState
-	wgcComCall(r.d3dCtx, 9, ps, 0, 0)                                            // PSSetShader
-	wgcComCall(r.d3dCtx, 8, 0, 1, uintptr(unsafe.Pointer(&srv)))                 // PSSetShaderResources
-	wgcComCall(r.d3dCtx, 13, 4, 0)                                               // Draw(4, 0)
+	r.quadCB.DstRect[0] = -1.0 + dstL*invW
+	r.quadCB.DstRect[1] = 1.0 - dstT*invH
+	r.quadCB.DstRect[2] = (dstR - dstL) * invW
+	r.quadCB.DstRect[3] = -(dstB - dstT) * invH
+	r.quadCB.SrcRect[0] = srcU0
+	r.quadCB.SrcRect[1] = srcV0
+	r.quadCB.SrcRect[2] = srcUW
+	r.quadCB.SrcRect[3] = srcVH
+	r.tmpSRV = srv
+	wgcComCall6(r.d3dCtx, 48, r.cbQuad, 0, 0, uintptr(unsafe.Pointer(&r.quadCB)), 0, 0) // UpdateSubresource
+	wgcComCall3(r.d3dCtx, 35, blendState, 0, 0xFFFFFFFF)                               // OMSetBlendState
+	wgcComCall3(r.d3dCtx, 9, ps, 0, 0)                                                 // PSSetShader
+	wgcComCall3(r.d3dCtx, 8, 0, 1, uintptr(unsafe.Pointer(&r.tmpSRV)))                 // PSSetShaderResources
+	wgcComCall2(r.d3dCtx, 13, 4, 0)                                                    // Draw(4, 0)
 }
 
 func (r *d3d11CanvasRenderer) RenderAndPresent(
@@ -883,30 +898,39 @@ func (r *d3d11CanvasRenderer) RenderAndPresent(
 		return errors.New("missing SwapChain RTV")
 	}
 
-	vp := d3d11Viewport{
+	r.vp = d3d11Viewport{
 		Width:    float32(canvasW),
 		Height:   float32(canvasH),
 		MinDepth: 0,
 		MaxDepth: 1,
 	}
-	clearCol := [4]float32{18.0 / 255.0, 18.0 / 255.0, 20.0 / 255.0, 1.0} // #121214
-	wgcComCall(r.d3dCtx, 33, 1, uintptr(unsafe.Pointer(&r.rtv)), 0)           // OMSetRenderTargets
-	wgcComCall(r.d3dCtx, 44, 1, uintptr(unsafe.Pointer(&vp)))                 // RSSetViewports
-	wgcComCall(r.d3dCtx, 50, r.rtv, uintptr(unsafe.Pointer(&clearCol[0])))    // ClearRenderTargetView
-	wgcComCall(r.d3dCtx, 17, 0)                                               // IASetInputLayout(NULL)
-	wgcComCall(r.d3dCtx, 24, d3d11PrimitiveTriStrip)                          // IASetPrimitiveTopology
-	wgcComCall(r.d3dCtx, 43, r.rasterizer)                                    // RSSetState
-	wgcComCall(r.d3dCtx, 11, r.vs, 0, 0)                                      // VSSetShader
-	wgcComCall(r.d3dCtx, 7, 0, 1, uintptr(unsafe.Pointer(&r.cbQuad)))         // VSSetConstantBuffers
-	wgcComCall(r.d3dCtx, 10, 0, 1, uintptr(unsafe.Pointer(&r.sampler)))       // PSSetSamplers
+	hasGame := r.hasGameFrame && r.gameSRV != 0 && r.gameTexW > 0 && r.gameTexH > 0
+	var gw, gh int
+	var gl, gt, gr, gb float32
+	fullCoverOpaque := false
+	if hasGame {
+		gw, gh = fitExact5x3(canvasW, canvasH)
+		gl = float32((canvasW - gw) / 2)
+		gt = float32((canvasH - gh) / 2)
+		gr = gl + float32(gw)
+		gb = gt + float32(gh)
+		fullCoverOpaque = (gw == canvasW && gh == canvasH)
+	}
 
-	if r.hasGameFrame && r.gameSRV != 0 && r.gameTexW > 0 && r.gameTexH > 0 {
-		gw, gh := fitExact5x3(canvasW, canvasH)
-		gl := float32((canvasW - gw) / 2)
-		gt := float32((canvasH - gh) / 2)
-		gr := gl + float32(gw)
-		gb := gt + float32(gh)
+	wgcComCall3(r.d3dCtx, 33, 1, uintptr(unsafe.Pointer(&r.rtv)), 0) // OMSetRenderTargets
+	wgcComCall2(r.d3dCtx, 44, 1, uintptr(unsafe.Pointer(&r.vp)))     // RSSetViewports
+	if !fullCoverOpaque {
+		r.clearCol = [4]float32{18.0 / 255.0, 18.0 / 255.0, 20.0 / 255.0, 1.0} // #121214
+		wgcComCall2(r.d3dCtx, 50, r.rtv, uintptr(unsafe.Pointer(&r.clearCol[0]))) // ClearRenderTargetView
+	}
+	wgcComCall1(r.d3dCtx, 17, 0)                                          // IASetInputLayout(NULL)
+	wgcComCall1(r.d3dCtx, 24, d3d11PrimitiveTriStrip)                     // IASetPrimitiveTopology
+	wgcComCall1(r.d3dCtx, 43, r.rasterizer)                               // RSSetState
+	wgcComCall3(r.d3dCtx, 11, r.vs, 0, 0)                                 // VSSetShader
+	wgcComCall3(r.d3dCtx, 7, 0, 1, uintptr(unsafe.Pointer(&r.cbQuad)))    // VSSetConstantBuffers
+	wgcComCall3(r.d3dCtx, 10, 0, 1, uintptr(unsafe.Pointer(&r.sampler)))  // PSSetSamplers
 
+	if hasGame {
 		uScale := float32(r.gameContentW) / float32(r.gameTexW)
 		vScale := float32(r.gameContentH) / float32(r.gameTexH)
 		if uScale <= 0 || uScale > 1 {
@@ -947,10 +971,10 @@ func (r *d3d11CanvasRenderer) RenderAndPresent(
 		}
 	}
 
-	var nullSRV uintptr
-	wgcComCall(r.d3dCtx, 8, 0, 1, uintptr(unsafe.Pointer(&nullSRV))) // Unbind SRV cleanly
+	r.nullSRV = 0
+	wgcComCall3(r.d3dCtx, 8, 0, 1, uintptr(unsafe.Pointer(&r.nullSRV))) // Unbind SRV cleanly
 
-	hr := wgcComCall(r.swapChain, 8, 0, 0) // IDXGISwapChain::Present(0, 0)
+	hr := wgcComCall2(r.swapChain, 8, 0, 0) // IDXGISwapChain::Present(0, 0)
 	if !wgcHRSucceeded(hr) {
 		return fmt.Errorf("IDXGISwapChain::Present failed: 0x%08X", uint32(hr))
 	}

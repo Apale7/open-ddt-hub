@@ -3,6 +3,7 @@ package protocol
 import (
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"sync"
 	"time"
@@ -32,7 +33,55 @@ type TCPPacket struct {
 	Extend2    uint32    `json:"extend2"`
 	ChecksumOK bool      `json:"checksum_ok"`
 	PayloadB64 string    `json:"payload_b64,omitempty"` // base64 decoded payload (redacted on C->S LOGIN 0x0001)
+	PayloadRaw []byte    `json:"-"`                     // zero-copy raw payload bytes for in-process trackers
 	Timestamp  time.Time `json:"timestamp"`
+}
+
+// HasPayload reports whether this packet carries non-empty payload bytes (raw or base64).
+func (p TCPPacket) HasPayload() bool {
+	return len(p.PayloadRaw) > 0 || p.PayloadB64 != ""
+}
+
+// PayloadBytes returns the raw packet payload without base64 decoding when PayloadRaw is populated,
+// falling back to decoding PayloadB64 for JSON-deserialized or unit-test packets.
+func (p TCPPacket) PayloadBytes() ([]byte, bool) {
+	if len(p.PayloadRaw) > 0 {
+		return p.PayloadRaw, true
+	}
+	if p.PayloadB64 == "" {
+		return nil, false
+	}
+	raw, err := base64.StdEncoding.DecodeString(p.PayloadB64)
+	if err != nil || len(raw) == 0 {
+		return nil, false
+	}
+	return raw, true
+}
+
+// MarshalJSON lazily populates payload_b64 from PayloadRaw when streaming packets as JSON (e.g. raw-stream SSE),
+// keeping the live TCP hot path free of unnecessary base64 encoding.
+func (p TCPPacket) MarshalJSON() ([]byte, error) {
+	type tcpPacketJSON TCPPacket
+	out := tcpPacketJSON(p)
+	if out.PayloadB64 == "" && len(out.PayloadRaw) > 0 {
+		out.PayloadB64 = base64.StdEncoding.EncodeToString(out.PayloadRaw)
+	}
+	return json.Marshal(out)
+}
+
+var precomputedDDTCodeHex = func() [1024]string {
+	var tbl [1024]string
+	for i := range tbl {
+		tbl[i] = fmt.Sprintf("0x%04X", i)
+	}
+	return tbl
+}()
+
+func formatDDTCodeHex(code uint16) string {
+	if int(code) < len(precomputedDDTCodeHex) {
+		return precomputedDDTCodeHex[code]
+	}
+	return fmt.Sprintf("0x%04X", code)
 }
 
 // CalcDDTChecksum computes the classic 7road GSPacketIn checksum: (0x77 + sum(plain[6:])) & 0x7F7F.
@@ -47,18 +96,26 @@ func CalcDDTChecksum(plainPkt []byte) uint16 {
 	return uint16(sum & 0x7F7F)
 }
 
+// decryptClassicRollInto decrypts enc into dst (len(dst) >= len(enc)) and mutates key in-place.
+func decryptClassicRollInto(dst, enc []byte, key *[8]byte) {
+	if len(enc) == 0 {
+		return
+	}
+	dst[0] = enc[0] ^ key[0]
+	for i := 1; i < len(enc); i++ {
+		prev := enc[i-1]
+		slot := i & 7
+		k := (key[slot] + prev) ^ byte(i)
+		key[slot] = k
+		dst[i] = (enc[i] - prev) ^ k
+	}
+}
+
 // DecryptClassicRoll decrypts a single Classic DDTank packet using the 8-byte rolling cipher
 // and mutates key in-place for the next packet.
 func DecryptClassicRoll(enc []byte, key *[8]byte) []byte {
 	out := make([]byte, len(enc))
-	for i := 0; i < len(enc); i++ {
-		if i > 0 {
-			key[i%8] = (key[i%8] + enc[i-1]) ^ byte(i)
-			out[i] = (enc[i] - enc[i-1]) ^ key[i%8]
-		} else {
-			out[0] = enc[0] ^ key[0]
-		}
-	}
+	decryptClassicRollInto(out, enc, key)
 	return out
 }
 
@@ -120,6 +177,26 @@ type ClassicTCPDecoder struct {
 
 	scDesynced bool
 	csDesynced bool
+	skipBase64 bool
+}
+
+// SetSkipBase64 disables eager base64 string encoding on decoded TCPPackets when in-process
+// trackers read PayloadRaw directly (TCPPacket.MarshalJSON still encodes payload_b64 lazily).
+func (d *ClassicTCPDecoder) SetSkipBase64(skip bool) {
+	d.mu.Lock()
+	d.skipBase64 = skip
+	d.mu.Unlock()
+}
+
+func compactStreamBuf(buf []byte, consumed int) []byte {
+	rem := len(buf) - consumed
+	if rem <= 0 {
+		return buf[:0]
+	}
+	// Shift remaining partial packet bytes back to index 0 so the backing array is reused
+	// across the entire session instead of drifting and reallocating.
+	copy(buf, buf[consumed:])
+	return buf[:rem]
 }
 
 func NewClassicTCPDecoder(channel string, onPkt func(pkt TCPPacket), onKey func(channel string)) *ClassicTCPDecoder {
@@ -193,58 +270,67 @@ func (d *ClassicTCPDecoder) FeedSC(chunk []byte) {
 
 func (d *ClassicTCPDecoder) drainCSLocked() []TCPPacket {
 	var out []TCPPacket
-	for len(d.csBuf) >= DDTPacketHeaderSize {
+	off := 0
+	for len(d.csBuf)-off >= DDTPacketHeaderSize {
 		// Packet #1 (LOGIN) uses DefaultDDTKey; subsequent C->S packets wait until S->C #1 recovers sessionKey
 		if d.csLoginDone && !d.keyRecovered {
 			break
 		}
-		pkt, consumed, needMore, ok := decodeNextPacket("C->S", d.channel, d.csBuf, &d.csKey, !d.csLoginDone)
+		pkt, consumed, needMore, ok := decodeNextPacket("C->S", d.channel, d.csBuf[off:], &d.csKey, !d.csLoginDone, d.skipBase64)
 		if needMore {
 			break
 		}
 		if !ok {
 			d.csDesynced = true
 			d.csBuf = nil
-			break
+			return out
 		}
 		d.seq++
 		pkt.Seq = d.seq
-		d.csBuf = d.csBuf[consumed:]
+		off += consumed
 		if !d.csLoginDone {
 			d.csLoginDone = true
 		}
 		out = append(out, pkt)
+	}
+	if off > 0 {
+		d.csBuf = compactStreamBuf(d.csBuf, off)
 	}
 	return out
 }
 
 func (d *ClassicTCPDecoder) drainSCLocked() []TCPPacket {
 	var out []TCPPacket
-	for len(d.scBuf) >= DDTPacketHeaderSize {
-		pkt, consumed, needMore, ok := decodeNextPacket("S->C", d.channel, d.scBuf, &d.scKey, false)
+	off := 0
+	for len(d.scBuf)-off >= DDTPacketHeaderSize {
+		pkt, consumed, needMore, ok := decodeNextPacket("S->C", d.channel, d.scBuf[off:], &d.scKey, false, d.skipBase64)
 		if needMore {
 			break
 		}
 		if !ok {
 			d.scDesynced = true
 			d.scBuf = nil
-			break
+			return out
 		}
 		d.seq++
 		pkt.Seq = d.seq
-		d.scBuf = d.scBuf[consumed:]
+		off += consumed
 		out = append(out, pkt)
+	}
+	if off > 0 {
+		d.scBuf = compactStreamBuf(d.scBuf, off)
 	}
 	return out
 }
 
-func decodeNextPacket(dir, channel string, buf []byte, key *[8]byte, redactPayload bool) (pkt TCPPacket, consumed int, needMore bool, ok bool) {
+func decodeNextPacket(dir, channel string, buf []byte, key *[8]byte, redactPayload, skipBase64 bool) (pkt TCPPacket, consumed int, needMore bool, ok bool) {
 	if len(buf) < DDTPacketHeaderSize {
 		return pkt, 0, true, false
 	}
-	// Peek header with a copy of key first so partial reads never corrupt key state
+	// Peek header into stack array with a copy of key first so partial reads never allocate or corrupt key state
 	kPeek := *key
-	hdr := DecryptClassicRoll(buf[:DDTPacketHeaderSize], &kPeek)
+	var hdr [DDTPacketHeaderSize]byte
+	decryptClassicRollInto(hdr[:], buf[:DDTPacketHeaderSize], &kPeek)
 	magic := binary.BigEndian.Uint16(hdr[0:2])
 	if magic != DDTPacketMagic {
 		return pkt, 0, false, false
@@ -257,30 +343,36 @@ func decodeNextPacket(dir, channel string, buf []byte, key *[8]byte, redactPaylo
 		return pkt, 0, true, false
 	}
 
-	// Complete packet present: decrypt full packet advancing key in-place
-	plain := DecryptClassicRoll(buf[:pktLen], key)
+	// Complete packet present: decrypt full packet advancing key in-place with a single allocation
+	plain := make([]byte, pktLen)
+	decryptClassicRollInto(plain, buf[:pktLen], key)
 	wantCK := binary.BigEndian.Uint16(plain[4:6])
 	code := binary.BigEndian.Uint16(plain[6:8])
 	cid := binary.BigEndian.Uint32(plain[8:12])
 	ext1 := binary.BigEndian.Uint32(plain[12:16])
 	ext2 := binary.BigEndian.Uint32(plain[16:20])
 
+	var payloadRaw []byte
 	payloadB64 := ""
 	if !redactPayload && !(dir == "C->S" && code == DDTCodeLogin) && pktLen > DDTPacketHeaderSize {
-		payloadB64 = base64.StdEncoding.EncodeToString(plain[DDTPacketHeaderSize:pktLen])
+		payloadRaw = plain[DDTPacketHeaderSize:pktLen]
+		if !skipBase64 {
+			payloadB64 = base64.StdEncoding.EncodeToString(payloadRaw)
+		}
 	}
 
 	return TCPPacket{
 		Direction:  dir,
 		Channel:    channel,
 		Code:       code,
-		CodeHex:    fmt.Sprintf("0x%04X", code),
+		CodeHex:    formatDDTCodeHex(code),
 		Length:     uint16(pktLen),
 		ClientID:   cid,
 		Extend1:    ext1,
 		Extend2:    ext2,
 		ChecksumOK: CalcDDTChecksum(plain) == wantCK,
 		PayloadB64: payloadB64,
+		PayloadRaw: payloadRaw,
 		Timestamp:  time.Now(),
 	}, pktLen, false, true
 }

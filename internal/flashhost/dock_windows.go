@@ -5,7 +5,9 @@ package flashhost
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"unsafe"
 )
@@ -73,7 +75,37 @@ var (
 	procRedrawWindow               = modUser32.NewProc("RedrawWindow")
 	procTimeBeginPeriod            = modWinMM.NewProc("timeBeginPeriod")
 	procTimeEndPeriod              = modWinMM.NewProc("timeEndPeriod")
+
+	preloadOCXMu sync.Mutex
+	preloadedOCX = make(map[string]struct{})
 )
+
+// PreloadOCX asynchronously maps the Flash OCX PE image into the current worker process
+// via LoadLibraryW so its disk read, relocation, and DllMain overlap with network login.
+// Safe to call concurrently before flashhost.Start(); Start()'s LoadLibraryW then hits the
+// already-loaded module handle in <1ms.
+func PreloadOCX(ocxPath string) {
+	ocxPath = strings.TrimSpace(ocxPath)
+	if ocxPath == "" {
+		return
+	}
+	absOCX, err := filepath.Abs(ocxPath)
+	if err != nil {
+		return
+	}
+	key := strings.ToLower(absOCX)
+	preloadOCXMu.Lock()
+	if _, done := preloadedOCX[key]; done {
+		preloadOCXMu.Unlock()
+		return
+	}
+	preloadedOCX[key] = struct{}{}
+	preloadOCXMu.Unlock()
+
+	if p, err := syscall.UTF16PtrFromString(absOCX); err == nil {
+		_, _, _ = procLoadLibraryW.Call(uintptr(unsafe.Pointer(p)))
+	}
+}
 
 func isVKDownFH(vk uintptr) bool {
 	ks, _, _ := procGetKeyStateFH.Call(vk)
@@ -693,9 +725,10 @@ func (h *Host) ApplyDirectNativeRect(ownerHWND uintptr, screenX, screenY, width,
 		}
 
 		wasPaintHidden := h.paintHidden.Load()
-		// Re-enable Flash painting ONLY AFTER h.hwnd has reached final (width x height) & ShowAll
+		// Re-enable full-rate foreground Flash painting ONLY AFTER h.hwnd has reached final (width x height) & ShowAll
 		// (and while still DWM-cloaked on hidden->visible transitions).
 		h.SetPaintHidden(false)
+		h.SetBackgroundCapturePaintCap(false)
 
 		if sizeChanged || modeChanged || !wasVisible || wasHiddenOwned || wasParkedBg {
 			h.checkScaleGuardOnUI()
@@ -768,6 +801,7 @@ func (h *Host) HideOwned() {
 		)
 		h.scaleHealCloaked = false
 		h.setCloakedOnUI(false)
+		h.SetBackgroundCapturePaintCap(false)
 		if h.movieSettled.Load() {
 			h.SetPaintHidden(true)
 		}
@@ -819,6 +853,7 @@ func (h *Host) ParkCapturableBackground(ownerHWND uintptr, dockBehindOwner bool,
 		h.scaleHealCloaked = false
 		h.setCloakedOnUI(false)
 		h.SetPaintHidden(false)
+		h.SetBackgroundCapturePaintCap(true)
 		// Hand OS foreground cleanly back to mainHWND before stepping out of foreground so
 		// GetForegroundWindow() never drops to NULL when switching to a loading session.
 		if ownerHWND != 0 && isWindowVisible(ownerHWND) && !isWindowIconic(ownerHWND) {

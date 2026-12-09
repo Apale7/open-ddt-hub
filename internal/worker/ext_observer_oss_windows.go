@@ -14,5 +14,6 @@ func startWorkerExtObserver(_ *protocol.ClassicBridge, _ string, _ func(WorkerRe
 
 func (o *workerExtObserver) OnlineReport() ProWorkerReport { return ProWorkerReport{} }
 func (o *workerExtObserver) URL() string                   { return "" }
-func (o *workerExtObserver) Close()                     {}
+func (o *workerExtObserver) Close()                         {}
+func (o *workerExtObserver) SetActive(_ bool)               {}
 func (o *workerExtObserver) Observe(_ protocol.StreamEvent) {}

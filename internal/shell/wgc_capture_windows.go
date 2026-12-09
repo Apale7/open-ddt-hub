@@ -30,6 +30,7 @@ var (
 	procCreateDirect3D11DeviceFromDXGIDevice = modD3D11.NewProc("CreateDirect3D11DeviceFromDXGIDevice")
 	procRtlGetVersion                        = modNtdll.NewProc("RtlGetVersion")
 	procIsWindowWGC                          = modUser32.NewProc("IsWindow")
+	procDwmGetWindowAttributeWGC             = modDwmapi.NewProc("DwmGetWindowAttribute")
 	procGetProcessHeapWGC                    = modKernel32.NewProc("GetProcessHeap")
 	procHeapAllocWGC                         = modKernel32.NewProc("HeapAlloc")
 	procHeapFreeWGC                          = modKernel32.NewProc("HeapFree")
@@ -47,6 +48,7 @@ var (
 	iidIUnknownWGC                        = comGUID{0x00000000, 0x0000, 0x0000, [8]byte{0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}}
 	iidIAgileObjectWGC                    = comGUID{0x94EA2B94, 0xE9CC, 0x49E0, [8]byte{0xC0, 0xFF, 0xEE, 0x64, 0xCA, 0x8F, 0x5B, 0x90}}
 	iidIDXGIDevice                        = comGUID{0x54EC77FA, 0x1377, 0x44E6, [8]byte{0x8C, 0x32, 0x88, 0xFD, 0x5F, 0x44, 0xC8, 0x4C}}
+	iidIDXGIDevice1                       = comGUID{0x77DB970F, 0x6276, 0x48BA, [8]byte{0xBA, 0x28, 0x07, 0x01, 0x43, 0xB4, 0x39, 0x2C}}
 	iidID3D10Multithread                  = comGUID{0x9B7E4E00, 0x342C, 0x4106, [8]byte{0xA1, 0x9F, 0x4F, 0x27, 0x04, 0xF6, 0x89, 0xF0}}
 	iidID3D11Texture2D                    = comGUID{0x6F15AAF2, 0xD208, 0x4E89, [8]byte{0x9A, 0xB4, 0x48, 0x95, 0x35, 0xD3, 0x4F, 0x9C}}
 	iidIDirect3DDevice                    = comGUID{0xA37624AB, 0x8D5F, 0x4650, [8]byte{0x9D, 0x3E, 0x9E, 0xAE, 0x3D, 0x9B, 0xC6, 0x70}}
@@ -69,6 +71,9 @@ const (
 	ePointerHR          = 0x80004003
 	eNoInterfaceHR      = 0x80004002
 	heapZeroMemoryWGC   = 0x00000008
+	wsChildWGC          = 0x40000000
+	gaRootWGC           = 2
+	dwmwaCloakedWGC     = 14
 
 	d3dDriverTypeHardware   = 1
 	d3dDriverTypeWarp       = 5
@@ -188,6 +193,54 @@ func wgcComCall(obj uintptr, slot int, args ...uintptr) uintptr {
 	dyn = append(dyn, obj)
 	dyn = append(dyn, args...)
 	r, _, _ := syscall.SyscallN(fn, dyn...)
+	return r
+}
+
+func wgcVtblFn(obj uintptr, slot int) uintptr {
+	if obj == 0 {
+		return 0
+	}
+	vtbl := *(*uintptr)(wgcNativePtr(obj))
+	if vtbl == 0 {
+		return 0
+	}
+	return *(*uintptr)(unsafe.Add(wgcNativePtr(vtbl), uintptr(slot)*unsafe.Sizeof(uintptr(0))))
+}
+
+// Fixed-arity zero-allocation COM call helpers for hot-path D3D11 per-frame calls.
+func wgcComCall1(obj uintptr, slot int, a0 uintptr) uintptr {
+	fn := wgcVtblFn(obj, slot)
+	if fn == 0 {
+		return ePointerHR
+	}
+	r, _, _ := syscall.SyscallN(fn, obj, a0)
+	return r
+}
+
+func wgcComCall2(obj uintptr, slot int, a0, a1 uintptr) uintptr {
+	fn := wgcVtblFn(obj, slot)
+	if fn == 0 {
+		return ePointerHR
+	}
+	r, _, _ := syscall.SyscallN(fn, obj, a0, a1)
+	return r
+}
+
+func wgcComCall3(obj uintptr, slot int, a0, a1, a2 uintptr) uintptr {
+	fn := wgcVtblFn(obj, slot)
+	if fn == 0 {
+		return ePointerHR
+	}
+	r, _, _ := syscall.SyscallN(fn, obj, a0, a1, a2)
+	return r
+}
+
+func wgcComCall6(obj uintptr, slot int, a0, a1, a2, a3, a4, a5 uintptr) uintptr {
+	fn := wgcVtblFn(obj, slot)
+	if fn == 0 {
+		return ePointerHR
+	}
+	r, _, _ := syscall.SyscallN(fn, obj, a0, a1, a2, a3, a4, a5)
 	return r
 }
 
@@ -630,6 +683,14 @@ func (e *wgcEngine) initDeviceAndFactories(preferWarp bool) error {
 	}
 	defer wgcRelease(dxgiDev)
 
+	// Cap DXGI maximum queued frame latency to 1 so live-canvas never backlogs multiple frames
+	// ahead of DWM and external broadcast compositors (Douyin Live Companion / OBS) on mid-range GPUs.
+	var dxgiDev1 uintptr
+	if wgcHRSucceeded(wgcComCall(e.d3dDevice, 0, uintptr(unsafe.Pointer(&iidIDXGIDevice1)), uintptr(unsafe.Pointer(&dxgiDev1)))) && dxgiDev1 != 0 {
+		wgcComCall1(dxgiDev1, 12, 1) // IDXGIDevice1::SetMaximumFrameLatency(1)
+		wgcRelease(dxgiDev1)
+	}
+
 	var inspectableDev uintptr
 	hr, _, _ = procCreateDirect3D11DeviceFromDXGIDevice.Call(dxgiDev, uintptr(unsafe.Pointer(&inspectableDev)))
 	if !wgcHRSucceeded(hr) || inspectableDev == 0 {
@@ -735,70 +796,120 @@ func (e *wgcEngine) Close() {
 	}
 }
 
+func shouldPreStripWGCWindowStyles(build uint32) bool {
+	// Windows 10 (Builds 18362-19045, notably 1903/1909/2004 Build 19041) rejects WS_EX_TOOLWINDOW,
+	// WS_EX_NOACTIVATE, and owned popups inside CreateForWindow — and Build 19041's GraphicsCapture.dll
+	// throws an uncaught C++ winrt::hresult_error (0xE06D7363) across the COM ABI boundary on rejection.
+	// Windows 11 (Build 22000+) natively accepts tool/owned popups without temporary style stripping.
+	return build == 0 || build < 22000
+}
+
+func getWindowOwnerForWGC(hwnd uintptr) uintptr {
+	if hwnd == 0 {
+		return 0
+	}
+	if owner, _, _ := procGetWindowShell.Call(hwnd, gwOwnerShell); owner != 0 {
+		return owner
+	}
+	style, _, _ := procGetWindowLongPtrShell.Call(hwnd, gwlStyle)
+	if (style & wsChildWGC) == 0 {
+		if owner, _, _ := procGetWindowLongPtrShell.Call(hwnd, gwlpHwndParentShell); owner != 0 {
+			return owner
+		}
+	}
+	return 0
+}
+
 func (e *wgcEngine) createItemForWindow(hwnd uintptr) (uintptr, uintptr) {
+	return e.createItemForWindowWithBuild(hwnd, getWindowsBuildNumber())
+}
+
+func (e *wgcEngine) createItemForWindowWithBuild(hwnd uintptr, build uint32) (uintptr, uintptr) {
 	if !isHWNDUsableForWGC(hwnd) {
 		return 0, eInvalidArgHR
 	}
-	var item uintptr
-	hr := wgcComCall(
-		e.itemInterop,
-		3, // IGraphicsCaptureItemInterop::CreateForWindow
-		hwnd,
-		uintptr(unsafe.Pointer(&iidIGraphicsCaptureItem)),
-		uintptr(unsafe.Pointer(&item)),
-	)
-	if wgcHRSucceeded(hr) && item != 0 {
-		return item, hr
-	}
-	if uint32(hr) != eInvalidArgHR {
-		return 0, hr
-	}
-
-	// Older Windows 10 builds reject WS_EX_TOOLWINDOW (and occasionally owned popups) inside CreateForWindow
-	// with E_INVALIDARG (0x80070057). Validation occurs only at CreateForWindow invocation time, so temporarily
-	// stripping the flag for that single call and restoring immediately keeps taskbar & Z-order untouched.
 	origEx, _, _ := procGetWindowLongPtrShell.Call(hwnd, gwlExStyle)
-	origOwner, _, _ := procGetWindowLongPtrShell.Call(hwnd, gwlpHwndParentShell)
-	hadTool := (origEx & wsExToolWindowShell) != 0
-	if !hadTool && origOwner == 0 {
-		return 0, hr
+	origOwner := getWindowOwnerForWGC(hwnd)
+
+	const stripExMask = uintptr(wsExToolWindowShell | wsExNoActivateShell)
+	hasRestrictiveEx := (origEx & stripExMask) != 0
+	hasOwner := origOwner != 0
+
+	invokeCreate := func(phase string) (uintptr, uintptr, bool) {
+		var item uintptr
+		hr, caughtCXX, p0, _ := wgcComCallGuarded4(
+			e.itemInterop,
+			3, // IGraphicsCaptureItemInterop::CreateForWindow
+			hwnd,
+			uintptr(unsafe.Pointer(&iidIGraphicsCaptureItem)),
+			uintptr(unsafe.Pointer(&item)),
+		)
+		if caughtCXX {
+			log.Printf("[live-capture] WGC CreateForWindow(0x%X, phase=%s, build=%d, ex=0x%X, owner=0x%X) recovered from uncaught C++ exception 0xE06D7363 (p0=0x%X)",
+				hwnd, phase, build, origEx, origOwner, p0)
+			return 0, eInvalidArgHR, true
+		}
+		return item, hr, false
 	}
 
-	clearedTool := false
-	clearedOwner := false
+	// Fast path on Windows 11 (Build 22000+) or unowned non-tool windows on Windows 10:
+	// avoid cross-process SetWindowLongPtrW unless CreateForWindow rejects the raw styles.
+	preStrip := shouldPreStripWGCWindowStyles(build) && (hasRestrictiveEx || hasOwner)
+	var hr uintptr
+	var caughtCXX bool
+	if !preStrip {
+		var item uintptr
+		item, hr, caughtCXX = invokeCreate("direct")
+		if wgcHRSucceeded(hr) && item != 0 {
+			return item, hr
+		}
+		if !caughtCXX && uint32(hr) != eInvalidArgHR {
+			return 0, hr
+		}
+	}
+
+	// Windows 10 builds validate Alt+Tab / top-level eligibility at CreateForWindow invocation time,
+	// rejecting WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE, and owned popups. Strip all restrictive flags
+	// atomically BEFORE invoking CreateForWindow and restore unconditionally in defer so taskbar
+	// visibility and Z-order stay untouched.
+	restoredOwner := false
+	restoredEx := false
 	defer func() {
-		if clearedOwner {
+		if restoredOwner {
 			procSetWindowLongPtrShell.Call(hwnd, gwlpHwndParentShell, origOwner)
 		}
-		if clearedTool {
+		if restoredEx {
 			procSetWindowLongPtrShell.Call(hwnd, gwlExStyle, origEx)
 		}
 	}()
 
-	if hadTool {
-		procSetWindowLongPtrShell.Call(hwnd, gwlExStyle, origEx&^wsExToolWindowShell)
-		clearedTool = true
-		hr = wgcComCall(
-			e.itemInterop,
-			3,
-			hwnd,
-			uintptr(unsafe.Pointer(&iidIGraphicsCaptureItem)),
-			uintptr(unsafe.Pointer(&item)),
-		)
+	strippedEx := origEx &^ stripExMask
+	if hasRestrictiveEx {
+		procSetWindowLongPtrShell.Call(hwnd, gwlExStyle, strippedEx)
+		restoredEx = true
+	}
+	if hasOwner {
+		procSetWindowLongPtrShell.Call(hwnd, gwlpHwndParentShell, 0)
+		restoredOwner = true
+	}
+
+	if restoredEx || restoredOwner {
+		var item uintptr
+		item, hr, caughtCXX = invokeCreate("stripped")
 		if wgcHRSucceeded(hr) && item != 0 {
 			return item, hr
 		}
+		if !caughtCXX && uint32(hr) != eInvalidArgHR {
+			return 0, hr
+		}
 	}
-	if origOwner != 0 && uint32(hr) == eInvalidArgHR {
-		procSetWindowLongPtrShell.Call(hwnd, gwlpHwndParentShell, 0)
-		clearedOwner = true
-		hr = wgcComCall(
-			e.itemInterop,
-			3,
-			hwnd,
-			uintptr(unsafe.Pointer(&iidIGraphicsCaptureItem)),
-			uintptr(unsafe.Pointer(&item)),
-		)
+
+	// Secondary fallback for older Windows 10 builds requiring WS_EX_APPWINDOW on frameless WS_POPUP windows.
+	if (strippedEx & wsExAppWindowLC) == 0 {
+		procSetWindowLongPtrShell.Call(hwnd, gwlExStyle, strippedEx|wsExAppWindowLC)
+		restoredEx = true
+		var item uintptr
+		item, hr, _ = invokeCreate("appwindow")
 		if wgcHRSucceeded(hr) && item != 0 {
 			return item, hr
 		}
@@ -939,7 +1050,7 @@ func (e *wgcEngine) startMonitorForTest(hMon uintptr) error {
 		return errors.New("empty monitor handle")
 	}
 	var item uintptr
-	hr := wgcComCall(
+	hr, _, _, _ := wgcComCallGuarded4(
 		e.itemInterop,
 		4, // IGraphicsCaptureItemInterop::CreateForMonitor
 		hMon,
@@ -1076,6 +1187,15 @@ type liveCanvasRenderSnapshot struct {
 	PVP           gpuOverlayFrame
 }
 
+func isWindowCloakedForWGC(hwnd uintptr) bool {
+	if hwnd == 0 || procDwmGetWindowAttributeWGC.Find() != nil {
+		return false
+	}
+	var cloaked uint32
+	hr, _, _ := procDwmGetWindowAttributeWGC.Call(hwnd, dwmwaCloakedWGC, uintptr(unsafe.Pointer(&cloaked)), unsafe.Sizeof(cloaked))
+	return wgcHRSucceeded(hr) && cloaked != 0
+}
+
 func isHWNDUsableForWGC(hwnd uintptr) bool {
 	if hwnd == 0 {
 		return false
@@ -1089,6 +1209,16 @@ func isHWNDUsableForWGC(hwnd uintptr) bool {
 	if ic, _, _ := procIsIconic.Call(hwnd); ic != 0 {
 		return false
 	}
+	style, _, _ := procGetWindowLongPtrShell.Call(hwnd, gwlStyle)
+	if (style & wsChildWGC) != 0 {
+		return false
+	}
+	if root, _, _ := procGetAncestor.Call(hwnd, gaRootWGC); root != 0 && root != hwnd {
+		return false
+	}
+	if isWindowCloakedForWGC(hwnd) {
+		return false
+	}
 	var rc rect
 	procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&rc)))
 	return (rc.Right-rc.Left) > 8 && (rc.Bottom-rc.Top) > 8
@@ -1097,12 +1227,109 @@ func isHWNDUsableForWGC(hwnd uintptr) bool {
 // liveGPUCanvasController runs WGC hardware capture + D3D11 SwapChain presentation strictly on one
 // isolated MTA OS thread inside --live-canvas. Rendering is driven by WGC FrameArrived events and
 // UI-side cursor/overlay/resize wakeups (zero rendering when static, zero CPU readback, zero GDI fallback).
+const (
+	liveCanvasFlipMinPresentInterval   = 16 * time.Millisecond // ~60Hz max Present rate in Flip-model (coalesces simultaneous WGC + cursor ticks)
+	liveCanvasCompatMinPresentInterval = 33 * time.Millisecond // ~30Hz max Present rate in Compat BitBlt DISCARD mode (above native 25fps, avoids DWM copy flood)
+)
+
+// liveCanvasPerfStats reports lightweight live-canvas GPU presentation pacing metrics.
+type liveCanvasPerfStats struct {
+	PresentCount   uint64  `json:"present_count"`
+	WGCFrameCount  uint64  `json:"wgc_frame_count"`
+	CoalescedCount uint64  `json:"coalesced_count"`
+	AvgPresentUs   uint32  `json:"avg_present_us"`
+	MaxPresentUs   uint32  `json:"max_present_us"`
+	PresentFPS     float64 `json:"present_fps"`
+}
+
+// livePresentPacer coalesces concurrent WGC frame arrivals and cursor/overlay redraws into
+// a bounded SwapChain Present cadence so live-canvas never floods DWM or stalls on flip-queue backpressure.
+type livePresentPacer struct {
+	lastPresentAt  time.Time
+	windowStart    time.Time
+	windowPresents uint32
+	presentFPSx10  uint32
+
+	presentCount   uint64
+	wgcFrameCount  uint64
+	coalescedCount uint64
+	presentUsTotal uint64
+	presentUsMax   uint32
+}
+
+func livePresentMinInterval(compat bool) time.Duration {
+	if compat {
+		return liveCanvasCompatMinPresentInterval
+	}
+	return liveCanvasFlipMinPresentInterval
+}
+
+// ShouldPresentNow reports whether a Present may execute immediately at now, or returns the
+// remaining wait duration before a trailing-edge coalesced Present should fire.
+func (p *livePresentPacer) ShouldPresentNow(now time.Time, compat bool) (ready bool, wait time.Duration) {
+	if p.lastPresentAt.IsZero() {
+		return true, 0
+	}
+	minItv := livePresentMinInterval(compat)
+	elapsed := now.Sub(p.lastPresentAt)
+	if elapsed >= minItv {
+		return true, 0
+	}
+	return false, minItv - elapsed
+}
+
+func (p *livePresentPacer) RecordWGCFrame() {
+	p.wgcFrameCount++
+}
+
+func (p *livePresentPacer) RecordCoalesced() {
+	p.coalescedCount++
+}
+
+func (p *livePresentPacer) RecordPresent(now time.Time, dur time.Duration) {
+	p.lastPresentAt = now
+	p.presentCount++
+	us := uint64(dur.Microseconds())
+	p.presentUsTotal += us
+	if uint32(us) > p.presentUsMax {
+		p.presentUsMax = uint32(us)
+	}
+	if p.windowStart.IsZero() {
+		p.windowStart = now
+		p.windowPresents = 1
+		return
+	}
+	p.windowPresents++
+	if elapsed := now.Sub(p.windowStart); elapsed >= time.Second {
+		fpsX10 := uint32((float64(p.windowPresents)*10.0)/elapsed.Seconds() + 0.5)
+		p.presentFPSx10 = fpsX10
+		p.windowStart = now
+		p.windowPresents = 0
+	}
+}
+
+func (p *livePresentPacer) Snapshot() liveCanvasPerfStats {
+	var avgUs uint32
+	if p.presentCount > 0 {
+		avgUs = uint32(p.presentUsTotal / p.presentCount)
+	}
+	return liveCanvasPerfStats{
+		PresentCount:   p.presentCount,
+		WGCFrameCount:  p.wgcFrameCount,
+		CoalescedCount: p.coalescedCount,
+		AvgPresentUs:   avgUs,
+		MaxPresentUs:   p.presentUsMax,
+		PresentFPS:     float64(p.presentFPSx10) / 10.0,
+	}
+}
+
 type liveGPUCanvasController struct {
 	hwnd             uintptr
 	resolveTarget    func() liveMirrorTarget
 	readRenderState  func() liveCanvasRenderSnapshot
 	onStateDiff      func(liveMirrorRuntimeState)
 	onGPUStateChange func(gpuActive bool, gpuErrText string)
+	onPerf           func(liveCanvasPerfStats)
 
 	mu         sync.RWMutex
 	rt         liveMirrorRuntimeState
@@ -1237,6 +1464,40 @@ func (c *liveGPUCanvasController) loop() {
 	}
 	defer armTimer(0)
 
+	var pacer livePresentPacer
+	var pacePending bool
+	var paceTimer *time.Timer
+	var paceCh <-chan time.Time
+	var lastPerfFlush time.Time
+	armPaceTimer := func(d time.Duration) {
+		if paceTimer != nil {
+			if !paceTimer.Stop() {
+				select {
+				case <-paceTimer.C:
+				default:
+				}
+			}
+			paceTimer = nil
+			paceCh = nil
+		}
+		if d > 0 {
+			paceTimer = time.NewTimer(d)
+			paceCh = paceTimer.C
+		}
+	}
+	defer armPaceTimer(0)
+
+	flushPerf := func(now time.Time) {
+		if c.onPerf == nil {
+			return
+		}
+		if !lastPerfFlush.IsZero() && now.Sub(lastPerfFlush) < 500*time.Millisecond {
+			return
+		}
+		lastPerfFlush = now
+		c.onPerf(pacer.Snapshot())
+	}
+
 	notifyGPU := func(active bool, errText string) {
 		if active != gpuReady || errText != "" {
 			gpuReady = active
@@ -1344,6 +1605,7 @@ func (c *liveGPUCanvasController) loop() {
 			log.Printf("[live-capture] D3D11 SwapChain reconfigured (%dx%d compat=%v swapEffect=%d bufferCount=%d flags=0x%X)",
 				renderer.swapW, renderer.swapH, renderer.compatCapture, renderer.swapEffect, renderer.bufferCount, renderer.swapFlags)
 		}
+		t0 := time.Now()
 		if err := renderer.RenderAndPresent(snap.CanvasW, snap.CanvasH, status, snap.Playmod, snap.PVP, snap.Cursor, drawer); err != nil {
 			attempt, wait := policy.RecordPollFailure()
 			log.Printf("[live-capture] D3D11 Present failed (attempt=%d, rebuilding GPU pipeline): %v", attempt, err)
@@ -1351,6 +1613,34 @@ func (c *liveGPUCanvasController) loop() {
 			teardownGPU(false)
 			retryAfter = time.Now().Add(wait)
 			armTimer(wait)
+			return
+		}
+		doneAt := time.Now()
+		pacer.RecordPresent(doneAt, doneAt.Sub(t0))
+		flushPerf(doneAt)
+	}
+
+	requestPacedPresent := func() {
+		if renderer == nil {
+			return
+		}
+		compat := renderer.compatCapture
+		if c.readRenderState != nil {
+			compat = c.readRenderState().CompatCapture
+		}
+		now := time.Now()
+		if ready, wait := pacer.ShouldPresentNow(now, compat); ready {
+			pacePending = false
+			armPaceTimer(0)
+			presentNow()
+			return
+		} else {
+			pacer.RecordCoalesced()
+			if !pacePending {
+				pacePending = true
+				armPaceTimer(wait)
+			}
+			flushPerf(now)
 		}
 	}
 
@@ -1532,11 +1822,12 @@ func (c *liveGPUCanvasController) loop() {
 			return
 		}
 		if got {
+			pacer.RecordWGCFrame()
 			policy.RecordPollSuccess()
 			if lastErrText != "" {
 				lastErrText = ""
 			}
-			presentNow()
+			requestPacedPresent()
 		}
 	}
 
@@ -1555,9 +1846,17 @@ func (c *liveGPUCanvasController) loop() {
 
 		case <-c.renderCh:
 			if renderer != nil {
-				presentNow()
+				requestPacedPresent()
 			} else if !policy.FatalUnsupported() {
 				syncTarget()
+			}
+
+		case <-paceCh:
+			paceTimer = nil
+			paceCh = nil
+			if pacePending && renderer != nil {
+				pacePending = false
+				presentNow()
 			}
 
 		case <-c.nudgeCh:

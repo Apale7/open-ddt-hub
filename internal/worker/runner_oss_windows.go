@@ -4,7 +4,7 @@ package worker
 
 import "ddt-hub/internal/protocol"
 
-func resolveDirectWorkerLaunch(payload *LaunchPayload, sendReport func(WorkerReport)) (*protocol.GameLaunchParams, []protocol.SessionCookie, bool) {
+func resolveDirectWorkerLaunch(payload *LaunchPayload, _, _ string, sendReport func(WorkerReport)) (*protocol.GameLaunchParams, []protocol.SessionCookie, bool) {
 	payload.Password = ""
 	sendReport(WorkerReport{
 		Stage:     "error",

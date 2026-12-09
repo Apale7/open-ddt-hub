@@ -51,9 +51,9 @@ const (
 	wmLiveCanvasWake        = wmApp + 310
 	wmLiveCanvasShutdown    = wmApp + 311
 	liveCanvasTimerID           = 1
-	liveCanvasCursorTimerMS     = 16                     // 60Hz cursor tracking while mouse is actively moving over stage
-	liveCanvasCursorRestTimerMS = 48                     // ~20Hz relaxed check when cursor has been stationary >350ms
-	liveCanvasCursorRestGrace   = 350 * time.Millisecond // grace window before stepping 16ms -> 48ms
+	liveCanvasCursorTimerMS     = 33                     // ~30Hz cursor tracking while mouse is actively moving over stage (above native 25fps, halves DWM Present churn)
+	liveCanvasCursorRestTimerMS = 64                     // ~15Hz relaxed check when cursor has been stationary >350ms
+	liveCanvasCursorRestGrace   = 350 * time.Millisecond // grace window before stepping 33ms -> 64ms
 	liveCanvasIdleTimerMS       = 250                    // 4Hz backup housekeeping when idle/cursor off (zero GPU draws)
 	synchronizeAccessLC     = 0x00100000
 	infiniteWaitLC          = 0xFFFFFFFF
@@ -248,6 +248,15 @@ type liveCanvasHeader struct {
 
 	// SwapChain presentation mode (written by main shell -> read by --live-canvas)
 	CompatCapture int32 // 0=DXGI_SWAP_EFFECT_FLIP_DISCARD (default), 1=DXGI_SWAP_EFFECT_DISCARD (BufferCount=1)
+	_padPerf      uint32
+
+	// Lightweight GPU pacing telemetry (written by --live-canvas -> read by main shell diagnostics)
+	PerfPresentCount   uint64
+	PerfWGCFrameCount  uint64
+	PerfCoalescedCount uint64
+	PerfAvgPresentUs   uint32
+	PerfMaxPresentUs   uint32
+	PerfPresentFPSx10  uint32
 }
 
 // liveCanvasChannel wraps a lightweight (~65 KB) Windows shared-memory control & overlay metadata
@@ -738,6 +747,11 @@ func RunLiveCanvas(shmName string, parentPID int, cliCompat bool) int {
 	if strings.TrimSpace(shmName) == "" {
 		return 1
 	}
+	// Cap Go scheduler Ps in this lightweight GPU helper subprocess so it never spawns 6-32
+	// Go worker threads competing with Flash / DWM / live-streaming encoders on 4C-6C CPUs.
+	if n := runtime.NumCPU(); n > 2 {
+		runtime.GOMAXPROCS(2)
+	}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
@@ -885,6 +899,9 @@ func RunLiveCanvas(shmName string, parentPID int, cliCompat bool) int {
 		},
 	)
 	app.gpuCtrl = gpuCtrl
+	gpuCtrl.onPerf = func(st liveCanvasPerfStats) {
+		ch.WritePerfStats(st)
+	}
 	gpuCtrl.Start()
 	defer gpuCtrl.Stop()
 
@@ -1106,12 +1123,15 @@ func (a *liveCanvasApp) sampleCursorState() gpuCursorState {
 }
 
 func (a *liveCanvasApp) updateRenderSnapshotOnUI(requestRender bool) {
+	a.updateRenderSnapshotWithCursorOnUI(a.sampleCursorState(), requestRender)
+}
+
+func (a *liveCanvasApp) updateRenderSnapshotWithCursorOnUI(cur gpuCursorState, requestRender bool) {
 	cw, ch := a.curCanvasW, a.curCanvasH
 	if cw <= 0 || ch <= 0 {
 		cw, ch = 1000, 600
 	}
 	gw, gh := fitExact5x3(cw, ch)
-	cur := a.sampleCursorState()
 	playmod := a.snapshotPlaymodOverlayBGRA(gw, gh)
 	pvp := a.snapshotPVPOverlayBGRA(gw, gh)
 	status := a.readStatusText()
@@ -1200,7 +1220,7 @@ func (a *liveCanvasApp) tick() {
 	}
 
 	if needRender {
-		a.updateRenderSnapshotOnUI(true)
+		a.updateRenderSnapshotWithCursorOnUI(cur, true)
 	}
 }
 
@@ -1652,6 +1672,43 @@ type liveCanvasInfo struct {
 	CaptureBorderless bool
 	CaptureBackend    int32
 	LastError         string
+}
+
+func (h *liveCanvasHost) PerfStats() liveCanvasPerfStats {
+	if h == nil {
+		return liveCanvasPerfStats{}
+	}
+	ch := h.Channel()
+	if ch == nil {
+		return liveCanvasPerfStats{}
+	}
+	return ch.ReadPerfStats()
+}
+
+func (c *liveCanvasChannel) WritePerfStats(st liveCanvasPerfStats) {
+	if c == nil || c.hdr == nil {
+		return
+	}
+	atomic.StoreUint64(&c.hdr.PerfPresentCount, st.PresentCount)
+	atomic.StoreUint64(&c.hdr.PerfWGCFrameCount, st.WGCFrameCount)
+	atomic.StoreUint64(&c.hdr.PerfCoalescedCount, st.CoalescedCount)
+	atomic.StoreUint32(&c.hdr.PerfAvgPresentUs, st.AvgPresentUs)
+	atomic.StoreUint32(&c.hdr.PerfMaxPresentUs, st.MaxPresentUs)
+	atomic.StoreUint32(&c.hdr.PerfPresentFPSx10, uint32(st.PresentFPS*10.0+0.5))
+}
+
+func (c *liveCanvasChannel) ReadPerfStats() liveCanvasPerfStats {
+	if c == nil || c.hdr == nil {
+		return liveCanvasPerfStats{}
+	}
+	return liveCanvasPerfStats{
+		PresentCount:   atomic.LoadUint64(&c.hdr.PerfPresentCount),
+		WGCFrameCount:  atomic.LoadUint64(&c.hdr.PerfWGCFrameCount),
+		CoalescedCount: atomic.LoadUint64(&c.hdr.PerfCoalescedCount),
+		AvgPresentUs:   atomic.LoadUint32(&c.hdr.PerfAvgPresentUs),
+		MaxPresentUs:   atomic.LoadUint32(&c.hdr.PerfMaxPresentUs),
+		PresentFPS:     float64(atomic.LoadUint32(&c.hdr.PerfPresentFPSx10)) / 10.0,
+	}
 }
 
 func (h *liveCanvasHost) Info() liveCanvasInfo {

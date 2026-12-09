@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
 	"ddt-hub/internal/diaglog"
 	"ddt-hub/internal/version"
@@ -158,14 +159,45 @@ func boolCN(v bool) string {
 }
 
 type diagEnvInfo struct {
-	OSBuild  string
-	Screen   string
-	DPI      int
-	Monitors int
+	OSBuild     string
+	Screen      string
+	DPI         int
+	Monitors    int
+	LogicalCPUs int
+	TotalRAMMB  uint64
+	AvailRAMMB  uint64
+}
+
+type memoryStatusEx struct {
+	DwLength                uint32
+	DwMemoryLoad            uint32
+	UllTotalPhys            uint64
+	UllAvailPhys            uint64
+	UllTotalPageFile        uint64
+	UllAvailPageFile        uint64
+	UllTotalVirtual         uint64
+	UllAvailVirtual         uint64
+	UllAvailExtendedVirtual uint64
+}
+
+var procGlobalMemoryStatusExDiag = modKernel32.NewProc("GlobalMemoryStatusEx")
+
+func collectHostMemoryMB() (totalMB, availMB uint64) {
+	if procGlobalMemoryStatusExDiag.Find() != nil {
+		return 0, 0
+	}
+	var ms memoryStatusEx
+	ms.DwLength = uint32(unsafe.Sizeof(ms))
+	if r, _, _ := procGlobalMemoryStatusExDiag.Call(uintptr(unsafe.Pointer(&ms))); r != 0 {
+		return ms.UllTotalPhys / (1024 * 1024), ms.UllAvailPhys / (1024 * 1024)
+	}
+	return 0, 0
 }
 
 func collectDiagEnvInfo() diagEnvInfo {
 	var env diagEnvInfo
+	env.LogicalCPUs = runtime.NumCPU()
+	env.TotalRAMMB, env.AvailRAMMB = collectHostMemoryMB()
 	const (
 		smCXScreen  = 0
 		smCYScreen  = 1
@@ -281,8 +313,12 @@ func (m *Manager) BuildDiagnosticsText() string {
 	b.WriteString("[DDT Hub 诊断信息]\n")
 	fmt.Fprintf(&b, "版本: %s | 模式: %s | 安装ID: %s | 时间: %s\n",
 		version.DisplayWithChannel(), modeText, installShort, time.Now().Format("2006-01-02 15:04:05"))
-	fmt.Fprintf(&b, "系统: %s (%s/%s) | 屏幕: %s | DPI: %d (%d%%) | 显示器: %d台\n",
-		osDesc, runtime.GOOS, runtime.GOARCH, screenText, env.DPI, dpiPct, monCount)
+	ramText := "-"
+	if env.TotalRAMMB > 0 {
+		ramText = fmt.Sprintf("%d/%dMB可用", env.AvailRAMMB, env.TotalRAMMB)
+	}
+	fmt.Fprintf(&b, "系统: %s (%s/%s, %d逻辑核, 内存%s) | 屏幕: %s | DPI: %d (%d%%) | 显示器: %d台\n",
+		osDesc, runtime.GOOS, runtime.GOARCH, env.LogicalCPUs, ramText, screenText, env.DPI, dpiPct, monCount)
 	fmt.Fprintf(&b, "组件: WebView2 %s | Flash OCX: %s(%s, %s) | 数据目录: %s\n",
 		wvVer, ocxState, ocxSrc, ocxPath, dataDir)
 	if len(st.Runtime.Candidates) > 0 {
@@ -302,12 +338,31 @@ func (m *Manager) BuildDiagnosticsText() string {
 	if liveBackend == "" {
 		liveBackend = "-"
 	}
-	fmt.Fprintf(&b, "窗口: preset=%s (%dx%d, 最大化=%s) | 侧栏: %s | 画质: %s | 后台同步: %s | 后台保活: %s | 直播采集: %s(画布=%s/%dx%d, 管线=gpu_zero_copy, 后端=%s, 兼容BitBlt=%s, 光标=%s, WGC=%s/无黄框=%s) | 字体增强: %s\n",
-		p.WindowPreset, p.WindowWidth, p.WindowHeight, boolCN(p.WindowMaximized), sidebarState, p.FlashQuality, p.BackgroundSyncMode, boolCN(p.BackgroundCapture),
-		boolCN(p.LiveCaptureEnabled), boolCN(st.LiveCapture.CanvasReady), st.LiveCapture.CanvasWidth, st.LiveCapture.CanvasHeight, liveBackend, boolCN(st.LiveCapture.CompatMode), boolCN(p.LiveCaptureCursor), boolCN(st.LiveCapture.Supported), boolCN(st.LiveCapture.Borderless), boolCN(p.FontEnhance))
+	livePerfDesc := ""
+	if m.liveCanvas != nil {
+		if lcp := m.liveCanvas.PerfStats(); lcp.PresentCount > 0 {
+			livePerfDesc = fmt.Sprintf(", 渲染=%.1ffps(合成=%d, 合并=%d, avg=%dus, max=%dus)",
+				lcp.PresentFPS, lcp.PresentCount, lcp.CoalescedCount, lcp.AvgPresentUs, lcp.MaxPresentUs)
+		}
+	}
+	accelMode := p.LoadingAccelMode
+	if accelMode == "" {
+		accelMode = "fast"
+	}
+	fmt.Fprintf(&b, "窗口: preset=%s (%dx%d, 最大化=%s) | 侧栏: %s | 画质: %s | 加载加速: %s | 后台同步: %s | 后台保活: %s | 直播采集: %s(画布=%s/%dx%d, 管线=gpu_zero_copy, 后端=%s, 兼容BitBlt=%s, 光标=%s, WGC=%s/无黄框=%s%s) | 字体增强: %s\n",
+		p.WindowPreset, p.WindowWidth, p.WindowHeight, boolCN(p.WindowMaximized), sidebarState, p.FlashQuality, accelMode, p.BackgroundSyncMode, boolCN(p.BackgroundCapture),
+		boolCN(p.LiveCaptureEnabled), boolCN(st.LiveCapture.CanvasReady), st.LiveCapture.CanvasWidth, st.LiveCapture.CanvasHeight, liveBackend, boolCN(st.LiveCapture.CompatMode), boolCN(p.LiveCaptureCursor), boolCN(st.LiveCapture.Supported), boolCN(st.LiveCapture.Borderless), livePerfDesc, boolCN(p.FontEnhance))
 	fmt.Fprintf(&b, "辅助: 变速=%s | 标尺=%s | 辅助线=%s | 高度线=%s | 力度表=%s | 静音=%s/跟随=%s/出手=%s\n",
 		speedDesc, boolCN(p.RulerEnabled), boolCN(p.GuidesEnabled), heightGuideDesc, powerTableDesc,
 		boolCN(p.GlobalMute), boolCN(p.AudioFollow), boolCN(p.TurnAlertEnabled))
+	if m.assetCache != nil {
+		acs := m.assetCache.Stats()
+		fmt.Fprintf(&b, "资源缓存: 启用 | 命中(内存=%d 磁盘=%d 304=%d 合并=%d 未命中=%d) | 节省=%.2fMB | 内存=%d项/%.1fMB | 磁盘=%d项/%.1fMB\n",
+			acs.MemHits, acs.DiskHits, acs.Revalidated304, acs.Coalesced, acs.Misses,
+			float64(acs.SavedBytes)/(1024*1024),
+			acs.MemEntries, float64(acs.MemBytes)/(1024*1024),
+			acs.DiskEntries, float64(acs.DiskBytes)/(1024*1024))
+	}
 	m.appendProOverviewDiag(&b, st)
 
 	if len(st.Sessions) > 0 {

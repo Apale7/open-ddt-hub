@@ -228,6 +228,8 @@ type Manager struct {
 
 	mu                  sync.RWMutex
 	reportURL           string
+	assetCache          *protocol.SharedAssetCache
+	assetCacheBaseURL   string
 	rtStatus            appruntime.Status
 	sessions            []*managedSession
 	sessionsManualOrder bool
@@ -243,7 +245,7 @@ type Manager struct {
 	hooks                      ShellHooks
 
 	subMu       sync.RWMutex
-	subscribers map[chan AppState]struct{}
+	subscribers map[chan *StateBroadcast]struct{}
 }
 
 func NewManager(store *account.Store) (*Manager, error) {
@@ -267,9 +269,12 @@ func NewManager(store *account.Store) (*Manager, error) {
 		rtStatus:          rt,
 		sessions:          make([]*managedSession, 0),
 		launchingAccounts: make(map[string]chan struct{}),
-		subscribers:       make(map[chan AppState]struct{}),
+		subscribers:       make(map[chan *StateBroadcast]struct{}),
 	}
 	m.liveCanvas = newLiveCanvasHost(m.BroadcastState)
+	if strings.TrimSpace(os.Getenv("DDTHUB_DISABLE_ASSET_CACHE")) != "1" {
+		m.assetCache = protocol.NewSharedAssetCache(filepath.Join(filepath.Dir(store.Path()), "cache", "game_assets"))
+	}
 	m.turnSound = newTurnSoundPlayer(filepath.Join(filepath.Dir(store.Path()), "cache"))
 	themesDir := filepath.Join(filepath.Dir(store.Path()), "themes")
 	m.themeMgr = theme.NewManager(themesDir, store.Preferences().ThemeID, nil, nil)
@@ -299,6 +304,19 @@ func (m *Manager) SetHooks(h ShellHooks) {
 func (m *Manager) SetReportURL(u string) {
 	m.mu.Lock()
 	m.reportURL = u
+	m.mu.Unlock()
+}
+
+func (m *Manager) AssetCache() *protocol.SharedAssetCache {
+	if m == nil {
+		return nil
+	}
+	return m.assetCache
+}
+
+func (m *Manager) SetAssetCacheBaseURL(u string) {
+	m.mu.Lock()
+	m.assetCacheBaseURL = strings.TrimRight(strings.TrimSpace(u), "/")
 	m.mu.Unlock()
 }
 
@@ -412,10 +430,41 @@ func terminateSession(ms *managedSession) {
 	}
 }
 
-// State builds a thread-safe full snapshot for REST and SSE consumers.
-func (m *Manager) State() AppState {
-	snap := m.store.Snapshot()
+// BackdropSessionInfo is a zero-allocation snapshot of the active session's stage/status
+// used by mainHWND WM_PAINT without cloning accounts, groups, or full AppState.
+type BackdropSessionInfo struct {
+	HasActive bool
+	Remark    string
+	Username  string
+	Stage     string
+	Error     string
+	ErrorCode string
+}
+
+func (m *Manager) ActiveBackdropInfo() BackdropSessionInfo {
 	m.mu.RLock()
+	activeID := m.activeSessionID
+	if activeID != "" {
+		for _, ms := range m.sessions {
+			if ms.view.ID == activeID {
+				info := BackdropSessionInfo{
+					HasActive: true,
+					Remark:    ms.view.Remark,
+					Username:  ms.view.Username,
+					Stage:     ms.view.Stage,
+					Error:     ms.view.Error,
+					ErrorCode: ms.view.ErrorCode,
+				}
+				m.mu.RUnlock()
+				return info
+			}
+		}
+	}
+	m.mu.RUnlock()
+	return BackdropSessionInfo{}
+}
+
+func (m *Manager) snapshotSessionsLocked() (appruntime.Status, string, bool, []SessionView) {
 	rt := m.rtStatus
 	activeID := m.activeSessionID
 	orderCustomized := m.sessionsManualOrder
@@ -436,6 +485,14 @@ func (m *Manager) State() AppState {
 		}
 		sessViews[i] = v
 	}
+	return rt, activeID, orderCustomized, sessViews
+}
+
+// State builds a thread-safe full snapshot for REST and initial/catalog-changed SSE consumers.
+func (m *Manager) State() AppState {
+	snap := m.store.Snapshot()
+	m.mu.RLock()
+	rt, activeID, orderCustomized, sessViews := m.snapshotSessionsLocked()
 	m.mu.RUnlock()
 
 	st := AppState{
@@ -453,13 +510,84 @@ func (m *Manager) State() AppState {
 		Theme:                  m.themeMgr.State(),
 		LiveCapture:            m.LiveCaptureState(),
 	}
-	m.fillProAppState(&st)
-	m.fillStreamerAppState(&st)
+	m.fillProAppState(&st.ProAppState, st.Runtime.HasBuiltinOCX, len(st.Accounts), len(st.Groups))
+	m.fillStreamerAppState(&st.StreamerAppState)
 	return st
 }
 
-func (m *Manager) Subscribe() (<-chan AppState, func()) {
-	ch := make(chan AppState, 16)
+// StateLite builds a compact AppStateLite without cloning or sorting Groups/Accounts.
+func (m *Manager) StateLite() AppStateLite {
+	snap := m.store.LiteSnapshot()
+	m.mu.RLock()
+	rt, activeID, orderCustomized, sessViews := m.snapshotSessionsLocked()
+	m.mu.RUnlock()
+
+	st := AppStateLite{
+		AppVersion:             version.Current(),
+		CatalogRev:             snap.CatalogRev,
+		CatalogUnchanged:       true,
+		Servers:                snap.Servers,
+		Channels:               snap.Channels,
+		Preferences:            snap.Preferences,
+		Runtime:                rt,
+		Sessions:               sessViews,
+		ActiveSessionID:        activeID,
+		SessionOrderCustomized: orderCustomized,
+		Theme:                  m.themeMgr.State(),
+		LiveCapture:            m.LiveCaptureState(),
+	}
+	m.fillProAppState(&st.ProAppState, st.Runtime.HasBuiltinOCX, snap.AccountCount, snap.GroupCount)
+	m.fillStreamerAppState(&st.StreamerAppState)
+	return st
+}
+
+// StateBroadcast shares a single lazy JSON serialization across all concurrent SSE subscribers.
+type StateBroadcast struct {
+	mgr        *Manager
+	CatalogRev uint64
+	lite       AppStateLite
+
+	liteOnce  sync.Once
+	liteFrame []byte
+	fullOnce  sync.Once
+	fullFrame []byte
+}
+
+func marshalSSEStateFrame(payload any) []byte {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return nil
+	}
+	const prefix = "event: state\ndata: "
+	const suffix = "\n\n"
+	buf := make([]byte, 0, len(prefix)+len(raw)+len(suffix))
+	buf = append(buf, prefix...)
+	buf = append(buf, raw...)
+	buf = append(buf, suffix...)
+	return buf
+}
+
+// LiteSSEFrame returns the shared pre-formatted SSE frame for lite/delta-unchanged subscribers.
+func (b *StateBroadcast) LiteSSEFrame() []byte {
+	b.liteOnce.Do(func() {
+		b.liteFrame = marshalSSEStateFrame(b.lite)
+	})
+	return b.liteFrame
+}
+
+// FullSSEFrame lazily builds and caches the full SSE frame only when a subscriber requires
+// updated Groups/Accounts due to a CatalogRev change.
+func (b *StateBroadcast) FullSSEFrame() []byte {
+	b.fullOnce.Do(func() {
+		if b.mgr != nil {
+			b.fullFrame = marshalSSEStateFrame(b.mgr.State())
+		}
+	})
+	return b.fullFrame
+}
+
+func (m *Manager) Subscribe() (<-chan *StateBroadcast, func()) {
+	ch := make(chan *StateBroadcast, 16)
 	m.subMu.Lock()
 	m.subscribers[ch] = struct{}{}
 	m.subMu.Unlock()
@@ -472,24 +600,34 @@ func (m *Manager) Subscribe() (<-chan AppState, func()) {
 }
 
 func (m *Manager) BroadcastState() {
-	st := m.State()
 	m.subMu.RLock()
-	for ch := range m.subscribers {
-		select {
-		case ch <- st:
-		default:
-			// Drop stale frame if consumer is behind, push latest
+	hasSubs := len(m.subscribers) > 0
+	m.subMu.RUnlock()
+	if hasSubs {
+		lite := m.StateLite()
+		frame := &StateBroadcast{
+			mgr:        m,
+			CatalogRev: lite.CatalogRev,
+			lite:       lite,
+		}
+		m.subMu.RLock()
+		for ch := range m.subscribers {
 			select {
-			case <-ch:
+			case ch <- frame:
 			default:
-			}
-			select {
-			case ch <- st:
-			default:
+				// Drop stale frame if consumer is behind, push latest
+				select {
+				case <-ch:
+				default:
+				}
+				select {
+				case ch <- frame:
+				default:
+				}
 			}
 		}
+		m.subMu.RUnlock()
 	}
-	m.subMu.RUnlock()
 	m.notifyExtPro()
 }
 
@@ -682,11 +820,17 @@ func (m *Manager) startWorkerSubprocess(
 	fc.SetBackgroundSyncMode(worker.BackgroundSyncCode(prefs.BackgroundSyncMode))
 	m.mu.RLock()
 	effBgCap := m.effectiveSessionBgCaptureLocked(sessID, prefs)
+	cacheBaseURL := m.assetCacheBaseURL
 	m.mu.RUnlock()
 	fc.SetBackgroundCapture(effBgCap)
+	if payload.SharedAssetCacheURL == "" && cacheBaseURL != "" {
+		payload.SharedAssetCacheURL = cacheBaseURL
+	}
 	fc.SetMuted(initialMuted)
 	fc.SetSpeedCenti(flashhost.SpeedToCenti(effSpeed))
 	fc.SetPerfTelemetry(prefs.PerfTelemetryEnabled)
+	fc.SetExtObserverActive(m.isExtObserverDemandedPro())
+	fc.SetPlaymodActive(m.isPlaymodDemanded())
 	fc.SetHotkeyBindings(packHotkeyBindings(prefs))
 	if active {
 		fc.BumpFocus()
@@ -805,6 +949,7 @@ func (m *Manager) CompleteBrowserLogin(sessionID string, launch *protocol.GameLa
 		OCXPath:           rt.OCXPath,
 		InitialMuted:       muted,
 		FlashQuality:       prefs.FlashQuality,
+		LoadingAccelMode:   account.NormalizeLoadingAccelMode(prefs.LoadingAccelMode),
 		BackgroundSyncMode: prefs.BackgroundSyncMode,
 		BackgroundCapture:  prefs.BackgroundCapture,
 		FontEnhance:        prefs.FontEnhance,
@@ -1829,18 +1974,32 @@ type SessionPerfEntry struct {
 	Perf       *worker.WorkerPerfSnapshot `json:"perf,omitempty"`
 }
 
+// LiveCanvasPerfView exposes --live-canvas GPU presentation cadence & latency in /api/perf.
+type LiveCanvasPerfView struct {
+	PresentFPS     float64 `json:"present_fps"`
+	PresentCount   uint64  `json:"present_count"`
+	WGCFrameCount  uint64  `json:"wgc_frame_count"`
+	CoalescedCount uint64  `json:"coalesced_count"`
+	AvgPresentUs   uint32  `json:"avg_present_us"`
+	MaxPresentUs   uint32  `json:"max_present_us"`
+}
+
 // PerfOverview aggregates live performance telemetry across all running worker processes.
 type PerfOverview struct {
-	Enabled           bool               `json:"enabled"`
-	TimestampMs       int64              `json:"timestamp_ms"`
-	LogicalCPUs       int                `json:"logical_cpus"`
-	TotalWorkerCPUPct float64            `json:"total_worker_cpu_pct"`
-	TotalWorkerWSMB   float64            `json:"total_worker_ws_mb"`
-	TotalWorkerPrivMB float64            `json:"total_worker_private_mb"`
-	SpeedEnabled      bool               `json:"speed_enabled"`
-	SpeedMultiplier   float64            `json:"speed_multiplier"`
-	SpeedScope        string             `json:"speed_scope"`
-	Sessions          []SessionPerfEntry `json:"sessions"`
+	Enabled           bool                `json:"enabled"`
+	TimestampMs       int64               `json:"timestamp_ms"`
+	LogicalCPUs       int                 `json:"logical_cpus"`
+	TotalRAMMB        uint64              `json:"total_ram_mb,omitempty"`
+	AvailRAMMB        uint64              `json:"avail_ram_mb,omitempty"`
+	TotalWorkerCPUPct float64             `json:"total_worker_cpu_pct"`
+	TotalWorkerWSMB   float64             `json:"total_worker_ws_mb"`
+	TotalWorkerPrivMB float64             `json:"total_worker_private_mb"`
+	SpeedEnabled      bool                `json:"speed_enabled"`
+	SpeedMultiplier   float64             `json:"speed_multiplier"`
+	SpeedScope        string                    `json:"speed_scope"`
+	LiveCanvas        *LiveCanvasPerfView       `json:"live_canvas,omitempty"`
+	AssetCache        *protocol.AssetCacheStats `json:"asset_cache,omitempty"`
+	Sessions          []SessionPerfEntry        `json:"sessions"`
 }
 
 // HandleWorkerPerf stores the latest periodic performance sample for a worker without triggering SSE broadcasts.
@@ -1863,16 +2022,35 @@ func (m *Manager) HandleWorkerPerf(snap worker.WorkerPerfSnapshot) {
 // PerfSnapshot returns an aggregate, privacy-free view of live performance metrics across all workers.
 func (m *Manager) PerfSnapshot() PerfOverview {
 	prefs := m.store.Preferences()
+	totalRAM, availRAM := collectHostMemoryMB()
 	m.mu.RLock()
 	activeID := m.activeSessionID
 	out := PerfOverview{
 		Enabled:         prefs.PerfTelemetryEnabled,
 		TimestampMs:     time.Now().UnixMilli(),
 		LogicalCPUs:     runtime.NumCPU(),
+		TotalRAMMB:      totalRAM,
+		AvailRAMMB:      availRAM,
 		SpeedEnabled:    prefs.SpeedEnabled,
 		SpeedMultiplier: prefs.SpeedMultiplier,
 		SpeedScope:      prefs.SpeedScope,
 		Sessions:        make([]SessionPerfEntry, 0, len(m.sessions)),
+	}
+	if m.liveCanvas != nil {
+		if lcp := m.liveCanvas.PerfStats(); lcp.PresentCount > 0 || lcp.WGCFrameCount > 0 {
+			out.LiveCanvas = &LiveCanvasPerfView{
+				PresentFPS:     lcp.PresentFPS,
+				PresentCount:   lcp.PresentCount,
+				WGCFrameCount:  lcp.WGCFrameCount,
+				CoalescedCount: lcp.CoalescedCount,
+				AvgPresentUs:   lcp.AvgPresentUs,
+				MaxPresentUs:   lcp.MaxPresentUs,
+			}
+		}
+	}
+	if m.assetCache != nil {
+		acs := m.assetCache.Stats()
+		out.AssetCache = &acs
 	}
 	var totalCPU, totalWS, totalPriv float64
 	for i, ms := range m.sessions {
@@ -2201,6 +2379,25 @@ func (m *Manager) SetFlashQuality(quality string) (account.Preferences, error) {
 		}
 	}
 
+	m.BroadcastState()
+	return p, nil
+}
+
+// SetLoadingAccelMode persists the 3-tier login loading acceleration mode ("standard" | "fast" | "turbo").
+// Changes apply cleanly on the next account login or reload.
+func (m *Manager) SetLoadingAccelMode(mode string) (account.Preferences, error) {
+	norm := strings.ToLower(strings.TrimSpace(mode))
+	switch norm {
+	case "standard", "fast", "turbo":
+	default:
+		return m.store.Preferences(), fmt.Errorf("无效加载加速模式: %q", mode)
+	}
+	p, err := m.store.UpdatePreferences(func(pref *account.Preferences) {
+		pref.LoadingAccelMode = norm
+	})
+	if err != nil {
+		return p, err
+	}
 	m.BroadcastState()
 	return p, nil
 }
@@ -3423,6 +3620,11 @@ func (m *Manager) ClearFlashCache() (int, error) {
 					removed++
 				}
 			}
+		}
+	}
+	if m.assetCache != nil {
+		if n, err := m.assetCache.Clear(); err == nil {
+			removed += n
 		}
 	}
 	return removed, nil

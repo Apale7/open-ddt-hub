@@ -259,7 +259,7 @@
   }
 
   .turn-alert {
-    animation: turnPulse 1.2s ease-in-out infinite;
+    animation: turnPulse 1.2s steps(2, end) infinite;
   }
 
   .ddt-wallpaper-layer {

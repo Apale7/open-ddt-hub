@@ -50,8 +50,14 @@ const ALL_DISTS = Array.from({ length: 20 }, (_, i) => i + 1)
 const DISTS_1_10 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
 const DISTS_11_20 = [11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
 
-function connectStandaloneSSE() {
+function disconnectStandaloneSSE() {
   es?.close()
+  es = null
+}
+
+function connectStandaloneSSE() {
+  if (document.hidden) return
+  disconnectStandaloneSSE()
   es = new EventSource('/api/events?lite=1')
   es.addEventListener('state', (ev) => {
     try {
@@ -62,15 +68,24 @@ function connectStandaloneSSE() {
   })
   es.onerror = () => {
     window.setTimeout(() => {
-      if (!standaloneState.value) {
+      if (!document.hidden && !standaloneState.value) {
         api.getState().then((s) => (standaloneState.value = s)).catch(() => {})
       }
     }, 1000)
   }
 }
 
+function onPowerTableVisibilityChange() {
+  if (document.hidden) {
+    disconnectStandaloneSSE()
+  } else {
+    connectStandaloneSSE()
+  }
+}
+
 onMounted(async () => {
   if (props.state === undefined) {
+    document.addEventListener('visibilitychange', onPowerTableVisibilityChange)
     try {
       standaloneState.value = await api.getState()
     } catch {
@@ -91,7 +106,8 @@ watch(
 )
 
 onBeforeUnmount(() => {
-  es?.close()
+  document.removeEventListener('visibilitychange', onPowerTableVisibilityChange)
+  disconnectStandaloneSSE()
 })
 
 async function patchPref(patch: Partial<Preferences>) {

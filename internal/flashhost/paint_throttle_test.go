@@ -525,3 +525,82 @@ func TestPaintThrottleLiveFlashOCX(t *testing.T) {
 	}
 	host.SetSpeedMultiplier(1.0)
 }
+
+func TestBackgroundCapturePaintCapPolicy(t *testing.T) {
+	const fakeHWND uintptr = 0x55AA1234
+	h := &Host{}
+	h.hwndAtomic.Store(fakeHWND)
+	gHwndHost.Store(fakeHWND, h)
+	defer gHwndHost.Delete(fakeHWND)
+
+	// Foreground (uncapped): <=2.4x must stay 0 (direct 0.0ms pass-through).
+	if got := paintThrottleIntervalForWindow(fakeHWND, 1.0); got != 0 {
+		t.Fatalf("foreground 1.0x expected 0, got %d", got)
+	}
+	if got := paintThrottleIntervalForWindow(fakeHWND, 2.0); got != 0 {
+		t.Fatalf("foreground 2.0x expected 0, got %d", got)
+	}
+	if got := paintThrottleIntervalForWindow(fakeHWND, 2.4); got != 0 {
+		t.Fatalf("foreground 2.4x expected 0, got %d", got)
+	}
+
+	// Background-parked capturable window: capped at 33ms (~30Hz) even at 1.0x-2.4x.
+	h.SetBackgroundCapturePaintCap(true)
+	defer h.SetBackgroundCapturePaintCap(false)
+	if got := paintThrottleIntervalForWindow(fakeHWND, 1.0); got != paintThrottleBgCaptureIntervalNs {
+		t.Fatalf("bg-parked 1.0x expected %d, got %d", paintThrottleBgCaptureIntervalNs, got)
+	}
+	if got := paintThrottleIntervalForWindow(fakeHWND, 2.0); got != paintThrottleBgCaptureIntervalNs {
+		t.Fatalf("bg-parked 2.0x expected %d, got %d", paintThrottleBgCaptureIntervalNs, got)
+	}
+	if got := paintThrottleIntervalForWindow(fakeHWND, 5.0); got != paintThrottleBgCaptureIntervalNs {
+		t.Fatalf("bg-parked 5.0x expected %d (strictest cap), got %d", paintThrottleBgCaptureIntervalNs, got)
+	}
+
+	// Returning to foreground clears cap cleanly.
+	h.SetBackgroundCapturePaintCap(false)
+	if got := paintThrottleIntervalForWindow(fakeHWND, 2.0); got != 0 {
+		t.Fatalf("restored foreground 2.0x expected 0, got %d", got)
+	}
+}
+
+func TestFontHookZeroAllocRemapMatches(t *testing.T) {
+	ansiYes := [][]byte{
+		append([]byte("SimSun"), 0),
+		append([]byte("  NSimSun "), 0),
+		append([]byte("_sans"), 0),
+		append([]byte("ARIAL"), 0),
+		append([]byte("SongTi"), 0),
+		append([]byte{0xCB, 0xCE, 0xCC, 0xE5}, 0),             // GBK 宋体
+		append([]byte{0xD0, 0xC2, 0xCB, 0xCE, 0xCC, 0xE5}, 0), // GBK 新宋体
+		append([]byte("宋体"), 0),
+		append([]byte("新宋体"), 0),
+	}
+	for _, tc := range ansiYes {
+		if !shouldRemapAnsiFace(tc) {
+			t.Fatalf("expected ANSI remap for %x (%q)", tc, string(tc))
+		}
+	}
+	ansiNo := [][]byte{
+		{0},
+		append([]byte("Microsoft YaHei UI"), 0),
+		append([]byte("Tahoma"), 0),
+	}
+	for _, tc := range ansiNo {
+		if shouldRemapAnsiFace(tc) {
+			t.Fatalf("unexpected ANSI remap for %q", string(tc))
+		}
+	}
+	for _, s := range []string{"宋体", "新宋体", "SimSun", " NSimSun ", "_sans", "Arial", "SongTi"} {
+		u, _ := syscall.UTF16FromString(s)
+		if !shouldRemapWideFace(u) {
+			t.Fatalf("expected Wide remap for %q", s)
+		}
+	}
+	for _, s := range []string{"", "   ", "Microsoft YaHei UI", "Tahoma"} {
+		u, _ := syscall.UTF16FromString(s)
+		if shouldRemapWideFace(u) {
+			t.Fatalf("unexpected Wide remap for %q", s)
+		}
+	}
+}

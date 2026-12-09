@@ -81,9 +81,13 @@ var (
 	cbCreateFontIndirectA   uintptr
 	cbCreateFontIndirectW   uintptr
 
-	// GBK byte sequences for legacy Chinese bitmap fonts requested by Classic DDTank
-	gbkSongTi    = []byte{0xCB, 0xCE, 0xCC, 0xE5}             // 宋体
-	gbkXinSongTi = []byte{0xD0, 0xC2, 0xCB, 0xCE, 0xCC, 0xE5} // 新宋体
+	// GBK & UTF-8 / UTF-16 sequences for legacy Chinese bitmap fonts requested by Classic DDTank
+	gbkSongTi     = []byte{0xCB, 0xCE, 0xCC, 0xE5}                                     // GBK 宋体
+	gbkXinSongTi  = []byte{0xD0, 0xC2, 0xCB, 0xCE, 0xCC, 0xE5}                         // GBK 新宋体
+	utf8SongTi    = []byte{0xE5, 0xAE, 0x8B, 0xE4, 0xBD, 0x93}                         // UTF-8 宋体
+	utf8XinSongTi = []byte{0xE6, 0x96, 0xB0, 0xE5, 0xAE, 0x8B, 0xE4, 0xBD, 0x93}       // UTF-8 新宋体
+	wideSongTi    = [2]uint16{0x5B8B, 0x4F53}                                          // UTF-16 宋体
+	wideXinSongTi = [3]uint16{0x65B0, 0x5B8B, 0x4F53}                                  // UTF-16 新宋体
 )
 
 func init() {
@@ -95,36 +99,109 @@ func SetFontEnhanceEnabled(enabled bool) {
 	fontEnhanceEnabled.Store(enabled)
 }
 
-func shouldRemapAnsiFace(raw []byte) bool {
-	if idx := bytes.IndexByte(raw, 0); idx >= 0 {
-		raw = raw[:idx]
-	}
-	raw = bytes.TrimSpace(raw)
-	if len(raw) == 0 {
+func isASCIISpaceByte(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+func equalFoldASCIIBytes(b []byte, lowerLiteral string) bool {
+	if len(b) != len(lowerLiteral) {
 		return false
 	}
-	if bytes.Equal(raw, gbkSongTi) || bytes.Equal(raw, gbkXinSongTi) {
-		return true
+	for i := 0; i < len(b); i++ {
+		c := b[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lowerLiteral[i] {
+			return false
+		}
 	}
-	low := strings.ToLower(string(raw))
-	switch low {
-	case "simsun", "nsimsun", "_sans", "arial", "songti", "宋体", "新宋体":
-		return true
+	return true
+}
+
+func equalFoldASCIIWide(w []uint16, lowerLiteral string) bool {
+	if len(w) != len(lowerLiteral) {
+		return false
 	}
-	return false
+	for i := 0; i < len(w); i++ {
+		c := w[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != uint16(lowerLiteral[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func shouldRemapAnsiFace(raw []byte) bool {
+	end := len(raw)
+	for i, c := range raw {
+		if c == 0 {
+			end = i
+			break
+		}
+	}
+	raw = raw[:end]
+	start := 0
+	for start < len(raw) && isASCIISpaceByte(raw[start]) {
+		start++
+	}
+	for end = len(raw); end > start && isASCIISpaceByte(raw[end-1]); end-- {
+	}
+	raw = raw[start:end]
+	switch len(raw) {
+	case 0:
+		return false
+	case 4:
+		return bytes.Equal(raw, gbkSongTi)
+	case 5:
+		return equalFoldASCIIBytes(raw, "_sans") || equalFoldASCIIBytes(raw, "arial")
+	case 6:
+		return bytes.Equal(raw, gbkXinSongTi) || bytes.Equal(raw, utf8SongTi) ||
+			equalFoldASCIIBytes(raw, "simsun") || equalFoldASCIIBytes(raw, "songti")
+	case 7:
+		return equalFoldASCIIBytes(raw, "nsimsun")
+	case 9:
+		return bytes.Equal(raw, utf8XinSongTi)
+	default:
+		return false
+	}
 }
 
 func shouldRemapWideFace(raw []uint16) bool {
-	s := strings.TrimSpace(syscall.UTF16ToString(raw))
-	if s == "" {
+	end := len(raw)
+	for i, c := range raw {
+		if c == 0 {
+			end = i
+			break
+		}
+	}
+	raw = raw[:end]
+	start := 0
+	for start < len(raw) && raw[start] <= 0x7F && isASCIISpaceByte(byte(raw[start])) {
+		start++
+	}
+	for end = len(raw); end > start && raw[end-1] <= 0x7F && isASCIISpaceByte(byte(raw[end-1])); end-- {
+	}
+	raw = raw[start:end]
+	switch len(raw) {
+	case 0:
+		return false
+	case 2:
+		return raw[0] == wideSongTi[0] && raw[1] == wideSongTi[1]
+	case 3:
+		return raw[0] == wideXinSongTi[0] && raw[1] == wideXinSongTi[1] && raw[2] == wideXinSongTi[2]
+	case 5:
+		return equalFoldASCIIWide(raw, "_sans") || equalFoldASCIIWide(raw, "arial")
+	case 6:
+		return equalFoldASCIIWide(raw, "simsun") || equalFoldASCIIWide(raw, "songti")
+	case 7:
+		return equalFoldASCIIWide(raw, "nsimsun")
+	default:
 		return false
 	}
-	low := strings.ToLower(s)
-	switch low {
-	case "宋体", "新宋体", "simsun", "nsimsun", "_sans", "arial", "songti":
-		return true
-	}
-	return false
 }
 
 func hookedCreateFontIndirectA(lpLogFont uintptr) uintptr {

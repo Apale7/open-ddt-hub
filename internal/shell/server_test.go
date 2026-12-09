@@ -1914,6 +1914,59 @@ func TestBackgroundSyncModePreferencesAndSHMHotSwitch(t *testing.T) {
 	}
 }
 
+func TestLoadingAccelModePreferencesAPI(t *testing.T) {
+	store, err := account.OpenStore(filepath.Join(t.TempDir(), "store.json"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	mgr, err := NewManager(store)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	uiFS, err := web.DistFS()
+	if err != nil {
+		t.Fatalf("DistFS: %v", err)
+	}
+	srv, err := StartServer(mgr, uiFS)
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+
+	if got := store.Preferences().LoadingAccelMode; got != "fast" {
+		t.Fatalf("expected default loading_accel_mode='fast', got %q", got)
+	}
+
+	for _, mode := range []string{"standard", "turbo", "fast"} {
+		resp, err := http.Post(srv.URL()+"/api/preferences", "application/json",
+			bytes.NewBufferString(`{"loading_accel_mode":"`+mode+`"}`))
+		if err != nil {
+			t.Fatalf("POST loading_accel_mode=%s: %v", mode, err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200 for loading_accel_mode=%s, got %d", mode, resp.StatusCode)
+		}
+		var pref account.Preferences
+		_ = json.NewDecoder(resp.Body).Decode(&pref)
+		_ = resp.Body.Close()
+		if pref.LoadingAccelMode != mode {
+			t.Fatalf("expected persisted loading_accel_mode=%q, got %q", mode, pref.LoadingAccelMode)
+		}
+	}
+
+	badResp, err := http.Post(srv.URL()+"/api/preferences", "application/json",
+		bytes.NewBufferString(`{"loading_accel_mode":"warp_speed"}`))
+	if err != nil {
+		t.Fatalf("POST invalid loading_accel_mode: %v", err)
+	}
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid loading_accel_mode, got %d", badResp.StatusCode)
+	}
+}
+
 func TestPerfTelemetryPreferencesAndSHMHotSwitch(t *testing.T) {
 	store, err := account.OpenStore(filepath.Join(t.TempDir(), "store.json"))
 	if err != nil {
@@ -3183,4 +3236,61 @@ func TestCloseActionPreferencesAndDecisionAPI(t *testing.T) {
 		t.Fatalf("expected 400 for invalid close_action, got err=%v resp=%v", err, resp)
 	}
 	_ = resp.Body.Close()
+}
+
+func TestShellAssetCacheRoutesNoCORSAndDiagnostics(t *testing.T) {
+	store, err := account.OpenStore(filepath.Join(t.TempDir(), "store.json"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	mgr, err := NewManager(store)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	srv, err := StartServer(mgr, nil)
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+
+	// 1. /crossdomain.xml serves Flash policy WITHOUT browser CORS headers
+	cdResp, err := http.Get(srv.URL() + "/crossdomain.xml")
+	if err != nil || cdResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /crossdomain.xml failed: err=%v resp=%v", err, cdResp)
+	}
+	cdBody, _ := io.ReadAll(cdResp.Body)
+	_ = cdResp.Body.Close()
+	if !strings.Contains(string(cdBody), `secure="false"`) {
+		t.Fatalf("expected secure=false in /crossdomain.xml, got %q", string(cdBody))
+	}
+	if cdResp.Header.Get("Access-Control-Allow-Origin") != "" {
+		t.Fatalf("/crossdomain.xml must not expose CORS header, got %q", cdResp.Header.Get("Access-Control-Allow-Origin"))
+	}
+
+	// 2. /asset-cache/ must reject invalid token AND never emit CORS headers
+	acResp, err := http.Get(srv.URL() + "/asset-cache/badtoken/proxy/abc/test.swf")
+	if err != nil || acResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on bad /asset-cache/ token, got err=%v resp=%v", err, acResp)
+	}
+	_ = acResp.Body.Close()
+	if acResp.Header.Get("Access-Control-Allow-Origin") != "" {
+		t.Fatalf("/asset-cache/ must not expose CORS header, got %q", acResp.Header.Get("Access-Control-Allow-Origin"))
+	}
+
+	// 3. /api/perf exposes asset_cache.enabled=true and diagnostics includes 资源缓存 line
+	perfResp, err := http.Get(srv.URL() + "/api/perf")
+	if err != nil || perfResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/perf failed: err=%v resp=%v", err, perfResp)
+	}
+	var ov PerfOverview
+	_ = json.NewDecoder(perfResp.Body).Decode(&ov)
+	_ = perfResp.Body.Close()
+	if ov.AssetCache == nil || !ov.AssetCache.Enabled {
+		t.Fatalf("expected enabled asset_cache in /api/perf, got %+v", ov.AssetCache)
+	}
+	if diag := mgr.BuildDiagnosticsText(); !strings.Contains(diag, "资源缓存: 启用") {
+		t.Fatalf("expected diagnostics text to include 资源缓存 summary, got:\n%s", diag)
+	}
 }

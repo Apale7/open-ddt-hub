@@ -28,6 +28,7 @@ func (m *Manager) EffectivePreferencesForActive() account.Preferences {
 	return m.store.Preferences()
 }
 func (*Manager) isActiveManualSpeedLockedOff() bool { return false }
+func (*Manager) isPlaymodDemanded() bool            { return false }
 func (*Manager) EmergencyResetAllPlaymod()          {}
 func (*Manager) ingestPlaymodWorkerReportLocked(_ *managedSession, _ worker.WorkerReport) (bool, string, *playmodNoopInput) {
 	return false, "", nil

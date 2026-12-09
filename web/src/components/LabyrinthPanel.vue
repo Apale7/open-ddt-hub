@@ -25,8 +25,14 @@ const brokenIcons = ref<Record<number, boolean>>({})
 
 let es: EventSource | null = null
 
-function connectSSE() {
+function disconnectSSE() {
   es?.close()
+  es = null
+}
+
+function connectSSE() {
+  if (document.hidden) return
+  disconnectSSE()
   es = new EventSource('/api/events?lite=1')
   es.addEventListener('state', (ev) => {
     try {
@@ -37,14 +43,23 @@ function connectSSE() {
   })
   es.onerror = () => {
     window.setTimeout(() => {
-      if (!state.value) {
+      if (!document.hidden && !state.value) {
         api.getState().then((s) => (state.value = s)).catch(() => {})
       }
     }, 1000)
   }
 }
 
+function onLabyrinthVisibilityChange() {
+  if (document.hidden) {
+    disconnectSSE()
+  } else {
+    connectSSE()
+  }
+}
+
 onMounted(async () => {
+  document.addEventListener('visibilitychange', onLabyrinthVisibilityChange)
   try {
     state.value = await api.getState()
   } catch {
@@ -64,7 +79,8 @@ watch(
 )
 
 onBeforeUnmount(() => {
-  es?.close()
+  document.removeEventListener('visibilitychange', onLabyrinthVisibilityChange)
+  disconnectSSE()
 })
 
 const prefs = computed<Preferences | undefined>(() => state.value?.preferences)

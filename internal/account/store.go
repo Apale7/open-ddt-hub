@@ -88,8 +88,9 @@ type ResolvedCredentials struct {
 // Preferences stores persisted desktop shell layout & visual choices.
 type Preferences struct {
 	FlashQuality       string `json:"flash_quality"`            // "low" | "medium" | "high" | "best"
-	FlashOCXPath       string `json:"flash_ocx_path,omitempty"` // "" / "auto" = automatic priority, or explicit OCX file path
-	BackgroundSyncMode string `json:"background_sync_mode"`     // "off" (default, boot loading guard only) | "smart" (room/battle) | "always"
+	FlashOCXPath       string `json:"flash_ocx_path,omitempty"`   // "" / "auto" = automatic priority, or explicit OCX file path
+	LoadingAccelMode   string `json:"loading_accel_mode,omitempty"` // "standard" (cache only, 1.0x) | "fast" (default: cache + 16x load boost + login pool) | "turbo" (experimental: fast + Go AMF3 precompile)
+	BackgroundSyncMode string `json:"background_sync_mode"`       // "off" (default, boot loading guard only) | "smart" (room/battle) | "always"
 	BackgroundCapture  bool   `json:"background_capture"`       // Keep background & minimized Flash workers WS_VISIBLE (parked behind shell / off-screen) for external WGC capture
 	LiveCaptureEnabled    bool   `json:"live_capture_enabled"`             // Enable out-of-band WGC live capture onto tucked fixed-size canvas ("直播画布")
 	LiveCaptureResolution string `json:"live_capture_resolution,omitempty"` // Fixed 5:3 canvas pixels: "1000x600" (default) | "1250x750" | "1500x900"
@@ -197,6 +198,7 @@ func NormalizePowerTableMethods(in []string) []string {
 func DefaultPreferences() Preferences {
 	return Preferences{
 		FlashQuality:       "high",
+		LoadingAccelMode:   "fast",
 		BackgroundSyncMode: "off",
 		BackgroundCapture:  false,
 		LiveCaptureEnabled:    false,
@@ -719,6 +721,7 @@ func normalizePreferences(p Preferences) Preferences {
 	default:
 		p.FlashQuality = def.FlashQuality
 	}
+	p.LoadingAccelMode = NormalizeLoadingAccelMode(p.LoadingAccelMode)
 	p.BackgroundSyncMode = NormalizeBackgroundSyncMode(p.BackgroundSyncMode)
 	switch strings.ToLower(strings.TrimSpace(p.LiveCaptureResolution)) {
 	case "1000x600", "1250x750", "1500x900":
@@ -892,6 +895,18 @@ func NormalizeCloseAction(action string) string {
 		return "exit"
 	default:
 		return "ask"
+	}
+}
+
+// NormalizeLoadingAccelMode normalizes the 3-tier login loading acceleration mode ("standard" | "fast" | "turbo").
+func NormalizeLoadingAccelMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "standard":
+		return "standard"
+	case "turbo":
+		return "turbo"
+	default:
+		return "fast"
 	}
 }
 
@@ -1073,6 +1088,35 @@ func (s *Store) Snapshot() Snapshot {
 		Servers:     protocol.MergedClassicServers(),
 		Channels:    protocol.SupportedChannels(),
 		Preferences: prefsCopy,
+	}
+}
+
+// LiteSnapshot holds the compact metadata needed for SSE delta/lite broadcasts without
+// deep-copying or sorting all groups and accounts on every live session/battle tick.
+type LiteSnapshot struct {
+	CatalogRev   uint64
+	GroupCount   int
+	AccountCount int
+	Servers      []protocol.ClassicServerOption
+	Channels     []protocol.ChannelOption
+	Preferences  Preferences
+}
+
+func (s *Store) LiteSnapshot() LiteSnapshot {
+	s.mu.RLock()
+	rev := s.catalogRev
+	grpCnt := len(s.data.Groups)
+	accCnt := len(s.data.Accounts)
+	prefsCopy := clonePreferences(s.data.Preferences)
+	s.mu.RUnlock()
+
+	return LiteSnapshot{
+		CatalogRev:   rev,
+		GroupCount:   grpCnt,
+		AccountCount: accCnt,
+		Servers:      protocol.MergedClassicServers(),
+		Channels:     protocol.SupportedChannels(),
+		Preferences:  prefsCopy,
 	}
 }
 

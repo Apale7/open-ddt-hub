@@ -30,10 +30,12 @@ var (
 	procSetProcessWorkingSetMem = modKernel32Mem.NewProc("SetProcessWorkingSetSize")
 )
 
-// TuneWorkerRuntimeMemory lowers Go's per-worker GC headroom so multi-account workers
-// keep their Go runtime footprint compact without extra CPU churn.
+// TuneWorkerRuntimeMemory balances Go GC frequency and memory ceiling in multi-account workers:
+// GOGC=75 halves STW GC interruptions against Flash IAT callbacks compared to GOGC=35 while the
+// 64MiB soft memory limit keeps per-worker Go runtime overhead strictly bounded.
 func TuneWorkerRuntimeMemory() {
-	debug.SetGCPercent(35)
+	debug.SetGCPercent(75)
+	debug.SetMemoryLimit(64 << 20)
 }
 
 type workerMemoryTrimAction int

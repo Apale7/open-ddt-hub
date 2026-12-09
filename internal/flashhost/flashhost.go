@@ -493,9 +493,11 @@ var (
 	gVtInPlaceFrame vtblInPlaceFrame
 	gVtDispatch     vtblDispatch
 	gWndProcCB      uintptr
-	gFlashChildCB   uintptr
-	gFlashChildOnce sync.Once
-	gFlashChildOrig sync.Map // childHWND -> original WndProc uintptr
+	gFlashChildCB       uintptr
+	gFlashChildOnce     sync.Once
+	gFlashChildOrig     sync.Map // childHWND -> original WndProc uintptr
+	gFastFlashChild     atomic.Pointer[flashChildEntry]
+	gCallWindowProcAddr atomic.Uintptr
 
 	gHostSeq          atomic.Uintptr
 	gSingleActiveHost atomic.Pointer[Host]
@@ -1089,6 +1091,7 @@ type Host struct {
 	movieSettled         atomic.Bool
 	bgSync               atomic.Bool
 	paintHidden          atomic.Bool
+	bgCapturePaintCap    atomic.Bool
 	scaleHealingAtomic   atomic.Bool
 	lastScaleModeAtomic  atomic.Int32
 	hotkeyGuides          atomic.Uint32
@@ -2385,6 +2388,7 @@ func (h *Host) cleanupOnUIThread() {
 	h.scaleHealCloaked = false
 	h.setCloakedOnUI(false)
 	h.SetPaintHidden(false)
+	h.SetBackgroundCapturePaintCap(false)
 	h.SetBackgroundSyncActive(false)
 	h.releaseCaptureSurfaceOnUI()
 	h.restoreFlashRightClickSubclassOnUI()
@@ -2587,6 +2591,45 @@ func (h *Host) HideOffscreen() {
 	)
 }
 
+type flashChildEntry struct {
+	hwnd uintptr
+	orig uintptr
+}
+
+func storeFlashChildOrig(child, orig uintptr) {
+	if child == 0 || orig == 0 {
+		return
+	}
+	gFlashChildOrig.Store(child, orig)
+	gFastFlashChild.Store(&flashChildEntry{hwnd: child, orig: orig})
+}
+
+func loadFlashChildOrig(child uintptr) (uintptr, bool) {
+	if child == 0 {
+		return 0, false
+	}
+	if fast := gFastFlashChild.Load(); fast != nil && fast.hwnd == child {
+		return fast.orig, true
+	}
+	if raw, ok := gFlashChildOrig.Load(child); ok {
+		return raw.(uintptr), true
+	}
+	return 0, false
+}
+
+func deleteFlashChildOrig(child uintptr) (uintptr, bool) {
+	if child == 0 {
+		return 0, false
+	}
+	if fast := gFastFlashChild.Load(); fast != nil && fast.hwnd == child {
+		gFastFlashChild.CompareAndSwap(fast, nil)
+	}
+	if raw, ok := gFlashChildOrig.LoadAndDelete(child); ok {
+		return raw.(uintptr), true
+	}
+	return 0, false
+}
+
 // installFlashRightClickBlockOnUI subclasses the embedded Flash ActiveX child window
 // to suppress the native Adobe Flash Player right-click menu across the entire game canvas
 // without affecting left clicks, dragging, keyboard shortcuts, or IME input.
@@ -2605,6 +2648,9 @@ func (h *Host) installFlashRightClickBlockOnUI() {
 		return
 	}
 	gFlashChildOnce.Do(func() {
+		if procCallWindowProcW.Find() == nil {
+			gCallWindowProcAddr.Store(procCallWindowProcW.Addr())
+		}
 		gFlashChildCB = syscall.NewCallback(flashChildWndProc)
 	})
 	curProc, _, _ := procGetWindowLongPtrW.Call(child, gwlpWndProc)
@@ -2613,7 +2659,7 @@ func (h *Host) installFlashRightClickBlockOnUI() {
 	}
 	prev, _, _ := procSetWindowLongPtrW.Call(child, gwlpWndProc, gFlashChildCB)
 	if prev != 0 && prev != gFlashChildCB {
-		gFlashChildOrig.Store(child, prev)
+		storeFlashChildOrig(child, prev)
 	}
 }
 
@@ -2631,14 +2677,20 @@ func (h *Host) restoreFlashRightClickSubclassOnUI() {
 	if child == 0 || child == h.hwnd {
 		return
 	}
-	if raw, ok := gFlashChildOrig.LoadAndDelete(child); ok {
-		orig := raw.(uintptr)
-		if orig != 0 {
-			if isW, _, _ := procIsWindow.Call(child); isW != 0 {
-				procSetWindowLongPtrW.Call(child, gwlpWndProc, orig)
-			}
+	if orig, ok := deleteFlashChildOrig(child); ok && orig != 0 {
+		if isW, _, _ := procIsWindow.Call(child); isW != 0 {
+			procSetWindowLongPtrW.Call(child, gwlpWndProc, orig)
 		}
 	}
+}
+
+func callFlashChildOrig(orig, hwnd, msg, wParam, lParam uintptr) uintptr {
+	if fn := gCallWindowProcAddr.Load(); fn != 0 {
+		r, _, _ := syscall.SyscallN(fn, orig, hwnd, msg, wParam, lParam)
+		return r
+	}
+	r, _, _ := procCallWindowProcW.Call(orig, hwnd, msg, wParam, lParam)
+	return r
 }
 
 func flashChildWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
@@ -2647,16 +2699,13 @@ func flashChildWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		// Suppress Flash native context menu completely across the game stage.
 		return 0
 	case wmNcDestroy:
-		if raw, ok := gFlashChildOrig.LoadAndDelete(hwnd); ok {
-			orig := raw.(uintptr)
+		if orig, ok := deleteFlashChildOrig(hwnd); ok {
 			procSetWindowLongPtrW.Call(hwnd, gwlpWndProc, orig)
-			r, _, _ := procCallWindowProcW.Call(orig, hwnd, msg, wParam, lParam)
-			return r
+			return callFlashChildOrig(orig, hwnd, msg, wParam, lParam)
 		}
 	}
-	if raw, ok := gFlashChildOrig.Load(hwnd); ok {
-		r, _, _ := procCallWindowProcW.Call(raw.(uintptr), hwnd, msg, wParam, lParam)
-		return r
+	if orig, ok := loadFlashChildOrig(hwnd); ok {
+		return callFlashChildOrig(orig, hwnd, msg, wParam, lParam)
 	}
 	r, _, _ := procDefWindowProcW.Call(hwnd, msg, wParam, lParam)
 	return r

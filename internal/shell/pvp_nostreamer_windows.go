@@ -15,7 +15,7 @@ type streamerSessionFields struct{}
 type streamerPreferencesPatch struct{}
 
 func cloneStreamerSessionView(src, dst *SessionView) {}
-func (m *Manager) fillStreamerAppState(st *AppState) {}
+func (m *Manager) fillStreamerAppState(_ *StreamerAppState) {}
 func hasStreamerWorkerReport(rep worker.WorkerReport) bool {
 	return false
 }

@@ -548,6 +548,8 @@ func (w *Window) createWindowsOnUI(prefs account.Preferences) error {
 	}
 	procShowWindow.Call(mainHWND, showCmd)
 	procUpdateWindow.Call(mainHWND)
+	initTaskbarCreatedMsg()
+	w.ensureTrayIconOnUI()
 
 	// 4. Embed WebView2 inside left sidebar container
 	cr := edge.NewChromium()
@@ -1436,6 +1438,17 @@ func (w *Window) OnVisualPrefsChanged() {
 	})
 }
 
+// OnPVPHUDUpdated refreshes only the layered PVP HUD overlay on the UI thread without
+// re-laying out WebView2 children or broadcasting SyncStageLayout to workers on every damage tick.
+func (w *Window) OnPVPHUDUpdated() {
+	w.runOnUI(func() {
+		if w.mainHWND == 0 || w.closingMain || w.mgr == nil {
+			return
+		}
+		w.syncPVPOverlayOnUI(w.StageScreenLayout())
+	})
+}
+
 func (w *Window) OnThemeChanged(st theme.State) {
 	w.runOnUI(func() {
 		w.applyNativeThemeOnUI(st.Native)
@@ -1790,8 +1803,16 @@ func mainWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 		return 0
 
 	case wmDestroy:
+		if w != nil {
+			w.removeTrayIconOnUI()
+		}
 		gWindows.Delete(hwnd)
 		procPostQuitMessage.Call(0)
+		return 0
+	}
+
+	if w != nil && !w.closingMain && wmTaskbarCreatedMsg != 0 && m == uintptr(wmTaskbarCreatedMsg) {
+		w.readdTrayIconOnUI()
 		return 0
 	}
 
@@ -1852,29 +1873,22 @@ func (w *Window) paintLightBackdropOnUI() {
 	procFillRect.Call(memDC, uintptr(unsafe.Pointer(&localRC)), w.brushCanvas)
 	procSetBkMode.Call(memDC, transparentBk)
 
-	// Determine concise status text for idle vs connecting/loading/error
+	// Determine concise status text for idle vs connecting/loading/error (zero-alloc query)
 	var titleText, subText, hintText string
 	mutedColor := parseHexColorBGR(w.nativeTheme.StageSubColor, 0x00A69E96)
 	subColor := mutedColor
-	st := w.mgr.State()
-	var activeSess *SessionView
-	for i := range st.Sessions {
-		if st.Sessions[i].ID == st.ActiveSessionID {
-			activeSess = &st.Sessions[i]
-			break
-		}
-	}
+	info := w.mgr.ActiveBackdropInfo()
 
-	if activeSess == nil {
+	if !info.HasActive {
 		titleText = "DDT Hub"
 		subText = ""
 	} else {
-		lbl := activeSess.Remark
+		lbl := info.Remark
 		if lbl == "" {
-			lbl = activeSess.Username
+			lbl = info.Username
 		}
 		titleText = lbl
-		switch activeSess.Stage {
+		switch info.Stage {
 		case "browser_login":
 			subText = "正在加载渠道登录 / 选服页..."
 		case "logging_in":
@@ -1884,11 +1898,11 @@ func (w *Window) paintLightBackdropOnUI() {
 		case "loading":
 			subText = "正在加载游戏画面..."
 		case "error":
-			subText = activeSess.Error
+			subText = info.Error
 			if subText == "" {
 				subText = "连接异常"
 			}
-			switch activeSess.ErrorCode {
+			switch info.ErrorCode {
 			case "edgeone_challenge":
 				hintText = "非登录器故障，请关闭代理/加速器或切换网络后重试"
 			case "server_http_error":
@@ -1898,7 +1912,7 @@ func (w *Window) paintLightBackdropOnUI() {
 			case "launch_params_missing":
 				hintText = "游戏服可能维护中，请稍后重试或点击左侧「导出日志」"
 			default:
-				switch protocol.ClassifyErrorOrigin(activeSess.ErrorCode) {
+				switch protocol.ClassifyErrorOrigin(info.ErrorCode) {
 				case "network":
 					hintText = "网络或游戏服问题（非登录器故障），请检查网络后重试"
 				case "auth":
@@ -1923,7 +1937,7 @@ func (w *Window) paintLightBackdropOnUI() {
 
 	dpi := getDPI(w.mainHWND)
 	effPrefs := w.mgr.EffectivePreferencesForActive()
-	showRuler := effPrefs.RulerEnabled && (activeSess == nil || activeSess.Stage != "browser_login")
+	showRuler := effPrefs.RulerEnabled && (!info.HasActive || info.Stage != "browser_login")
 	gameRC, rulerRC, hasRuler := ComputeStageAndRulerInWorkspace(rw, paintH, dpi, showRuler)
 	cy := int(gameRC.Top+gameRC.Bottom) / 2
 	if cy <= 0 {
@@ -1933,7 +1947,7 @@ func (w *Window) paintLightBackdropOnUI() {
 	titleH := -scaleDIP(22, dpi)
 	titleWeight := uintptr(300) // Light watermark weight when idle
 	titleColor := parseHexColorBGR(w.nativeTheme.StageTitleColor, 0x00D0C9C2)
-	if activeSess != nil {
+	if info.HasActive {
 		titleH = -scaleDIP(16, dpi)
 		titleWeight = 600
 		if w.nativeTheme.DarkTitlebar {
@@ -2013,7 +2027,7 @@ func (w *Window) paintLightBackdropOnUI() {
 
 	titleBlockH := 0
 	if titleText != "" {
-		if activeSess != nil {
+		if info.HasActive {
 			titleBlockH = scaleDIP(28, dpi)
 		} else {
 			titleBlockH = scaleDIP(36, dpi)

@@ -33,6 +33,14 @@ export function buildSettingsSearchIndex(opts: {
       keywords: ['画质', '矢量', '抗锯齿', '清晰度', 'flash', 'cpu', '卡顿'],
     },
     {
+      id: 'sec-loading-accel',
+      tab: 'general',
+      tabLabel: '画面与多开',
+      title: '登录加载加速',
+      desc: '标准（共享缓存）/ 高速（16× 加载提速 + 并发预载）/ 极速（Go 预解析 AMF3 注入）三档切换',
+      keywords: ['加载', '加速', '登录', '极速', '高速', '标准', '缓存', 'amf3', '13/13', '慢', '秒进'],
+    },
+    {
       id: 'sec-bg-sync',
       tab: 'general',
       tabLabel: '画面与多开',

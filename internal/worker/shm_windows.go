@@ -121,6 +121,8 @@ type ShmHeader struct {
 	HotkeySpeedPresetMask uint32
 	BackgroundCapture     int32 // 0=off (HideOwned), 1=on (keep WS_VISIBLE behind main shell / off-screen pseudo-minimize)
 	PerfTelemetry         int32 // 0=off (default, zero telemetry overhead), 1=on (opt-in diagnostic sampling)
+	ExtObserverActive     int32 // 0=idle (no companion listening; skip Snapshot+POST), 1=active (companion connected)
+	PlaymodActive         int32 // 0=idle (no ruleset/effects/panel active; bypass input observation & 25ms ticker), 1=active
 }
 
 // FrameChannel is a lock-free 256-byte shared-memory control channel between the main shell and one worker.
@@ -486,4 +488,40 @@ func (c *FrameChannel) PerfTelemetry() bool {
 		return false
 	}
 	return atomic.LoadInt32(&c.hdr.PerfTelemetry) != 0
+}
+
+func (c *FrameChannel) SetExtObserverActive(active bool) {
+	if c == nil || c.hdr == nil {
+		return
+	}
+	var v int32
+	if active {
+		v = 1
+	}
+	atomic.StoreInt32(&c.hdr.ExtObserverActive, v)
+}
+
+func (c *FrameChannel) ExtObserverActive() bool {
+	if c == nil || c.hdr == nil {
+		return false
+	}
+	return atomic.LoadInt32(&c.hdr.ExtObserverActive) != 0
+}
+
+func (c *FrameChannel) SetPlaymodActive(active bool) {
+	if c == nil || c.hdr == nil {
+		return
+	}
+	var v int32
+	if active {
+		v = 1
+	}
+	atomic.StoreInt32(&c.hdr.PlaymodActive, v)
+}
+
+func (c *FrameChannel) PlaymodActive() bool {
+	if c == nil || c.hdr == nil {
+		return false
+	}
+	return atomic.LoadInt32(&c.hdr.PlaymodActive) != 0
 }

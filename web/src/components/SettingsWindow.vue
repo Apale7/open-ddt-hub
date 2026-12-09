@@ -12,7 +12,7 @@ import ThemeSettingsTab from './ThemeSettingsTab.vue'
 import { api } from '../api'
 import { edition } from '../edition'
 import { syncAppTheme } from '../theme/engine'
-import type { AppState, BackgroundSyncMode, FlashQuality } from '../types'
+import type { AppState, BackgroundSyncMode, FlashQuality, LoadingAccelMode } from '../types'
 import { DEFAULT_POWER_METHODS, POWER_METHODS } from '../utils/powerTable'
 import { buildSettingsSearchIndex, filterSettingsSearch, type SettingsSearchEntry } from '../utils/settingsSearch'
 import { DEFAULT_SPEED_PRESETS, getSpeedPresetHotkeyConflicts } from '../utils/speed'
@@ -143,6 +143,27 @@ const FLASH_QUALITIES: { key: FlashQuality; label: string; desc: string }[] = [
   { key: 'best', label: '极高', desc: '4×4 抗锯齿 + 全程动态位图平滑（较高 CPU）' },
 ]
 
+const LOADING_ACCEL_MODES: { key: LoadingAccelMode; label: string; sub: string; desc: string }[] = [
+  {
+    key: 'standard',
+    label: '标准',
+    sub: '资源共享缓存',
+    desc: '仅启用多开跨账号内存/磁盘共享资源缓存，保持原生 1.0× 加载时钟且不修改客户端，兼容性最高。',
+  },
+  {
+    key: 'fast',
+    label: '高速',
+    sub: '加载提速 + 预载',
+    desc: '开启加载期 16× 帧率加速（进服自动恢复）、本地加载器缓存与并发预载 Flash 组件，零侵入，约 4~5 秒进服。',
+  },
+  {
+    key: 'turbo',
+    label: '极速',
+    sub: 'AMF3 预解析',
+    desc: '实验性：在高速模式基础上由 Go 端预编译核心物品/商城表为 AMF3 二进制并内存注入加载器直读（异常自动回退原版 XML），约 2 秒极速进服。',
+  },
+]
+
 const BG_SYNC_MODES: { key: BackgroundSyncMode; label: string; sub: string; desc: string }[] = [
   {
     key: 'off',
@@ -241,8 +262,14 @@ function selectTab(raw: string) {
   }
 }
 
-function connectEvents() {
+function disconnectEvents() {
   es?.close()
+  es = null
+}
+
+function connectEvents() {
+  if (document.hidden) return
+  disconnectEvents()
   es = new EventSource('/api/events?lite=1')
   es.addEventListener('state', (ev) => {
     try {
@@ -255,6 +282,14 @@ function connectEvents() {
   })
 }
 
+function onSettingsVisibilityChange() {
+  if (document.hidden) {
+    disconnectEvents()
+  } else {
+    connectEvents()
+  }
+}
+
 onMounted(async () => {
   const initTab = new URLSearchParams(window.location.search).get('tab') || ''
   if (initTab) selectTab(initTab)
@@ -264,6 +299,7 @@ onMounted(async () => {
   }
 
   window.addEventListener('keydown', onGlobalKeyDown, true)
+  document.addEventListener('visibilitychange', onSettingsVisibilityChange)
 
   try {
     const s = await api.getState()
@@ -278,9 +314,10 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onGlobalKeyDown, true)
+  document.removeEventListener('visibilitychange', onSettingsVisibilityChange)
   window.clearTimeout(copiedDiagTimer)
   window.clearTimeout(highlightTimer)
-  es?.close()
+  disconnectEvents()
 })
 
 const prefs = computed(() => state.value?.preferences)
@@ -300,6 +337,10 @@ const speedPresetConflictHints = computed(() => {
   }
   return hints
 })
+const activeLoadingAccelMode = computed<LoadingAccelMode>(() => prefs.value?.loading_accel_mode || 'fast')
+const activeLoadingAccelDesc = computed(
+  () => LOADING_ACCEL_MODES.find((m) => m.key === activeLoadingAccelMode.value)?.desc || LOADING_ACCEL_MODES[1].desc
+)
 const activeBgSyncMode = computed<BackgroundSyncMode>(() => prefs.value?.background_sync_mode || 'off')
 const activeBgSyncDesc = computed(() => BG_SYNC_MODES.find((m) => m.key === activeBgSyncMode.value)?.desc || BG_SYNC_MODES[0].desc)
 const activeSessionId = computed(() => state.value?.active_session_id || '')
@@ -863,6 +904,49 @@ async function onExportErrorLog() {
           </p>
         </section>
 
+        <!-- Login Loading Acceleration Mode -->
+        <section id="sec-loading-accel" class="space-y-2 pb-4 border-b border-[var(--ddt-border)]">
+          <div class="flex items-center justify-between">
+            <span class="font-medium text-[var(--ddt-text-primary)]">登录加载加速</span>
+            <span class="text-[11px] text-[var(--ddt-text-muted)]">下次登录生效</span>
+          </div>
+          <div class="grid grid-cols-3 gap-1.5">
+            <button
+              v-for="m in LOADING_ACCEL_MODES"
+              :key="m.key"
+              type="button"
+              class="py-1.5 px-2 rounded-[var(--ddt-radius-md)] border text-center transition cursor-pointer"
+              :class="
+                activeLoadingAccelMode === m.key
+                  ? 'bg-[var(--ddt-accent-soft)] border-[var(--ddt-accent)] text-[var(--ddt-text-on-active)] font-semibold'
+                  : 'bg-[var(--ddt-bg-subtle)] border-[var(--ddt-border)] text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card)]'
+              "
+              :title="m.desc"
+              @click="patchPref({ loading_accel_mode: m.key }, `登录加载加速已切换为「${m.label}」（下次登录生效）`)"
+            >
+              <div class="text-[12px] flex items-center justify-center gap-1">
+                <span>{{ m.label }}</span>
+                <span
+                  v-if="m.key === 'fast'"
+                  class="px-1 py-0.2 rounded-[2px] text-[9px] font-normal bg-[var(--ddt-accent-soft)] text-[var(--ddt-accent)]"
+                >
+                  推荐
+                </span>
+                <span
+                  v-else-if="m.key === 'turbo'"
+                  class="px-1 py-0.2 rounded-[2px] text-[9px] font-normal bg-amber-500/15 text-amber-600 dark:text-amber-400"
+                >
+                  实验
+                </span>
+              </div>
+              <div class="text-[10px] text-[var(--ddt-text-muted)] font-normal mt-0.5">{{ m.sub }}</div>
+            </button>
+          </div>
+          <p class="text-[11px] text-[var(--ddt-text-muted)] leading-relaxed">
+            {{ activeLoadingAccelDesc }}
+          </p>
+        </section>
+
         <!-- Background Sync Mode -->
         <section id="sec-bg-sync" class="space-y-2 pb-4 border-b border-[var(--ddt-border)]">
           <div class="flex items-center justify-between">
@@ -1376,6 +1460,12 @@ async function onExportErrorLog() {
               </span>
             </div>
 
+            <p
+              v-if="prefs?.background_capture"
+              class="text-[11px] text-[var(--ddt-warn-text)] bg-[var(--ddt-warn-bg)] border border-[var(--ddt-warn-border)] rounded-[var(--ddt-radius-sm)] px-2.5 py-1.5 leading-relaxed"
+            >
+              性能提示：当前同时开启了「后台画面保活」，所有非当前账号也会持续渲染完整画质。若未使用脚本后台抓图，建议关闭「后台画面保活」（直播画布本身已自动保活当前采集账号），可显著降低多开直播 CPU 占用。
+            </p>
             <p
               v-if="liveCapture && !liveCapture.borderless"
               class="text-[11px] text-[var(--ddt-warn-text)] bg-[var(--ddt-warn-bg)] border border-[var(--ddt-warn-border)] rounded-[var(--ddt-radius-sm)] px-2 py-1"

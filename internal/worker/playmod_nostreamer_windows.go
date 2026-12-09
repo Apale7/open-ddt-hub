@@ -16,6 +16,7 @@ func startWorkerPlaymodBridge(_, _ string, _ func(WorkerReport)) *workerPlaymodB
 }
 
 func (*workerPlaymodBridge) Close()                         {}
+func (*workerPlaymodBridge) SetActive(bool)                 {}
 func (*workerPlaymodBridge) ObserveProtocol(protocol.StreamEvent) {}
 func (*workerPlaymodBridge) AttachHost(*flashhost.Host)     {}
 func (*workerPlaymodBridge) OnlineReport() PlaymodWorkerReport {
