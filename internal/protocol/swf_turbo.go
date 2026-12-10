@@ -13,40 +13,140 @@ import (
 	"github.com/ulikunitz/xz/lzma"
 )
 
+const maxDecompressedSWFBytes = 16 << 20 // 16 MiB hard decompression ceiling
+
+// DDTPatchOptions controls which in-memory AVM2 bytecode patches are applied to DDT_Loading.swf.
+type DDTPatchOptions struct {
+	DisableSOLCache bool // Neutralize LoaderSavingManager .sol asset caching (cacheFile/saveFilesToLocal/loadCachedFile/hasFileToSave)
+	EnableTurboAMF3 bool // Inject DataAnalyzer.__ddtTurboDone + CompressTextLoader DDT3 AMF3 fast path
+}
+
+// DDTPatchResult summarizes the produced FWS SWF binary and which patch features succeeded.
+type DDTPatchResult struct {
+	Bytes          []byte
+	SOLDisabled    bool
+	TurboActive    bool
+	StageRefLocked bool
+}
+
+type turboSWFCacheKey struct {
+	sum        [32]byte
+	disableSOL bool
+	turboAMF3  bool
+	bootOnly   bool
+}
+
 var (
 	turboSWFMu    sync.RWMutex
-	turboSWFCache = make(map[[32]byte][]byte)
+	turboSWFCache = make(map[turboSWFCacheKey]*DDTPatchResult)
 )
 
-// PatchDDTLoadingForTurbo transforms an official DDT_Loading.swf (ZWS/CWS/FWS) into an uncompressed
-// FWS binary in memory by:
-//  1. Adding a tiny public bridge `DataAnalyzer.__ddtTurboDone():void` calling protected `onAnalyzeComplete()`;
-//  2. Extending `CompressTextLoader.__onDataLoadComplete` to detect the 4-byte "DDT3" AMF3 magic header,
-//     execute C++ AMF3 deserialization (Mode 1 native typed Array / Mode 2 constructor-safe flat rows),
-//     and automatically fall back via try/catch to the embedded raw zlib XML on ANY mismatch or runtime error;
-//  3. Best-effort neutralizing `LoaderSavingManager` local `.sol` caching (`cacheFile`, `saveFilesToLocal`,
-//     `loadCachedFile`, `hasFileToSave`) while keeping `Version`/`parseUpdate`/`applyUpdate` intact, so running
-//     DDT_Loading.swf from `127.0.0.1` never hits Flash's 100 KB SharedObject flush(20MB) ENTER_FRAME stall loop
-//     or cross-server `files.sol` pollution (all static assets already hit SharedAssetCache over loopback RAM).
-//
-// Never modifies 2_v3_6_2_u81.png; results are cached by SHA-256 across all workers.
-func PatchDDTLoadingForTurbo(rawSWF []byte) ([]byte, error) {
-	if len(rawSWF) < 20 {
-		return nil, errors.New("swf too short")
-	}
-	sum := sha256.Sum256(rawSWF)
+func lookupOrBuildTurboSWF(rawSWF []byte, ck turboSWFCacheKey, build func() (*DDTPatchResult, error)) (*DDTPatchResult, error) {
 	turboSWFMu.RLock()
-	if cached, ok := turboSWFCache[sum]; ok {
+	if cached, ok := turboSWFCache[ck]; ok && cached != nil {
 		turboSWFMu.RUnlock()
 		return cached, nil
 	}
 	turboSWFMu.RUnlock()
 
-	fws, err := decompressSWFToFWS(rawSWF)
+	res, err := build()
 	if err != nil {
-		return nil, fmt.Errorf("decompress swf: %w", err)
+		return nil, err
 	}
 
+	turboSWFMu.Lock()
+	if len(turboSWFCache) >= 8 {
+		clear(turboSWFCache)
+	}
+	turboSWFCache[ck] = res
+	turboSWFMu.Unlock()
+	return res, nil
+}
+
+// PatchBootLoaderSOL inspects Loading.swf (which runs first in ApplicationDomain.currentDomain and
+// otherwise shadows DDT_Loading.swf's LoaderSavingManager) and neutralizes LoaderSavingManager if present.
+// Valid SWFs that do not embed LoaderSavingManager are returned intact with SOLDisabled=false.
+func PatchBootLoaderSOL(rawSWF []byte) (*DDTPatchResult, error) {
+	if len(rawSWF) < 20 {
+		return nil, errors.New("boot swf too short")
+	}
+	ck := turboSWFCacheKey{
+		sum:        sha256.Sum256(rawSWF),
+		disableSOL: true,
+		bootOnly:   true,
+	}
+	return lookupOrBuildTurboSWF(rawSWF, ck, func() (*DDTPatchResult, error) {
+		fws, err := decompressSWFToFWS(rawSWF)
+		if err != nil {
+			return nil, fmt.Errorf("decompress boot swf: %w", err)
+		}
+		res, err := applyDDTLoadingPatchesToFWS(fws, true, false, false)
+		if err != nil {
+			return nil, err
+		}
+		if !res.SOLDisabled {
+			return &DDTPatchResult{Bytes: rawSWF, SOLDisabled: false}, nil
+		}
+		return res, nil
+	})
+}
+
+// PatchDDTLoadingForTurbo transforms an official DDT_Loading.swf (ZWS/CWS/FWS) into an uncompressed
+// FWS binary in memory with both Turbo AMF3 and LoaderSavingManager SOL-disable patches verified.
+// Never modifies 2_v3_6_2_u81.png; results are cached by SHA-256 + options across all workers.
+func PatchDDTLoadingForTurbo(rawSWF []byte) ([]byte, error) {
+	res, err := PatchDDTLoading(rawSWF, DDTPatchOptions{
+		DisableSOLCache: true,
+		EnableTurboAMF3: true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !res.TurboActive {
+		return nil, errors.New("turbo AMF3 patch did not activate")
+	}
+	return res.Bytes, nil
+}
+
+// PatchDDTLoading transforms an official DDT_Loading.swf into an uncompressed FWS binary in memory
+// according to opts. When DisableSOLCache is requested, failure to patch all 4 LoaderSavingManager
+// entry points returns an error (fail-closed, never silent). When both DisableSOLCache and
+// EnableTurboAMF3 are requested and only AMF3 fails, it cleanly re-patches from raw FWS in
+// SOL-only mode so no half-patched DataAnalyzer/CompressTextLoader tags remain.
+func PatchDDTLoading(rawSWF []byte, opts DDTPatchOptions) (*DDTPatchResult, error) {
+	if len(rawSWF) < 20 {
+		return nil, errors.New("swf too short")
+	}
+	if !opts.DisableSOLCache && !opts.EnableTurboAMF3 {
+		return nil, errors.New("no DDT_Loading patch options enabled")
+	}
+	ck := turboSWFCacheKey{
+		sum:        sha256.Sum256(rawSWF),
+		disableSOL: opts.DisableSOLCache,
+		turboAMF3:  opts.EnableTurboAMF3,
+	}
+	return lookupOrBuildTurboSWF(rawSWF, ck, func() (*DDTPatchResult, error) {
+		fws, err := decompressSWFToFWS(rawSWF)
+		if err != nil {
+			return nil, fmt.Errorf("decompress swf: %w", err)
+		}
+
+		res, err := applyDDTLoadingPatchesToFWS(fws, opts.DisableSOLCache, opts.DisableSOLCache, opts.EnableTurboAMF3)
+		if err != nil && opts.DisableSOLCache && opts.EnableTurboAMF3 {
+			// Cleanly fall back to SOL-only from pristine FWS so no partial DataAnalyzer/CompressTextLoader patch survives.
+			if solRes, solErr := applyDDTLoadingPatchesToFWS(fws, true, true, false); solErr == nil {
+				res = solRes
+				err = nil
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
+		return res, nil
+	})
+}
+
+func applyDDTLoadingPatchesToFWS(fws []byte, wantSOL, requireSOL, wantTurbo bool) (*DDTPatchResult, error) {
 	// Skip SWF header: 8 bytes + RECT + FrameRate (2) + FrameCount (2)
 	if len(fws) < 16 {
 		return nil, errors.New("fws too short")
@@ -62,7 +162,7 @@ func PatchDDTLoadingForTurbo(rawSWF []byte) ([]byte, error) {
 	out.Grow(len(fws) + 2048)
 	out.Write(fws[:hdrEnd])
 
-	var patchedAnalyzer, patchedLoader bool
+	var patchedAnalyzer, patchedLoader, patchedLSM, patchedStageRef bool
 	p := hdrEnd
 	for p+2 <= len(fws) {
 		tagStart := p
@@ -90,29 +190,61 @@ func PatchDDTLoadingForTurbo(rawSWF []byte) ([]byte, error) {
 				abcOff := 4 + nul + 1
 				switch name {
 				case "com/pickgliss/loader/DataAnalyzer":
-					newABC, pErr := patchDataAnalyzerABC(body[abcOff:])
-					if pErr != nil {
-						return nil, fmt.Errorf("patch DataAnalyzer: %w", pErr)
-					}
-					newBody := append(append([]byte(nil), body[:abcOff]...), newABC...)
-					writeSWFLongTag(&out, 82, newBody)
-					patchedAnalyzer = true
-					continue
-				case "com/pickgliss/loader/CompressTextLoader":
-					newABC, pErr := patchCompressTextLoaderABC(body[abcOff:])
-					if pErr != nil {
-						return nil, fmt.Errorf("patch CompressTextLoader: %w", pErr)
-					}
-					newBody := append(append([]byte(nil), body[:abcOff]...), newABC...)
-					writeSWFLongTag(&out, 82, newBody)
-					patchedLoader = true
-					continue
-				case "com/pickgliss/loader/LoaderSavingManager":
-					// Best-effort: prevent 127.0.0.1 SharedObject 100KB flush(20MB) ENTER_FRAME stall loop
-					// and unbounded _save ByteArray RAM growth without breaking turbo if layout differs.
-					if newABC, pErr := patchLoaderSavingManagerABC(body[abcOff:]); pErr == nil {
+					if wantTurbo {
+						newABC, pErr := patchDataAnalyzerABC(body[abcOff:])
+						if pErr != nil {
+							return nil, fmt.Errorf("patch DataAnalyzer: %w", pErr)
+						}
 						newBody := append(append([]byte(nil), body[:abcOff]...), newABC...)
 						writeSWFLongTag(&out, 82, newBody)
+						patchedAnalyzer = true
+						continue
+					}
+				case "com/pickgliss/loader/CompressTextLoader":
+					if wantTurbo {
+						newABC, pErr := patchCompressTextLoaderABC(body[abcOff:])
+						if pErr != nil {
+							return nil, fmt.Errorf("patch CompressTextLoader: %w", pErr)
+						}
+						newBody := append(append([]byte(nil), body[:abcOff]...), newABC...)
+						writeSWFLongTag(&out, 82, newBody)
+						patchedLoader = true
+						continue
+					}
+				case "Loading", "DDT_Loading":
+					if wantSOL {
+						if newABC, pErr := patchBootStageScaleABC(body[abcOff:]); pErr == nil {
+							newBody := append(append([]byte(nil), body[:abcOff]...), newABC...)
+							writeSWFLongTag(&out, 82, newBody)
+							continue
+						}
+					}
+				case "com/pickgliss/toplevel/StageReferance":
+					if wantSOL && requireSOL {
+						if newABC, pErr := patchStageReferanceABC(body[abcOff:]); pErr == nil {
+							newBody := append(append([]byte(nil), body[:abcOff]...), newABC...)
+							writeSWFLongTag(&out, 82, newBody)
+							patchedStageRef = true
+							continue
+						}
+					}
+				case "com/pickgliss/loader/LoaderManager":
+					if wantSOL && requireSOL {
+						if newABC, pErr := patchLoaderManagerABC(body[abcOff:]); pErr == nil {
+							newBody := append(append([]byte(nil), body[:abcOff]...), newABC...)
+							writeSWFLongTag(&out, 82, newBody)
+							continue
+						}
+					}
+				case "com/pickgliss/loader/LoaderSavingManager":
+					if wantSOL {
+						newABC, pErr := patchLoaderSavingManagerABC(body[abcOff:])
+						if pErr != nil {
+							return nil, fmt.Errorf("patch LoaderSavingManager: %w", pErr)
+						}
+						newBody := append(append([]byte(nil), body[:abcOff]...), newABC...)
+						writeSWFLongTag(&out, 82, newBody)
+						patchedLSM = true
 						continue
 					}
 				}
@@ -121,25 +253,29 @@ func PatchDDTLoadingForTurbo(rawSWF []byte) ([]byte, error) {
 		out.Write(fws[tagStart:p])
 	}
 
-	if !patchedAnalyzer || !patchedLoader {
-		return nil, fmt.Errorf("target ABC tags not found (analyzer=%v loader=%v)", patchedAnalyzer, patchedLoader)
+	if requireSOL && !patchedLSM {
+		return nil, errors.New("target ABC tag LoaderSavingManager not found")
 	}
-	res := out.Bytes()
-	binary.LittleEndian.PutUint32(res[4:8], uint32(len(res)))
-
-	turboSWFMu.Lock()
-	if len(turboSWFCache) >= 4 {
-		clear(turboSWFCache)
+	if wantTurbo && (!patchedAnalyzer || !patchedLoader) {
+		return nil, fmt.Errorf("target turbo ABC tags not found (analyzer=%v loader=%v)", patchedAnalyzer, patchedLoader)
 	}
-	turboSWFCache[sum] = res
-	turboSWFMu.Unlock()
-	return res, nil
+	resBytes := out.Bytes()
+	binary.LittleEndian.PutUint32(resBytes[4:8], uint32(len(resBytes)))
+	return &DDTPatchResult{
+		Bytes:          resBytes,
+		SOLDisabled:    patchedLSM,
+		TurboActive:    wantTurbo && patchedAnalyzer && patchedLoader,
+		StageRefLocked: patchedStageRef,
+	}, nil
 }
 
 func decompressSWFToFWS(raw []byte) ([]byte, error) {
 	sig := string(raw[:3])
 	switch sig {
 	case "FWS":
+		if len(raw) > maxDecompressedSWFBytes {
+			return nil, errors.New("fws exceeds max size limit")
+		}
 		cp := make([]byte, len(raw))
 		copy(cp, raw)
 		return cp, nil
@@ -149,9 +285,12 @@ func decompressSWFToFWS(raw []byte) ([]byte, error) {
 			return nil, err
 		}
 		defer zr.Close()
-		body, err := io.ReadAll(zr)
+		body, err := io.ReadAll(io.LimitReader(zr, maxDecompressedSWFBytes+1))
 		if err != nil {
 			return nil, err
+		}
+		if len(body) > maxDecompressedSWFBytes {
+			return nil, errors.New("cws decompressed size exceeds limit")
 		}
 		out := make([]byte, 8+len(body))
 		copy(out[:3], "FWS")
@@ -174,9 +313,12 @@ func decompressSWFToFWS(raw []byte) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		body, err := io.ReadAll(lr)
+		body, err := io.ReadAll(io.LimitReader(lr, maxDecompressedSWFBytes+1))
 		if err != nil {
 			return nil, err
+		}
+		if len(body) > maxDecompressedSWFBytes {
+			return nil, errors.New("zws decompressed size exceeds limit")
 		}
 		out := make([]byte, 8+len(body))
 		copy(out[:3], "FWS")
@@ -673,6 +815,16 @@ func parseABC(b []byte) (*abcParsed, error) {
 		a.bodies = append(a.bodies, mb)
 	}
 	return a, nil
+}
+
+func (a *abcParsed) addInt(v uint32) uint32 {
+	for i, existing := range a.ints {
+		if existing == v {
+			return uint32(i + 1)
+		}
+	}
+	a.ints = append(a.ints, v)
+	return uint32(len(a.ints))
 }
 
 func (a *abcParsed) addString(s string) uint32 {
@@ -1445,49 +1597,487 @@ func patchCompressTextLoaderABC(rawABC []byte) ([]byte, error) {
 	return a.encode(), nil
 }
 
-// ---------------- Patch 3: LoaderSavingManager (127.0.0.1 SOL Loop Guard) ----------------
+type abcTraitKey struct {
+	name string
+	kind byte // 1=Method, 2=Getter, 3=Setter
+}
 
-// patchLoaderSavingManagerABC replaces the four `.sol` local-cache read/write entry points on
-// `com.pickgliss.loader::LoaderSavingManager` while preserving `setup`, `loadFilesInLocal`,
-// `parseUpdate`, `applyUpdate`, `Version`, and `VersionStr` completely untouched:
-//   - `cacheFile(url, data, ...) : void`       -> `returnvoid` (prevents unbounded `_save` ByteArray RAM retention)
-//   - `saveFilesToLocal() : void`              -> `returnvoid` (prevents `ENTER_FRAME -> _so.flush(20MB)` UI stall loop)
-//   - `loadCachedFile(url, ...) : ByteArray`   -> `pushnull; returnvalue` (bypasses slow/cross-server 127.0.0.1 `.sol` I/O)
-//   - `get hasFileToSave() : Boolean`          -> `pushfalse; returnvalue` (never reports dirty pending `.sol` writes)
-func patchLoaderSavingManagerABC(rawABC []byte) ([]byte, error) {
+func (a *abcParsed) resolveMultinameName(mn abcMultiname) string {
+	if mn.nameIdx > 0 && int(mn.nameIdx) <= len(a.strs) {
+		return a.strs[mn.nameIdx-1]
+	}
+	return ""
+}
+
+func (a *abcParsed) collectMethodTraitsBlock(b []byte, p int, record bool, dst map[abcTraitKey]uint32) (int, error) {
+	tc, p, err := abcReadU30(b, p)
+	if err != nil {
+		return p, err
+	}
+	for t := uint32(0); t < tc; t++ {
+		var mnIdx uint32
+		if mnIdx, p, err = abcReadU30(b, p); err != nil {
+			return p, err
+		}
+		if p >= len(b) {
+			return p, errors.New("trait kind eof")
+		}
+		k := b[p]
+		p++
+		kt := k & 0x0F
+		switch kt {
+		case 0, 6: // Slot, Const
+			if _, p, err = abcReadU30(b, p); err != nil {
+				return p, err
+			}
+			if _, p, err = abcReadU30(b, p); err != nil {
+				return p, err
+			}
+			var vi uint32
+			if vi, p, err = abcReadU30(b, p); err != nil {
+				return p, err
+			}
+			if vi != 0 {
+				if p >= len(b) {
+					return p, errors.New("trait vkind eof")
+				}
+				p++
+			}
+		case 1, 2, 3, 4, 5: // Method, Getter, Setter, Class, Function
+			if _, p, err = abcReadU30(b, p); err != nil {
+				return p, err
+			}
+			var idx uint32
+			if idx, p, err = abcReadU30(b, p); err != nil {
+				return p, err
+			}
+			if record && (kt == 1 || kt == 2) && mnIdx > 0 && int(mnIdx) <= len(a.mns) {
+				mn := a.mns[mnIdx-1]
+				if nm := a.resolveMultinameName(mn); nm != "" && (mn.kind == 0x07 || mn.kind == 0x0D) {
+					dst[abcTraitKey{name: nm, kind: kt}] = idx
+				}
+			}
+		default:
+			return p, fmt.Errorf("unknown trait kind %d", kt)
+		}
+		if k&0x40 != 0 {
+			var mc uint32
+			if mc, p, err = abcReadU30(b, p); err != nil {
+				return p, err
+			}
+			for j := uint32(0); j < mc; j++ {
+				if _, p, err = abcReadU30(b, p); err != nil {
+					return p, err
+				}
+			}
+		}
+	}
+	return p, nil
+}
+
+// findInstanceClassIndex locates the exact class index and instance method traits in instancesRaw matching (pkgName, className).
+func (a *abcParsed) findInstanceClassIndex(wantPkg, wantName string) (uint32, uint32, map[abcTraitKey]uint32, bool, error) {
+	b := a.instancesRaw
+	cc, p, err := abcReadU30(b, 0)
+	if err != nil || cc == 0 {
+		return 0, 0, nil, false, errors.New("ABC missing class_count")
+	}
+	instMethods := make(map[abcTraitKey]uint32, 16)
+	for i := uint32(0); i < cc; i++ {
+		var nameIdx uint32
+		if nameIdx, p, err = abcReadU30(b, p); err != nil {
+			return 0, cc, nil, false, err
+		}
+		if _, p, err = abcReadU30(b, p); err != nil {
+			return 0, cc, nil, false, err
+		}
+		if p >= len(b) {
+			return 0, cc, nil, false, errors.New("instance flags eof")
+		}
+		fl := b[p]
+		p++
+		if fl&0x08 != 0 {
+			if _, p, err = abcReadU30(b, p); err != nil {
+				return 0, cc, nil, false, err
+			}
+		}
+		var ifc uint32
+		if ifc, p, err = abcReadU30(b, p); err != nil {
+			return 0, cc, nil, false, err
+		}
+		for j := uint32(0); j < ifc; j++ {
+			if _, p, err = abcReadU30(b, p); err != nil {
+				return 0, cc, nil, false, err
+			}
+		}
+		if _, p, err = abcReadU30(b, p); err != nil {
+			return 0, cc, nil, false, err
+		}
+
+		match := false
+		if nameIdx > 0 && int(nameIdx) <= len(a.mns) {
+			mn := a.mns[nameIdx-1]
+			if mn.kind == 0x07 && mn.nameIdx > 0 && int(mn.nameIdx) <= len(a.strs) {
+				clsName := a.strs[mn.nameIdx-1]
+				pkgName := ""
+				if mn.nsIdx > 0 && int(mn.nsIdx) <= len(a.nss) {
+					ns := a.nss[mn.nsIdx-1]
+					if ns.name > 0 && int(ns.name) <= len(a.strs) {
+						pkgName = a.strs[ns.name-1]
+					}
+				}
+				match = (clsName == wantName && pkgName == wantPkg)
+			}
+		}
+		if p, err = a.collectMethodTraitsBlock(b, p, match, instMethods); err != nil {
+			return 0, cc, nil, false, err
+		}
+		if match {
+			return i, cc, instMethods, true, nil
+		}
+	}
+	return 0, cc, nil, false, nil
+}
+
+const loaderManagerTargetConcurrency byte = 32 // 2x WinINet 16-conn loopback pool (16 HTTP + 16 loadBytes decode), smooth 25fps Bag/Bank load without 48-cell burst stalls
+
+// patchLoaderManagerABC raises `com.pickgliss.loader::LoaderManager`'s hardcoded concurrent
+// download ceiling from 8 to 32 in `startLoad` and `tryLoadWaiting` (plus `ALLOW_MUTI_LOAD_COUNT`)
+// to saturate the 16-connection WinINet loopback pool while keeping per-frame AS3 callbacks smooth.
+func patchLoaderManagerABC(rawABC []byte) ([]byte, error) {
 	a, err := parseABC(rawABC)
 	if err != nil {
 		return nil, err
 	}
-	cc, _, err := abcReadU30(a.instancesRaw, 0)
-	if err != nil || cc == 0 {
-		return nil, errors.New("LoaderSavingManager missing class_count")
+	targetClassIdx, cc, instMethods, foundClass, err := a.findInstanceClassIndex("com.pickgliss.loader", "LoaderManager")
+	if err != nil || !foundClass {
+		return nil, errors.New("LoaderManager class not found")
+	}
+	startIdx, okStart := instMethods[abcTraitKey{name: "startLoad", kind: 1}]
+	tryIdx, okTry := instMethods[abcTraitKey{name: "tryLoadWaiting", kind: 1}]
+	if !okStart || !okTry {
+		return nil, errors.New("LoaderManager startLoad/tryLoadWaiting traits missing")
 	}
 
-	type traitKey struct {
-		name string
-		kind byte // 1=Method, 2=Getter, 3=Setter
+	var listMNs, lenMNs []uint32
+	for i, mn := range a.mns {
+		if nm := a.resolveMultinameName(mn); nm == "_loadingLoaderList" {
+			listMNs = append(listMNs, uint32(i+1))
+		} else if nm == "length" {
+			lenMNs = append(lenMNs, uint32(i+1))
+		}
 	}
-	staticMethods := make(map[traitKey]uint32, 32)
+	if len(listMNs) == 0 || len(lenMNs) == 0 {
+		return nil, errors.New("LoaderManager multinames missing")
+	}
 
+	bodyByMethod := make(map[uint32]int, len(a.bodies))
+	for i := range a.bodies {
+		bodyByMethod[a.bodies[i].methodIdx] = i
+	}
+	patchLimitOp := func(midx uint32, wantNext byte) error {
+		bi, ok := bodyByMethod[midx]
+		if !ok {
+			return fmt.Errorf("missing body %d", midx)
+		}
+		code := a.bodies[bi].code
+		hits := 0
+		patchPos := -1
+		for _, mnList := range listMNs {
+			for _, mnLen := range lenMNs {
+				var pat bytes.Buffer
+				pat.WriteByte(0x60) // getlex _loadingLoaderList
+				abcWriteU30(&pat, mnList)
+				pat.WriteByte(0x66) // getproperty length
+				abcWriteU30(&pat, mnLen)
+				pat.Write([]byte{0x24, 0x08, wantNext}) // pushbyte 8; <cmp/branch>
+				pb := pat.Bytes()
+				for off := 0; ; {
+					idx := bytes.Index(code[off:], pb)
+					if idx < 0 {
+						break
+					}
+					hits++
+					patchPos = off + idx + len(pb) - 2
+					off += idx + 1
+				}
+			}
+		}
+		if hits != 1 || patchPos < 0 {
+			return fmt.Errorf("unexpected limit opcode match count %d in method %d", hits, midx)
+		}
+		patchedCode := append([]byte(nil), code...)
+		patchedCode[patchPos] = loaderManagerTargetConcurrency
+		a.bodies[bi].code = patchedCode
+		return nil
+	}
+	if err := patchLimitOp(startIdx, 0xB0); err != nil { // lessthan
+		return nil, err
+	}
+	if err := patchLimitOp(tryIdx, 0x0C); err != nil { // ifnlt
+		return nil, err
+	}
+
+	// Update static ALLOW_MUTI_LOAD_COUNT constant pool entry when unambiguously int == 8.
+	cb := a.classesRaw
+	cp := 0
+	for i := uint32(0); i < cc; i++ {
+		if _, cp, err = abcReadU30(cb, cp); err != nil {
+			break
+		}
+		tc, pNext, tErr := abcReadU30(cb, cp)
+		if tErr != nil {
+			break
+		}
+		cp = pNext
+		for t := uint32(0); t < tc; t++ {
+			mnIdx, p2, e1 := abcReadU30(cb, cp)
+			if e1 != nil || p2 >= len(cb) {
+				cp = len(cb)
+				break
+			}
+			k := cb[p2]
+			cp = p2 + 1
+			kt := k & 0x0F
+			if kt == 0 || kt == 6 {
+				_, cp, _ = abcReadU30(cb, cp)
+				_, cp, _ = abcReadU30(cb, cp)
+				var vi uint32
+				vi, cp, _ = abcReadU30(cb, cp)
+				if vi != 0 && cp < len(cb) {
+					vk := cb[cp]
+					cp++
+					if i == targetClassIdx && vk == 0x03 && mnIdx > 0 && int(mnIdx) <= len(a.mns) &&
+						a.resolveMultinameName(a.mns[mnIdx-1]) == "ALLOW_MUTI_LOAD_COUNT" &&
+						int(vi) <= len(a.ints) && a.ints[vi-1] == 8 {
+						a.ints[vi-1] = uint32(loaderManagerTargetConcurrency)
+					}
+				}
+			} else if kt <= 5 {
+				_, cp, _ = abcReadU30(cb, cp)
+				_, cp, _ = abcReadU30(cb, cp)
+			}
+			if k&0x40 != 0 {
+				mc, p3, _ := abcReadU30(cb, cp)
+				cp = p3
+				for j := uint32(0); j < mc; j++ {
+					_, cp, _ = abcReadU30(cb, cp)
+				}
+			}
+		}
+	}
+
+	encoded := a.encode()
+	if _, err := parseABC(encoded); err != nil {
+		return nil, fmt.Errorf("self-verify LoaderManager ABC: %w", err)
+	}
+	return encoded, nil
+}
+
+// ---------------- Patch 3: Boot Loading/DDT_Loading ScaleMode Lock ----------------
+
+// patchBootStageScaleABC rewrites the startup `stage.align = "TL"` -> `""` and
+// `stage.scaleMode = "exactFit"|"noScale"` -> `"showAll"` string constants inside the root
+// `Loading` / `DDT_Loading` DoABC tags (only when strictly unused by any namespace/multiname and
+// proven to feed `setproperty align` / `setproperty scaleMode`), preventing Flash from flashing
+// a brief exactFit/TL frame before ScaleGuard restores ShowAll.
+func patchBootStageScaleABC(rawABC []byte) ([]byte, error) {
+	a, err := parseABC(rawABC)
+	if err != nil {
+		return nil, err
+	}
+	mnAlign := a.findQNameByName("align")
+	mnScaleMode := a.findQNameByName("scaleMode")
+	if mnAlign == 0 && mnScaleMode == 0 {
+		return nil, errors.New("no align/scaleMode multinames")
+	}
+
+	usedMetaStr := make(map[uint32]bool, len(a.nss)+len(a.mns))
+	for _, ns := range a.nss {
+		if ns.name > 0 {
+			usedMetaStr[ns.name] = true
+		}
+	}
+	for _, mn := range a.mns {
+		if mn.nameIdx > 0 {
+			usedMetaStr[mn.nameIdx] = true
+		}
+	}
+
+	matchPushSet := func(strIdx, propMN uint32) bool {
+		if propMN == 0 {
+			return false
+		}
+		var pat bytes.Buffer
+		pat.WriteByte(0x2C) // pushstring
+		abcWriteU30(&pat, strIdx)
+		pat.WriteByte(0x61) // setproperty
+		abcWriteU30(&pat, propMN)
+		pb := pat.Bytes()
+		for _, mb := range a.bodies {
+			if bytes.Contains(mb.code, pb) {
+				return true
+			}
+		}
+		return false
+	}
+
+	changed := false
+	for i, s := range a.strs {
+		strIdx := uint32(i + 1)
+		if usedMetaStr[strIdx] {
+			continue
+		}
+		switch s {
+		case "TL":
+			if matchPushSet(strIdx, mnAlign) {
+				a.strs[i] = ""
+				changed = true
+			}
+		case "exactFit", "noScale":
+			if matchPushSet(strIdx, mnScaleMode) {
+				a.strs[i] = "showAll"
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return nil, errors.New("no boot stage scaleMode/align constants matched")
+	}
+	encoded := a.encode()
+	if _, err := parseABC(encoded); err != nil {
+		return nil, fmt.Errorf("self-verify patched boot scale ABC: %w", err)
+	}
+	return encoded, nil
+}
+
+// ---------------- Patch 4: StageReferance (1000x600 Lock) ----------------
+
+// patchStageReferanceABC locks `com.pickgliss.toplevel::StageReferance.stageWidth = 1000` and
+// `stageHeight = 600` in `__onNextFrame` and `__onResize` so Flash UI layout never drifts when the
+// native host window is larger than 1000x600 (eliminating the 150ms NoScale shrink / DWM cloak blink).
+func patchStageReferanceABC(rawABC []byte) ([]byte, error) {
+	a, err := parseABC(rawABC)
+	if err != nil {
+		return nil, err
+	}
+	targetClassIdx, cc, _, foundClass, err := a.findInstanceClassIndex("com.pickgliss.toplevel", "StageReferance")
+	if err != nil || !foundClass {
+		return nil, errors.New("com.pickgliss.toplevel::StageReferance class not found in ABC")
+	}
+
+	staticMethods, staticMNs, err := a.collectClassStaticTraits(cc, targetClassIdx)
+	if err != nil {
+		return nil, err
+	}
+	nextIdx, okNext := staticMethods[abcTraitKey{name: "__onNextFrame", kind: 1}]
+	resizeIdx, okResize := staticMethods[abcTraitKey{name: "__onResize", kind: 1}]
+	if !okNext || !okResize {
+		return nil, errors.New("StageReferance __onNextFrame/__onResize traits missing")
+	}
+	mnStage := staticMNs["_stage"]
+	mnStageW := staticMNs["stageWidth"]
+	mnStageH := staticMNs["stageHeight"]
+	mnOnNextFrame := staticMNs["__onNextFrame"]
+	mnRemoveListener := a.addPublicQName("", "removeEventListener")
+	strExitFrame := a.addString("exitFrame")
+	if mnStage == 0 || mnStageW == 0 || mnStageH == 0 || mnOnNextFrame == 0 {
+		return nil, errors.New("StageReferance required multinames missing")
+	}
+
+	bodyByMethod := make(map[uint32]int, len(a.bodies))
+	for i := range a.bodies {
+		bodyByMethod[a.bodies[i].methodIdx] = i
+	}
+	biNext, ok1 := bodyByMethod[nextIdx]
+	biResize, ok2 := bodyByMethod[resizeIdx]
+	if !ok1 || !ok2 {
+		return nil, errors.New("StageReferance method bodies missing")
+	}
+
+	// __onNextFrame(event:Event):void
+	gNext := newABCAsm()
+	gNext.Op(0xD0, 0x30) // getlocal_0; pushscope
+	gNext.OpU30(0x60, mnStage)
+	gNext.Op(0x20) // pushnull
+	gNext.Jump(0x13, "set_dims")
+	gNext.OpU30(0x60, mnStage)
+	gNext.OpU30(0x2C, strExitFrame)
+	gNext.OpU30(0x60, mnOnNextFrame)
+	gNext.OpU30Arg(0x4F, mnRemoveListener, 2)
+	gNext.Label("set_dims")
+	gNext.OpU30(0x5E, mnStageW)
+	gNext.OpU30(0x25, 1000) // pushshort 1000
+	gNext.OpU30(0x61, mnStageW)
+	gNext.OpU30(0x5E, mnStageH)
+	gNext.OpU30(0x25, 600) // pushshort 600
+	gNext.OpU30(0x61, mnStageH)
+	gNext.Op(0x47) // returnvoid
+	nextCode, err := gNext.Build()
+	if err != nil {
+		return nil, err
+	}
+
+	// __onResize(event:Event):void
+	gRes := newABCAsm()
+	gRes.Op(0xD0, 0x30) // getlocal_0; pushscope
+	gRes.OpU30(0x5E, mnStageW)
+	gRes.OpU30(0x25, 1000)
+	gRes.OpU30(0x61, mnStageW)
+	gRes.OpU30(0x5E, mnStageH)
+	gRes.OpU30(0x25, 600)
+	gRes.OpU30(0x61, mnStageH)
+	gRes.Op(0x47)
+	resCode, err := gRes.Build()
+	if err != nil {
+		return nil, err
+	}
+
+	applyBody := func(bi int, code []byte, minStack uint32) {
+		a.bodies[bi].code = code
+		if a.bodies[bi].maxStack < minStack {
+			a.bodies[bi].maxStack = minStack
+		}
+		if a.bodies[bi].maxScopeDepth < a.bodies[bi].initScopeDepth+1 {
+			a.bodies[bi].maxScopeDepth = a.bodies[bi].initScopeDepth + 1
+		}
+		a.bodies[bi].exceptionsRaw = []byte{0x00}
+		a.bodies[bi].traitsRaw = []byte{0x00}
+	}
+	applyBody(biNext, nextCode, 4)
+	applyBody(biResize, resCode, 3)
+
+	encoded := a.encode()
+	if _, err := parseABC(encoded); err != nil {
+		return nil, fmt.Errorf("self-verify patched StageReferance ABC: %w", err)
+	}
+	return encoded, nil
+}
+
+// collectClassStaticTraits walks classesRaw to extract static method/getter trait indices and exact
+// trait multiname indices (preserving exact PrivateNs entries) for targetClassIdx.
+func (a *abcParsed) collectClassStaticTraits(cc, targetClassIdx uint32) (map[abcTraitKey]uint32, map[string]uint32, error) {
+	staticMethods := make(map[abcTraitKey]uint32, 32)
+	staticMNs := make(map[string]uint32, 32)
 	b := a.classesRaw
 	p := 0
+	var err error
 	for i := uint32(0); i < cc; i++ {
-		// Skip cinit
 		if _, p, err = abcReadU30(b, p); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		var tc uint32
 		if tc, p, err = abcReadU30(b, p); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
+		record := i == targetClassIdx
 		for t := uint32(0); t < tc; t++ {
 			var mnIdx uint32
 			if mnIdx, p, err = abcReadU30(b, p); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			if p >= len(b) {
-				return nil, errors.New("class trait kind eof")
+				return nil, nil, errors.New("static trait kind eof")
 			}
 			k := b[p]
 			p++
@@ -1495,47 +2085,94 @@ func patchLoaderSavingManagerABC(rawABC []byte) ([]byte, error) {
 			switch kt {
 			case 0, 6: // Slot, Const
 				if _, p, err = abcReadU30(b, p); err != nil {
-					return nil, err
+					return nil, nil, err
 				}
 				if _, p, err = abcReadU30(b, p); err != nil {
-					return nil, err
+					return nil, nil, err
 				}
 				var vi uint32
 				if vi, p, err = abcReadU30(b, p); err != nil {
-					return nil, err
+					return nil, nil, err
 				}
 				if vi != 0 {
+					if p >= len(b) {
+						return nil, nil, errors.New("static trait vkind eof")
+					}
 					p++
+				}
+				if record && mnIdx > 0 && int(mnIdx) <= len(a.mns) {
+					mn := a.mns[mnIdx-1]
+					if nm := a.resolveMultinameName(mn); nm != "" && (mn.kind == 0x07 || mn.kind == 0x0D) {
+						staticMNs[nm] = mnIdx
+					}
 				}
 			case 1, 2, 3, 4, 5: // Method, Getter, Setter, Class, Function
 				if _, p, err = abcReadU30(b, p); err != nil {
-					return nil, err
+					return nil, nil, err
 				}
 				var idx uint32
 				if idx, p, err = abcReadU30(b, p); err != nil {
-					return nil, err
+					return nil, nil, err
 				}
-				if (kt == 1 || kt == 2) && mnIdx > 0 && int(mnIdx) <= len(a.mns) {
+				if record && mnIdx > 0 && int(mnIdx) <= len(a.mns) {
 					mn := a.mns[mnIdx-1]
-					if mn.kind == 0x07 && mn.nameIdx > 0 && int(mn.nameIdx) <= len(a.strs) {
-						staticMethods[traitKey{name: a.strs[mn.nameIdx-1], kind: kt}] = idx
+					if nm := a.resolveMultinameName(mn); nm != "" && (mn.kind == 0x07 || mn.kind == 0x0D) {
+						if kt == 1 || kt == 2 {
+							staticMethods[abcTraitKey{name: nm, kind: kt}] = idx
+						}
+						if kt == 1 {
+							staticMNs[nm] = mnIdx
+						}
 					}
 				}
 			default:
-				return nil, fmt.Errorf("unknown class trait kind %d", kt)
+				return nil, nil, fmt.Errorf("unknown static trait kind %d", kt)
 			}
 			if k&0x40 != 0 {
 				var mc uint32
 				if mc, p, err = abcReadU30(b, p); err != nil {
-					return nil, err
+					return nil, nil, err
 				}
 				for j := uint32(0); j < mc; j++ {
 					if _, p, err = abcReadU30(b, p); err != nil {
-						return nil, err
+						return nil, nil, err
 					}
 				}
 			}
 		}
+	}
+	return staticMethods, staticMNs, nil
+}
+
+// ---------------- Patch 4: LoaderSavingManager (Zero-SOL Pure-RAM Icon Pack) ----------------
+
+// patchLoaderSavingManagerABC neutralizes all `.sol` SharedObject disk I/O on
+// `com.pickgliss.loader::LoaderSavingManager` (keeping `sol[r=0.0 w=0.0]` and reporting
+// `cacheAble == true` to suppress Hall's Flash local-storage prompt).
+//
+// On full game SWFs (Loading.swf / DDT_Loading.swf) that expose `_files`, `_isSaving`, `getPath`,
+// `loadFilesInLocal`, and `save(Event)`, it upgrades LoaderSavingManager into a pure-RAM `/image/`
+// icon cache preloaded once per VM boot via a single `GET /__ddthub_icon_pack` binary bundle so
+// Bag/Warehouse BitmapLoaders hit `LoaderSavingManager.loadCachedFile` -> synchronous
+// `loader.loadFromBytes(ba)` (1-frame ~34ms decode, zero URLLoader HTTP queue, zero spinner).
+//
+// Fails closed if the target class or any of the 4 core static traits are missing or fail self-verification.
+func patchLoaderSavingManagerABC(rawABC []byte) ([]byte, error) {
+	a, err := parseABC(rawABC)
+	if err != nil {
+		return nil, err
+	}
+	targetClassIdx, cc, _, foundClass, err := a.findInstanceClassIndex("com.pickgliss.loader", "LoaderSavingManager")
+	if err != nil {
+		return nil, err
+	}
+	if !foundClass {
+		return nil, errors.New("com.pickgliss.loader::LoaderSavingManager class not found in ABC")
+	}
+
+	staticMethods, staticMNs, err := a.collectClassStaticTraits(cc, targetClassIdx)
+	if err != nil {
+		return nil, err
 	}
 
 	bodyByMethod := make(map[uint32]int, len(a.bodies))
@@ -1543,8 +2180,13 @@ func patchLoaderSavingManagerABC(rawABC []byte) ([]byte, error) {
 		bodyByMethod[a.bodies[i].methodIdx] = i
 	}
 
-	patchBody := func(name string, kind byte, code []byte) bool {
-		midx, ok := staticMethods[traitKey{name: name, kind: kind}]
+	type patchedBodyExpect struct {
+		code          []byte
+		allowNonEmpty bool
+	}
+	patchedIndices := make(map[uint32]patchedBodyExpect, 16)
+	patchBodyFull := func(name string, kind byte, code []byte, minStack, minLocals uint32, excRaw []byte) bool {
+		midx, ok := staticMethods[abcTraitKey{name: name, kind: kind}]
 		if !ok {
 			return false
 		}
@@ -1553,21 +2195,454 @@ func patchLoaderSavingManagerABC(rawABC []byte) ([]byte, error) {
 			return false
 		}
 		a.bodies[bi].code = append([]byte(nil), code...)
-		if a.bodies[bi].maxStack < 1 {
-			a.bodies[bi].maxStack = 1
+		if a.bodies[bi].maxStack < minStack {
+			a.bodies[bi].maxStack = minStack
 		}
-		a.bodies[bi].exceptionsRaw = []byte{0x00}
+		if a.bodies[bi].localCount < minLocals {
+			a.bodies[bi].localCount = minLocals
+		}
+		if a.bodies[bi].maxScopeDepth < a.bodies[bi].initScopeDepth+1 {
+			a.bodies[bi].maxScopeDepth = a.bodies[bi].initScopeDepth + 1
+		}
+		if len(excRaw) > 0 {
+			a.bodies[bi].exceptionsRaw = append([]byte(nil), excRaw...)
+			patchedIndices[midx] = patchedBodyExpect{code: code, allowNonEmpty: true}
+		} else {
+			a.bodies[bi].exceptionsRaw = []byte{0x00}
+			patchedIndices[midx] = patchedBodyExpect{code: code}
+		}
 		a.bodies[bi].traitsRaw = []byte{0x00}
 		return true
 	}
-
-	patchedCache := patchBody("cacheFile", 1, []byte{0x47})              // returnvoid
-	patchedSave := patchBody("saveFilesToLocal", 1, []byte{0x47})      // returnvoid
-	_ = patchBody("loadCachedFile", 1, []byte{0x20, 0x48})             // pushnull; returnvalue
-	_ = patchBody("hasFileToSave", 2, []byte{0x27, 0x48})              // pushfalse; returnvalue
-
-	if !patchedCache || !patchedSave {
-		return nil, fmt.Errorf("LoaderSavingManager expected methods missing (cacheFile=%v saveFilesToLocal=%v)", patchedCache, patchedSave)
+	patchBody := func(name string, kind byte, code []byte) bool {
+		return patchBodyFull(name, kind, code, 1, 0, nil)
 	}
-	return a.encode(), nil
+
+	// Verify required 4 traits exist first (fail-closed contract).
+	_, hasCache := staticMethods[abcTraitKey{name: "cacheFile", kind: 1}]
+	_, hasSaveLocal := staticMethods[abcTraitKey{name: "saveFilesToLocal", kind: 1}]
+	_, hasLoadCached := staticMethods[abcTraitKey{name: "loadCachedFile", kind: 1}]
+	_, hasFileToSave := staticMethods[abcTraitKey{name: "hasFileToSave", kind: 2}]
+	if !hasCache || !hasSaveLocal || !hasLoadCached || !hasFileToSave {
+		return nil, fmt.Errorf(
+			"LoaderSavingManager expected traits missing (cacheFile=%v saveFilesToLocal=%v loadCachedFile=%v hasFileToSave=%v)",
+			hasCache, hasSaveLocal, hasLoadCached, hasFileToSave,
+		)
+	}
+
+	// Check whether full game LoaderSavingManager slots & helpers exist for the pure-RAM icon pack fast path.
+	mnFiles := staticMNs["_files"]
+	mnIsSaving := staticMNs["_isSaving"]
+	mnGetPath := staticMNs["getPath"]
+	mnSave := staticMNs["save"]
+	_, hasLoadFilesInLocal := staticMethods[abcTraitKey{name: "loadFilesInLocal", kind: 1}]
+	fullRAMPack := mnFiles != 0 && mnIsSaving != 0 && mnGetPath != 0 && mnSave != 0 && hasLoadFilesInLocal
+
+	// Always neutralize disk-touching SOL methods and suppress the Hall local-storage modal.
+	patchedSaveLocal := patchBody("saveFilesToLocal", 1, []byte{0x47})  // returnvoid
+	patchedHas := patchBody("hasFileToSave", 2, []byte{0x27, 0x48})     // pushfalse; returnvalue
+	if !patchedSaveLocal || !patchedHas {
+		return nil, errors.New("LoaderSavingManager core body missing")
+	}
+	for _, opt := range []struct {
+		name string
+		kind byte
+		code []byte
+	}{
+		{"cacheAble", 2, []byte{0x26, 0x48}}, // get cacheAble -> pushtrue; returnvalue
+		{"applyUpdate", 1, []byte{0x47}},
+		{"clearFiles", 1, []byte{0x47}},
+		{"clearAllCache", 1, []byte{0x47}},
+		{"__netStatus", 1, []byte{0x47}},
+		{"hasUpdate", 1, []byte{0x27, 0x48}},
+		{"findInSave", 1, []byte{0x20, 0x48}},
+	} {
+		patchBody(opt.name, opt.kind, opt.code)
+	}
+
+	if !fullRAMPack {
+		// Minimal synthetic ABC fallback (unit tests without full game class slots).
+		if !patchBody("cacheFile", 1, []byte{0x47}) || !patchBody("loadCachedFile", 1, []byte{0x20, 0x48}) {
+			return nil, errors.New("LoaderSavingManager fallback body missing")
+		}
+		patchBody("loadFilesInLocal", 1, []byte{0x47})
+		patchBody("save", 1, []byte{0x47})
+	} else {
+		// Full game LoaderSavingManager: pure-RAM `/image/` icon cache preloaded from `/__ddthub_icon_pack`.
+		mnURLLoader := a.addPublicQName("flash.net", "URLLoader")
+		mnURLRequest := a.addPublicQName("flash.net", "URLRequest")
+		mnByteArray := a.addPublicQName("flash.utils", "ByteArray")
+		mnDataFormat := a.addPublicQName("", "dataFormat")
+		mnAddEventListener := a.addPublicQName("", "addEventListener")
+		mnLoad := a.addPublicQName("", "load")
+		mnType := a.addPublicQName("", "type")
+		mnTarget := a.addPublicQName("", "target")
+		mnData := a.addPublicQName("", "data")
+		mnPosition := a.addPublicQName("", "position")
+		mnBytesAvailable := a.addPublicQName("", "bytesAvailable")
+		mnReadUTF := a.addPublicQName("", "readUTF")
+		mnReadUnsignedInt := a.addPublicQName("", "readUnsignedInt")
+		mnReadBytes := a.addPublicQName("", "readBytes")
+		mnLength := a.addPublicQName("", "length")
+		mnToLowerCase := a.addPublicQName("", "toLowerCase")
+		mnIndexOf := a.addPublicQName("", "indexOf")
+		mnSubstring := a.addPublicQName("", "substring")
+		mnMNL := a.addMultinameL()
+
+		strEmpty := a.addString("")
+		strImgPrefix := a.addString("/image/")
+		strQMark := a.addString("?")
+		strSWF := a.addString(".swf")
+		strPNG := a.addString(".png")
+		strJPG := a.addString(".jpg")
+		strJPEG := a.addString(".jpeg")
+		strGIF := a.addString(".gif")
+		strBinary := a.addString("binary")
+		strComplete := a.addString("complete")
+		strIOError := a.addString("ioError")
+		strSecError := a.addString("securityError")
+		strPackURL := a.addString("/__ddthub_icon_pack")
+		strPackKey := a.addString("__pack")
+		idx65536 := a.addInt(65536)
+
+		// 1) getPath(url:String):String -> canonical lowercase "/image/..." without query for PNG/JPG/JPEG/GIF (rejecting .swf), else ""
+		gPath := newABCAsm()
+		gPath.Op(0xD0, 0x30) // getlocal_0; pushscope
+		gPath.GetLocal(1)
+		gPath.Op(0x20) // pushnull
+		gPath.Jump(0x13, "ret_empty")
+		gPath.GetLocal(1)
+		gPath.OpU30Arg(0x46, mnToLowerCase, 0)
+		gPath.Op(0x85) // coerce_s
+		gPath.SetLocal(2)
+		gPath.GetLocal(2)
+		gPath.OpU30(0x2C, strImgPrefix)
+		gPath.OpU30Arg(0x46, mnIndexOf, 1)
+		gPath.Op(0x73) // convert_i
+		gPath.SetLocal(3)
+		gPath.GetLocal(3)
+		gPath.Op(0x24, 0)
+		gPath.Jump(0x15, "ret_empty") // iflt
+		gPath.GetLocal(2)
+		gPath.GetLocal(3)
+		gPath.OpU30Arg(0x46, mnSubstring, 1)
+		gPath.Op(0x85)
+		gPath.SetLocal(2)
+		gPath.GetLocal(2)
+		gPath.OpU30(0x2C, strQMark)
+		gPath.OpU30Arg(0x46, mnIndexOf, 1)
+		gPath.Op(0x73)
+		gPath.SetLocal(4)
+		gPath.GetLocal(4)
+		gPath.Op(0x24, 0)
+		gPath.Jump(0x15, "check_ext")
+		gPath.GetLocal(2)
+		gPath.Op(0x24, 0)
+		gPath.GetLocal(4)
+		gPath.OpU30Arg(0x46, mnSubstring, 2)
+		gPath.Op(0x85)
+		gPath.SetLocal(2)
+		gPath.Label("check_ext")
+		gPath.GetLocal(2)
+		gPath.OpU30(0x2C, strSWF)
+		gPath.OpU30Arg(0x46, mnIndexOf, 1)
+		gPath.Op(0x24, 0)
+		gPath.Jump(0x18, "ret_empty") // ifge -> reject .swf
+		for _, extIdx := range []uint32{strPNG, strJPG, strJPEG, strGIF} {
+			gPath.GetLocal(2)
+			gPath.OpU30(0x2C, extIdx)
+			gPath.OpU30Arg(0x46, mnIndexOf, 1)
+			gPath.Op(0x24, 0)
+			gPath.Jump(0x18, "ret_s") // ifge
+		}
+		gPath.Label("ret_empty")
+		gPath.OpU30(0x2C, strEmpty)
+		gPath.Op(0x48) // returnvalue
+		gPath.Label("ret_s")
+		gPath.GetLocal(2)
+		gPath.Op(0x48)
+		pathCode, err := gPath.Build()
+		if err != nil {
+			return nil, fmt.Errorf("build LSM.getPath: %w", err)
+		}
+
+		// 2) loadFilesInLocal():void -> init _files = {}, guard once via _isSaving, fetch /__ddthub_icon_pack -> save(Event)
+		gBoot := newABCAsm()
+		gBoot.Op(0xD0, 0x30)
+		gBoot.OpU30(0x60, mnFiles)
+		gBoot.Op(0x20)
+		gBoot.Jump(0x14, "files_ok") // ifne
+		gBoot.OpU30(0x5E, mnFiles)
+		gBoot.OpU30(0x55, 0) // newobject 0
+		gBoot.OpU30(0x61, mnFiles)
+		gBoot.Label("files_ok")
+		gBoot.OpU30(0x60, mnIsSaving)
+		gBoot.Jump(0x11, "already_loaded") // iftrue
+		gBoot.OpU30(0x5E, mnIsSaving)
+		gBoot.Op(0x26) // pushtrue
+		gBoot.OpU30(0x61, mnIsSaving)
+		gBoot.Label("try_start")
+		gBoot.OpU30(0x5D, mnURLLoader)
+		gBoot.OpU30Arg(0x4A, mnURLLoader, 0)
+		gBoot.SetLocal(1)
+		gBoot.GetLocal(1)
+		gBoot.OpU30(0x2C, strBinary)
+		gBoot.OpU30(0x61, mnDataFormat)
+		for _, evStr := range []uint32{strComplete, strIOError, strSecError} {
+			gBoot.GetLocal(1)
+			gBoot.OpU30(0x2C, evStr)
+			gBoot.OpU30(0x60, mnSave)
+			gBoot.OpU30Arg(0x4F, mnAddEventListener, 2)
+		}
+		// Keep a temporary strong ref on _files["__pack"] until save(Event) completes.
+		gBoot.OpU30(0x60, mnFiles)
+		gBoot.OpU30(0x2C, strPackKey)
+		gBoot.GetLocal(1)
+		gBoot.OpU30(0x61, mnMNL)
+		gBoot.OpU30(0x5D, mnURLRequest)
+		gBoot.OpU30(0x2C, strPackURL)
+		gBoot.OpU30Arg(0x4A, mnURLRequest, 1)
+		gBoot.SetLocal(2)
+		gBoot.GetLocal(1)
+		gBoot.GetLocal(2)
+		gBoot.OpU30Arg(0x4F, mnLoad, 1)
+		gBoot.Op(0x47)
+		gBoot.Label("try_end")
+		gBoot.Label("catch_handler")
+		gBoot.Op(0x29) // pop exception
+		gBoot.Op(0x47) // returnvoid
+		gBoot.Label("already_loaded")
+		gBoot.Op(0x47)
+		bootCode, err := gBoot.Build()
+		if err != nil {
+			return nil, fmt.Errorf("build LSM.loadFilesInLocal: %w", err)
+		}
+		var bootExc bytes.Buffer
+		abcWriteU30(&bootExc, 1)
+		abcWriteU30(&bootExc, uint32(gBoot.labels["try_start"]))
+		abcWriteU30(&bootExc, uint32(gBoot.labels["try_end"]))
+		abcWriteU30(&bootExc, uint32(gBoot.labels["catch_handler"]))
+		abcWriteU30(&bootExc, 0)
+		abcWriteU30(&bootExc, 0)
+
+		// 3) save(e:Event):void -> unpack [u16 BE len][utf8 key][u32 BE len][bytes] into _files[key] = chunk
+		gSave := newABCAsm()
+		gSave.Op(0xD0, 0x30)
+		gSave.Label("try_start")
+		gSave.OpU30(0x60, mnFiles)
+		gSave.SetLocal(4)
+		gSave.GetLocal(4)
+		gSave.Op(0x20)
+		gSave.Jump(0x13, "skip_clear")
+		gSave.GetLocal(4)
+		gSave.OpU30(0x2C, strPackKey)
+		gSave.Op(0x20)
+		gSave.OpU30(0x61, mnMNL)
+		gSave.Label("skip_clear")
+		gSave.GetLocal(1)
+		gSave.Op(0x20)
+		gSave.Jump(0x13, "ret_ok")
+		gSave.GetLocal(1)
+		gSave.OpU30(0x66, mnType)
+		gSave.OpU30(0x2C, strComplete)
+		gSave.Jump(0x14, "ret_ok") // ifne
+		gSave.GetLocal(1)
+		gSave.OpU30(0x66, mnTarget)
+		gSave.OpU30(0x86, mnURLLoader) // astype URLLoader
+		gSave.SetLocal(2)
+		gSave.GetLocal(2)
+		gSave.Op(0x20)
+		gSave.Jump(0x13, "ret_ok")
+		gSave.GetLocal(2)
+		gSave.OpU30(0x66, mnData)
+		gSave.OpU30(0x86, mnByteArray) // astype ByteArray
+		gSave.SetLocal(3)
+		gSave.GetLocal(3)
+		gSave.Op(0x20)
+		gSave.Jump(0x13, "ret_ok")
+		gSave.GetLocal(4)
+		gSave.Op(0x20)
+		gSave.Jump(0x14, "have_files")
+		gSave.OpU30(0x55, 0)
+		gSave.SetLocal(4)
+		gSave.OpU30(0x5E, mnFiles)
+		gSave.GetLocal(4)
+		gSave.OpU30(0x61, mnFiles)
+		gSave.Label("have_files")
+		gSave.GetLocal(3)
+		gSave.Op(0x24, 0)
+		gSave.OpU30(0x61, mnPosition)
+		gSave.Label("loop_head")
+		gSave.Op(0x09) // OP_label required for backward jump target
+		gSave.GetLocal(3)
+		gSave.OpU30(0x66, mnBytesAvailable)
+		gSave.Op(0x24, 6)
+		gSave.Jump(0x15, "ret_ok") // iflt
+		gSave.GetLocal(3)
+		gSave.OpU30Arg(0x46, mnReadUTF, 0)
+		gSave.Op(0x85) // coerce_s
+		gSave.SetLocal(5)
+		gSave.GetLocal(3)
+		gSave.OpU30(0x66, mnBytesAvailable)
+		gSave.Op(0x24, 4)
+		gSave.Jump(0x15, "ret_ok")
+		gSave.GetLocal(3)
+		gSave.OpU30Arg(0x46, mnReadUnsignedInt, 0)
+		gSave.Op(0x74) // convert_u
+		gSave.SetLocal(6)
+		gSave.GetLocal(6)
+		gSave.Op(0x24, 0)
+		gSave.Jump(0x16, "ret_ok") // ifle
+		gSave.GetLocal(6)
+		gSave.GetLocal(3)
+		gSave.OpU30(0x66, mnBytesAvailable)
+		gSave.Jump(0x17, "ret_ok") // ifgt
+		gSave.OpU30(0x5D, mnByteArray)
+		gSave.OpU30Arg(0x4A, mnByteArray, 0)
+		gSave.SetLocal(7)
+		gSave.GetLocal(3)
+		gSave.GetLocal(7)
+		gSave.Op(0x24, 0)
+		gSave.GetLocal(6)
+		gSave.OpU30Arg(0x4F, mnReadBytes, 3)
+		gSave.GetLocal(4)
+		gSave.GetLocal(5)
+		gSave.GetLocal(7)
+		gSave.OpU30(0x61, mnMNL)
+		gSave.Jump(0x10, "loop_head")
+		gSave.Label("ret_ok")
+		gSave.Op(0x47)
+		gSave.Label("try_end")
+		gSave.Label("catch_handler")
+		gSave.Op(0x29)
+		gSave.Op(0x47)
+		saveCode, err := gSave.Build()
+		if err != nil {
+			return nil, fmt.Errorf("build LSM.save: %w", err)
+		}
+		var saveExc bytes.Buffer
+		abcWriteU30(&saveExc, 1)
+		abcWriteU30(&saveExc, uint32(gSave.labels["try_start"]))
+		abcWriteU30(&saveExc, uint32(gSave.labels["try_end"]))
+		abcWriteU30(&saveExc, uint32(gSave.labels["catch_handler"]))
+		abcWriteU30(&saveExc, 0)
+		abcWriteU30(&saveExc, 0)
+
+		// 4) loadCachedFile(url:String, checkVer:Boolean):ByteArray -> O(1) RAM hit with ba.position = 0
+		gLoad := newABCAsm()
+		gLoad.Op(0xD0, 0x30)
+		gLoad.OpU30(0x60, mnFiles)
+		gLoad.SetLocal(3)
+		gLoad.GetLocal(3)
+		gLoad.Op(0x20)
+		gLoad.Jump(0x13, "ret_null")
+		gLoad.GetLocal(0)
+		gLoad.GetLocal(1)
+		gLoad.OpU30Arg(0x46, mnGetPath, 1)
+		gLoad.Op(0x85)
+		gLoad.SetLocal(4)
+		gLoad.GetLocal(4)
+		gLoad.Op(0x20)
+		gLoad.Jump(0x13, "ret_null")
+		gLoad.GetLocal(4)
+		gLoad.OpU30(0x66, mnLength)
+		gLoad.Op(0x24, 0)
+		gLoad.Jump(0x16, "ret_null") // ifle
+		gLoad.GetLocal(3)
+		gLoad.GetLocal(4)
+		gLoad.OpU30(0x66, mnMNL)
+		gLoad.OpU30(0x86, mnByteArray) // astype ByteArray
+		gLoad.SetLocal(5)
+		gLoad.GetLocal(5)
+		gLoad.Op(0x20)
+		gLoad.Jump(0x13, "ret_null")
+		gLoad.GetLocal(5)
+		gLoad.Op(0x24, 0)
+		gLoad.OpU30(0x61, mnPosition)
+		gLoad.GetLocal(5)
+		gLoad.Op(0x48)
+		gLoad.Label("ret_null")
+		gLoad.Op(0x20)
+		gLoad.Op(0x48)
+		loadCode, err := gLoad.Build()
+		if err != nil {
+			return nil, fmt.Errorf("build LSM.loadCachedFile: %w", err)
+		}
+
+		// 5) cacheFile(url:String, data:ByteArray, ...):void -> store small /image/ icons (<=64 KiB) in RAM _files
+		gCache := newABCAsm()
+		gCache.Op(0xD0, 0x30)
+		gCache.GetLocal(2)
+		gCache.Op(0x20)
+		gCache.Jump(0x13, "ret_void")
+		gCache.GetLocal(2)
+		gCache.OpU30(0x66, mnLength)
+		gCache.Op(0x24, 0)
+		gCache.Jump(0x16, "ret_void")
+		gCache.GetLocal(2)
+		gCache.OpU30(0x66, mnLength)
+		gCache.OpU30(0x2D, idx65536) // pushint 65536
+		gCache.Jump(0x17, "ret_void") // ifgt
+		gCache.GetLocal(0)
+		gCache.GetLocal(1)
+		gCache.OpU30Arg(0x46, mnGetPath, 1)
+		gCache.Op(0x85)
+		gCache.SetLocal(4)
+		gCache.GetLocal(4)
+		gCache.Op(0x20)
+		gCache.Jump(0x13, "ret_void")
+		gCache.GetLocal(4)
+		gCache.OpU30(0x66, mnLength)
+		gCache.Op(0x24, 0)
+		gCache.Jump(0x16, "ret_void")
+		gCache.OpU30(0x60, mnFiles)
+		gCache.SetLocal(5)
+		gCache.GetLocal(5)
+		gCache.Op(0x20)
+		gCache.Jump(0x14, "have_files")
+		gCache.OpU30(0x55, 0)
+		gCache.SetLocal(5)
+		gCache.OpU30(0x5E, mnFiles)
+		gCache.GetLocal(5)
+		gCache.OpU30(0x61, mnFiles)
+		gCache.Label("have_files")
+		gCache.GetLocal(5)
+		gCache.GetLocal(4)
+		gCache.GetLocal(2)
+		gCache.OpU30(0x61, mnMNL)
+		gCache.Label("ret_void")
+		gCache.Op(0x47)
+		cacheCode, err := gCache.Build()
+		if err != nil {
+			return nil, fmt.Errorf("build LSM.cacheFile: %w", err)
+		}
+
+		if !patchBodyFull("getPath", 1, pathCode, 6, 5, nil) ||
+			!patchBodyFull("loadFilesInLocal", 1, bootCode, 6, 4, bootExc.Bytes()) ||
+			!patchBodyFull("save", 1, saveCode, 8, 9, saveExc.Bytes()) ||
+			!patchBodyFull("loadCachedFile", 1, loadCode, 6, 7, nil) ||
+			!patchBodyFull("cacheFile", 1, cacheCode, 6, 6, nil) {
+			return nil, errors.New("LoaderSavingManager RAM icon-pack body patch failed")
+		}
+	}
+
+	encoded := a.encode()
+	verified, err := parseABC(encoded)
+	if err != nil {
+		return nil, fmt.Errorf("self-verify patched LoaderSavingManager ABC: %w", err)
+	}
+	vMap := make(map[uint32]abcMethodBody, len(verified.bodies))
+	for _, mb := range verified.bodies {
+		vMap[mb.methodIdx] = mb
+	}
+	for midx, want := range patchedIndices {
+		got, ok := vMap[midx]
+		if !ok || !bytes.Equal(got.code, want.code) {
+			return nil, fmt.Errorf("self-verify failed on LoaderSavingManager method %d", midx)
+		}
+		if !want.allowNonEmpty && !bytes.Equal(got.exceptionsRaw, []byte{0x00}) {
+			return nil, fmt.Errorf("self-verify exceptions not cleared on LoaderSavingManager method %d", midx)
+		}
+	}
+	return encoded, nil
 }

@@ -1228,9 +1228,95 @@ func isHWNDUsableForWGC(hwnd uintptr) bool {
 // isolated MTA OS thread inside --live-canvas. Rendering is driven by WGC FrameArrived events and
 // UI-side cursor/overlay/resize wakeups (zero rendering when static, zero CPU readback, zero GDI fallback).
 const (
-	liveCanvasFlipMinPresentInterval   = 16 * time.Millisecond // ~60Hz max Present rate in Flip-model (coalesces simultaneous WGC + cursor ticks)
-	liveCanvasCompatMinPresentInterval = 33 * time.Millisecond // ~30Hz max Present rate in Compat BitBlt DISCARD mode (above native 25fps, avoids DWM copy flood)
+	liveCanvasFlipMinPresentInterval   = 16 * time.Millisecond  // ~60Hz max Present rate in Flip-model (smooth 60fps livestreaming on GPU zero-readback path)
+	liveCanvasCompatMinPresentInterval = 33 * time.Millisecond  // ~30Hz max Present rate in Compat BitBlt DISCARD mode (above native 25fps, avoids DWM copy flood)
+	wgcTargetSwitchDebounce            = 160 * time.Millisecond // Debounce rapid multi-account tab switches so pass-through accounts skip WGC session teardown/rebuild
+	wgcTargetBecomingVisiblePoll       = 50 * time.Millisecond  // Fast re-check when a newly switched target HWND is still becoming visible
 )
+
+// liveTargetSwitchDebouncer coalesces rapid multi-account HWND switches (e.g. cycling 1->2->3->4
+// during 4-account dungeon runs) so WGC only tears down and rebuilds its DWM capture session once
+// the user settles on the final target for wgcTargetSwitchDebounce, while preserving 0ms startup
+// for initial capture and immediate recovery for same-target retries or quick switch-backs.
+type liveTargetSwitchDebouncer struct {
+	debounce        time.Duration
+	lastCommittedHW uintptr
+	pendingHW       uintptr
+	readyAt         time.Time
+}
+
+func newLiveTargetSwitchDebouncer(d time.Duration) liveTargetSwitchDebouncer {
+	if d <= 0 {
+		d = wgcTargetSwitchDebounce
+	}
+	return liveTargetSwitchDebouncer{debounce: d}
+}
+
+func (d *liveTargetSwitchDebouncer) Reset() {
+	d.lastCommittedHW = 0
+	d.pendingHW = 0
+	d.readyAt = time.Time{}
+}
+
+func (d *liveTargetSwitchDebouncer) ClearPending() {
+	d.pendingHW = 0
+	d.readyAt = time.Time{}
+}
+
+func (d *liveTargetSwitchDebouncer) MarkCommitted(hwnd uintptr) {
+	if hwnd != 0 {
+		d.lastCommittedHW = hwnd
+	}
+	d.pendingHW = 0
+	d.readyAt = time.Time{}
+}
+
+// NoteCandidate starts (or resets) the debounce window as soon as a different target HWND is
+// announced, even if that HWND is still transitioning from SW_HIDE -> SW_SHOW.
+func (d *liveTargetSwitchDebouncer) NoteCandidate(now time.Time, desiredHW uintptr) {
+	if desiredHW == 0 {
+		d.ClearPending()
+		return
+	}
+	if d.lastCommittedHW == 0 || desiredHW == d.lastCommittedHW {
+		d.ClearPending()
+		return
+	}
+	if d.pendingHW != desiredHW {
+		d.pendingHW = desiredHW
+		d.readyAt = now.Add(d.debounce)
+	}
+}
+
+// Evaluate decides whether WGC may immediately start capturing desiredHW at now, or returns the
+// remaining debounce duration to wait before switching targets.
+func (d *liveTargetSwitchDebouncer) Evaluate(now time.Time, activeHW, desiredHW uintptr) (allowStart bool, wait time.Duration) {
+	if desiredHW == 0 {
+		d.ClearPending()
+		return false, 0
+	}
+	// Already capturing desiredHW: cancel any pending transient switch.
+	if desiredHW == activeHW {
+		d.MarkCommitted(desiredHW)
+		return true, 0
+	}
+	// Initial capture startup (no prior committed target) or retrying/returning to the same target:
+	// proceed immediately with 0ms debounce penalty.
+	if d.lastCommittedHW == 0 || desiredHW == d.lastCommittedHW {
+		d.ClearPending()
+		return true, 0
+	}
+	if d.pendingHW != desiredHW {
+		d.pendingHW = desiredHW
+		d.readyAt = now.Add(d.debounce)
+		return false, d.debounce
+	}
+	if now.Before(d.readyAt) {
+		return false, d.readyAt.Sub(now)
+	}
+	d.ClearPending()
+	return true, 0
+}
 
 // liveCanvasPerfStats reports lightweight live-canvas GPU presentation pacing metrics.
 type liveCanvasPerfStats struct {
@@ -1487,6 +1573,27 @@ func (c *liveGPUCanvasController) loop() {
 	}
 	defer armPaceTimer(0)
 
+	switchDebouncer := newLiveTargetSwitchDebouncer(wgcTargetSwitchDebounce)
+	var debounceTimer *time.Timer
+	var debounceCh <-chan time.Time
+	armDebounceTimer := func(d time.Duration) {
+		if debounceTimer != nil {
+			if !debounceTimer.Stop() {
+				select {
+				case <-debounceTimer.C:
+				default:
+				}
+			}
+			debounceTimer = nil
+			debounceCh = nil
+		}
+		if d > 0 {
+			debounceTimer = time.NewTimer(d)
+			debounceCh = debounceTimer.C
+		}
+	}
+	defer armDebounceTimer(0)
+
 	flushPerf := func(now time.Time) {
 		if c.onPerf == nil {
 			return
@@ -1508,6 +1615,7 @@ func (c *liveGPUCanvasController) loop() {
 	}
 
 	teardownGPU := func(clearFatal bool) {
+		armDebounceTimer(0)
 		if renderer != nil {
 			renderer.Close()
 			renderer = nil
@@ -1521,6 +1629,7 @@ func (c *liveGPUCanvasController) loop() {
 		activeSessID = ""
 		if clearFatal {
 			policy.Reset()
+			switchDebouncer.Reset()
 		}
 		notifyGPU(false, "")
 	}
@@ -1698,6 +1807,12 @@ func (c *liveGPUCanvasController) loop() {
 		// Target window temporarily unavailable (no logged-in session, launching, switching, or minimized).
 		if target.HWND == 0 || !isHWNDUsableForWGC(target.HWND) {
 			policy.SyncTarget(0)
+			if target.HWND != 0 {
+				switchDebouncer.NoteCandidate(now, target.HWND)
+			} else {
+				switchDebouncer.ClearPending()
+			}
+			armDebounceTimer(0)
 			if eng != nil && activeHWND != 0 {
 				eng.StopTarget()
 				activeHWND = 0
@@ -1705,6 +1820,7 @@ func (c *liveGPUCanvasController) loop() {
 			cleared := false
 			if target.SessionID == "" && (activeSessID != "" || (renderer != nil && renderer.hasGameFrame)) {
 				activeSessID = ""
+				switchDebouncer.Reset()
 				if renderer != nil {
 					renderer.ClearGameFrame()
 				}
@@ -1722,7 +1838,10 @@ func (c *liveGPUCanvasController) loop() {
 				TargetLabel:     target.Label,
 				LastError:       lastErrText,
 			})
-			if target.SessionID != "" {
+			if target.HWND != 0 {
+				// Target HWND exists but is mid-transition (e.g. SW_HIDE -> SW_SHOW); re-check promptly.
+				armTimer(wgcTargetBecomingVisiblePoll)
+			} else if target.SessionID != "" {
 				// Waiting for a session's Flash HWND to finish appearing.
 				armTimer(250 * time.Millisecond)
 			} else {
@@ -1735,10 +1854,23 @@ func (c *liveGPUCanvasController) loop() {
 		policy.SyncTarget(target.HWND)
 
 		if activeHWND != target.HWND {
+			allowStart, debounceWait := switchDebouncer.Evaluate(now, activeHWND, target.HWND)
+			if !allowStart {
+				// Keep the last rendered frame steady on the live canvas during the brief switch
+				// debounce window; only release the previous WGC session if its HWND is already hidden.
+				if eng != nil && activeHWND != 0 && !isHWNDUsableForWGC(activeHWND) {
+					eng.StopTarget()
+					activeHWND = 0
+				}
+				armDebounceTimer(debounceWait)
+				return
+			}
+			armDebounceTimer(0)
 			if now.Before(retryAfter) && activeHWND == 0 {
 				armTimer(time.Until(retryAfter))
 				return
 			}
+			switchDebouncer.MarkCommitted(target.HWND)
 			if err := eng.StartTarget(target.HWND); err != nil {
 				stillUsable := isHWNDUsableForWGC(target.HWND)
 				attempt, wait, showHint := policy.RecordStartFailure(target.HWND, stillUsable)
@@ -1778,15 +1910,19 @@ func (c *liveGPUCanvasController) loop() {
 				TargetSessionID: target.SessionID,
 				TargetLabel:     target.Label,
 			})
-		} else if activeSessID != target.SessionID {
-			activeSessID = target.SessionID
-			c.setRuntimeState(liveMirrorRuntimeState{
-				Running:         true,
-				Borderless:      eng.borderless,
-				Backend:         liveCaptureBackendWGCHW,
-				TargetSessionID: target.SessionID,
-				TargetLabel:     target.Label,
-			})
+		} else {
+			switchDebouncer.MarkCommitted(activeHWND)
+			armDebounceTimer(0)
+			if activeSessID != target.SessionID {
+				activeSessID = target.SessionID
+				c.setRuntimeState(liveMirrorRuntimeState{
+					Running:         true,
+					Borderless:      eng.borderless,
+					Backend:         liveCaptureBackendWGCHW,
+					TargetSessionID: target.SessionID,
+					TargetLabel:     target.Label,
+				})
+			}
 		}
 
 		if eng.EventDriven() {
@@ -1860,6 +1996,11 @@ func (c *liveGPUCanvasController) loop() {
 			}
 
 		case <-c.nudgeCh:
+			syncTarget()
+
+		case <-debounceCh:
+			debounceTimer = nil
+			debounceCh = nil
 			syncTarget()
 
 		case <-timerCh:

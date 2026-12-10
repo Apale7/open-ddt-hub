@@ -21,6 +21,7 @@ import type {
   ChatAlertStyle,
   FlashQuality,
   LoadingAccelMode,
+  PerfOverview,
   Preferences,
 } from '../types'
 import { DEFAULT_POWER_METHODS, POWER_METHODS } from '../utils/powerTable'
@@ -149,23 +150,23 @@ function onSearchKeyDown(ev: KeyboardEvent) {
 
 const FLASH_QUALITIES: { key: FlashQuality; label: string; desc: string }[] = [
   { key: 'low', label: '低', desc: '关闭矢量抗锯齿，CPU 占用最低' },
-  { key: 'medium', label: '中', desc: '2×2 矢量抗锯齿' },
-  { key: 'high', label: '高', desc: '4×4 矢量抗锯齿 + 静态位图平滑（推荐）' },
-  { key: 'best', label: '极高', desc: '4×4 抗锯齿 + 全程动态位图平滑（较高 CPU）' },
+  { key: 'medium', label: '中', desc: '2×2 矢量抗锯齿，兼顾清晰度与轻量开销' },
+  { key: 'high', label: '高', desc: '4×4 矢量抗锯齿 + 静态位图平滑（推荐：画质与 CPU 占用最均衡）' },
+  { key: 'best', label: '极高', desc: '4×4 抗锯齿 + 强制逐帧动态位图重采样（CPU 占用显著增高，对位图画面提升极小）' },
 ]
 
 const LOADING_ACCEL_MODES: { key: LoadingAccelMode; label: string; sub: string; desc: string }[] = [
   {
     key: 'standard',
     label: '标准',
-    sub: '资源共享缓存',
-    desc: '仅启用多开跨账号内存/磁盘共享资源缓存，保持原生 1.0× 加载时钟且不修改客户端，兼容性最高。',
+    sub: '纯净兼容',
+    desc: '仅共享 config.xml 与静态 XML 缓存，保持 1.0× 原生时钟与原服加载器零修改，兼容性最高。',
   },
   {
     key: 'fast',
     label: '高速',
-    sub: '加载提速 + 预载',
-    desc: '开启加载期 16× 帧率加速（进服自动恢复）与并发预载 Flash 组件，保持原服加载器域名零侵入，约 4~5 秒进服。',
+    sub: '统一缓存 + 提速',
+    desc: '推荐：由本地共享仓库统一接管游戏图标与静态资源缓存（停用受限的旧版 .sol 资源缓存并保留音量配置），配合加载期 16× 提速与组件预载，进服更快且背包出图无需反复拉取。',
   },
   {
     key: 'turbo',
@@ -345,10 +346,13 @@ const busyOCX = ref(false)
 const busyRefreshRuntime = ref(false)
 const busyDiag = ref(false)
 const busyExportLog = ref(false)
+const busyResetPerf = ref(false)
 const copiedDiag = ref(false)
 const showDiagPreview = ref(false)
 const diagText = ref('')
+const perfOverview = ref<PerfOverview | null>(null)
 let copiedDiagTimer: number | undefined
+let perfPollTimer: number | undefined
 
 const LIVE_RESOLUTION_PRESETS: { key: '1000x600' | '1250x750' | '1500x900'; label: string; sub: string }[] = [
   { key: '1000x600', label: '1000 × 600', sub: '标准 · 推荐' },
@@ -403,12 +407,16 @@ onMounted(async () => {
   }
 
   window.addEventListener('keydown', onGlobalKeyDown, true)
+  document.addEventListener('visibilitychange', syncPerfPolling)
   await stateStream.start()
+  syncPerfPolling()
   edition.trackPV(`settings_${activeTab.value}`)
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onGlobalKeyDown, true)
+  document.removeEventListener('visibilitychange', syncPerfPolling)
+  stopPerfPolling()
   window.clearTimeout(copiedDiagTimer)
   window.clearTimeout(highlightTimer)
   stateStream.stop()
@@ -431,6 +439,10 @@ const speedPresetConflictHints = computed(() => {
   }
   return hints
 })
+const activeFlashQuality = computed<FlashQuality>(() => prefs.value?.flash_quality || 'high')
+const activeFlashQualityDesc = computed(
+  () => FLASH_QUALITIES.find((q) => q.key === activeFlashQuality.value)?.desc || FLASH_QUALITIES[2].desc
+)
 const activeLoadingAccelMode = computed<LoadingAccelMode>(() => prefs.value?.loading_accel_mode || 'fast')
 const activeLoadingAccelDesc = computed(
   () => LOADING_ACCEL_MODES.find((m) => m.key === activeLoadingAccelMode.value)?.desc || LOADING_ACCEL_MODES[1].desc
@@ -466,7 +478,15 @@ async function onSetLiveCaptureLock(sessionID: string) {
 
 watch(activeTab, (tab) => {
   edition.trackPV(`settings_${tab}`)
+  syncPerfPolling()
 })
+
+watch(
+  () => prefs.value?.perf_telemetry_enabled,
+  () => {
+    syncPerfPolling()
+  }
+)
 
 // SettingsWindow stays immune to arbitrary user layout CSS; it only follows light/dark polarity.
 watch(
@@ -653,7 +673,7 @@ function toggleSettingPowerMethod(id: string) {
 async function onClearCache() {
   try {
     const res = await api.clearCache()
-    notify(`已清理 Flash 本地缓存（${res.removed} 项）`)
+    notify(`已清理游戏资源缓存（${res.removed} 项，音量设置已保留）`)
   } catch (e) {
     notify((e as Error).message, true)
   }
@@ -824,6 +844,66 @@ async function onToggleDiagPreview() {
   }
 }
 
+async function refreshPerfOverview() {
+  if (!prefs.value?.perf_telemetry_enabled) {
+    perfOverview.value = null
+    return
+  }
+  try {
+    perfOverview.value = await api.getPerfOverview()
+  } catch {
+    // Ignore transient polling errors while switching tabs or restarting sessions
+  }
+}
+
+function stopPerfPolling() {
+  if (perfPollTimer !== undefined) {
+    window.clearInterval(perfPollTimer)
+    perfPollTimer = undefined
+  }
+}
+
+function syncPerfPolling() {
+  const shouldPoll = Boolean(prefs.value?.perf_telemetry_enabled) && activeTab.value === 'runtime' && !document.hidden
+  if (!shouldPoll) {
+    stopPerfPolling()
+    if (!prefs.value?.perf_telemetry_enabled) {
+      perfOverview.value = null
+    }
+    return
+  }
+  void refreshPerfOverview()
+  if (perfPollTimer === undefined) {
+    perfPollTimer = window.setInterval(() => {
+      if (document.hidden || activeTab.value !== 'runtime' || !prefs.value?.perf_telemetry_enabled) {
+        stopPerfPolling()
+        return
+      }
+      void refreshPerfOverview()
+    }, 3000)
+  }
+}
+
+async function onResetPerfTelemetry() {
+  if (busyResetPerf.value) return
+  busyResetPerf.value = true
+  try {
+    perfOverview.value = await api.resetPerfTelemetry()
+    notify('已清空本次采样统计、卡顿明细与慢请求记录')
+  } catch (e) {
+    notify((e as Error).message, true)
+  } finally {
+    busyResetPerf.value = false
+  }
+}
+
+function formatPerfTime(tsMs?: number) {
+  if (!tsMs) return '--:--:--'
+  const d = new Date(tsMs)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+}
+
 async function onExportErrorLog() {
   if (busyExportLog.value) return
   busyExportLog.value = true
@@ -978,16 +1058,27 @@ async function onExportErrorLog() {
               type="button"
               class="py-1.5 px-2 rounded-[var(--ddt-radius-md)] border text-center transition cursor-pointer"
               :class="
-                (prefs?.flash_quality || 'high') === q.key
+                activeFlashQuality === q.key
                   ? 'bg-[var(--ddt-accent-soft)] border-[var(--ddt-accent)] text-[var(--ddt-text-on-active)] font-semibold'
                   : 'bg-[var(--ddt-bg-subtle)] border-[var(--ddt-border)] text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card)]'
               "
               :title="q.desc"
               @click="patchPref({ flash_quality: q.key })"
             >
-              {{ q.label }}
+              <span class="inline-flex items-center justify-center gap-1">
+                <span>{{ q.label }}</span>
+                <span
+                  v-if="q.key === 'high'"
+                  class="px-1 py-0.2 rounded-[2px] text-[9px] font-normal bg-[var(--ddt-accent-soft)] text-[var(--ddt-accent)]"
+                >
+                  推荐
+                </span>
+              </span>
             </button>
           </div>
+          <p class="text-[11px] text-[var(--ddt-text-muted)] leading-relaxed">
+            {{ activeFlashQualityDesc }}
+          </p>
           <p class="text-[11px] text-[var(--ddt-text-muted)]">
             <template v-if="prefs?.background_capture">
               当前已开启「后台画面保活」，后台账号将保持当前画质并持续渲染。
@@ -2789,6 +2880,119 @@ async function onExportErrorLog() {
                 "
               />
             </label>
+
+            <!-- Compact Live Perf Readout + Sample Reset (visible only when telemetry is enabled) -->
+            <div
+              v-if="prefs?.perf_telemetry_enabled"
+              class="mt-2.5 p-2.5 rounded-[var(--ddt-radius-sm)] bg-[var(--ddt-bg-card)] border border-[var(--ddt-border)] space-y-2"
+            >
+              <div class="flex items-center justify-between gap-2">
+                <div class="text-[10.5px] text-[var(--ddt-text-secondary)] font-medium">
+                  实时采样摘要
+                  <span class="font-mono text-[10px] text-[var(--ddt-text-muted)] ml-1">
+                    {{ formatPerfTime(perfOverview?.timestamp_ms) }}
+                  </span>
+                </div>
+                <div class="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    class="px-2 py-0.5 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-subtle)] hover:bg-[var(--ddt-bg-card-hover)] text-[10.5px] text-[var(--ddt-text-secondary)] cursor-pointer"
+                    @click="refreshPerfOverview"
+                  >
+                    刷新
+                  </button>
+                  <button
+                    type="button"
+                    :disabled="busyResetPerf"
+                    class="px-2 py-0.5 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-subtle)] hover:bg-[var(--ddt-bg-card-hover)] text-[10.5px] text-[var(--ddt-text-primary)] cursor-pointer disabled:opacity-50"
+                    title="清空当前采样周期内的慢请求、卡顿事件与峰值记录（不清除已缓存的游戏静态资源）"
+                    @click="onResetPerfTelemetry"
+                  >
+                    {{ busyResetPerf ? '清空中...' : '清空本次采样' }}
+                  </button>
+                </div>
+              </div>
+
+              <div v-if="perfOverview" class="space-y-1.5 font-mono text-[10px] leading-[1.45] text-[var(--ddt-text-secondary)]">
+                <!-- Shell & AssetCache Summary -->
+                <div v-if="perfOverview.shell" class="flex flex-wrap gap-x-2.5 gap-y-0.5">
+                  <span class="text-[var(--ddt-text-primary)] font-semibold">主进程</span>
+                  <span>CPU {{ perfOverview.shell.cpu_pct.toFixed(1) }}%</span>
+                  <span>内存 {{ perfOverview.shell.ws_mb.toFixed(0) }}/{{ perfOverview.shell.private_mb.toFixed(0) }}MB</span>
+                  <span>Heap {{ perfOverview.shell.heap_alloc_mb.toFixed(1) }}MB</span>
+                  <span>GCmax {{ perfOverview.shell.max_gc_pause_ms.toFixed(1) }}ms</span>
+                  <span>SSE {{ perfOverview.shell.sse_broadcasts_s.toFixed(1) }}/s</span>
+                  <span>上报 {{ perfOverview.shell.worker_reports_s.toFixed(1) }}/s</span>
+                </div>
+
+                <div v-if="perfOverview.asset_cache_trace" class="flex flex-wrap gap-x-2.5 gap-y-0.5">
+                  <span class="text-[var(--ddt-text-primary)] font-semibold">资源缓存</span>
+                  <span>并发 {{ perfOverview.asset_cache_trace.in_flight }}(峰{{ perfOverview.asset_cache_trace.peak_in_flight }})</span>
+                  <span>落盘队列 {{ perfOverview.asset_cache_trace.disk_queue_len }}(峰{{ perfOverview.asset_cache_trace.peak_disk_queue_len }})</span>
+                  <span :class="(perfOverview.asset_cache_trace.slow_requests?.length || 0) > 0 ? 'text-amber-500 font-semibold' : ''">
+                    慢请求 {{ perfOverview.asset_cache_trace.slow_requests?.length || 0 }}条
+                  </span>
+                  <span v-if="perfOverview.asset_cache">
+                    命中 {{ perfOverview.asset_cache.mem_hits }}/{{ perfOverview.asset_cache.disk_hits }}/{{ perfOverview.asset_cache.revalidated_304 }}/{{ perfOverview.asset_cache.misses }}
+                  </span>
+                </div>
+
+                <!-- Per-Session Live Combat/Frame Telemetry -->
+                <div v-if="perfOverview.sessions.length > 0" class="pt-1 border-t border-[var(--ddt-border)]/60 space-y-1">
+                  <div
+                    v-for="se in perfOverview.sessions"
+                    :key="se.session_id"
+                    class="px-2 py-1 rounded-[var(--ddt-radius-sm)] bg-[var(--ddt-bg-subtle)] border border-[var(--ddt-border)]/60 space-y-0.5"
+                  >
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="text-[var(--ddt-text-primary)] font-semibold">
+                        #{{ se.index }}{{ se.active ? ' ★' : '' }} [{{ se.server_key }}]
+                        <span v-if="se.in_battle" class="text-rose-500 ml-1">战斗中</span>
+                        <span v-else-if="se.in_room" class="text-amber-500 ml-1">房间内</span>
+                        <span v-else class="text-[var(--ddt-text-muted)] ml-1">{{ se.stage }}</span>
+                      </span>
+                      <span v-if="se.perf" class="text-[var(--ddt-text-muted)]">
+                        {{ se.perf.present_mode.toUpperCase() }} · {{ se.perf.speed_eff.toFixed(1) }}x · PID {{ se.perf.pid }}
+                      </span>
+                    </div>
+
+                    <template v-if="se.perf">
+                      <div class="flex flex-wrap gap-x-2.5 gap-y-0.5">
+                        <span>CPU {{ se.perf.cpu_pct.toFixed(1) }}%</span>
+                        <span>私有 {{ se.perf.private_mb.toFixed(0) }}MB</span>
+                        <span>帧 {{ (se.perf.msg_tick_s ?? 0).toFixed(1) }}/s</span>
+                        <span :class="(se.perf.tick_drop_s ?? 0) >= 0.5 ? 'text-amber-500 font-semibold' : ''">
+                          掉帧 {{ (se.perf.tick_drop_s ?? 0).toFixed(1) }}/s(最大{{ (se.perf.tick_gap_max_ms ?? 0).toFixed(0) }}ms)
+                        </span>
+                        <span :class="se.perf.ui_stalls > 0 || se.perf.ui_max_ms >= 50 ? 'text-rose-500 font-semibold' : ''">
+                          卡顿 {{ se.perf.ui_stalls }}次(max {{ se.perf.ui_max_ms.toFixed(0) }}ms / 画{{ se.perf.paint_max_ms.toFixed(0) }}ms)
+                        </span>
+                      </div>
+                      <div class="flex flex-wrap gap-x-2.5 gap-y-0.5 text-[var(--ddt-text-muted)]">
+                        <span>IO 读{{ (se.perf.io_r_kb_s ?? 0).toFixed(0) }}/写{{ (se.perf.io_w_kb_s ?? 0).toFixed(0) }}KB/s</span>
+                        <span>GDI/U {{ se.perf.gdi_objs ?? 0 }}/{{ se.perf.user_objs ?? 0 }}</span>
+                        <span>TCP {{ (se.perf.tcp_rx_p_s ?? 0).toFixed(0) }}/{{ (se.perf.tcp_tx_p_s ?? 0).toFixed(0) }}p/s</span>
+                        <span v-if="se.perf.top_threads && se.perf.top_threads.length > 0">
+                          热点 {{ se.perf.top_threads.slice(0, 2).map((t) => `${t.label}(${t.u_ms_s.toFixed(0)}/${t.k_ms_s.toFixed(0)})`).join(' ') }}
+                        </span>
+                      </div>
+                      <div
+                        v-if="se.perf.recent_stalls && se.perf.recent_stalls.length > 0"
+                        class="text-rose-500/90 truncate"
+                      >
+                        最近卡顿:
+                        {{ se.perf.recent_stalls[se.perf.recent_stalls.length - 1].msg_name }}
+                        总{{ se.perf.recent_stalls[se.perf.recent_stalls.length - 1].dur_ms.toFixed(0) }}ms
+                        (绘制{{ se.perf.recent_stalls[se.perf.recent_stalls.length - 1].paint_ms.toFixed(0) }}ms)
+                      </div>
+                    </template>
+                    <div v-else class="text-[var(--ddt-text-muted)]">等待首个 5 秒采样...</div>
+                  </div>
+                </div>
+                <div v-else class="text-[var(--ddt-text-muted)]">暂无运行中账号会话</div>
+              </div>
+              <div v-else class="text-[10.5px] text-[var(--ddt-text-muted)]">正在拉取实时性能采样...</div>
+            </div>
           </div>
         </section>
 
@@ -2842,8 +3046,8 @@ async function onExportErrorLog() {
         <div id="sec-flash-runtime" class="space-y-5">
         <section class="p-3.5 rounded-[var(--ddt-radius-md)] border border-[var(--ddt-border)] bg-[var(--ddt-bg-subtle)] flex items-center justify-between gap-3">
           <div>
-            <div class="font-medium text-[var(--ddt-text-primary)]">清理 Flash 本地缓存</div>
-            <div class="text-[11px] text-[var(--ddt-text-muted)]">安全清理本机 Flash 本地存储缓存（解决白屏或资源卡加载）</div>
+            <div class="font-medium text-[var(--ddt-text-primary)]">清理本地资源缓存</div>
+            <div class="text-[11px] text-[var(--ddt-text-muted)]">清理共享静态资源缓存及旧版 Flash 冗余资源缓存（保留游戏音量设置，不影响在线账号）</div>
           </div>
           <button
             type="button"

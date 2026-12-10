@@ -4,13 +4,11 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
-	"encoding/xml"
 	"errors"
 	"fmt"
-	"io"
 	"math"
+	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 )
@@ -40,14 +38,12 @@ type amf3Writer struct {
 	buf     bytes.Buffer
 	strRef  map[string]int
 	nextStr int
-	trRef   map[string]int
 	nextTr  int
 }
 
 func newAMF3Writer(capHint int) *amf3Writer {
 	w := &amf3Writer{
 		strRef: make(map[string]int, 1024),
-		trRef:  make(map[string]int, 8),
 	}
 	if capHint > 0 {
 		w.buf.Grow(capHint)
@@ -77,15 +73,16 @@ func (w *amf3Writer) writeU29(v uint32) {
 	}
 }
 
-func (w *amf3Writer) writeUTF8VR(s string) {
-	if s == "" {
+func (w *amf3Writer) writeUTF8VRBytes(b []byte) {
+	if len(b) == 0 {
 		w.buf.WriteByte(0x01) // empty string is never stored in reference table
 		return
 	}
-	if idx, ok := w.strRef[s]; ok {
+	if idx, ok := w.strRef[bytesAsTempString(b)]; ok {
 		w.writeU29(uint32(idx << 1))
 		return
 	}
+	s := string(b)
 	w.strRef[s] = w.nextStr
 	w.nextStr++
 	w.writeU29(uint32(len(s)<<1) | 1)
@@ -118,9 +115,18 @@ func (w *amf3Writer) WriteDouble(v float64) {
 	w.buf.Write(b[:])
 }
 
+func (w *amf3Writer) writeUTF8VR(s string) {
+	w.writeUTF8VRBytes([]byte(s))
+}
+
 func (w *amf3Writer) WriteString(s string) {
 	w.buf.WriteByte(amf3String)
 	w.writeUTF8VR(s)
+}
+
+func (w *amf3Writer) WriteStringBytes(b []byte) {
+	w.buf.WriteByte(amf3String)
+	w.writeUTF8VRBytes(b)
 }
 
 func (w *amf3Writer) WriteByteArray(raw []byte) {
@@ -146,15 +152,9 @@ func (w *amf3Writer) EndDynamicObject() {
 	w.buf.WriteByte(0x01) // empty string terminates dynamic properties
 }
 
-// BeginTypedSealedObject starts a typed non-dynamic AMF3 object with trait-reference reuse.
-func (w *amf3Writer) BeginTypedSealedObject(alias string, fields []string, traitSig string) {
+func (w *amf3Writer) BeginTypedSealedObjectRef(alias string, fields []string) int {
 	w.buf.WriteByte(amf3Object)
-	if idx, ok := w.trRef[traitSig]; ok {
-		// inline object (bit0=1), traits-by-ref (bit1=0), ref index in bits 2..28
-		w.writeU29(uint32(idx<<2) | 0x01)
-		return
-	}
-	w.trRef[traitSig] = w.nextTr
+	idx := w.nextTr
 	w.nextTr++
 	// inline object (bit0=1), inline traits (bit1=1), non-ext (bit2=0), non-dynamic (bit3=0), count in bits 4..28
 	w.writeU29(uint32(len(fields)<<4) | 0x03)
@@ -162,62 +162,120 @@ func (w *amf3Writer) BeginTypedSealedObject(alias string, fields []string, trait
 	for _, f := range fields {
 		w.writeUTF8VR(f)
 	}
+	return idx
 }
 
-// writeXMLAttrValue preserves 100% exact AS3 ObjectUtils.copyPorpertiesByXML semantics:
+func (w *amf3Writer) WriteTypedSealedObjectByTraitIdx(idx int) {
+	w.buf.WriteByte(amf3Object)
+	w.writeU29(uint32(idx<<2) | 0x01)
+}
+
+// writeXMLAttrValueBytes preserves 100% exact AS3 ObjectUtils.copyPorpertiesByXML semantics
+// without heap string allocations for booleans or canonical integers:
 //   - "false" -> AMF3 false
 //   - "true"  -> AMF3 true
 //   - Boolean-prefixed attrs ("Is*", "Can*") keep non-"true"/"false" strings (e.g. IsVouch="0") as String
 //     so AS3 Boolean("0") == true matches stock ObjectUtils behavior bit-for-bit!
 //   - Canonical decimal integers (no leading zeros, within signed 29-bit AMF3 int) -> AMF3 int (zero atoi in Flash).
 //   - Everything else -> AMF3 String (deduplicated via AMF3 string table).
-func (w *amf3Writer) writeXMLAttrValue(attrName, val string) {
-	if val == "false" {
+func (w *amf3Writer) writeXMLAttrValueBytes(isBoolPrefix bool, val []byte) {
+	if bytes.Equal(val, []byte("false")) {
 		w.WriteBool(false)
 		return
 	}
-	if val == "true" {
+	if bytes.Equal(val, []byte("true")) {
 		w.WriteBool(true)
 		return
 	}
-	if !strings.HasPrefix(attrName, "Is") && !strings.HasPrefix(attrName, "Can") && isCanonicalIntString(val) {
-		if n, err := strconv.Atoi(val); err == nil && n >= amf3IntMin && n <= amf3IntMax {
+	if !isBoolPrefix {
+		if n, ok := parseCanonicalAMF3Int(val); ok {
 			w.WriteInt(n)
 			return
 		}
 	}
-	w.WriteString(val)
+	w.WriteStringBytes(val)
 }
 
-func isCanonicalIntString(s string) bool {
-	if len(s) == 0 || len(s) > 10 {
-		return false
+func parseCanonicalAMF3Int(b []byte) (int, bool) {
+	if len(b) == 0 || len(b) > 10 {
+		return 0, false
 	}
-	start := 0
-	if s[0] == '-' {
-		if len(s) == 1 {
-			return false
+	neg := false
+	i := 0
+	if b[0] == '-' {
+		if len(b) == 1 {
+			return 0, false
 		}
-		start = 1
+		neg = true
+		i = 1
 	}
-	if s[start] == '0' && len(s) > start+1 {
+	if b[i] == '0' && len(b) > i+1 {
 		// Preserve leading-zero strings like "01" or "001" as String!
-		return false
+		return 0, false
 	}
-	for i := start; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '9' {
-			return false
+	var v int64
+	for ; i < len(b); i++ {
+		c := b[i]
+		if c < '0' || c > '9' {
+			return 0, false
 		}
+		v = v*10 + int64(c-'0')
 	}
-	return true
+	if neg {
+		v = -v
+	}
+	if v < amf3IntMin || v > amf3IntMax {
+		return 0, false
+	}
+	return int(v), true
 }
 
-// turboXMLRow stores parsed XML <Item> attributes in deterministic order.
-type turboXMLRow struct {
-	attrs map[string]string
+type turboAttrDef struct {
+	name         string
+	isBoolPrefix bool
 }
 
-func parseTurboItemRows(raw []byte) (rows []turboXMLRow, attrOrder []string, compressedFallback []byte, err error) {
+type turboAttrValRef struct {
+	inArena bool
+	start   int
+	end     int
+}
+
+type turboItemSchema struct {
+	rawIDs       []uint16
+	sortedOrder  []uint16
+	sortedFields []string
+	sortedBool   []bool
+	traitIdx     int
+}
+
+type turboAttrDict struct {
+	byName map[string]uint16
+	defs   []turboAttrDef
+}
+
+func newTurboAttrDict() *turboAttrDict {
+	return &turboAttrDict{
+		byName: make(map[string]uint16, 48),
+		defs:   make([]turboAttrDef, 0, 48),
+	}
+}
+
+func (d *turboAttrDict) intern(keyLocal []byte) uint16 {
+	if id, ok := d.byName[bytesAsTempString(keyLocal)]; ok {
+		return id
+	}
+	name := string(keyLocal)
+	id := uint16(len(d.defs))
+	d.defs = append(d.defs, turboAttrDef{
+		name:         name,
+		isBoolPrefix: strings.HasPrefix(name, "Is") || strings.HasPrefix(name, "Can"),
+	})
+	d.byName[name] = id
+	return id
+}
+
+func scanTurboItemSpans(raw []byte) (xmlBytes []byte, spans []xmlTagSpan, compressedFallback []byte, err error) {
 	xmlBytes, wasZlib, err := DecodeDDTXML(raw)
 	if err != nil {
 		return nil, nil, nil, err
@@ -231,80 +289,164 @@ func parseTurboItemRows(raw []byte) (rows []turboXMLRow, attrOrder []string, com
 		compressedFallback = EncodeDDTZlib(xmlBytes)
 	}
 
-	dec := xml.NewDecoder(bytes.NewReader(xmlBytes))
-	dec.Strict = false
-	seenAttr := make(map[string]struct{}, 48)
+	spans = make([]xmlTagSpan, 0, max(len(xmlBytes)/360, 32))
 	rootValid := false
-	depth := 0
-	for {
-		tok, tErr := dec.RawToken()
-		if errors.Is(tErr, io.EOF) {
-			break
-		}
-		if tErr != nil {
-			return nil, nil, nil, fmt.Errorf("parse turbo xml: %w", tErr)
-		}
-		switch t := tok.(type) {
-		case xml.StartElement:
-			if depth == 0 {
-				if strings.EqualFold(xmlAttrValue(t.Attr, "value"), "true") {
+	var unescScratch []byte
+	scanErr := scanDDTItemTags(xmlBytes, func(_ []byte, attrBytes []byte) {
+		forEachXMLAttr(attrBytes, func(k, v []byte) bool {
+			if asciiEqualFoldBytes(k, "value") {
+				val := v
+				if needsXMLAttrUnescape(v) {
+					unescScratch = unescapeXMLAttrAppend(v, unescScratch[:0])
+					val = unescScratch
+				}
+				if asciiEqualFoldBytes(val, "true") {
 					rootValid = true
 				}
-			} else if strings.EqualFold(t.Name.Local, "Item") {
-				m := make(map[string]string, len(t.Attr))
-				for _, a := range t.Attr {
-					k := a.Name.Local
-					m[k] = a.Value
-					if _, ok := seenAttr[k]; !ok {
-						seenAttr[k] = struct{}{}
-						attrOrder = append(attrOrder, k)
-					}
-				}
-				rows = append(rows, turboXMLRow{attrs: m})
 			}
-			depth++
-		case xml.EndElement:
-			depth--
-		}
+			return true
+		})
+	}, func(sp xmlTagSpan) error {
+		spans = append(spans, sp)
+		return nil
+	})
+	if scanErr != nil {
+		return nil, nil, nil, fmt.Errorf("parse turbo xml: %w", scanErr)
 	}
-	if !rootValid || len(rows) == 0 {
+	if !rootValid || len(spans) == 0 {
 		return nil, nil, nil, errors.New("xml root not value=true or no Item rows")
 	}
-	sort.Strings(attrOrder)
-	return rows, attrOrder, compressedFallback, nil
+	return xmlBytes, spans, compressedFallback, nil
+}
+
+func makeAttrValRef(xmlBytes []byte, v []byte, rowArena *[]byte) turboAttrValRef {
+	if len(v) == 0 {
+		return turboAttrValRef{}
+	}
+	if needsXMLAttrUnescape(v) {
+		start := len(*rowArena)
+		*rowArena = unescapeXMLAttrAppend(v, *rowArena)
+		return turboAttrValRef{inArena: true, start: start, end: len(*rowArena)}
+	}
+	start := sliceByteOffset(xmlBytes, v)
+	return turboAttrValRef{inArena: false, start: start, end: start + len(v)}
+}
+
+func (ref turboAttrValRef) bytes(xmlBytes, rowArena []byte) []byte {
+	if ref.end <= ref.start {
+		return nil
+	}
+	if ref.inArena {
+		return rowArena[ref.start:ref.end]
+	}
+	return xmlBytes[ref.start:ref.end]
 }
 
 // EncodeTurboTemplateAllList compiles TemplateAllList.xml into a DDT3 Mode-1 AMF3 package
 // (native Flash C++ registerClassAlias + ByteArray.readObject -> Array<ItemTemplateInfo>).
 func EncodeTurboTemplateAllList(raw []byte) ([]byte, error) {
-	rows, _, fbZlib, err := parseTurboItemRows(raw)
+	xmlBytes, spans, fbZlib, err := scanTurboItemSpans(raw)
 	if err != nil {
 		return nil, err
 	}
 
-	// Build inner AMF3 ByteArray containing dense Array of typed "DDTHubT1" ItemTemplateInfo objects.
-	inner := newAMF3Writer(len(rows) * 128)
-	inner.BeginDenseArray(len(rows))
-	var sigBuf strings.Builder
-	for _, r := range rows {
-		if r.attrs["TemplateID"] == "" {
+	dict := newTurboAttrDict()
+	tplAttrID := dict.intern([]byte("TemplateID"))
+
+	inner := newAMF3Writer(len(spans) * 128)
+	inner.BeginDenseArray(len(spans))
+
+	rowIDs := make([]uint16, 0, 48)
+	rowVals := make([]turboAttrValRef, 0, 48)
+	seenGen := make([]uint32, 64)
+	slotByAttr := make([]uint16, 64)
+	rowArena := make([]byte, 0, 4096)
+
+	var lastSchema *turboItemSchema
+	var schemas []*turboItemSchema
+	var rowGen uint32
+
+	for _, sp := range spans {
+		rowGen++
+		rowIDs = rowIDs[:0]
+		rowVals = rowVals[:0]
+		rowArena = rowArena[:0]
+		hasTplID := false
+
+		forEachXMLAttr(xmlBytes[sp.attrStart:sp.attrEnd], func(k, v []byte) bool {
+			id := dict.intern(k)
+			if int(id) >= len(seenGen) {
+				grow := int(id) + 16
+				newSeen := make([]uint32, grow)
+				copy(newSeen, seenGen)
+				seenGen = newSeen
+				newSlot := make([]uint16, grow)
+				copy(newSlot, slotByAttr)
+				slotByAttr = newSlot
+			}
+			ref := makeAttrValRef(xmlBytes, v, &rowArena)
+			if id == tplAttrID {
+				hasTplID = ref.end > ref.start
+			}
+			if seenGen[id] == rowGen {
+				rowVals[slotByAttr[id]] = ref
+				return true
+			}
+			seenGen[id] = rowGen
+			slotByAttr[id] = uint16(len(rowIDs))
+			rowIDs = append(rowIDs, id)
+			rowVals = append(rowVals, ref)
+			return true
+		})
+
+		if !hasTplID {
 			return nil, errors.New("TemplateAllList row missing TemplateID")
 		}
-		keys := make([]string, 0, len(r.attrs))
-		for k := range r.attrs {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		sigBuf.Reset()
-		for i, k := range keys {
-			if i > 0 {
-				sigBuf.WriteByte(',')
+
+		schema := lastSchema
+		if schema == nil || !slices.Equal(schema.rawIDs, rowIDs) {
+			schema = nil
+			for _, candidate := range schemas {
+				if slices.Equal(candidate.rawIDs, rowIDs) {
+					schema = candidate
+					break
+				}
 			}
-			sigBuf.WriteString(k)
+			if schema == nil {
+				nCols := len(rowIDs)
+				order := make([]uint16, nCols)
+				for i := 0; i < nCols; i++ {
+					order[i] = uint16(i)
+				}
+				sort.Slice(order, func(i, j int) bool {
+					return dict.defs[rowIDs[order[i]]].name < dict.defs[rowIDs[order[j]]].name
+				})
+				fields := make([]string, nCols)
+				boolFlags := make([]bool, nCols)
+				for i, pos := range order {
+					def := dict.defs[rowIDs[pos]]
+					fields[i] = def.name
+					boolFlags[i] = def.isBoolPrefix
+				}
+				schema = &turboItemSchema{
+					rawIDs:       append([]uint16(nil), rowIDs...),
+					sortedOrder:  order,
+					sortedFields: fields,
+					sortedBool:   boolFlags,
+					traitIdx:     inner.BeginTypedSealedObjectRef("DDTHubT1", fields),
+				}
+				schemas = append(schemas, schema)
+				lastSchema = schema
+			} else {
+				lastSchema = schema
+				inner.WriteTypedSealedObjectByTraitIdx(schema.traitIdx)
+			}
+		} else {
+			inner.WriteTypedSealedObjectByTraitIdx(schema.traitIdx)
 		}
-		inner.BeginTypedSealedObject("DDTHubT1", keys, sigBuf.String())
-		for _, k := range keys {
-			inner.writeXMLAttrValue(k, r.attrs[k])
+
+		for i, pos := range schema.sortedOrder {
+			inner.writeXMLAttrValueBytes(schema.sortedBool[i], rowVals[pos].bytes(xmlBytes, rowArena))
 		}
 	}
 	innerBytes := inner.Bytes()
@@ -337,21 +479,46 @@ func EncodeTurboTemplateAllList(raw []byte) ([]byte, error) {
 // EncodeTurboShopItemList compiles ShopItemList.xml into a DDT3 Mode-2 AMF3 package
 // (constructor-safe flat AMF3 rows calling real `new ShopItemInfo(ID, TemplateID)`).
 func EncodeTurboShopItemList(raw []byte) ([]byte, error) {
-	rows, allAttrs, fbZlib, err := parseTurboItemRows(raw)
+	xmlBytes, spans, fbZlib, err := scanTurboItemSpans(raw)
 	if err != nil {
 		return nil, err
 	}
 
-	// Constructor takes (ID, TemplateID); remaining attributes are assigned via pre-filtered field table.
-	keys := make([]string, 0, len(allAttrs))
-	for _, k := range allAttrs {
-		if k == "ID" || k == "TemplateID" {
-			continue
-		}
-		keys = append(keys, k)
+	dict := newTurboAttrDict()
+	idAttr := dict.intern([]byte("ID"))
+	tplAttr := dict.intern([]byte("TemplateID"))
+	for _, sp := range spans {
+		forEachXMLAttr(xmlBytes[sp.attrStart:sp.attrEnd], func(k, _ []byte) bool {
+			dict.intern(k)
+			return true
+		})
 	}
 
-	outer := newAMF3Writer(len(rows)*96 + len(fbZlib) + 512)
+	// Constructor takes (ID, TemplateID); remaining attributes are assigned via pre-filtered sorted field table.
+	keys := make([]string, 0, len(dict.defs))
+	boolFlags := make([]bool, 0, len(dict.defs))
+	colIdxByName := make([]int, 0, len(dict.defs))
+	for i := range dict.defs {
+		if uint16(i) == idAttr || uint16(i) == tplAttr {
+			continue
+		}
+		colIdxByName = append(colIdxByName, i)
+	}
+	sort.Slice(colIdxByName, func(i, j int) bool {
+		return dict.defs[colIdxByName[i]].name < dict.defs[colIdxByName[j]].name
+	})
+	attrToCol := make([]int, len(dict.defs))
+	for i := range attrToCol {
+		attrToCol[i] = -1
+	}
+	for colPos, defIdx := range colIdxByName {
+		def := dict.defs[defIdx]
+		keys = append(keys, def.name)
+		boolFlags = append(boolFlags, def.isBoolPrefix)
+		attrToCol[defIdx] = colPos
+	}
+
+	outer := newAMF3Writer(len(spans)*96 + len(fbZlib) + 512)
 	outer.buf.Write(TurboAMF3Magic)
 	outer.BeginDynamicObject()
 	outer.writeUTF8VR("m")
@@ -370,19 +537,51 @@ func EncodeTurboShopItemList(raw []byte) ([]byte, error) {
 		outer.WriteString(k)
 	}
 	outer.writeUTF8VR("rs")
-	outer.BeginDenseArray(len(rows))
-	for _, r := range rows {
-		idVal, err1 := strconv.Atoi(strings.TrimSpace(r.attrs["ID"]))
-		tplVal, err2 := strconv.Atoi(strings.TrimSpace(r.attrs["TemplateID"]))
-		if err1 != nil || err2 != nil {
-			return nil, fmt.Errorf("ShopItemList invalid ID/TemplateID: %q/%q", r.attrs["ID"], r.attrs["TemplateID"])
+	outer.BeginDenseArray(len(spans))
+
+	colGen := make([]uint32, len(keys))
+	colVals := make([]turboAttrValRef, len(keys))
+	rowArena := make([]byte, 0, 2048)
+	var rowGen uint32
+
+	for _, sp := range spans {
+		rowGen++
+		rowArena = rowArena[:0]
+		var idRef, tplRef turboAttrValRef
+		hasID, hasTpl := false, false
+
+		forEachXMLAttr(xmlBytes[sp.attrStart:sp.attrEnd], func(k, v []byte) bool {
+			id := dict.intern(k)
+			ref := makeAttrValRef(xmlBytes, v, &rowArena)
+			switch id {
+			case idAttr:
+				idRef = ref
+				hasID = true
+			case tplAttr:
+				tplRef = ref
+				hasTpl = true
+			default:
+				if col := attrToCol[id]; col >= 0 {
+					colGen[col] = rowGen
+					colVals[col] = ref
+				}
+			}
+			return true
+		})
+
+		idBytes := bytes.TrimSpace(idRef.bytes(xmlBytes, rowArena))
+		tplBytes := bytes.TrimSpace(tplRef.bytes(xmlBytes, rowArena))
+		idVal, ok1 := parseShopDecimalInt(idBytes)
+		tplVal, ok2 := parseShopDecimalInt(tplBytes)
+		if !hasID || !hasTpl || !ok1 || !ok2 {
+			return nil, fmt.Errorf("ShopItemList invalid ID/TemplateID: %q/%q", string(idBytes), string(tplBytes))
 		}
 		outer.BeginDenseArray(2 + len(keys))
 		outer.WriteInt(idVal)
 		outer.WriteInt(tplVal)
-		for _, k := range keys {
-			if v, exists := r.attrs[k]; exists {
-				outer.writeXMLAttrValue(k, v)
+		for col := 0; col < len(keys); col++ {
+			if colGen[col] == rowGen {
+				outer.writeXMLAttrValueBytes(boolFlags[col], colVals[col].bytes(xmlBytes, rowArena))
 			} else {
 				outer.WriteUndefined()
 			}
@@ -392,6 +591,34 @@ func EncodeTurboShopItemList(raw []byte) ([]byte, error) {
 	outer.WriteByteArray(fbZlib)
 	outer.EndDynamicObject()
 	return outer.Bytes(), nil
+}
+
+func parseShopDecimalInt(b []byte) (int, bool) {
+	if len(b) == 0 || len(b) > 12 {
+		return 0, false
+	}
+	neg := false
+	i := 0
+	if b[0] == '+' {
+		i = 1
+	} else if b[0] == '-' {
+		neg = true
+		i = 1
+	}
+	if i >= len(b) {
+		return 0, false
+	}
+	var v int64
+	for ; i < len(b); i++ {
+		if b[i] < '0' || b[i] > '9' {
+			return 0, false
+		}
+		v = v*10 + int64(b[i]-'0')
+	}
+	if neg {
+		v = -v
+	}
+	return int(v), true
 }
 
 // Process-wide memoization cache for compiled Turbo AMF3 payloads (bounded to 8 entries so multi-server

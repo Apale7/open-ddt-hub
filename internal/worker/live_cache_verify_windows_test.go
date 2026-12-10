@@ -4,11 +4,17 @@ package worker
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,11 +28,15 @@ import (
 
 type statusCaptureRW struct {
 	http.ResponseWriter
-	status int
-	errBuf strings.Builder
+	status       int
+	forceNoStore bool
+	errBuf       strings.Builder
 }
 
 func (w *statusCaptureRW) WriteHeader(code int) {
+	if w.forceNoStore && code == http.StatusOK {
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	w.status = code
 	w.ResponseWriter.WriteHeader(code)
 }
@@ -603,7 +613,9 @@ func TestRealFlash19Full13of13Timeline(t *testing.T) {
 			opts.SharedAssetCacheToken = authTok
 			opts.EnableFlashSiteCache = true
 			opts.EnableMovieProxy = useMovieProxy
+			opts.EnableSOLDisable = useMovieProxy
 			opts.EnableTurboAMF3 = useTurbo
+			opts.UsePerHostMoviePath = useMovieProxy
 		} else {
 			opts.HTTPXMLTapAll = true
 		}
@@ -644,16 +656,18 @@ func TestRealFlash19Full13of13Timeline(t *testing.T) {
 			}
 		}()
 
-		launch, err := bridge.RewriteLaunchParams(&protocol.GameLaunchParams{
+		// Start end-to-end clock BEFORE PrepareLoadAttempt so synchronous Pre-Flight fetch+patch
+		// time is honestly included in total login duration (RFC v2 §5 Phase 1).
+		runStart = time.Now()
+		launch, _, err := bridge.PrepareLoadAttempt(context.Background(), &protocol.GameLaunchParams{
 			MovieURL:  "http://s2000.ddt.7road.net/Loading.swf?user=ddthub_probe&key=0000000000000000&config=" + cfgSrv.URL + "/config.xml",
 			FlashVars: "user=ddthub_probe&key=0000000000000000&config=" + cfgSrv.URL + "/config.xml",
 			BaseURL:   "http://s2000.ddt.7road.net/",
 		})
 		if err != nil {
-			t.Fatalf("RewriteLaunchParams (%s): %v", label, err)
+			t.Fatalf("PrepareLoadAttempt (%s): %v", label, err)
 		}
 
-		runStart = time.Now()
 		host, err := flashhost.Start(flashhost.Config{
 			OCXPath:         rt.OCXPath,
 			Title:           "DDTHub Real 13/13 Bench - " + label,
@@ -749,5 +763,594 @@ func TestRealFlash19Full13of13Timeline(t *testing.T) {
 	if beforeMs <= 0 || fastMs <= 0 || turboMs <= 0 || fbMs <= 0 || turboMs >= fastMs*65/100 {
 		t.Fatalf("expected Turbo Mode to beat Fast Mode by >=35%% and fallback to succeed, got before=%dms fast=%dms turbo=%dms fallback=%dms",
 			beforeMs, fastMs, turboMs, fbMs)
+	}
+}
+
+type solFileState struct {
+	size  int64
+	mtime int64
+}
+
+func snapshotLoopbackSOLs() map[string]solFileState {
+	out := make(map[string]solFileState)
+	root := protocol.DefaultFlashSharedObjectsRoot()
+	if root == "" {
+		return out
+	}
+	salts, err := os.ReadDir(root)
+	if err != nil {
+		return out
+	}
+	for _, s := range salts {
+		if !s.IsDir() {
+			continue
+		}
+		lbDir := filepath.Join(root, s.Name(), "127.0.0.1")
+		_ = filepath.WalkDir(lbDir, func(p string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return nil
+			}
+			if !strings.HasSuffix(strings.ToLower(d.Name()), ".sol") {
+				return nil
+			}
+			if info, statErr := d.Info(); statErr == nil {
+				rel, _ := filepath.Rel(lbDir, p)
+				out[filepath.ToSlash(rel)] = solFileState{
+					size:  info.Size(),
+					mtime: info.ModTime().UnixNano(),
+				}
+			}
+			return nil
+		})
+	}
+	return out
+}
+
+func diffLoopbackSOLs(before, after map[string]solFileState) (newResourceSOLs []string, touchedRoadSOLs []string, otherNewSOLs []string) {
+	for rel, stAfter := range after {
+		stBefore, existed := before[rel]
+		if existed && stBefore.size == stAfter.size && stBefore.mtime == stAfter.mtime {
+			continue
+		}
+		low := strings.ToLower(rel)
+		base := filepath.Base(low)
+		switch {
+		case base == "road.sol":
+			touchedRoadSOLs = append(touchedRoadSOLs, fmt.Sprintf("%s (%dB)", rel, stAfter.size))
+		case strings.HasPrefix(base, "asset-cache-"):
+			newResourceSOLs = append(newResourceSOLs, fmt.Sprintf("%s (%dB)", rel, stAfter.size))
+		default:
+			otherNewSOLs = append(otherNewSOLs, fmt.Sprintf("%s (%dB)", rel, stAfter.size))
+		}
+	}
+	sort.Strings(newResourceSOLs)
+	sort.Strings(touchedRoadSOLs)
+	sort.Strings(otherNewSOLs)
+	return newResourceSOLs, touchedRoadSOLs, otherNewSOLs
+}
+
+// TestRealFlash19Phase1Verification runs RFC v2 Phase 1 empirical checks directly on the real
+// Flash64_19_0_0_162.ocx ActiveX control against live s2000 Loading.swf + DDT_Loading.swf + config.xml:
+//   1. Exact request arrival timeline (Loading.swf, config.xml #1, DDT_Loading.swf, config.xml #2)
+//      for BOTH /m/<origHost>/ and /movie/ paths, including delivered DDT_Loading.swf SHA-256.
+//   2. SOL-only (Phase 2 fast candidate) vs SOL+AMF3 (Phase 1 turbo) verification + ZERO new resource SOLs.
+//   3. Dual-port sandbox + BACKUP_FLASHSITE 502 fallback verification.
+//   4. Reload cycle (PrepareLoadAttempt Gen 2) verification.
+//   5. Fail-closed verification when DDT_Loading.swf is unpatchable/500.
+func TestRealFlash19Phase1Verification(t *testing.T) {
+	if os.Getenv("DDTHUB_LIVE_VERIFY") != "1" {
+		t.Skip("set DDTHUB_LIVE_VERIFY=1 to run real Flash 19 Phase 1 empirical verification")
+	}
+	rt := appruntime.EnsureRuntime()
+	if !rt.OCXReady || rt.OCXPath == "" {
+		t.Skipf("Flash OCX not ready: %+v", rt)
+	}
+
+	const (
+		realCfgURL  = "http://s2000.ddt.7road.net/config.xml"
+		realReqBase = "http://quest2000.ddt.7road.net/"
+	)
+	upClient := &http.Client{
+		Timeout:   20 * time.Second,
+		Transport: &http.Transport{MaxIdleConnsPerHost: 16},
+	}
+
+	var loginHitAtMs atomic.Int64
+	var selectListHits atomic.Int64
+	var runStart time.Time
+
+	reqProxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		low := strings.ToLower(r.URL.Path)
+		if strings.HasSuffix(low, "loginselectlist.ashx") {
+			w.Header().Set("Content-Type", "text/xml; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			_, _ = w.Write([]byte(`<Result value="true" message="Success!"><Item ID="42680" UserName="ddthub_probe" NickName="测速号" Grade="40" State="1" Sex="true" IsFirst="false" LoginCount="10" Style=",,,,,,,,," Colors=",,,,,,,,," Skin="" Hide="1111111111" WeaponID="7001" Repute="1" /><sms smsIsOpen="false" time="1796772824972" /></Result>`))
+			if selectListHits.Add(1) >= 2 && loginHitAtMs.Load() == 0 {
+				loginHitAtMs.Store(time.Since(runStart).Milliseconds())
+			}
+			return
+		}
+		if strings.HasSuffix(low, "login.ashx") {
+			w.Header().Set("Content-Type", "text/xml; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			_, _ = w.Write([]byte(`<Result value="true" message="Success!"><Item ID="42680" UserName="ddthub_probe" NickName="测速号" Grade="40" FightPower="50000" Attack="500" Defence="500" Agility="500" Luck="500" HP="5000" Gold="10000" Money="0" GiftToken="0" GP="100000" VIPLevel="0" /></Result>`))
+			if loginHitAtMs.Load() == 0 {
+				loginHitAtMs.Store(time.Since(runStart).Milliseconds())
+			}
+			return
+		}
+		target := realReqBase + strings.TrimPrefix(r.URL.Path, "/")
+		if r.URL.RawQuery != "" {
+			target += "?" + r.URL.RawQuery
+		}
+		req, _ := http.NewRequestWithContext(r.Context(), r.Method, target, nil)
+		req.Header.Set("User-Agent", protocol.DefaultUserAgent)
+		resp, err := upClient.Do(req)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		for _, k := range []string{"Content-Type", "ETag", "Last-Modified"} {
+			if v := resp.Header.Get(k); v != "" {
+				w.Header().Set(k, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = w.Write(b)
+	}))
+	defer reqProxySrv.Close()
+
+	rawCfgResp, err := upClient.Get(realCfgURL)
+	if err != nil {
+		t.Fatalf("fetch live config.xml: %v", err)
+	}
+	rawCfgBytes, _ := io.ReadAll(rawCfgResp.Body)
+	rawCfgResp.Body.Close()
+	patchedCfg := strings.ReplaceAll(string(rawCfgBytes), realReqBase, reqProxySrv.URL+"/")
+
+	cfgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+		_, _ = w.Write([]byte(patchedCfg))
+	}))
+	defer cfgSrv.Close()
+
+	cacheDir := t.TempDir()
+	const authTok = "phase1-verify-tok"
+	cache := protocol.NewSharedAssetCacheWithOptions(protocol.SharedAssetCacheOptions{
+		DiskDir:              cacheDir,
+		AllowLoopbackForTest: true,
+	})
+	defer func() {
+		cache.WaitBackgroundTasks()
+		cache.FlushDiskWrites()
+	}()
+	// Seed 3 small PNG icons into SharedAssetCache so Flash 19 exercises the non-empty
+	// /__ddthub_icon_pack binary unpack loop (LoaderSavingManager.save) end-to-end.
+	iconSeedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write([]byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, 'I', 'H', 'D', 'R', 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0})
+	}))
+	defer iconSeedSrv.Close()
+	cache.RegisterOrigin(iconSeedSrv.URL)
+	for _, iconPath := range []string{
+		"/image/goods/10001/icon.png?lv=854",
+		"/image/goods/10002/icon.png?lv=854",
+		"/image/equip/f/head/head101/icon_1.png?lv=854",
+	} {
+		_, _, _, _, _ = cache.Fetch(context.Background(), protocol.AssetKindFlashSite, iconSeedSrv.URL+iconPath, "")
+	}
+
+	var injectProxy502Substr atomic.Value
+	injectProxy502Substr.Store("")
+	var forceNoStoreProxy atomic.Bool
+	var injected502Count atomic.Int64
+	var proxyMu sync.Mutex
+	var proxyHits []string
+	var crossdomainHits atomic.Int64
+
+	newShellServer := func() (*httptest.Server, string) {
+		mux := http.NewServeMux()
+		mux.HandleFunc("/crossdomain.xml", func(w http.ResponseWriter, r *http.Request) {
+			crossdomainHits.Add(1)
+			w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+			_, _ = w.Write([]byte(protocol.FlashCrossDomainPolicyXML))
+		})
+		rawAC := cache.Handler("/asset-cache", authTok)
+		mux.HandleFunc("/asset-cache/", func(w http.ResponseWriter, r *http.Request) {
+			if sub, _ := injectProxy502Substr.Load().(string); sub != "" && strings.Contains(r.URL.Path, "/proxy/") && strings.Contains(strings.ToLower(r.URL.Path), strings.ToLower(sub)) {
+				injected502Count.Add(1)
+				proxyMu.Lock()
+				proxyHits = append(proxyHits, fmt.Sprintf("502 [INJECTED] %s", r.URL.Path))
+				proxyMu.Unlock()
+				http.Error(w, "injected primary proxy 502", http.StatusBadGateway)
+				return
+			}
+			rw := &statusCaptureRW{
+				ResponseWriter: w,
+				status:         200,
+				forceNoStore:   forceNoStoreProxy.Load() && strings.Contains(r.URL.Path, "/proxy/"),
+			}
+			rawAC.ServeHTTP(rw, r)
+			if strings.Contains(r.URL.Path, "/proxy/") {
+				idx := strings.Index(r.URL.Path, "/proxy/")
+				rest := r.URL.Path[idx+len("/proxy/"):]
+				if sl := strings.IndexByte(rest, '/'); sl > 0 {
+					rest = rest[sl:]
+				}
+				proxyMu.Lock()
+				proxyHits = append(proxyHits, fmt.Sprintf("%d [%s cc=%q] %s", rw.status, rw.Header().Get("X-DDTHub-Cache"), rw.Header().Get("Cache-Control"), rest))
+				proxyMu.Unlock()
+			}
+		})
+		srv := httptest.NewServer(mux)
+		return srv, srv.URL + "/asset-cache/" + cache.Token()
+	}
+	shellSrv, cacheBase := newShellServer()
+	defer shellSrv.Close()
+
+	type scenarioResult struct {
+		elapsedMs        int64
+		summary          protocol.LoadAttemptSummary
+		solActive        bool
+		turboActive      bool
+		bridgeEvents     []string
+		proxyCount       int
+		ddtLoadingPath   string
+		ddtLoadingSHA    string
+		configRewriteSeq []bool
+		newResourceSOLs  []string
+		touchedRoadSOLs  []string
+		otherNewSOLs     []string
+		launchBaseURL    string
+		launchMovieURL   string
+	}
+
+	runScenario := func(label string, opts protocol.BridgeOptions, movieURL, baseURL, failProxySubstr string, freshShellPort, noStoreAll, secondReload bool) scenarioResult {
+		injectProxy502Substr.Store(failProxySubstr)
+		defer injectProxy502Substr.Store("")
+		injected502Count.Store(0)
+		forceNoStoreProxy.Store(noStoreAll)
+		defer forceNoStoreProxy.Store(false)
+
+		activeCacheBase := cacheBase
+		if freshShellPort {
+			tmpSrv, tmpBase := newShellServer()
+			defer tmpSrv.Close()
+			activeCacheBase = tmpBase
+		}
+
+		var traceMu sync.Mutex
+		var brEvents []string
+		var ddtPath, ddtSHA string
+		var cfgSeq []bool
+
+		opts.EnableTCPRelay = false
+		opts.BindPolicyPort843 = false
+		opts.SharedAssetCacheURL = activeCacheBase
+		opts.SharedAssetCacheToken = authTok
+		opts.OnHTTPTrace = func(p string, status int, hdr http.Header, body []byte) {
+			lowP := strings.ToLower(p)
+			atMs := time.Since(runStart).Milliseconds()
+			traceMu.Lock()
+			defer traceMu.Unlock()
+			switch {
+			case lowP == "/config.xml":
+				hasProxyFlash := strings.Contains(string(body), "/asset-cache/")
+				cfgSeq = append(cfgSeq, hasProxyFlash)
+				brEvents = append(brEvents, fmt.Sprintf("@%4dms %s %d flashProxied=%v cc=%q", atMs, p, status, hasProxyFlash, hdr.Get("Cache-Control")))
+			case strings.HasSuffix(lowP, "loading.swf"):
+				sum := sha256.Sum256(body)
+				shaShort := hex.EncodeToString(sum[:8])
+				if strings.HasSuffix(lowP, "ddt_loading.swf") {
+					ddtPath = p
+					ddtSHA = shaShort
+				}
+				brEvents = append(brEvents, fmt.Sprintf("@%4dms %s %d bytes=%d sha=%s sol=%q turbo=%q cc=%q",
+					atMs, p, status, len(body), shaShort, hdr.Get("X-DDTHub-SOL"), hdr.Get("X-DDTHub-Turbo"), hdr.Get("Cache-Control")))
+			case lowP == "/__ddthub_icon_pack":
+				brEvents = append(brEvents, fmt.Sprintf("@%4dms %s %d bytes=%d icons=%q cc=%q",
+					atMs, p, status, len(body), hdr.Get("X-DDTHub-Icons"), hdr.Get("Cache-Control")))
+			case strings.HasPrefix(lowP, "/req/") && (strings.Contains(lowP, "templatealllist") || strings.Contains(lowP, "loginselectlist")):
+				brEvents = append(brEvents, fmt.Sprintf("@%4dms %s %d bytes=%d cache=%q turbo=%q",
+					atMs, p, status, len(body), hdr.Get("X-DDTHub-Cache"), hdr.Get("X-DDTHub-Turbo")))
+			}
+		}
+
+		bridge, err := protocol.StartClassicBridge(opts)
+		if err != nil {
+			t.Fatalf("StartClassicBridge (%s): %v", label, err)
+		}
+		defer bridge.Close()
+
+		solBefore := snapshotLoopbackSOLs()
+		proxyMu.Lock()
+		proxyHits = nil
+		proxyMu.Unlock()
+		loginHitAtMs.Store(0)
+		selectListHits.Store(0)
+		flashhost.SetSpeedMultiplier(1.0)
+
+		origLaunch := &protocol.GameLaunchParams{
+			MovieURL:  movieURL,
+			FlashVars: "user=ddthub_probe&key=0000000000000000&config=" + cfgSrv.URL + "/config.xml",
+			BaseURL:   baseURL,
+		}
+
+		runStart = time.Now()
+		launch, summary, err := bridge.PrepareLoadAttempt(context.Background(), origLaunch)
+		if err != nil {
+			t.Fatalf("PrepareLoadAttempt (%s): %v", label, err)
+		}
+
+		var boostMu sync.Mutex
+		boost := newLoadBoostPolicy(true)
+		var hostRef atomic.Pointer[flashhost.Host]
+		evCh, unsub := bridge.Subscribe()
+		defer unsub()
+		go func() {
+			for ev := range evCh {
+				if ev.Type == protocol.EventLoadBoostHint {
+					boostMu.Lock()
+					on := boost.OnLoadHint(time.Now())
+					eff, _ := boost.EffectiveSpeed(time.Now(), 1.0)
+					boostMu.Unlock()
+					if on {
+						if h := hostRef.Load(); h != nil {
+							h.SetSpeedMultiplier(eff)
+						}
+					}
+				}
+			}
+		}()
+
+		startAndWait := func(l *protocol.GameLaunchParams) {
+			host, err := flashhost.Start(flashhost.Config{
+				OCXPath:         rt.OCXPath,
+				Title:           "DDTHub Phase1 - " + label,
+				Movie:           l.MovieURL,
+				FlashVars:       l.FlashVars,
+				BaseURL:         l.BaseURL,
+				WMode:           "Window",
+				Scale:           "ShowAll",
+				Quality:         "Low",
+				InitialBgSync:   true,
+				InitialSpeed:    1.0,
+				BGColor:         "000000",
+				Width:           1000,
+				Height:          600,
+				DesignWidth:     1000,
+				DesignHeight:    600,
+				StageRefLocked:  summary.StageRefLocked,
+				BorderlessPopup: true,
+				StartHidden:     true,
+				InitialMuted:    true,
+				OnEvent: func(h *flashhost.Host, ev flashhost.Event) {
+					if ev.Type == flashhost.EventFlashCall {
+						_ = h.SetReturnValue(`<undefined/>`)
+					}
+				},
+			})
+			if err != nil {
+				t.Fatalf("flashhost.Start (%s): %v", label, err)
+			}
+			hostRef.Store(host)
+			preBefore := flashhost.PrePaintScaleInterceptCount()
+			if summary.StageRefLocked {
+				_ = host.SetProportionalScale(true)
+			}
+			deadline := time.Now().Add(20 * time.Second)
+			nonShowAllSeen := 0
+			for time.Now().Before(deadline) {
+				if summary.StageRefLocked {
+					if sm, err := host.GetScaleMode(); err == nil && sm != flashhost.ScaleModeShowAll {
+						nonShowAllSeen++
+					}
+				}
+				if loginHitAtMs.Load() > 0 {
+					host.SetSpeedMultiplier(1.0)
+					time.Sleep(250 * time.Millisecond)
+					break
+				}
+				time.Sleep(15 * time.Millisecond)
+			}
+			if summary.StageRefLocked {
+				t.Logf("    [PREPAINT_GUARD] %s intercepts=%d nonShowAllPolls=%d", label, flashhost.PrePaintScaleInterceptCount()-preBefore, nonShowAllSeen)
+			}
+			host.Close()
+			hostRef.Store(nil)
+		}
+
+		startAndWait(launch)
+
+		if secondReload {
+			loginHitAtMs.Store(0)
+			selectListHits.Store(0)
+			boostMu.Lock()
+			boost = newLoadBoostPolicy(true)
+			boostMu.Unlock()
+			runStart = time.Now()
+			launch2, sum2, err2 := bridge.PrepareLoadAttempt(context.Background(), origLaunch)
+			if err2 != nil {
+				t.Fatalf("2nd PrepareLoadAttempt (%s): %v", label, err2)
+			}
+			if bridge.SOLDisabledActive() || bridge.TurboSWFActive() {
+				t.Fatalf("reload PrepareLoadAttempt must reset SOL/Turbo flags before Flash fetches 2nd SWF!")
+			}
+			summary = sum2
+			launch = launch2
+			startAndWait(launch2)
+		}
+
+		solAfter := snapshotLoopbackSOLs()
+		newRes, roadTouched, otherNew := diffLoopbackSOLs(solBefore, solAfter)
+
+		traceMu.Lock()
+		evCopy := append([]string(nil), brEvents...)
+		cfgCopy := append([]bool(nil), cfgSeq...)
+		pDdt, sDdt := ddtPath, ddtSHA
+		traceMu.Unlock()
+
+		proxyMu.Lock()
+		pCnt := len(proxyHits)
+		pSample := append([]string(nil), proxyHits...)
+		proxyMu.Unlock()
+
+		res := scenarioResult{
+			elapsedMs:        loginHitAtMs.Load(),
+			summary:          summary,
+			solActive:        bridge.SOLDisabledActive(),
+			turboActive:      bridge.TurboSWFActive(),
+			bridgeEvents:     evCopy,
+			proxyCount:       pCnt,
+			ddtLoadingPath:   pDdt,
+			ddtLoadingSHA:    sDdt,
+			configRewriteSeq: cfgCopy,
+			newResourceSOLs:  newRes,
+			touchedRoadSOLs:  roadTouched,
+			otherNewSOLs:     otherNew,
+			launchBaseURL:    launch.BaseURL,
+			launchMovieURL:   launch.MovieURL,
+		}
+
+		t.Logf("================ [%s] ================", label)
+		t.Logf("  elapsed=%dms | preflight=(fetch=%dms, patch=%dms, gen=%d, proxied=%v, solVer=%v, turboCap=%v, prefix=%q, fb=%q)",
+			res.elapsedMs, summary.PreFlightFetchMs, summary.PreFlightPatchMs, summary.Gen,
+			summary.MovieProxied, summary.SOLPatchVerified, summary.TurboCapable, summary.MoviePrefix, summary.FallbackReason)
+		t.Logf("  launch: BaseURL=%q MovieURL=%q", res.launchBaseURL, res.launchMovieURL)
+		t.Logf("  delivered: solActive=%v turboActive=%v ddtPath=%q ddtSHA=%s configFlashProxiedSeq=%v proxyHits=%d crossdomainHits=%d",
+			res.solActive, res.turboActive, res.ddtLoadingPath, res.ddtLoadingSHA, res.configRewriteSeq, res.proxyCount, crossdomainHits.Load())
+		t.Logf("  SOL diff: newResourceSOLs=%v | touchedRoadSOLs=%v | otherNewSOLs=%v",
+			res.newResourceSOLs, res.touchedRoadSOLs, res.otherNewSOLs)
+		for _, line := range res.bridgeEvents {
+			t.Logf("    [BRIDGE] %s", line)
+		}
+		for i, line := range pSample {
+			if i < 12 {
+				t.Logf("    [PROXY#%02d] %s", i+1, line)
+			}
+		}
+		return res
+	}
+
+	s2000Movie := "http://s2000.ddt.7road.net/Loading.swf?user=ddthub_probe&key=0000000000000000&config=" + cfgSrv.URL + "/config.xml"
+	s2000Base := "http://s2000.ddt.7road.net/"
+
+	// 1. Per-host /m/<origHost>/ with SOL-only (Phase 2 fast candidate) — cold populate SharedAssetCache
+	rPerHostSOL := runScenario("1_PERHOST_SOL_ONLY", protocol.BridgeOptions{
+		EnableFlashSiteCache: true,
+		EnableMovieProxy:     true,
+		EnableSOLDisable:     true,
+		EnableTurboAMF3:      false,
+		UsePerHostMoviePath:  true,
+	}, s2000Movie, s2000Base, "", false, false, false)
+
+	// 2. Per-host /m/<origHost>/ with SOL + AMF3 (Phase 1 turbo) + Reload cycle!
+	// Uses a fresh shell port to simulate a cold DDTHub restart (WinINet cold, Go RAM LRU warm) so 100% of FLASHSITE hits Go!
+	rPerHostTurbo := runScenario("2_PERHOST_SOL_AMF3_AND_RELOAD", protocol.BridgeOptions{
+		EnableFlashSiteCache: true,
+		EnableMovieProxy:     true,
+		EnableSOLDisable:     true,
+		EnableTurboAMF3:      true,
+		UsePerHostMoviePath:  true,
+	}, s2000Movie, s2000Base, "", true, false, true)
+
+	// 3. Legacy /movie/ path comparison with SOL + AMF3 (fresh shell port + all no-store benchmark vs immutable!)
+	rLegacyMovie := runScenario("3_LEGACY_MOVIE_NOSTORE_ALL", protocol.BridgeOptions{
+		EnableFlashSiteCache: true,
+		EnableMovieProxy:     true,
+		EnableSOLDisable:     true,
+		EnableTurboAMF3:      true,
+		UsePerHostMoviePath:  false,
+	}, s2000Movie, s2000Base, "", true, true, false)
+
+	// 4. BACKUP_FLASHSITE fallback when primary /proxy/ returns 502 for uicomponent SWF (fresh port so WinINet hits Go and triggers real 502!)
+	rBackup502 := runScenario("4_BACKUP_FLASHSITE_502_FALLBACK", protocol.BridgeOptions{
+		EnableFlashSiteCache: true,
+		EnableMovieProxy:     true,
+		EnableSOLDisable:     true,
+		EnableTurboAMF3:      true,
+		UsePerHostMoviePath:  true,
+	}, s2000Movie, s2000Base, "uicomponent", true, false, false)
+	if injected502Count.Load() == 0 {
+		t.Errorf("[BACKUP_502_FALLBACK] expected injected 502 to actually fire on uicomponent, got 0!")
+	} else {
+		t.Logf("[BACKUP_502_FALLBACK] Confirmed %d real 502 injected -> Flash 19 recovered via BACKUP_FLASHSITE in %dms!",
+			injected502Count.Load(), rBackup502.elapsedMs)
+	}
+
+	// 5. Fail-Closed: upstream movie server serves real Loading.swf but 500 on DDT_Loading.swf
+	realLoadingResp, err := upClient.Get("http://s2000.ddt.7road.net/Loading.swf")
+	if err != nil {
+		t.Fatalf("fetch live Loading.swf: %v", err)
+	}
+	realLoadingBytes, _ := io.ReadAll(realLoadingResp.Body)
+	realLoadingResp.Body.Close()
+	brokenMovieSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(strings.ToLower(r.URL.Path), "loading.swf") && !strings.Contains(strings.ToLower(r.URL.Path), "ddt_") {
+			w.Header().Set("Content-Type", "application/x-shockwave-flash")
+			_, _ = w.Write(realLoadingBytes)
+			return
+		}
+		http.Error(w, "corrupt loader", http.StatusInternalServerError)
+	}))
+	defer brokenMovieSrv.Close()
+	brokenBridge, err := protocol.StartClassicBridge(protocol.BridgeOptions{
+		SharedAssetCacheURL:   cacheBase,
+		SharedAssetCacheToken: authTok,
+		EnableFlashSiteCache:  true,
+		EnableMovieProxy:      true,
+		EnableSOLDisable:      true,
+		EnableTurboAMF3:       true,
+		UsePerHostMoviePath:   true,
+	})
+	if err != nil {
+		t.Fatalf("StartClassicBridge fail-closed: %v", err)
+	}
+	defer brokenBridge.Close()
+	fcOrig := &protocol.GameLaunchParams{
+		MovieURL:  brokenMovieSrv.URL + "/Loading.swf?config=" + cfgSrv.URL + "/config.xml",
+		FlashVars: "config=" + cfgSrv.URL + "/config.xml",
+		BaseURL:   brokenMovieSrv.URL + "/",
+	}
+	fcLaunch, fcSum, fcErr := brokenBridge.PrepareLoadAttempt(context.Background(), fcOrig)
+	if fcErr != nil {
+		t.Fatalf("fail-closed PrepareLoadAttempt must not fail fatally: %v", fcErr)
+	}
+	t.Logf("================ [5_FAIL_CLOSED_PREFLIGHT] ================")
+	t.Logf("  summary=%+v | BaseURL=%q MovieURL=%q", fcSum, fcLaunch.BaseURL, fcLaunch.MovieURL)
+	if fcSum.MovieProxied || fcSum.SOLPatchVerified || fcSum.FallbackReason == "" || fcLaunch.BaseURL != fcOrig.BaseURL {
+		t.Fatalf("expected clean fail-closed fallback to original BaseURL, got sum=%+v launch=%+v", fcSum, fcLaunch)
+	}
+
+	// Hard assertions across all real Flash 19 runs:
+	for name, r := range map[string]scenarioResult{
+		"PERHOST_SOL_ONLY":      rPerHostSOL,
+		"PERHOST_SOL_AMF3_RLD":  rPerHostTurbo,
+		"LEGACY_MOVIE_SOL_AMF3": rLegacyMovie,
+		"BACKUP_502_FALLBACK":   rBackup502,
+	} {
+		if r.elapsedMs <= 0 {
+			t.Errorf("[%s] Flash 19 did not reach LoginSelectList #2 within 20s!", name)
+		}
+		if !r.solActive {
+			t.Errorf("[%s] SOLDisabledActive() was false on real Flash 19! ddtPath=%q", name, r.ddtLoadingPath)
+		}
+		if r.ddtLoadingPath == "" {
+			t.Errorf("[%s] DDT_Loading.swf never hit handleMovieProxy!", name)
+		}
+		if r.proxyCount < 5 {
+			t.Errorf("[%s] expected >=5 FLASHSITE assets via SharedAssetCache /proxy/, got %d (configRewriteSeq=%v)", name, r.proxyCount, r.configRewriteSeq)
+		}
+		if len(r.newResourceSOLs) > 0 {
+			t.Errorf("[%s] REGRESSION: real Flash 19 wrote %d new resource SOLs: %v", name, len(r.newResourceSOLs), r.newResourceSOLs)
+		}
+	}
+	if rPerHostSOL.turboActive {
+		t.Errorf("PERHOST_SOL_ONLY must NOT activate TurboAMF3")
+	}
+	if !rPerHostTurbo.turboActive || rPerHostTurbo.summary.Gen != 2 {
+		t.Errorf("PERHOST_SOL_AMF3_AND_RELOAD expected turboActive=true & Gen=2, got turbo=%v gen=%d", rPerHostTurbo.turboActive, rPerHostTurbo.summary.Gen)
 	}
 }

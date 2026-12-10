@@ -243,16 +243,16 @@ func (p *turnSoundPlayer) currentWAV() (wav []byte, source string) {
 	return p.fallbackWAV, "fallback"
 }
 
-func (p *turnSoundPlayer) resolveVolume(movieHost string) gameSoundSettings {
+func (p *turnSoundPlayer) resolveVolume(movieHost, proxyPrefix string) gameSoundSettings {
 	p.mu.Lock()
 	root := p.sharedObjectsRoot
 	p.mu.Unlock()
-	return findAndReadGameSoundSettings(root, movieHost)
+	return findAndReadGameSoundSettingsWithPrefix(root, movieHost, proxyPrefix)
 }
 
-func (p *turnSoundPlayer) play(movieHost string, bypassCooldown bool) TurnSoundResult {
+func (p *turnSoundPlayer) play(movieHost, proxyPrefix string, bypassCooldown bool) TurnSoundResult {
 	wav, source := p.currentWAV()
-	volSettings := p.resolveVolume(movieHost)
+	volSettings := p.resolveVolume(movieHost, proxyPrefix)
 	volInt := int(math.Round(clampSoundVolume(volSettings.SoundVolume)))
 	res := TurnSoundResult{
 		Source:         source,
@@ -328,14 +328,22 @@ func (p *turnSoundPlayer) play(movieHost string, bypassCooldown bool) TurnSoundR
 
 // Play asynchronously plays the turn alert sound with anti-spam cooldown, synchronized to the
 // triggering session's in-game SFX volume.
-func (p *turnSoundPlayer) Play(movieHost string) TurnSoundResult {
-	return p.play(movieHost, false)
+func (p *turnSoundPlayer) Play(movieHost string, proxyPrefix ...string) TurnSoundResult {
+	pref := ""
+	if len(proxyPrefix) > 0 {
+		pref = proxyPrefix[0]
+	}
+	return p.play(movieHost, pref, false)
 }
 
 // PlayTest plays the turn alert immediately for the Settings preview button.
 // If the official game sound hasn't finished caching yet, it briefly waits for
 // an in-flight/triggered fetch so first-time users hear the real Classic sound.
-func (p *turnSoundPlayer) PlayTest(ctx context.Context, movieHost string) TurnSoundResult {
+func (p *turnSoundPlayer) PlayTest(ctx context.Context, movieHost string, proxyPrefix ...string) TurnSoundResult {
+	pref := ""
+	if len(proxyPrefix) > 0 {
+		pref = proxyPrefix[0]
+	}
 	p.mu.Lock()
 	hasOfficial := len(p.officialWAV) > 0
 	p.mu.Unlock()
@@ -354,7 +362,7 @@ func (p *turnSoundPlayer) PlayTest(ctx context.Context, movieHost string) TurnSo
 			cancel()
 		}
 	}
-	return p.play(movieHost, true)
+	return p.play(movieHost, pref, true)
 }
 
 // Stop halts any currently playing async WASAPI turn alert sound.

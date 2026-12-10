@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 	"unsafe"
@@ -484,5 +485,119 @@ func TestQPCExactIntegerAdvanceAfterSpeedRestore(t *testing.T) {
 	dtMs := float64(q2-q1) * gMsPerQPC
 	if dtMs < 5 || dtMs > 200 {
 		t.Fatalf("expected ~20ms QPC advance at 1.0x, got %.2fms", dtMs)
+	}
+}
+
+func TestSetWaitableTimerExSafePointerAndTelemetry(t *testing.T) {
+	prevOrig := origSpeedSetWaitableTimerEx
+	defer func() {
+		origSpeedSetWaitableTimerEx = prevOrig
+		SetSpeedMultiplier(1.0)
+		SetPerfTelemetryEnabled(false)
+	}()
+
+	var (
+		gotPtr   uintptr
+		gotDue   int64
+		gotPer   uint32
+		gotTol   uint32
+		retValue uintptr = 1
+	)
+	cb := syscall.NewCallback(func(hTimer, lpDueTime, lPeriod, pfnCompletion, lpArg, wakeCtx, tolerable uintptr) uintptr {
+		gotPtr = lpDueTime
+		if lpDueTime != 0 {
+			gotDue = *(*int64)(nativePtr(lpDueTime))
+		}
+		gotPer = uint32(lPeriod)
+		gotTol = uint32(tolerable)
+		return retValue
+	})
+	origSpeedSetWaitableTimerEx = cb
+
+	SetPerfTelemetryEnabled(true)
+	ResetPerfPeaksAndEvents()
+	base := ReadPerfCounters(true)
+
+	// 1. At 1.0x, unmodified fast path must forward caller's original lpDueTime pointer verbatim.
+	SetSpeedMultiplier(1.0)
+	origDue := int64(-400_000) // -40ms
+	origPtr := uintptr(unsafe.Pointer(&origDue))
+	if r := hookedSpeedSetWaitableTimerEx(0x11, origPtr, 0, 0, 0, 0, 15); r != 1 {
+		t.Fatalf("1.0x call returned %d, want 1", r)
+	}
+	if gotPtr != origPtr || gotDue != -400_000 || gotPer != 0 || gotTol != 15 {
+		t.Fatalf("1.0x passthrough mismatch: ptr=0x%X(want 0x%X) due=%d per=%d tol=%d", gotPtr, origPtr, gotDue, gotPer, gotTol)
+	}
+
+	// 2. At 2.0x, scaled due time must be passed via a valid pointer without mutating caller's origDue,
+	//    tolerable delay must be zeroed, and failure (return 0) must increment SwtFail.
+	SetSpeedMultiplier(2.0)
+	retValue = 0
+	if r := hookedSpeedSetWaitableTimerEx(0x11, origPtr, 0, 0, 0, 0, 15); r != 0 {
+		t.Fatalf("2.0x fail call returned %d, want 0", r)
+	}
+	if gotPtr == 0 || gotPtr == origPtr {
+		t.Fatalf("expected 2.0x scaled due to pass distinct valid pointer, got 0x%X (orig 0x%X)", gotPtr, origPtr)
+	}
+	if gotDue != -200_000 || gotTol != 0 {
+		t.Fatalf("2.0x scaled args mismatch: due=%d(want -200000) tol=%d(want 0)", gotDue, gotTol)
+	}
+	if origDue != -400_000 {
+		t.Fatalf("caller origDue was mutated: %d", origDue)
+	}
+	ctr := ReadPerfCounters(true)
+	if ctr.SwtFail-base.SwtFail != 1 {
+		t.Fatalf("expected +1 SwtFail, got %d", ctr.SwtFail-base.SwtFail)
+	}
+	if ctr.SwtMaxDue100ns != 400_000 {
+		t.Fatalf("expected SwtMaxDue100ns=400000, got %d", ctr.SwtMaxDue100ns)
+	}
+}
+
+func TestHookedSpeedQPCNeverWritesRawHardwareQPCInPlace(t *testing.T) {
+	prevOrig := origSpeedQPC
+	defer func() {
+		origSpeedQPC = prevOrig
+		SetSpeedMultiplier(1.0)
+	}()
+
+	// Advance virtual clock well ahead of hardware QPC (simulating 16x load_boost + 2x battle).
+	SetSpeedMultiplier(16.0)
+	time.Sleep(15 * time.Millisecond)
+	SetSpeedMultiplier(2.0)
+
+	var (
+		sharedSlot int64 = 1<<62 - 1 // sentinel value
+		callerAddr       = uintptr(unsafe.Pointer(&sharedSlot))
+		sawCaller  bool
+		rawVal     int64
+	)
+	rawVal, _ = rawQPC()
+	origSpeedQPC = syscall.NewCallback(func(lpCount uintptr) uintptr {
+		if lpCount == callerAddr {
+			sawCaller = true
+		}
+		if lpCount != 0 {
+			*(*int64)(nativePtr(lpCount)) = rawVal
+		}
+		return 1
+	})
+
+	if ok := hookedSpeedQPC(callerAddr); ok != 1 {
+		t.Fatalf("hookedSpeedQPC returned %d, want 1", ok)
+	}
+	if sawCaller {
+		t.Fatalf("hookedSpeedQPC passed caller's lpCount directly to native QueryPerformanceCounter, risking concurrent raw-QPC exposure & double-offset jumps")
+	}
+	if sharedSlot <= rawVal {
+		t.Fatalf("expected transformed virtual QPC (%d) > raw hardware QPC (%d)", sharedSlot, rawVal)
+	}
+}
+
+func TestConfigureProcessWinINetConcurrency(t *testing.T) {
+	http11, http10 := ConfigureProcessWinINetConcurrency()
+	if http11 != winINetMaxConnsTarget || http10 != winINetMaxConnsTarget {
+		t.Fatalf("expected WinINet max conns (%d, %d), got (%d, %d)",
+			winINetMaxConnsTarget, winINetMaxConnsTarget, http11, http10)
 	}
 }

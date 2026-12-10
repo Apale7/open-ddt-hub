@@ -96,6 +96,17 @@ func CalcDDTChecksum(plainPkt []byte) uint16 {
 	return uint16(sum & 0x7F7F)
 }
 
+func calcDDTChecksumSplit(hdr, payload []byte) uint16 {
+	var sum uint32 = 0x77
+	for i := 6; i < len(hdr); i++ {
+		sum += uint32(hdr[i])
+	}
+	for _, b := range payload {
+		sum += uint32(b)
+	}
+	return uint16(sum & 0x7F7F)
+}
+
 // decryptClassicRollInto decrypts enc into dst (len(dst) >= len(enc)) and mutates key in-place.
 func decryptClassicRollInto(dst, enc []byte, key *[8]byte) {
 	if len(enc) == 0 {
@@ -108,6 +119,20 @@ func decryptClassicRollInto(dst, enc []byte, key *[8]byte) {
 		k := (key[slot] + prev) ^ byte(i)
 		key[slot] = k
 		dst[i] = (enc[i] - prev) ^ k
+	}
+}
+
+// decryptClassicRollTailInto continues decryption from byte offset startIdx (>= 1) into dst,
+// given the immediately preceding ciphertext byte prevEnc and the rolling key state at startIdx.
+func decryptClassicRollTailInto(dst, encTail []byte, prevEnc byte, startIdx int, key *[8]byte) {
+	prev := prevEnc
+	for j, cur := range encTail {
+		idx := startIdx + j
+		slot := idx & 7
+		k := (key[slot] + prev) ^ byte(idx)
+		key[slot] = k
+		dst[j] = (cur - prev) ^ k
+		prev = cur
 	}
 }
 
@@ -219,13 +244,14 @@ func (d *ClassicTCPDecoder) FeedCS(chunk []byte) {
 	if len(chunk) == 0 {
 		return
 	}
+	now := time.Now()
 	d.mu.Lock()
 	if d.csDesynced {
 		d.mu.Unlock()
 		return
 	}
 	d.csBuf = append(d.csBuf, chunk...)
-	pkts := d.drainCSLocked()
+	pkts := d.drainCSLocked(now)
 	d.mu.Unlock()
 	d.emitPackets(pkts)
 }
@@ -235,6 +261,7 @@ func (d *ClassicTCPDecoder) FeedSC(chunk []byte) {
 	if len(chunk) == 0 {
 		return
 	}
+	now := time.Now()
 	d.mu.Lock()
 	if d.scDesynced {
 		d.mu.Unlock()
@@ -252,12 +279,13 @@ func (d *ClassicTCPDecoder) FeedSC(chunk []byte) {
 		}
 	}
 
-	var pkts []TCPPacket
+	var stackBuf [8]TCPPacket
+	pkts := stackBuf[:0]
 	if d.keyRecovered {
-		pkts = append(pkts, d.drainSCLocked()...)
+		pkts = d.drainSCLockedInto(pkts, now)
 		// Flush any C->S post-LOGIN packets that arrived before S->C #1 recovered the session key
 		if d.csLoginDone && len(d.csBuf) >= DDTPacketHeaderSize {
-			pkts = append(pkts, d.drainCSLocked()...)
+			pkts = d.drainCSLockedInto(pkts, now)
 		}
 	}
 	d.mu.Unlock()
@@ -268,15 +296,19 @@ func (d *ClassicTCPDecoder) FeedSC(chunk []byte) {
 	d.emitPackets(pkts)
 }
 
-func (d *ClassicTCPDecoder) drainCSLocked() []TCPPacket {
-	var out []TCPPacket
+func (d *ClassicTCPDecoder) drainCSLocked(now time.Time) []TCPPacket {
+	var stackBuf [8]TCPPacket
+	return d.drainCSLockedInto(stackBuf[:0], now)
+}
+
+func (d *ClassicTCPDecoder) drainCSLockedInto(out []TCPPacket, now time.Time) []TCPPacket {
 	off := 0
 	for len(d.csBuf)-off >= DDTPacketHeaderSize {
 		// Packet #1 (LOGIN) uses DefaultDDTKey; subsequent C->S packets wait until S->C #1 recovers sessionKey
 		if d.csLoginDone && !d.keyRecovered {
 			break
 		}
-		pkt, consumed, needMore, ok := decodeNextPacket("C->S", d.channel, d.csBuf[off:], &d.csKey, !d.csLoginDone, d.skipBase64)
+		pkt, consumed, needMore, ok := decodeNextPacket("C->S", d.channel, d.csBuf[off:], &d.csKey, !d.csLoginDone, d.skipBase64, now)
 		if needMore {
 			break
 		}
@@ -299,11 +331,10 @@ func (d *ClassicTCPDecoder) drainCSLocked() []TCPPacket {
 	return out
 }
 
-func (d *ClassicTCPDecoder) drainSCLocked() []TCPPacket {
-	var out []TCPPacket
+func (d *ClassicTCPDecoder) drainSCLockedInto(out []TCPPacket, now time.Time) []TCPPacket {
 	off := 0
 	for len(d.scBuf)-off >= DDTPacketHeaderSize {
-		pkt, consumed, needMore, ok := decodeNextPacket("S->C", d.channel, d.scBuf[off:], &d.scKey, false, d.skipBase64)
+		pkt, consumed, needMore, ok := decodeNextPacket("S->C", d.channel, d.scBuf[off:], &d.scKey, false, d.skipBase64, now)
 		if needMore {
 			break
 		}
@@ -323,11 +354,11 @@ func (d *ClassicTCPDecoder) drainSCLocked() []TCPPacket {
 	return out
 }
 
-func decodeNextPacket(dir, channel string, buf []byte, key *[8]byte, redactPayload, skipBase64 bool) (pkt TCPPacket, consumed int, needMore bool, ok bool) {
+func decodeNextPacket(dir, channel string, buf []byte, key *[8]byte, redactPayload, skipBase64 bool, now time.Time) (pkt TCPPacket, consumed int, needMore bool, ok bool) {
 	if len(buf) < DDTPacketHeaderSize {
 		return pkt, 0, true, false
 	}
-	// Peek header into stack array with a copy of key first so partial reads never allocate or corrupt key state
+	// Peek header into stack array with a copy of key first so partial reads never allocate or corrupt key state.
 	kPeek := *key
 	var hdr [DDTPacketHeaderSize]byte
 	decryptClassicRollInto(hdr[:], buf[:DDTPacketHeaderSize], &kPeek)
@@ -343,19 +374,30 @@ func decodeNextPacket(dir, channel string, buf []byte, key *[8]byte, redactPaylo
 		return pkt, 0, true, false
 	}
 
-	// Complete packet present: decrypt full packet advancing key in-place with a single allocation
-	plain := make([]byte, pktLen)
-	decryptClassicRollInto(plain, buf[:pktLen], key)
-	wantCK := binary.BigEndian.Uint16(plain[4:6])
-	code := binary.BigEndian.Uint16(plain[6:8])
-	cid := binary.BigEndian.Uint32(plain[8:12])
-	ext1 := binary.BigEndian.Uint32(plain[12:16])
-	ext2 := binary.BigEndian.Uint32(plain[16:20])
+	wantCK := binary.BigEndian.Uint16(hdr[4:6])
+	code := binary.BigEndian.Uint16(hdr[6:8])
+	cid := binary.BigEndian.Uint32(hdr[8:12])
+	ext1 := binary.BigEndian.Uint32(hdr[12:16])
+	ext2 := binary.BigEndian.Uint32(hdr[16:20])
+
+	payloadLen := pktLen - DDTPacketHeaderSize
+	var payloadBuf []byte
+	if payloadLen > 0 {
+		// Continue decrypting ONLY the tail bytes [20:pktLen] without re-decrypting the 20-byte header.
+		if payloadLen <= 256 && (redactPayload || (dir == "C->S" && code == DDTCodeLogin)) {
+			var scratch [256]byte
+			payloadBuf = scratch[:payloadLen]
+		} else {
+			payloadBuf = make([]byte, payloadLen)
+		}
+		decryptClassicRollTailInto(payloadBuf, buf[DDTPacketHeaderSize:pktLen], buf[DDTPacketHeaderSize-1], DDTPacketHeaderSize, &kPeek)
+	}
+	*key = kPeek
 
 	var payloadRaw []byte
 	payloadB64 := ""
-	if !redactPayload && !(dir == "C->S" && code == DDTCodeLogin) && pktLen > DDTPacketHeaderSize {
-		payloadRaw = plain[DDTPacketHeaderSize:pktLen]
+	if payloadLen > 0 && !redactPayload && !(dir == "C->S" && code == DDTCodeLogin) {
+		payloadRaw = payloadBuf
 		if !skipBase64 {
 			payloadB64 = base64.StdEncoding.EncodeToString(payloadRaw)
 		}
@@ -370,10 +412,10 @@ func decodeNextPacket(dir, channel string, buf []byte, key *[8]byte, redactPaylo
 		ClientID:   cid,
 		Extend1:    ext1,
 		Extend2:    ext2,
-		ChecksumOK: CalcDDTChecksum(plain) == wantCK,
+		ChecksumOK: calcDDTChecksumSplit(hdr[:], payloadBuf) == wantCK,
 		PayloadB64: payloadB64,
 		PayloadRaw: payloadRaw,
-		Timestamp:  time.Now(),
+		Timestamp:  now,
 	}, pktLen, false, true
 }
 

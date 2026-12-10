@@ -113,12 +113,12 @@ func TestChatTrackerFriendIMAndSceneChannels(t *testing.T) {
 			b.WriteByte(imSubOneOnOneTalk)
 			writeChatTestInt32(b, 30005)
 			writeChatTestUTF(b, "好友阿强")
-			writeChatTestUTF(b, "在吗，迷宫先别扫")
+			writeChatTestUTF(b, "在吗，秘境先别扫")
 			b.WriteByte(0)
 		}),
 	}
 	msg, ok := ct.HandleEvent(StreamEvent{Type: EventTCPPacket, Timestamp: now, Payload: imPkt}, false)
-	if !ok || msg.Channel != ChatChannelFriend || msg.Sender != "好友阿强" || msg.Content != "在吗，迷宫先别扫" {
+	if !ok || msg.Channel != ChatChannelFriend || msg.Sender != "好友阿强" || msg.Content != "在吗，秘境先别扫" {
 		t.Fatalf("unexpected IM decode: ok=%v msg=%+v", ok, msg)
 	}
 

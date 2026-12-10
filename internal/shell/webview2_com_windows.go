@@ -27,8 +27,16 @@ const (
 	vtblIUnknownRelease        = 2
 
 	// ICoreWebView2Controller (matching edge/ICoreWebView2Controller.go)
-	vtblControllerClose           = 24
-	vtblControllerGetCoreWebView2 = 25
+	vtblControllerAddAcceleratorKeyPressed    = 19
+	vtblControllerRemoveAcceleratorKeyPressed = 20
+	vtblControllerClose                       = 24
+	vtblControllerGetCoreWebView2             = 25
+
+	// ICoreWebView2AcceleratorKeyPressedEventArgs (matching WebView2.h ABI)
+	vtblAccelKeyArgsGetKeyEventKind      = 3
+	vtblAccelKeyArgsGetVirtualKey        = 4
+	vtblAccelKeyArgsGetPhysicalKeyStatus = 6
+	vtblAccelKeyArgsPutHandled           = 8
 
 	// ICoreWebView2Controller2 (IID {C979903E-D4CA-4228-92EB-47EE3FA96EAB})
 	vtblController2PutDefaultBackgroundColor = 27
@@ -225,6 +233,75 @@ func newWV2TwoArgHandler(fn func(arg1, arg2 uintptr) uintptr) (ptr uintptr, rele
 		})
 	}
 	return uintptr(unsafe.Pointer(h)), rel
+}
+
+// wv2PhysicalKeyStatus matches Microsoft WebView2.h COREWEBVIEW2_PHYSICAL_KEY_STATUS (24 bytes).
+// Upstream github.com/jchv/go-webview2 declares the four Win32 BOOL fields as 1-byte Go bools
+// (12 bytes total -> 16-byte Go noscan heap slot), causing GetPhysicalKeyStatus to overflow 8 bytes
+// (WasKeyDown + IsKeyReleased) into the next adjacent 16-byte Go heap noscan object on every keystroke.
+type wv2PhysicalKeyStatus struct {
+	RepeatCount   uint32
+	ScanCode      uint32
+	IsExtendedKey int32
+	IsMenuKeyDown int32
+	WasKeyDown    int32
+	IsKeyReleased int32
+}
+
+// wv2AddAcceleratorKeyPressed registers a safe, ABI-accurate AcceleratorKeyPressed handler directly on
+// ICoreWebView2Controller. Callers MUST leave cr.AcceleratorKeyCallback = nil so go-webview2's buggy
+// GetPhysicalKeyStatus wrapper is never invoked.
+func wv2AddAcceleratorKeyPressed(ctrl *edge.ICoreWebView2Controller, onKey func(vk uint) bool) (release func()) {
+	if ctrl == nil || onKey == nil {
+		return func() {}
+	}
+	obj := uintptr(unsafe.Pointer(ctrl))
+	return wv2AddAcceleratorKeyPressedRaw(obj, onKey)
+}
+
+func wv2AddAcceleratorKeyPressedRaw(ctrlObj uintptr, onKey func(vk uint) bool) (release func()) {
+	if ctrlObj == 0 || onKey == nil {
+		return func() {}
+	}
+	hPtr, rel := newWV2TwoArgHandler(func(_, args uintptr) uintptr {
+		if args == 0 {
+			return 0
+		}
+		var eventKind uint32
+		hr, _, _ := syscall.SyscallN(comVtblFn(args, vtblAccelKeyArgsGetKeyEventKind), args, uintptr(unsafe.Pointer(&eventKind)))
+		if int32(hr) < 0 {
+			return 0
+		}
+		if eventKind == uint32(edge.COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN) ||
+			eventKind == uint32(edge.COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN) {
+			var vk uint32
+			hrVK, _, _ := syscall.SyscallN(comVtblFn(args, vtblAccelKeyArgsGetVirtualKey), args, uintptr(unsafe.Pointer(&vk)))
+			if int32(hrVK) < 0 {
+				return 0
+			}
+			var status wv2PhysicalKeyStatus
+			hrSt, _, _ := syscall.SyscallN(comVtblFn(args, vtblAccelKeyArgsGetPhysicalKeyStatus), args, uintptr(unsafe.Pointer(&status)))
+			if int32(hrSt) < 0 {
+				return 0
+			}
+			if status.WasKeyDown == 0 && onKey(uint(vk)) {
+				_, _, _ = syscall.SyscallN(comVtblFn(args, vtblAccelKeyArgsPutHandled), args, 1)
+			}
+		}
+		return 0
+	})
+	var token int64
+	hr, _, _ := syscall.SyscallN(
+		comVtblFn(ctrlObj, vtblControllerAddAcceleratorKeyPressed),
+		ctrlObj,
+		hPtr,
+		uintptr(unsafe.Pointer(&token)),
+	)
+	if int32(hr) < 0 {
+		rel()
+		return func() {}
+	}
+	return rel
 }
 
 // wv2CloseController calls ICoreWebView2Controller::Close so WebView2 terminates its renderer

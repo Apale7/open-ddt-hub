@@ -177,6 +177,57 @@ func hasMMSCfgSuffixW(ptr uintptr) bool {
 	return true
 }
 
+// hasSolSuffixW performs an allocation-free suffix check for ".sol" on a UTF-16 path pointer.
+func hasSolSuffixW(ptr uintptr) bool {
+	if ptr == 0 {
+		return false
+	}
+	const target = ".sol"
+	u16 := unsafe.Slice((*uint16)(nativePtr(ptr)), 1024)
+	n := 0
+	for n < len(u16) && u16[n] != 0 {
+		n++
+	}
+	if n < len(target) {
+		return false
+	}
+	start := n - len(target)
+	for i := 0; i < len(target); i++ {
+		c := u16[start+i]
+		if c > 0x7F || asciiLower(byte(c)) != target[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// extractSolDomain extracts ONLY the Flash SharedObject host segment under "#SharedObjects\<rand>\<host>\..."
+// so perf logs never contain usernames or local filesystem paths.
+func extractSolDomain(raw string) string {
+	s := strings.ReplaceAll(raw, "/", `\`)
+	low := strings.ToLower(s)
+	idx := strings.Index(low, `\#sharedobjects\`)
+	if idx < 0 {
+		return ""
+	}
+	rest := s[idx+len(`\#sharedobjects\`):]
+	// Skip random 8-char Flash SharedObject subdir
+	slash1 := strings.IndexByte(rest, '\\')
+	if slash1 <= 0 || slash1+1 >= len(rest) {
+		return ""
+	}
+	rest = rest[slash1+1:]
+	slash2 := strings.IndexByte(rest, '\\')
+	if slash2 > 0 {
+		rest = rest[:slash2]
+	}
+	rest = strings.TrimSpace(rest)
+	if len(rest) > 64 {
+		rest = rest[:64]
+	}
+	return rest
+}
+
 // hasMMSCfgSuffixA performs an allocation-free suffix check for "mms.cfg" on an ANSI path pointer.
 func hasMMSCfgSuffixA(ptr uintptr) bool {
 	if ptr == 0 {
@@ -393,6 +444,19 @@ func isReadOnlyExistingOpen(dwDesiredAccess, dwCreationDisposition uintptr) bool
 func hookedNavCreateFileW(
 	lpFileName, dwDesiredAccess, dwShareMode, lpSecurityAttributes, dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile uintptr,
 ) uintptr {
+	if gPerfTelemetryEnabled.Load() {
+		gPerfFileOpensTotal.Add(1)
+		if hasSolSuffixW(lpFileName) {
+			if isReadOnlyExistingOpen(dwDesiredAccess, dwCreationDisposition) {
+				gPerfSolReadOpens.Add(1)
+			} else {
+				gPerfSolWriteOpens.Add(1)
+			}
+			if dom := extractSolDomain(readWideCString(lpFileName, 512)); dom != "" {
+				gPerfLastSolDomain.Store(dom)
+			}
+		}
+	}
 	if isReadOnlyExistingOpen(dwDesiredAccess, dwCreationDisposition) && hasMMSCfgSuffixW(lpFileName) {
 		origPath := readWideCString(lpFileName, 1024)
 		if isFlashMMSConfigPath(origPath) {

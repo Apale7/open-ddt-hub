@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -357,11 +358,17 @@ func (m *Manager) BuildDiagnosticsText() string {
 		boolCN(p.GlobalMute), boolCN(p.AudioFollow), boolCN(p.TurnAlertEnabled))
 	if m.assetCache != nil {
 		acs := m.assetCache.Stats()
-		fmt.Fprintf(&b, "资源缓存: 启用 | 命中(内存=%d 磁盘=%d 304=%d 合并=%d 未命中=%d) | 节省=%.2fMB | 内存=%d项/%.1fMB | 磁盘=%d项/%.1fMB\n",
-			acs.MemHits, acs.DiskHits, acs.Revalidated304, acs.Coalesced, acs.Misses,
+		pfDesc := ""
+		if acs.PrefetchRequests > 0 {
+			pfDesc = fmt.Sprintf(" | 预取=%d(跳过=%d 拉取=%d 晋升=%d 截断=%d %.2fMB)",
+				acs.PrefetchRequests, acs.PrefetchSkippedFresh, acs.PrefetchFetched,
+				acs.PrefetchPromoted, acs.PrefetchBudgetAborts, float64(acs.PrefetchBytesRead)/(1024*1024))
+		}
+		fmt.Fprintf(&b, "资源缓存: 启用 | 命中(内存=%d 磁盘=%d SWR=%d/%d 304=%d 合并=%d 未命中=%d) | 节省=%.2fMB | 内存=%d项/%.1fMB | 磁盘=%d项/%.1fMB%s\n",
+			acs.MemHits, acs.DiskHits, acs.StaleHits, acs.SWRRevalidations, acs.Revalidated304, acs.Coalesced, acs.Misses,
 			float64(acs.SavedBytes)/(1024*1024),
 			acs.MemEntries, float64(acs.MemBytes)/(1024*1024),
-			acs.DiskEntries, float64(acs.DiskBytes)/(1024*1024))
+			acs.DiskEntries, float64(acs.DiskBytes)/(1024*1024), pfDesc)
 	}
 	m.appendProOverviewDiag(&b, st)
 
@@ -379,32 +386,47 @@ func (m *Manager) BuildDiagnosticsText() string {
 			}
 			b.WriteString(line + "\n")
 		}
-		if p.PerfTelemetryEnabled {
-			perf := m.PerfSnapshot()
-			hasPerf := false
+	}
+
+	if p.PerfTelemetryEnabled {
+		perf := m.PerfSnapshot()
+		hasPerf := false
+		for _, se := range perf.Sessions {
+			if se.Perf != nil {
+				hasPerf = true
+				break
+			}
+		}
+		if hasPerf {
+			fmt.Fprintf(&b, "性能采集快照(实时, 逻辑核=%d | 汇总: Worker总CPU=%.2f%% | 总WS=%.0fMB | 总私有=%.0fMB):\n",
+				perf.LogicalCPUs, perf.TotalWorkerCPUPct, perf.TotalWorkerWSMB, perf.TotalWorkerPrivMB)
 			for _, se := range perf.Sessions {
-				if se.Perf != nil {
-					hasPerf = true
-					break
+				act := ""
+				if se.Active {
+					act = "*"
 				}
-			}
-			if hasPerf {
-				fmt.Fprintf(&b, "性能采集快照(实时, 逻辑核=%d | 汇总: Worker总CPU=%.2f%% | 总WS=%.0fMB | 总私有=%.0fMB):\n",
-					perf.LogicalCPUs, perf.TotalWorkerCPUPct, perf.TotalWorkerWSMB, perf.TotalWorkerPrivMB)
-				for _, se := range perf.Sessions {
-					act := ""
-					if se.Active {
-						act = "*"
-					}
-					if se.Perf == nil {
-						fmt.Fprintf(&b, "  #%d%s [%s] (等待首个5秒采样)\n", se.Index, act, se.ServerKey)
-						continue
-					}
-					fmt.Fprintf(&b, "  #%d%s [pid=%d %s] %s\n", se.Index, act, se.Perf.PID, se.ServerKey, se.Perf.FormatLogLine())
+				if se.Perf == nil {
+					fmt.Fprintf(&b, "  #%d%s [%s] (等待首个5秒采样)\n", se.Index, act, se.ServerKey)
+					continue
 				}
-			} else {
-				b.WriteString("性能采集快照(实时): 已开启，等待首个5秒采样\n")
+				fmt.Fprintf(&b, "  #%d%s [pid=%d %s] %s\n", se.Index, act, se.Perf.PID, se.ServerKey, se.Perf.FormatLogLine())
 			}
+		} else {
+			b.WriteString("性能采集快照(实时): 已开启，等待首个5秒采样\n")
+		}
+		if perf.Shell != nil {
+			sh := perf.Shell
+			fmt.Fprintf(&b, "  主进程[pid=%d]: cpu=%.2f%%(u=%.1f/k=%.1f ms/s) ws=%.1fMB priv=%.1fMB heap=%.1fMB gor=%d gc=%d(last=%.2fms max=%.2fms) sse=%d客/%.1f/s rep=%.1f/s chat=%.1f/s\n",
+				sh.PID, sh.CPUPct, sh.CPUUserMsPerSec, sh.CPUKernMsPerSec,
+				sh.WorkingSetMB, sh.PrivateMB, sh.HeapAllocMB, sh.NumGoroutine,
+				sh.NumGC, sh.LastGCPauseMs, sh.MaxGCPauseMs,
+				sh.SSEClients, sh.SSEBroadcastsPerS, sh.WorkerReportsPerS, sh.ChatAlertsPerS)
+		}
+		if perf.AssetCacheTrace != nil {
+			tr := perf.AssetCacheTrace
+			fmt.Fprintf(&b, "  资源缓存并发: inFlight=%d(peak=%d) diskQ=%d(peak=%d, %.1fMB) diskW=%d(err=%d drop=%d avg=%.2fms max=%.2fms) slow=%d\n",
+				tr.InFlight, tr.PeakInFlight, tr.DiskQueueLen, tr.PeakDiskQueueLen, float64(tr.PeakDiskQueueBytes)/(1024*1024),
+				tr.DiskWritesTotal, tr.DiskWriteErrors, tr.DiskWriteDropped, tr.DiskWriteAvgMs, tr.DiskWriteMaxMs, len(tr.SlowRequests))
 		}
 	}
 
@@ -465,6 +487,154 @@ func (m *Manager) BuildErrorLogReport() string {
 		}
 		b.WriteString(strings.TrimRight(body, "\n"))
 		b.WriteString("\n\n")
+	}
+
+	perf := m.PerfSnapshot()
+	if perf.Shell != nil {
+		sh := perf.Shell
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "PID=%d | CPU=%.2f%% (user=%.1f ms/s, kern=%.1f ms/s) | WS=%.1fMB | Private=%.1fMB\n",
+			sh.PID, sh.CPUPct, sh.CPUUserMsPerSec, sh.CPUKernMsPerSec, sh.WorkingSetMB, sh.PrivateMB)
+		fmt.Fprintf(&sb, "Go运行时: HeapAlloc=%.1fMB | Goroutines=%d | NumGC=%d | LastGC=%.2fms | MaxGC=%.2fms\n",
+			sh.HeapAllocMB, sh.NumGoroutine, sh.NumGC, sh.LastGCPauseMs, sh.MaxGCPauseMs)
+		fmt.Fprintf(&sb, "多开调度吞吐: SSE客户端=%d | SSE广播=%d次 (%.1f/s) | Worker上报=%d次 (%.1f/s) | 聊天提醒=%d次 (%.1f/s)\n",
+			sh.SSEClients, sh.SSEBroadcastsTotal, sh.SSEBroadcastsPerS,
+			sh.WorkerReportsTotal, sh.WorkerReportsPerS, sh.ChatAlertsTotal, sh.ChatAlertsPerS)
+		writeSection("主进程运行时与多开调度快照 (Shell Runtime)", sb.String())
+	}
+	if perf.AssetCacheTrace != nil {
+		tr := perf.AssetCacheTrace
+		var ab strings.Builder
+		fmt.Fprintf(&ab, "追踪状态: %s | 并发InFlight=%d (峰值=%d) | 异步落盘队列=%d (峰值=%d, 峰值字节=%.2fMB) | 落盘写入=%d次 (失败=%d, 丢弃=%d, avg=%.2fms, max=%.2fms)\n",
+			boolCN(tr.TraceEnabled), tr.InFlight, tr.PeakInFlight, tr.DiskQueueLen, tr.PeakDiskQueueLen, float64(tr.PeakDiskQueueBytes)/(1024*1024),
+			tr.DiskWritesTotal, tr.DiskWriteErrors, tr.DiskWriteDropped, tr.DiskWriteAvgMs, tr.DiskWriteMaxMs)
+		if len(tr.ByStatus) > 0 {
+			ab.WriteString("按缓存命中状态耗时分布:\n")
+			preferred := []string{"HIT_MEM", "HIT_DISK", "HIT_STALE", "REVAL_304", "COALESCED", "MISS", "BYPASS", "ERROR"}
+			seen := make(map[string]bool, len(tr.ByStatus))
+			order := make([]string, 0, len(tr.ByStatus))
+			for _, k := range preferred {
+				if _, ok := tr.ByStatus[k]; ok {
+					order = append(order, k)
+					seen[k] = true
+				}
+			}
+			var rest []string
+			for k := range tr.ByStatus {
+				if !seen[k] {
+					rest = append(rest, k)
+				}
+			}
+			sort.Strings(rest)
+			order = append(order, rest...)
+			for _, k := range order {
+				bk := tr.ByStatus[k]
+				fmt.Fprintf(&ab, "  %-11s cnt=%-5d avg=%6.2fms max=%7.2fms | <1ms:%d <10ms:%d <50ms:%d <200ms:%d >=200ms:%d\n",
+					k, bk.Count, bk.AvgMs, bk.MaxMs, bk.LT1Ms, bk.LT10Ms, bk.LT50Ms, bk.LT200Ms, bk.GE200Ms)
+			}
+		}
+		if len(tr.SlowRequests) > 0 {
+			start := 0
+			if len(tr.SlowRequests) > 40 {
+				start = len(tr.SlowRequests) - 40
+			}
+			slow := tr.SlowRequests[start:]
+			fmt.Fprintf(&ab, "慢/异常资源请求明细 (>=40ms或非200, 最近%d条):\n", len(slow))
+			for _, ev := range slow {
+				ts := time.UnixMilli(ev.TimestampMs).Format("15:04:05.000")
+				fmt.Fprintf(&ab, "  %s | %-6s | %-11s | HTTP %-3d | total=%6.1fms (dns=%.1f conn=%.1f ttfb=%.1f disk=%.1f) | %6.1fKB | if=%d | %s\n",
+					ts, ev.Kind, ev.CacheStatus, ev.StatusCode, ev.TotalMs, ev.DNSMs, ev.ConnMs, ev.TTFBMs, ev.DiskMs,
+					float64(ev.Bytes)/1024.0, ev.InFlight, sanitizeDiagText(ev.Path))
+			}
+		} else if len(tr.RecentRequests) > 0 {
+			start := 0
+			if len(tr.RecentRequests) > 15 {
+				start = len(tr.RecentRequests) - 15
+			}
+			recent := tr.RecentRequests[start:]
+			fmt.Fprintf(&ab, "近期资源请求样本 (无>=40ms慢请求, 最近%d条):\n", len(recent))
+			for _, ev := range recent {
+				ts := time.UnixMilli(ev.TimestampMs).Format("15:04:05.000")
+				fmt.Fprintf(&ab, "  %s | %-6s | %-11s | HTTP %-3d | total=%6.1fms (dns=%.1f conn=%.1f ttfb=%.1f disk=%.1f) | %6.1fKB | if=%d | %s\n",
+					ts, ev.Kind, ev.CacheStatus, ev.StatusCode, ev.TotalMs, ev.DNSMs, ev.ConnMs, ev.TTFBMs, ev.DiskMs,
+					float64(ev.Bytes)/1024.0, ev.InFlight, sanitizeDiagText(ev.Path))
+			}
+		}
+		writeSection("共享资源缓存耗时分布与慢请求明细 (AssetCache Trace)", ab.String())
+	}
+
+	var wb strings.Builder
+	for _, se := range perf.Sessions {
+		if se.Perf == nil {
+			continue
+		}
+		sp := se.Perf
+		act := ""
+		if se.Active {
+			act = " *激活"
+		}
+		fmt.Fprintf(&wb, "会话 #%d [pid=%d %s/%s stage=%s mode=%s inRoom=%v inBattle=%v%s]\n",
+			se.Index, sp.PID, se.Channel, se.ServerKey, se.Stage, sp.PresentMode, se.InRoom, se.InBattle, act)
+		if sp.Waterfall != nil {
+			wf := sp.Waterfall
+			fmt.Fprintf(&wb, "  登录瀑布(ms): direct=%d bridge=%d flash=%d config=%d boost=%d loginAshx=%d tcpConn=%d tcpKey=%d profile=%d\n",
+				wf.DirectLoginMs, wf.BridgeStartMs, wf.FlashReadyMs, wf.ConfigXMLMs, wf.LoadBoostOnMs,
+				wf.LoginAshxMs, wf.TCPConnectedMs, wf.TCPKeyReadyMs, wf.ProfileReadyMs)
+		}
+		if len(sp.TopThreads) > 0 {
+			parts := make([]string, 0, len(sp.TopThreads))
+			for _, th := range sp.TopThreads {
+				parts = append(parts, fmt.Sprintf("%s#%d(u=%.1f/k=%.1f ms/s)", th.Label, th.TID, th.UserMsPerS, th.KernMsPerS))
+			}
+			fmt.Fprintf(&wb, "  热点线程: %s\n", strings.Join(parts, " | "))
+		}
+		if len(sp.RecentStalls) > 0 {
+			fmt.Fprintf(&wb, "  UI卡顿明细 (>=50ms, 最近%d条):\n", len(sp.RecentStalls))
+			for _, ev := range sp.RecentStalls {
+				ts := time.UnixMilli(ev.TimestampMs).Format("15:04:05.000")
+				nonPaint := ev.DurMs - ev.PaintMs
+				if nonPaint < 0 {
+					nonPaint = 0
+				}
+				fmt.Fprintf(&wb, "    %s | %-18s(0x%04X) | total=%6.1fms | paint=%6.1fms | nonPaint=%6.1fms\n",
+					ts, ev.MsgName, ev.Msg, ev.DurMs, ev.PaintMs, nonPaint)
+			}
+		} else {
+			wb.WriteString("  UI卡顿明细 (>=50ms): 暂无记录\n")
+		}
+		if len(sp.BridgeSlowReqs) > 0 {
+			fmt.Fprintf(&wb, "  本地桥接慢请求 (>=40ms, 最近%d条):\n", len(sp.BridgeSlowReqs))
+			for _, br := range sp.BridgeSlowReqs {
+				ts := time.UnixMilli(br.TimestampMs).Format("15:04:05.000")
+				tag := br.Cache
+				if br.Turbo != "" {
+					if tag != "" {
+						tag += "+" + br.Turbo
+					} else {
+						tag = br.Turbo
+					}
+				}
+				if tag == "" {
+					tag = "proxy"
+				}
+				fmt.Fprintf(&wb, "    %s | %-10s | HTTP %-3d | %6.1fms | %6.1fKB | %s\n",
+					ts, tag, br.Status, br.DurMs, float64(br.Bytes)/1024.0, sanitizeDiagText(br.Path))
+			}
+		}
+		if sp.TCPLastErr != "" {
+			fmt.Fprintf(&wb, "  TCP异常: %s\n", sanitizeDiagText(sp.TCPLastErr))
+		}
+		if len(sp.RecentTCP) > 0 {
+			fmt.Fprintf(&wb, "  近期TCP包明细 (最近%d条, conn=%v):\n", len(sp.RecentTCP), sp.TCPConnected)
+			for _, te := range sp.RecentTCP {
+				ts := time.UnixMilli(te.TimestampMs).Format("15:04:05.000")
+				fmt.Fprintf(&wb, "    %s | %s | code=0x%04X(%3d) | %5dB | chk=%v\n",
+					ts, te.Dir, te.Code, te.Code, te.Size, te.ChecksumOK)
+			}
+		}
+	}
+	if wb.Len() > 0 || perf.Enabled {
+		writeSection("各会话登录瀑布、线程热点、UI卡顿与桥接慢请求明细 (Worker Deep Perf)", wb.String())
 	}
 
 	writeSection("子进程运行与异常输出 (worker.log)", diaglog.ReadLogTail(dataDir, diaglog.WorkerLogName, 64*1024))

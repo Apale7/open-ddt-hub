@@ -360,3 +360,47 @@ func TestClassicBridgeSecurePolicyAndUpstreamCookieReferer(t *testing.T) {
 		t.Fatalf("expected exact origin cookie priority over parent domain, got %q", got)
 	}
 }
+
+func TestBridgePerfStatsRecentTCPRingAndLastErr(t *testing.T) {
+	b := &ClassicBridge{}
+	b.SetPerfTraceEnabled(false)
+	b.recordBridgeTCPPacket(TCPPacket{Direction: "C->S", Code: 100, Length: 24, ChecksumOK: true})
+	if st := b.PerfStats(false); len(st.RecentTCP) != 0 {
+		t.Fatalf("expected zero RecentTCP when perfTraceEnabled=false, got %d", len(st.RecentTCP))
+	}
+
+	b.SetPerfTraceEnabled(true)
+	for i := 1; i <= 25; i++ {
+		dir := "S->C"
+		if i%2 == 1 {
+			dir = "C->S"
+		}
+		b.recordBridgeTCPPacket(TCPPacket{
+			Direction:  dir,
+			Code:       uint16(i),
+			Length:     uint16(20 + i),
+			ChecksumOK: i%3 != 0,
+		})
+	}
+	b.recordBridgeTCPErr("upstream->client", io.ErrUnexpectedEOF)
+
+	st := b.PerfStats(false)
+	if len(st.RecentTCP) != 20 {
+		t.Fatalf("expected RecentTCP capped at 20, got %d", len(st.RecentTCP))
+	}
+	if st.RecentTCP[0].Code != 6 || st.RecentTCP[19].Code != 25 {
+		t.Fatalf("expected ring to retain packets 6..25, got first=%d last=%d", st.RecentTCP[0].Code, st.RecentTCP[19].Code)
+	}
+	if st.RecentTCP[19].Dir != "C->S" || st.RecentTCP[19].Size != 45 || !st.RecentTCP[19].ChecksumOK {
+		t.Fatalf("unexpected last RecentTCP event: %+v", st.RecentTCP[19])
+	}
+	if !strings.Contains(st.TCPLastErr, "upstream->client") || !strings.Contains(st.TCPLastErr, "unexpected EOF") {
+		t.Fatalf("unexpected TCPLastErr: %q", st.TCPLastErr)
+	}
+
+	b.ResetPerfTrace()
+	after := b.PerfStats(false)
+	if len(after.RecentTCP) != 0 || after.TCPLastErr != "" {
+		t.Fatalf("expected ResetPerfTrace to clear RecentTCP and TCPLastErr, got len=%d err=%q", len(after.RecentTCP), after.TCPLastErr)
+	}
+}

@@ -138,13 +138,7 @@ func (w *Window) openCloseConfirmOnUI() {
 	cr := edge.NewChromium()
 	cr.DataPath = filepath.Join(filepath.Dir(w.mgr.Store().Path()), "webview2")
 	_ = os.MkdirAll(cr.DataPath, 0o755)
-	cr.AcceleratorKeyCallback = func(key uint) bool {
-		if key == vkEscape {
-			w.closeCloseConfirmOnUI()
-			return true
-		}
-		return false
-	}
+	cr.AcceleratorKeyCallback = nil
 	if !cr.Embed(hwnd) {
 		procDestroyWindow.Call(hwnd)
 		gCloseConfirmWindows.Delete(hwnd)
@@ -152,6 +146,13 @@ func (w *Window) openCloseConfirmOnUI() {
 		return
 	}
 	w.closeConfirmCr = cr
+	w.closeConfirmAccelRel = wv2AddAcceleratorKeyPressed(cr.GetController(), func(key uint) bool {
+		if key == vkEscape {
+			w.closeCloseConfirmOnUI()
+			return true
+		}
+		return false
+	})
 	w.applyWebView2ThemeBgOnUI(cr)
 	if settings, err := cr.GetSettings(); err == nil && settings != nil {
 		_ = settings.PutAreDefaultContextMenusEnabled(w.debugUI)
@@ -174,6 +175,10 @@ func (w *Window) closeCloseConfirmOnUI() {
 	if w.closeConfirmCr != nil {
 		wv2CloseController(w.closeConfirmCr.GetController())
 		w.closeConfirmCr = nil
+	}
+	if w.closeConfirmAccelRel != nil {
+		w.closeConfirmAccelRel()
+		w.closeConfirmAccelRel = nil
 	}
 	gCloseConfirmWindows.Delete(hwnd)
 	procDestroyWindow.Call(hwnd)

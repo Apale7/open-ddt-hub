@@ -24,8 +24,9 @@ type ServerConfig struct {
 	ResourceSite string `json:"resource_site,omitempty"`
 	RequestPath  string `json:"request_path"`
 	LoginPath    string `json:"login_path,omitempty"`
-	FillPath     string `json:"fill_path,omitempty"`
-	Language     string `json:"language,omitempty"`
+	FillPath           string `json:"fill_path,omitempty"`
+	ResourceUpFileName string `json:"resource_upfile_name,omitempty"`
+	Language           string `json:"language,omitempty"`
 	UseMD5       bool   `json:"use_md5"`
 }
 
@@ -95,6 +96,16 @@ type XMLRecordResult struct {
 	Items      []map[string]string `json:"items"`
 }
 
+type pooledZlibReader struct {
+	br bytes.Reader
+	zr io.ReadCloser
+}
+
+var (
+	zlibReaderPool sync.Pool
+	zlibWriterPool sync.Pool
+)
+
 // DecodeDDTXML transparently inflates zlib-compressed DDTank XML payloads (or returns raw XML as-is).
 func DecodeDDTXML(raw []byte) ([]byte, bool, error) {
 	trimmed := bytes.TrimSpace(raw)
@@ -104,13 +115,41 @@ func DecodeDDTXML(raw []byte) ([]byte, bool, error) {
 	if bytes.HasPrefix(trimmed, []byte("<")) || bytes.HasPrefix(trimmed, []byte{0xEF, 0xBB, 0xBF, '<'}) {
 		return bytes.TrimPrefix(trimmed, []byte{0xEF, 0xBB, 0xBF}), false, nil
 	}
-	zr, err := zlib.NewReader(bytes.NewReader(raw))
-	if err == nil {
-		defer zr.Close()
-		out, readErr := io.ReadAll(zr)
-		if readErr == nil && len(out) > 0 {
-			return bytes.TrimPrefix(bytes.TrimSpace(out), []byte{0xEF, 0xBB, 0xBF}), true, nil
+
+	var holder *pooledZlibReader
+	var err error
+	if v := zlibReaderPool.Get(); v != nil {
+		holder = v.(*pooledZlibReader)
+		holder.br.Reset(raw)
+		if rst, ok := holder.zr.(zlib.Resetter); ok {
+			err = rst.Reset(&holder.br, nil)
+		} else {
+			err = errors.New("zlib reader missing Resetter")
 		}
+	} else {
+		holder = &pooledZlibReader{}
+		holder.br.Reset(raw)
+		holder.zr, err = zlib.NewReader(&holder.br)
+	}
+	if err == nil {
+		var buf bytes.Buffer
+		hint := len(raw) * 8
+		if hint < 4096 {
+			hint = 4096
+		} else if hint > 8<<20 {
+			hint = 8 << 20
+		}
+		buf.Grow(hint)
+		_, readErr := buf.ReadFrom(holder.zr)
+		closeErr := holder.zr.Close()
+		holder.br.Reset(nil)
+		zlibReaderPool.Put(holder)
+		if readErr == nil && closeErr == nil && buf.Len() > 0 {
+			return bytes.TrimPrefix(bytes.TrimSpace(buf.Bytes()), []byte{0xEF, 0xBB, 0xBF}), true, nil
+		}
+	} else if holder != nil && holder.zr != nil {
+		holder.br.Reset(nil)
+		zlibReaderPool.Put(holder)
 	}
 	return raw, false, nil
 }
@@ -118,9 +157,18 @@ func DecodeDDTXML(raw []byte) ([]byte, bool, error) {
 // EncodeDDTZlib compresses XML back into zlib format when rewriting a compressed response.
 func EncodeDDTZlib(raw []byte) []byte {
 	var buf bytes.Buffer
-	zw := zlib.NewWriter(&buf)
+	buf.Grow(len(raw)/4 + 64)
+	var zw *zlib.Writer
+	if v := zlibWriterPool.Get(); v != nil {
+		zw = v.(*zlib.Writer)
+		zw.Reset(&buf)
+	} else {
+		zw = zlib.NewWriter(&buf)
+	}
 	_, _ = zw.Write(raw)
 	_ = zw.Close()
+	zw.Reset(io.Discard)
+	zlibWriterPool.Put(zw)
 	return buf.Bytes()
 }
 
@@ -183,65 +231,86 @@ func ParseTemplateLightXMLRecords(endpoint string, raw []byte) (*XMLRecordResult
 	if len(xmlBytes) == 0 {
 		return &XMLRecordResult{Endpoint: endpoint, Compressed: compressed, Items: []map[string]string{}}, nil
 	}
-	dec := xml.NewDecoder(bytes.NewReader(xmlBytes))
-	dec.Strict = false
 	res := &XMLRecordResult{
 		Endpoint:   endpoint,
 		Compressed: compressed,
-		Items:      make([]map[string]string, 0, 512),
+		Items:      make([]map[string]string, 0, max(len(xmlBytes)/400, 64)),
 	}
-	depth := 0
-	for {
-		tok, err := dec.RawToken()
-		if errors.Is(err, io.EOF) {
-			break
+	smallIntern := make(map[string]string, 32)
+	internSmall := func(b []byte) string {
+		if len(b) == 0 {
+			return ""
 		}
-		if err != nil {
-			return nil, fmt.Errorf("parse template light xml %s: %w", endpoint, err)
+		if s, ok := smallIntern[bytesAsTempString(b)]; ok {
+			return s
 		}
-		switch t := tok.(type) {
-		case xml.StartElement:
-			if depth == 0 {
-				res.RootTag = t.Name.Local
-				if len(t.Attr) > 0 {
-					res.RootAttrs = make(map[string]string, len(t.Attr))
-					for _, a := range t.Attr {
-						res.RootAttrs[a.Name.Local] = a.Value
-					}
+		s := string(b)
+		if len(s) <= 8 && len(smallIntern) < 64 {
+			smallIntern[s] = s
+		}
+		return s
+	}
+	var scratch []byte
+	decodeAttr := func(v []byte) string {
+		if !needsXMLAttrUnescape(v) {
+			return string(v)
+		}
+		scratch = unescapeXMLAttrAppend(v, scratch[:0])
+		return string(scratch)
+	}
+
+	scanErr := scanDDTItemTags(xmlBytes, func(tagLocal, attrBytes []byte) {
+		res.RootTag = string(tagLocal)
+		if len(attrBytes) > 0 {
+			forEachXMLAttr(attrBytes, func(k, v []byte) bool {
+				if res.RootAttrs == nil {
+					res.RootAttrs = make(map[string]string, 4)
 				}
-			} else if strings.EqualFold(t.Name.Local, "Item") {
-				var tid, cat, name, p7 string
-				for _, a := range t.Attr {
-					switch a.Name.Local {
-					case "TemplateID":
-						tid = a.Value
-					case "CategoryID":
-						cat = a.Value
-					case "Name":
-						name = a.Value
-					case "Property7":
-						p7 = a.Value
-					}
+				res.RootAttrs[string(k)] = decodeAttr(v)
+				return true
+			})
+		}
+	}, func(sp xmlTagSpan) error {
+		var tid, cat, name, p7 string
+		forEachXMLAttr(xmlBytes[sp.attrStart:sp.attrEnd], func(k, v []byte) bool {
+			switch bytesAsTempString(k) {
+			case "TemplateID":
+				tid = decodeAttr(v)
+			case "CategoryID":
+				if !needsXMLAttrUnescape(v) {
+					cat = internSmall(v)
+				} else {
+					cat = decodeAttr(v)
 				}
-				if tid != "" {
-					row := make(map[string]string, 4)
-					row["TemplateID"] = tid
-					if cat != "" {
-						row["CategoryID"] = cat
-					}
-					if name != "" {
-						row["Name"] = name
-					}
-					if p7 != "" {
-						row["Property7"] = p7
-					}
-					res.Items = append(res.Items, row)
+			case "Name":
+				name = decodeAttr(v)
+			case "Property7":
+				if !needsXMLAttrUnescape(v) {
+					p7 = internSmall(v)
+				} else {
+					p7 = decodeAttr(v)
 				}
 			}
-			depth++
-		case xml.EndElement:
-			depth--
+			return true
+		})
+		if tid != "" {
+			row := make(map[string]string, 4)
+			row["TemplateID"] = tid
+			if cat != "" {
+				row["CategoryID"] = cat
+			}
+			if name != "" {
+				row["Name"] = name
+			}
+			if p7 != "" {
+				row["Property7"] = p7
+			}
+			res.Items = append(res.Items, row)
 		}
+		return nil
+	})
+	if scanErr != nil {
+		return nil, fmt.Errorf("parse template light xml %s: %w", endpoint, scanErr)
 	}
 	return res, nil
 }
@@ -281,6 +350,8 @@ func ParseServerConfigXML(configURL string, raw []byte) (*ServerConfig, error) {
 			cfg.LoginPath = val
 		case "FILL_PATH":
 			cfg.FillPath = strings.TrimSpace(val)
+		case "RESOURCE_UPFILE_NAME":
+			cfg.ResourceUpFileName = strings.TrimSpace(val)
 		case "LANGUAGE":
 			cfg.Language = val
 		case "USE_MD5":

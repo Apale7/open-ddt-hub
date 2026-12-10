@@ -836,15 +836,76 @@ func TestLivePresentPacerCoalescingAndCompatCap(t *testing.T) {
 		flipPresents, flipCoalesced, compatPresents, compatCoalesced)
 
 	if flipPresents > 63 || flipPresents < 50 {
-		t.Fatalf("expected flip paced presents in [50..63], got %d", flipPresents)
+		t.Fatalf("expected flip paced presents in [50..63] (~60Hz), got %d", flipPresents)
 	}
-	if flipCoalesced < 40 {
-		t.Fatalf("expected flip pacer to coalesce >=40 redundant events, got %d", flipCoalesced)
+	if flipCoalesced < 45 {
+		t.Fatalf("expected flip pacer to coalesce >=45 redundant events, got %d", flipCoalesced)
 	}
 	if compatPresents > 31 || compatPresents < 25 {
-		t.Fatalf("expected compat paced presents in [25..31], got %d", compatPresents)
+		t.Fatalf("expected compat paced presents in [25..31] (~30Hz), got %d", compatPresents)
 	}
 	if compatCoalesced < 75 {
 		t.Fatalf("expected compat pacer to coalesce >=75 redundant events, got %d", compatCoalesced)
+	}
+}
+
+func TestLiveTargetSwitchDebouncer(t *testing.T) {
+	const (
+		hwndA uintptr = 0x1001
+		hwndB uintptr = 0x1002
+		hwndC uintptr = 0x1003
+		hwndD uintptr = 0x1004
+	)
+	d := newLiveTargetSwitchDebouncer(160 * time.Millisecond)
+	t0 := time.Unix(1700000000, 0)
+
+	// 1. Initial capture startup must proceed immediately (0ms debounce).
+	if allow, wait := d.Evaluate(t0, 0, hwndA); !allow || wait != 0 {
+		t.Fatalf("initial startup should allow immediately, got allow=%v wait=%v", allow, wait)
+	}
+	d.MarkCommitted(hwndA)
+
+	// 2. Rapid pass-through cycle A -> B -> C -> D within <160ms must skip B and C completely.
+	t1 := t0.Add(1 * time.Second)
+	if allow, wait := d.Evaluate(t1, hwndA, hwndB); allow || wait != 160*time.Millisecond {
+		t.Fatalf("switch A->B should debounce 160ms, got allow=%v wait=%v", allow, wait)
+	}
+	// Still waiting on B after 60ms -> remaining 100ms (does not reset readyAt).
+	if allow, wait := d.Evaluate(t1.Add(60*time.Millisecond), hwndA, hwndB); allow || wait != 100*time.Millisecond {
+		t.Fatalf("switch A->B @ +60ms should wait 100ms, got allow=%v wait=%v", allow, wait)
+	}
+	// User quickly cycles to C at +80ms -> resets debounce window to full 160ms for C.
+	if allow, wait := d.Evaluate(t1.Add(80*time.Millisecond), 0, hwndC); allow || wait != 160*time.Millisecond {
+		t.Fatalf("switch B->C should reset debounce to 160ms, got allow=%v wait=%v", allow, wait)
+	}
+	// User cycles to D at +140ms while D is still becoming visible -> NoteCandidate starts timer for D.
+	d.NoteCandidate(t1.Add(140*time.Millisecond), hwndD)
+	// D becomes visible 40ms later (+180ms): only 120ms remain instead of restarting a full 160ms.
+	if allow, wait := d.Evaluate(t1.Add(180*time.Millisecond), 0, hwndD); allow || wait != 120*time.Millisecond {
+		t.Fatalf("switch ->D after NoteCandidate(40ms ago) should wait 120ms, got allow=%v wait=%v", allow, wait)
+	}
+	// Settled on D at +300ms (160ms after NoteCandidate) -> allowed!
+	if allow, wait := d.Evaluate(t1.Add(300*time.Millisecond), 0, hwndD); !allow || wait != 0 {
+		t.Fatalf("settled target D should allow, got allow=%v wait=%v", allow, wait)
+	}
+	d.MarkCommitted(hwndD)
+
+	// 3. Same-target retry / recovery after temporary hide must proceed immediately (0ms).
+	if allow, wait := d.Evaluate(t1.Add(400*time.Millisecond), 0, hwndD); !allow || wait != 0 {
+		t.Fatalf("same-target retry on D should allow immediately, got allow=%v wait=%v", allow, wait)
+	}
+
+	// 4. Switching away to B and jumping back to D within <160ms cancels debounce with 0ms rebuild.
+	if allow, _ := d.Evaluate(t1.Add(500*time.Millisecond), hwndD, hwndB); allow {
+		t.Fatalf("switch D->B should debounce")
+	}
+	if allow, wait := d.Evaluate(t1.Add(550*time.Millisecond), hwndD, hwndD); !allow || wait != 0 {
+		t.Fatalf("returning to active target D should allow immediately, got allow=%v wait=%v", allow, wait)
+	}
+
+	// 5. Reset (all sessions closed / live capture toggled off) restores 0ms first-capture startup.
+	d.Reset()
+	if allow, wait := d.Evaluate(t1.Add(600*time.Millisecond), 0, hwndB); !allow || wait != 0 {
+		t.Fatalf("first capture after Reset should allow immediately, got allow=%v wait=%v", allow, wait)
 	}
 }

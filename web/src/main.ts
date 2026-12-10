@@ -1,30 +1,33 @@
-import { createApp } from 'vue'
+import { createApp, defineAsyncComponent } from 'vue'
 import './style.css'
-import App from './App.vue'
-import SettingsWindow from './components/SettingsWindow.vue'
-import PowerTable from './components/PowerTable.vue'
-import LabyrinthPanel from './components/LabyrinthPanel.vue'
-import CloseConfirmWindow from './components/CloseConfirmWindow.vue'
-import ChatBubbleWindow from './components/ChatBubbleWindow.vue'
-import { STREAMER_ENABLED, StreamerPlaymodChoiceWindow, StreamerPvpPanel } from './edition/streamer'
 
 const params = new URLSearchParams(window.location.search)
 const view = params.get('view')
-const RootComponent =
-  view === 'settings'
-    ? SettingsWindow
-    : view === 'powertable'
-      ? PowerTable
-      : view === 'labyrinth'
-        ? LabyrinthPanel
-        : view === 'close-confirm'
-          ? CloseConfirmWindow
-          : view === 'chatbubble'
-            ? ChatBubbleWindow
-        : view === 'pvp' && STREAMER_ENABLED
-          ? StreamerPvpPanel
-          : view === 'playmod-choice' && STREAMER_ENABLED
-            ? StreamerPlaymodChoiceWindow
-            : App
+
+const RootComponent = defineAsyncComponent(async () => {
+  switch (view) {
+    case 'settings':
+      return (await import('./components/SettingsWindow.vue')).default
+    case 'powertable':
+      return (await import('./components/PowerTable.vue')).default
+    case 'labyrinth':
+      return (await import('./components/LabyrinthPanel.vue')).default
+    case 'close-confirm':
+      return (await import('./components/CloseConfirmWindow.vue')).default
+    case 'chatbubble':
+      return (await import('./components/ChatBubbleWindow.vue')).default
+    case 'pvp': {
+      const m = await import('./edition/streamer')
+      if (m.STREAMER_ENABLED) return m.StreamerPvpPanel
+      break
+    }
+    case 'playmod-choice': {
+      const m = await import('./edition/streamer')
+      if (m.STREAMER_ENABLED) return m.StreamerPlaymodChoiceWindow
+      break
+    }
+  }
+  return (await import('./App.vue')).default
+})
 
 createApp(RootComponent).mount('#app')

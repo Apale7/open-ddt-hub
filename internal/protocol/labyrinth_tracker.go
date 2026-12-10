@@ -9,7 +9,7 @@ import (
 )
 
 const (
-	ddtCodeLabyrinth uint16 = 733 // 0x02DD ePackageType.LABYRINTH (WarriorFam 60-stage secret realm)
+	ddtCodeLabyrinth uint16 = 733 // 0x02DD ePackageType.LABYRINTH (勇士秘境 60-stage secret realm; 中文统一称“秘境”，勿译作“迷宫”)
 
 	labyrinthSubActiveInfo   byte = 1  // S->C open state
 	labyrinthSubPlayerInfo   byte = 2  // S->C floor/HP/attempts/continues
@@ -199,6 +199,30 @@ func (t *LabyrinthTracker) State() LabyrinthState {
 
 // HandleEvent processes a ClassicBridge StreamEvent and returns (newState, true) whenever LabyrinthState changes.
 func (t *LabyrinthTracker) HandleEvent(ev StreamEvent) (LabyrinthState, bool) {
+	// Lock-free fast-path rejection for unrelated high-frequency combat/UI events.
+	var tcpPkt TCPPacket
+	switch ev.Type {
+	case EventTCPPacket:
+		var ok bool
+		tcpPkt, ok = ev.Payload.(TCPPacket)
+		if !ok {
+			if pktPtr, ok2 := ev.Payload.(*TCPPacket); ok2 && pktPtr != nil {
+				tcpPkt = *pktPtr
+			} else {
+				return LabyrinthState{}, false
+			}
+		}
+		if tcpPkt.Code != ddtCodeLabyrinth &&
+			tcpPkt.Code != ddtCodeGameRoom &&
+			!(tcpPkt.Code == ddtCodeGameCmd && tcpPkt.Direction == "S->C") &&
+			!(tcpPkt.Code == ddtCodeSceneLogin && tcpPkt.Direction == "C->S") {
+			return LabyrinthState{}, false
+		}
+	case EventConfigLoaded, EventHTTPData, EventTCPClosed:
+	default:
+		return LabyrinthState{}, false
+	}
+
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -232,15 +256,7 @@ func (t *LabyrinthTracker) HandleEvent(ev StreamEvent) (LabyrinthState, bool) {
 		}
 
 	case EventTCPPacket:
-		pkt, ok := ev.Payload.(TCPPacket)
-		if !ok {
-			if pktPtr, ok2 := ev.Payload.(*TCPPacket); ok2 && pktPtr != nil {
-				pkt = *pktPtr
-			} else {
-				return LabyrinthState{}, false
-			}
-		}
-		changed = t.applyTCPPacketLocked(pkt, now)
+		changed = t.applyTCPPacketLocked(tcpPkt, now)
 	}
 
 	if !changed {

@@ -23,6 +23,7 @@ import (
 
 	"ddt-hub/internal/account"
 	"ddt-hub/internal/diaglog"
+	"ddt-hub/internal/flashhost"
 	"ddt-hub/internal/protocol"
 	"ddt-hub/internal/theme"
 	"ddt-hub/internal/worker"
@@ -3567,5 +3568,205 @@ func TestShellSessionNotFoundIdempotentCloseAndReconcileBroadcast(t *testing.T) 
 		}
 	case <-time.After(time.Second):
 		t.Fatalf("expected state broadcast after missing-session activate error")
+	}
+}
+
+func TestShellPerfResetAndDeepDiagnosticsReport(t *testing.T) {
+	store, err := account.OpenStore(filepath.Join(t.TempDir(), "store.json"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	mgr, err := NewManager(store)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	srv, err := StartServer(mgr, nil)
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+
+	fc, err := worker.CreateFrameChannel(fmt.Sprintf("Local\\DDTHub_TestPerfReset_%d", os.Getpid()))
+	if err != nil {
+		t.Fatalf("CreateFrameChannel: %v", err)
+	}
+	defer fc.Close()
+
+	mgr.mu.Lock()
+	mgr.activeSessionID = "sess_deep_1"
+	mgr.sessions = append(mgr.sessions, &managedSession{
+		view: SessionView{ID: "sess_deep_1", Channel: "7road_classic", ServerKey: "classic_1_3", Stage: "online", Active: true, InBattle: true},
+		shm:  fc,
+	})
+	mgr.mu.Unlock()
+
+	if _, err := mgr.SetPerfTelemetryEnabled(true); err != nil {
+		t.Fatalf("SetPerfTelemetryEnabled(true): %v", err)
+	}
+	if !mgr.AssetCache().TraceReport().TraceEnabled {
+		t.Fatalf("expected AssetCache trace to follow SetPerfTelemetryEnabled(true)")
+	}
+
+	mgr.HandleWorkerPerf(worker.WorkerPerfSnapshot{
+		SessionID: "sess_deep_1",
+		PID:       4242,
+		CPUPct:    3.2,
+		PresentMode: "fg",
+		TopThreads: []worker.WorkerThreadHotspot{
+			{TID: 9001, Label: "UI", UserMsPerS: 180.5, KernMsPerS: 25.0},
+		},
+		Waterfall: &worker.WorkerLoginWaterfall{
+			DirectLoginMs: 120,
+			FlashReadyMs:  450,
+			TCPKeyReadyMs: 980,
+		},
+		RecentStalls: []flashhost.UIStallEvent{
+			{TimestampMs: time.Now().UnixMilli(), Msg: 0x0401, MsgName: "WM_FLASH_TICK", DurMs: 145.5, PaintMs: 110.0},
+		},
+		BridgeSlowReqs: []protocol.BridgeSlowReq{
+			{TimestampMs: time.Now().UnixMilli(), Path: "/image/bomb/bullet.swf", DurMs: 88.2, Status: 200, Cache: "MISS", Bytes: 24576},
+		},
+	})
+
+	resp, err := http.Get(srv.URL() + "/api/perf")
+	if err != nil {
+		t.Fatalf("GET /api/perf: %v", err)
+	}
+	var ov PerfOverview
+	_ = json.NewDecoder(resp.Body).Decode(&ov)
+	_ = resp.Body.Close()
+	if ov.Shell == nil || ov.Shell.PID == 0 {
+		t.Fatalf("expected /api/perf to populate Shell runtime perf, got %+v", ov.Shell)
+	}
+	if ov.AssetCacheTrace == nil || !ov.AssetCacheTrace.TraceEnabled {
+		t.Fatalf("expected /api/perf to populate enabled AssetCacheTrace, got %+v", ov.AssetCacheTrace)
+	}
+
+	report := mgr.BuildErrorLogReport()
+	for _, want := range []string{
+		"主进程运行时与多开调度快照 (Shell Runtime)",
+		"共享资源缓存耗时分布与慢请求明细 (AssetCache Trace)",
+		"各会话登录瀑布、线程热点、UI卡顿与桥接慢请求明细 (Worker Deep Perf)",
+		"WM_FLASH_TICK",
+		"nonPaint=",
+		"/image/bomb/bullet.swf",
+		"UI#9001",
+		"tcpKey=980",
+	} {
+		if !strings.Contains(report, want) {
+			t.Fatalf("expected BuildErrorLogReport to contain %q, got:\n%s", want, report)
+		}
+	}
+
+	seqBefore := fc.PerfResetSeq()
+	resetResp, err := http.Post(srv.URL()+"/api/perf/reset", "application/json", nil)
+	if err != nil {
+		t.Fatalf("POST /api/perf/reset: %v", err)
+	}
+	var after PerfOverview
+	_ = json.NewDecoder(resetResp.Body).Decode(&after)
+	_ = resetResp.Body.Close()
+	if resetResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 from POST /api/perf/reset, got %d", resetResp.StatusCode)
+	}
+	if fc.PerfResetSeq() != seqBefore+1 {
+		t.Fatalf("expected SHM PerfResetSeq to increment (%d -> %d), got %d", seqBefore, seqBefore+1, fc.PerfResetSeq())
+	}
+	if len(after.Sessions) != 1 || after.Sessions[0].Perf != nil {
+		t.Fatalf("expected cached worker perf snapshot cleared on reset, got %+v", after.Sessions)
+	}
+}
+
+func TestSeamlessHandoffHoldVisibleLifecycle(t *testing.T) {
+	store, err := account.OpenStore(filepath.Join(t.TempDir(), "store.json"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	mgr, err := NewManager(store)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	fcA, err := worker.CreateFrameChannel(fmt.Sprintf("Local\\DDTHubSeamlessA_%d", time.Now().UnixNano()))
+	if err != nil {
+		t.Fatalf("CreateFrameChannel A: %v", err)
+	}
+	defer fcA.Close()
+	fcB, err := worker.CreateFrameChannel(fmt.Sprintf("Local\\DDTHubSeamlessB_%d", time.Now().UnixNano()+1))
+	if err != nil {
+		t.Fatalf("CreateFrameChannel B: %v", err)
+	}
+	defer fcB.Close()
+	fcC, err := worker.CreateFrameChannel(fmt.Sprintf("Local\\DDTHubSeamlessC_%d", time.Now().UnixNano()+2))
+	if err != nil {
+		t.Fatalf("CreateFrameChannel C: %v", err)
+	}
+	defer fcC.Close()
+
+	fcA.SetWorkerHandles(1001, 0xA001, 0xA002)
+	fcB.SetWorkerHandles(1002, 0xB001, 0xB002)
+	// Session C is still loading (no FlashHostHWND yet)
+
+	mgr.mu.Lock()
+	mgr.sessions = []*managedSession{
+		{view: SessionView{ID: "sess_a", Stage: "online", Active: true}, shm: fcA},
+		{view: SessionView{ID: "sess_b", Stage: "online", Active: false}, shm: fcB},
+		{view: SessionView{ID: "sess_c", Stage: "loading", Active: false}, shm: fcC},
+	}
+	mgr.activeSessionID = "sess_a"
+	mgr.mu.Unlock()
+
+	// 1. Switching A -> B (both online) must hold outgoing A visible until WakeInactiveWorkers() releases it.
+	if err := mgr.ActivateSession("sess_b"); err != nil {
+		t.Fatalf("ActivateSession(sess_b): %v", err)
+	}
+	if !fcB.IsActive() || fcB.HoldVisible() {
+		t.Fatalf("expected incoming B active=true hold=false, got active=%v hold=%v", fcB.IsActive(), fcB.HoldVisible())
+	}
+	if fcA.IsActive() || !fcA.HoldVisible() {
+		t.Fatalf("expected outgoing A active=false hold=true during seamless handoff, got active=%v hold=%v", fcA.IsActive(), fcA.HoldVisible())
+	}
+
+	// 2. WakeInactiveWorkers releases HoldVisible on all non-active sessions.
+	mgr.WakeInactiveWorkers()
+	if fcA.HoldVisible() || fcB.HoldVisible() || fcC.HoldVisible() {
+		t.Fatalf("expected WakeInactiveWorkers to clear HoldVisible on all sessions, got A=%v B=%v C=%v",
+			fcA.HoldVisible(), fcB.HoldVisible(), fcC.HoldVisible())
+	}
+
+	// 3. Switching B -> C (loading session with FlashHostHWND == 0) must NOT hold B visible.
+	if err := mgr.ActivateSession("sess_c"); err != nil {
+		t.Fatalf("ActivateSession(sess_c): %v", err)
+	}
+	if fcB.HoldVisible() {
+		t.Fatalf("expected outgoing B hold=false when switching to loading session without HWND")
+	}
+
+	// 4. Minimizing main shell (HostVisible=false) must immediately clear any active HoldVisible.
+	if err := mgr.ActivateSession("sess_a"); err != nil {
+		t.Fatalf("ActivateSession(sess_a): %v", err)
+	}
+	if !fcB.HoldVisible() {
+		t.Fatalf("expected B hold=true during seamless switch to online A")
+	}
+	mgr.SyncStageLayout(StageLayoutInfo{MainHWND: 0x1234, HostVisible: false})
+	if fcA.HoldVisible() || fcB.HoldVisible() || fcC.HoldVisible() {
+		t.Fatalf("expected minimize (HostVisible=false) to clear HoldVisible immediately")
+	}
+
+	// 5. BeginShutdown must clear HoldVisible and broadcast ShutdownRequested to all sessions at once.
+	fcA.SetHoldVisible(true)
+	fcB.SetHoldVisible(true)
+	mgr.BeginShutdown()
+	for name, ch := range map[string]*worker.FrameChannel{"A": fcA, "B": fcB, "C": fcC} {
+		if ch.HoldVisible() {
+			t.Fatalf("expected BeginShutdown to clear HoldVisible on %s", name)
+		}
+		if !ch.ShutdownRequested() {
+			t.Fatalf("expected BeginShutdown to mark ShutdownRequested on %s", name)
+		}
 	}
 }

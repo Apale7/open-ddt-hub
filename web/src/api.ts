@@ -7,6 +7,7 @@ import type {
   ChatBubbleItem,
   ChatBubbleSnapshot,
   LiveCaptureStatus,
+  PerfOverview,
   Preferences,
   RuntimeStatus,
   SpeedScope,
@@ -271,6 +272,10 @@ export const api = {
     req<{ cancelled: boolean; path?: string; size?: number }>('/api/diagnostics/export', {
       method: 'POST',
     }),
+
+  getPerfOverview: () => req<PerfOverview>('/api/perf'),
+
+  resetPerfTelemetry: () => req<PerfOverview>('/api/perf/reset', { method: 'POST' }),
 
   importOCX: (path: string) =>
     req('/api/runtime/import-ocx', { method: 'POST', body: JSON.stringify({ path }) }),

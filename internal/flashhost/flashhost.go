@@ -98,6 +98,7 @@ type Config struct {
 	DesignWidth       int         // Native stage width (defaults to 1000)
 	DesignHeight      int         // Native stage height (defaults to 600)
 	ProportionalScale bool        // Enforce strict 5:3 stage + two-phase StageReferance self-healing ScaleGuard
+	StageRefLocked    bool        // True when DDT_Loading.swf StageReferance is patched to stay locked at 1000x600 (skips 150ms cloak/shrink heal)
 	BorderlessPopup   bool        // Create borderless WS_POPUP (hidden from taskbar/Alt-Tab) for DirectNative Owned presentation without downgrading WMode
 	Offscreen         bool        // Create borderless offscreen 1000x600 source window (forces WMode="Window" for GDI PrintWindow capture)
 	InitialMuted      bool        // Mute process audio before loading the movie
@@ -185,6 +186,8 @@ var (
 	procVariantInit          = modOleAut32.NewProc("VariantInit")
 	procWaveOutSetVolume     = modWinMM.NewProc("waveOutSetVolume")
 	procInternetSetCookieW   = modWinINet.NewProc("InternetSetCookieW")
+	procInternetSetOptionW   = modWinINet.NewProc("InternetSetOptionW")
+	procInternetQueryOptionW = modWinINet.NewProc("InternetQueryOptionW")
 	procEnumProcessModules   = modPsapi.NewProc("EnumProcessModules")
 	procRegCreateKeyExW      = modAdvapi32.NewProc("RegCreateKeyExW")
 	procRegOverridePredefKey = modAdvapi32.NewProc("RegOverridePredefKey")
@@ -1084,6 +1087,7 @@ type Host struct {
 	designH              int
 	preset               ScalePreset
 	proportionalScale    bool
+	stageRefLocked       atomic.Bool
 	borderlessPopup      bool
 	offscreen            bool
 	hiddenOwned          bool
@@ -1098,8 +1102,10 @@ type Host struct {
 	scaleHealTicks       int
 	scaleHealStartedAt   time.Time
 	hiddenScaleTick      uint32
-	salignCleared        bool
-	hasObjRect           bool
+	salignCleared             bool
+	prePaintScaleGuarding     bool
+	prePaintClearSAlignPending bool
+	hasObjRect                bool
 	lastObjRect          rect
 	lastStageRect        rect
 	stageMu              sync.RWMutex
@@ -1326,7 +1332,7 @@ func (h *Host) resizeFlashToClient() {
 	if h.proportionalScale && h.flash != 0 {
 		mode, hr := h.getScaleModeOnUI()
 		if hrSucceeded(hr) && mode == ScaleModeNoScale {
-			if h.hasNonDesignObjRectOnUI() {
+			if h.hasNonDesignObjRectOnUI() && !h.stageRefLocked.Load() {
 				h.startScaleHealOnUI()
 				return
 			}
@@ -1348,13 +1354,14 @@ func (h *Host) resizeFlashToClient() {
 			}
 		}
 	}
+	rectChanged := !h.hasObjRect || stageRC != h.lastObjRect
 	h.lastObjRect = stageRC
 	h.hasObjRect = true
 	h.stageMu.Lock()
 	h.lastStageRect = stageRC
 	h.stageMu.Unlock()
 	comCall(h.inPlace, 7, uintptr(unsafe.Pointer(&stageRC)), uintptr(unsafe.Pointer(&stageRC))) // SetObjectRects
-	if h.proportionalScale && stageRC != rc {
+	if h.proportionalScale && stageRC != rc && rectChanged {
 		procInvalidateRect.Call(h.hwnd, 0, 1)
 	}
 }
@@ -1384,6 +1391,15 @@ func (h *Host) getScaleModeOnUI() (int32, uintptr) {
 	return mode, hr
 }
 
+// SetStageRefLocked updates whether DDT_Loading.swf's StageReferance is patched to stay
+// locked at DesignWidth x DesignHeight (allowing in-place 0.1ms ShowAll restore without 150ms cloak).
+func (h *Host) SetStageRefLocked(locked bool) {
+	if h == nil {
+		return
+	}
+	h.stageRefLocked.Store(locked)
+}
+
 // checkScaleGuardOnUI guards proportional ShowAll scaling and runs a stall-proof two-phase self-healing reset
 // whenever the SWF (Loading.swf / 2.png / StageReferance) switches back to NoScale while ObjectRects != 1000x600:
 //   Phase 1: Set ObjectRects to exact DesignWidth x DesignHeight (1000x600) while still in NoScale across
@@ -1410,7 +1426,7 @@ func (h *Host) checkScaleGuardOnUI() {
 	mode, hr := h.getScaleModeOnUI()
 	if hrSucceeded(hr) && mode == ScaleModeNoScale && h.inPlace != 0 && h.hwnd != 0 {
 		h.salignCleared = false
-		if h.hasNonDesignObjRectOnUI() {
+		if h.hasNonDesignObjRectOnUI() && !h.stageRefLocked.Load() {
 			h.startScaleHealOnUI()
 			return
 		}
@@ -1431,7 +1447,17 @@ func (h *Host) checkScaleGuardOnUI() {
 		h.salignCleared = true
 	}
 	if changed {
-		h.resizeFlashToClient()
+		needResize := !h.hasObjRect
+		if !needResize && h.hwnd != 0 {
+			var rc rect
+			procGetClientRect.Call(h.hwnd, uintptr(unsafe.Pointer(&rc)))
+			l, t, r, b := ComputeProportionalRect(int(rc.Right-rc.Left), int(rc.Bottom-rc.Top), h.designW, h.designH)
+			stageRC := rect{Left: int32(l), Top: int32(t), Right: int32(r), Bottom: int32(b)}
+			needResize = stageRC != h.lastObjRect
+		}
+		if needResize {
+			h.resizeFlashToClient()
+		}
 	}
 }
 
@@ -1618,8 +1644,9 @@ func flashHostWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		return 0
 
 	case wmDDTClose:
-		// Exit the message loop first so cleanupOnUIThread runs ActiveX InPlaceDeactivate /
-		// IOleObject::Close / DestroyWindow / RestoreAllFlashIATHooks / FreeLibrary in order.
+		// Hide the host window immediately before exiting the message loop so ActiveX
+		// InPlaceDeactivate / IOleObject::Close never exposes an empty black frame on screen.
+		procShowWindow.Call(hwnd, swHide)
 		if h == nil || !h.quitPosted {
 			if h != nil {
 				h.quitPosted = true
@@ -1812,6 +1839,7 @@ const (
 // creates the native host window, and activates the ShockwaveFlash control.
 func Start(cfg Config) (*Host, error) {
 	initCOMVTables()
+	ConfigureProcessWinINetConcurrency()
 
 	absOCX, err := filepath.Abs(cfg.OCXPath)
 	if err != nil {
@@ -1853,6 +1881,7 @@ func Start(cfg Config) (*Host, error) {
 		inputFilter:       newInputFilterEngine(),
 	}
 	h.lastScaleModeAtomic.Store(-1)
+	h.stageRefLocked.Store(cfg.StageRefLocked)
 	gHosts.Store(h.id, h)
 	if gTotalHostCount.Add(1) == 1 {
 		gSingleActiveHost.Store(h)
@@ -2022,15 +2051,18 @@ func Start(cfg Config) (*Host, error) {
 			}
 			if gPerfTelemetryEnabled.Load() {
 				tDisp := time.Now()
+				paintBefore := gPerfPaintTotalNs.Load()
 				if h.site != nil && h.site.activeObj != 0 {
 					if comCall1(h.site.activeObj, 5, uintptr(unsafe.Pointer(&m))) == sOK {
-						recordUIDispatchPerf(m.Message, time.Since(tDisp).Nanoseconds())
+						paintDelta := int64(gPerfPaintTotalNs.Load() - paintBefore)
+						recordUIDispatchPerf(m.Message, time.Since(tDisp).Nanoseconds(), paintDelta)
 						continue
 					}
 				}
 				syscall.SyscallN(fnTransMsg, uintptr(unsafe.Pointer(&m)))
 				syscall.SyscallN(fnDispMsg, uintptr(unsafe.Pointer(&m)))
-				recordUIDispatchPerf(m.Message, time.Since(tDisp).Nanoseconds())
+				paintDelta := int64(gPerfPaintTotalNs.Load() - paintBefore)
+				recordUIDispatchPerf(m.Message, time.Since(tDisp).Nanoseconds(), paintDelta)
 			} else {
 				if h.site != nil && h.site.activeObj != 0 {
 					if comCall1(h.site.activeObj, 5, uintptr(unsafe.Pointer(&m))) == sOK {
@@ -2045,7 +2077,7 @@ func Start(cfg Config) (*Host, error) {
 			// Once settled & hidden, sample every 8th 0x0401 tick to cut steady-state COM calls by 87.5%.
 			if m.Message == 0x0401 && h.proportionalScale && !h.scaleHealing && h.flash != 0 && h.hwnd != 0 {
 				if !h.movieSettled.Load() || (h.hiddenOwned && (h.hiddenScaleTick&7) == 0) {
-					if mode, hr := h.getScaleModeOnUI(); hrSucceeded(hr) && mode == ScaleModeNoScale {
+					if mode, hr := h.getScaleModeOnUI(); hrSucceeded(hr) && mode != ScaleModeShowAll {
 						h.checkScaleGuardOnUI()
 					}
 				}
@@ -2426,6 +2458,11 @@ func (h *Host) releaseCaptureSurfaceOnUI() {
 
 func (h *Host) cleanupOnUIThread() {
 	h.quitPosted = true
+	if h.hwnd != 0 {
+		// Hide immediately before tearing down Flash ActiveX so the solid-black host HWND
+		// never lingers on screen while COM/OCX unloads.
+		procShowWindow.Call(h.hwnd, swHide)
+	}
 	h.scaleHealCloaked = false
 	h.setCloakedOnUI(false)
 	h.SetPaintHidden(false)
@@ -2595,6 +2632,14 @@ func (h *Host) LoadMovie(movie, flashVars, baseURL string) error {
 	return nil
 }
 
+// UIThreadID returns the Win32 thread ID of Flash's STA UI message-loop thread (0 before ready).
+func (h *Host) UIThreadID() uint32 {
+	if h == nil {
+		return 0
+	}
+	return h.uiThreadID.Load()
+}
+
 func (h *Host) HWND() uintptr {
 	if h == nil {
 		return 0
@@ -2643,6 +2688,11 @@ func storeFlashChildOrig(child, orig uintptr) {
 	}
 	gFlashChildOrig.Store(child, orig)
 	gFastFlashChild.Store(&flashChildEntry{hwnd: child, orig: orig})
+	if gTotalHostCount.Load() <= 1 {
+		setHotpathFastChild(child, orig)
+	} else {
+		clearHotpathFastChild(0)
+	}
 }
 
 func loadFlashChildOrig(child uintptr) (uintptr, bool) {
@@ -2662,6 +2712,7 @@ func deleteFlashChildOrig(child uintptr) (uintptr, bool) {
 	if child == 0 {
 		return 0, false
 	}
+	clearHotpathFastChild(child)
 	if fast := gFastFlashChild.Load(); fast != nil && fast.hwnd == child {
 		gFastFlashChild.CompareAndSwap(fast, nil)
 	}
@@ -2692,7 +2743,8 @@ func (h *Host) installFlashRightClickBlockOnUI() {
 		if procCallWindowProcW.Find() == nil {
 			gCallWindowProcAddr.Store(procCallWindowProcW.Addr())
 		}
-		gFlashChildCB = syscall.NewCallback(flashChildWndProc)
+		goCB := syscall.NewCallback(flashChildWndProc)
+		gFlashChildCB = flashChildWndProcCallback(goCB, gCallWindowProcAddr.Load())
 	})
 	curProc, _, _ := procGetWindowLongPtrW.Call(child, gwlpWndProc)
 	if curProc == 0 || curProc == gFlashChildCB {
@@ -3340,5 +3392,29 @@ func SyncWinINetCookies(targetURL, rawCookieHeader string) int {
 		}
 	}
 	return count
+}
+
+const (
+	internetOptionMaxConnsPerServer   = 73
+	internetOptionMaxConnsPer10Server = 74
+	winINetMaxConnsTarget             = 16
+)
+
+var winINetConnsOnce sync.Once
+
+// ConfigureProcessWinINetConcurrency raises Windows' legacy per-process WinINet HTTP/1.x
+// connection-per-server limits (default 2/4) to 16 so concurrent localhost SWF/asset requests
+// in Flash.ocx / urlmon never serialize on 2 sockets.
+func ConfigureProcessWinINetConcurrency() (http11, http10 uint32) {
+	winINetConnsOnce.Do(func() {
+		val := uint32(winINetMaxConnsTarget)
+		_, _, _ = procInternetSetOptionW.Call(0, internetOptionMaxConnsPerServer, uintptr(unsafe.Pointer(&val)), 4)
+		_, _, _ = procInternetSetOptionW.Call(0, internetOptionMaxConnsPer10Server, uintptr(unsafe.Pointer(&val)), 4)
+	})
+	var sz uint32 = 4
+	_, _, _ = procInternetQueryOptionW.Call(0, internetOptionMaxConnsPerServer, uintptr(unsafe.Pointer(&http11)), uintptr(unsafe.Pointer(&sz)))
+	sz = 4
+	_, _, _ = procInternetQueryOptionW.Call(0, internetOptionMaxConnsPer10Server, uintptr(unsafe.Pointer(&http10)), uintptr(unsafe.Pointer(&sz)))
+	return http11, http10
 }
 

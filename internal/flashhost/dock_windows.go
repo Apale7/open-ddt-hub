@@ -19,6 +19,10 @@ const (
 	WmShellHotkey = wmApp + 311
 	// WmShellCycleSession is posted to the main shell OwnerHWND on browser tab-cycle shortcuts (Ctrl+Tab / Ctrl+Shift+Tab / Ctrl+PgUp / Ctrl+PgDn).
 	WmShellCycleSession = wmApp + 312
+	// WmShellWorkerPresented is posted to the main shell OwnerHWND right after ApplyDirectNativeRect finishes
+	// synchronous redraw and uncloaks the incoming foreground worker window (wParam = host HWND), letting
+	// main shell hide outgoing workers seamlessly after DWM commits the newly revealed frame.
+	WmShellWorkerPresented = wmApp + 313
 	// WmHostSyncLayout wakes the worker UI thread immediately when the main shell moves/resizes or hot-switches quality/speed.
 	WmHostSyncLayout = wmApp + 105
 	// WmHostActivateFocus asks a visible foreground worker to claim OS foreground and UI-activate/focus its Flash child HWND.
@@ -149,16 +153,18 @@ func (h *Host) GetWMode() (string, error) {
 }
 
 // NormalizeFlashQuality maps user-facing quality identifiers to Flash ActiveX Quality2 BSTR values.
+// Unspecified or unrecognized values default to "High" (4x4 vector AA + static bitmap smoothing)
+// to avoid accidentally engaging "Best"'s costly per-frame animated bitmap resampling.
 func NormalizeFlashQuality(q string) string {
 	switch strings.ToLower(strings.TrimSpace(q)) {
 	case "low":
 		return "Low"
 	case "medium", "med":
 		return "Medium"
-	case "high":
-		return "High"
-	default:
+	case "best":
 		return "Best"
+	default:
+		return "High"
 	}
 }
 
@@ -283,10 +289,18 @@ func (h *Host) syncRedrawVisibleOnUI() {
 	if h == nil || h.hwnd == 0 || !isWindowVisible(h.hwnd) {
 		return
 	}
-	procRedrawWindow.Call(h.hwnd, 0, 0, rdwInvalidate|rdwAllChildren|rdwUpdatenow)
 	if child := h.flashChildHWNDOnUI(); child != 0 {
-		procRedrawWindow.Call(child, 0, 0, rdwInvalidate|rdwUpdatenow)
+		var rcHost, rcChild rect
+		procGetClientRect.Call(h.hwnd, uintptr(unsafe.Pointer(&rcHost)))
+		procGetClientRect.Call(child, uintptr(unsafe.Pointer(&rcChild)))
+		// On a strict 5:3 stage the Flash ActiveX child covers 100% of h.hwnd; paint child ONCE
+		// directly instead of triggering two full-resolution software rasterizations (RDW_ALLCHILDREN + child).
+		if rcChild.Right-rcChild.Left >= rcHost.Right-rcHost.Left && rcChild.Bottom-rcChild.Top >= rcHost.Bottom-rcHost.Top {
+			procRedrawWindow.Call(child, 0, 0, rdwInvalidate|rdwUpdatenow)
+			return
+		}
 	}
+	procRedrawWindow.Call(h.hwnd, 0, 0, rdwInvalidate|rdwAllChildren|rdwUpdatenow)
 }
 
 func (h *Host) bounceShowAllOnUI() {
@@ -365,7 +379,8 @@ func isBehindInZOrder(target, reference uintptr) bool {
 }
 
 // insertAfterAboveOwner finds the exact hwndInsertAfter needed to place self directly above owner
-// in the non-topmost Z-order band, without leaping over unrelated external apps or an open Settings window.
+// (and above any outgoing sibling Flash host window during seamless tab handoffs) in the non-topmost
+// Z-order band, without leaping over unrelated external apps, overlays, or an open Settings window.
 func insertAfterAboveOwner(self, owner uintptr) uintptr {
 	if owner == 0 {
 		return hwndTop
@@ -376,7 +391,7 @@ func insertAfterAboveOwner(self, owner uintptr) uintptr {
 		if prev == 0 {
 			return hwndTop
 		}
-		if prev == self {
+		if prev == self || windowClassName(prev) == flashHostWindowClass {
 			cur = prev
 			continue
 		}
@@ -762,6 +777,16 @@ func (h *Host) ApplyDirectNativeRect(ownerHWND uintptr, screenX, screenY, width,
 			h.activateForegroundAndFocusOnUI()
 		} else if focusedNow {
 			h.uiActivateAndFocusChildOnUI()
+		}
+
+		// Explicitly uncloak BEFORE signaling main shell so the incoming window is 100% visible,
+		// freshly painted, and sitting directly above the outgoing window when handoff completes.
+		if !wasVisible && !keepCloakedForHeal {
+			h.scaleHealCloaked = false
+			h.setCloakedOnUI(false)
+		}
+		if !keepCloakedForHeal && h.ownerHWND != 0 && (!wasVisible || wasHiddenOwned || wasParkedBg) {
+			procPostMessageW.Call(h.ownerHWND, WmShellWorkerPresented, h.hwnd, 0)
 		}
 	})
 }

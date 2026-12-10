@@ -3,13 +3,19 @@
 package shell
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
+	"mime"
 	"net"
 	"net/http"
+	"path"
+	"strconv"
 	"strings"
 	"time"
 
@@ -88,6 +94,7 @@ func StartServer(mgr *Manager, uiFS fs.FS) (*Server, error) {
 	mux.HandleFunc("/api/diagnostics/report", s.handleDiagnosticsReport)
 	mux.HandleFunc("/api/diagnostics/export", s.handleExportErrorLog)
 	mux.HandleFunc("/api/perf", s.handlePerf)
+	mux.HandleFunc("/api/perf/reset", s.handlePerfReset)
 	mux.HandleFunc("/api/runtime/import-ocx", s.handleImportOCX)
 	mux.HandleFunc("/api/runtime/refresh", s.handleRefreshRuntime)
 	mux.HandleFunc("/api/theme", s.handleThemeState)
@@ -122,16 +129,7 @@ func StartServer(mgr *Manager, uiFS fs.FS) (*Server, error) {
 
 	if uiFS != nil {
 		fileSrv := http.FileServer(http.FS(uiFS))
-		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-			p := strings.TrimPrefix(r.URL.Path, "/")
-			if p == "" {
-				p = "index.html"
-			}
-			if _, err := fs.Stat(uiFS, p); err != nil {
-				r.URL.Path = "/"
-			}
-			fileSrv.ServeHTTP(w, r)
-		})
+		mux.HandleFunc("/", newEmbeddedUIHandler(uiFS, fileSrv))
 	}
 
 	s.srv = &http.Server{Handler: withCORS(mux)}
@@ -140,6 +138,61 @@ func StartServer(mgr *Manager, uiFS fs.FS) (*Server, error) {
 }
 
 func (s *Server) URL() string { return s.url }
+
+func newEmbeddedUIHandler(uiFS fs.FS, fallback http.Handler) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		p := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
+		if p == "" || p == "." {
+			p = "index.html"
+		}
+		if _, err := fs.Stat(uiFS, p+".gz"); err == nil {
+			servePrecompressedUIFile(w, r, uiFS, p, p+".gz")
+			return
+		}
+		if _, err := fs.Stat(uiFS, p); err != nil {
+			if _, gzErr := fs.Stat(uiFS, "index.html.gz"); gzErr == nil {
+				servePrecompressedUIFile(w, r, uiFS, "index.html", "index.html.gz")
+				return
+			}
+			r.URL.Path = "/"
+		}
+		fallback.ServeHTTP(w, r)
+	}
+}
+
+func servePrecompressedUIFile(w http.ResponseWriter, r *http.Request, uiFS fs.FS, logicalPath, gzPath string) {
+	raw, err := fs.ReadFile(uiFS, gzPath)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	if ct := mime.TypeByExtension(path.Ext(logicalPath)); ct != "" {
+		w.Header().Set("Content-Type", ct)
+	}
+	if strings.HasPrefix(logicalPath, "assets/") {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	}
+	w.Header().Add("Vary", "Accept-Encoding")
+	if strings.Contains(strings.ToLower(r.Header.Get("Accept-Encoding")), "gzip") {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
+		w.WriteHeader(http.StatusOK)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write(raw)
+		}
+		return
+	}
+	gr, err := gzip.NewReader(bytes.NewReader(raw))
+	if err != nil {
+		http.Error(w, "invalid compressed asset", http.StatusInternalServerError)
+		return
+	}
+	defer gr.Close()
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = io.Copy(w, gr)
+	}
+}
 
 func (s *Server) Close() error {
 	if s.srv == nil {
@@ -1505,6 +1558,14 @@ func (s *Server) handlePerf(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, s.mgr.PerfSnapshot())
+}
+
+func (s *Server) handlePerfReset(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	writeJSON(w, http.StatusOK, s.mgr.ResetPerfTelemetry())
 }
 
 func (s *Server) handleWindowSettings(w http.ResponseWriter, r *http.Request) {

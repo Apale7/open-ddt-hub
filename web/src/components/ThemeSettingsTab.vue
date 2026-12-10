@@ -426,7 +426,9 @@ async function onChangeWallpaperScope(scope: 'global' | 'sidebar') {
     emit(
       'notify',
       scope === 'sidebar'
-        ? '已切换为「仅侧边栏背景」（进入游戏切到左侧栏后显示，启动台保持纯色清爽）'
+        ? prefs.value?.home_layout === 'sidebar'
+          ? '已切换为「仅侧边栏背景」（当前经典侧栏已实时显示）'
+          : '已切换为「仅侧边栏背景」（侧栏视图下显示，网格启动台保持纯色清爽）'
         : '已切换为「全局背景」（启动台与侧边栏均显示壁纸）'
     )
   } catch (e) {
@@ -715,7 +717,7 @@ function formatFileSize(bytes?: number): string {
             <span>仅侧边栏背景图</span>
             <Icon v-if="localScope === 'sidebar'" name="check" :size="12" class="text-[var(--ddt-accent)]" />
           </div>
-          <div class="text-[10.5px] opacity-80 mt-0.5">启动台保持纯色，进游戏后侧栏显示 · 推荐竖图 (9:16 / 1:2)</div>
+          <div class="text-[10.5px] opacity-80 mt-0.5">网格启动台保持纯色，侧栏视图显示 · 推荐竖图 (9:16 / 1:2)</div>
         </button>
       </div>
 
@@ -773,7 +775,9 @@ function formatFileSize(bytes?: number): string {
               {{
                 themeState?.wallpaper?.exists
                   ? localScope === 'sidebar'
-                    ? '当前在启动台不展示，登录账号切换到左侧边栏时自动透出'
+                    ? prefs?.home_layout === 'sidebar' || (state?.sessions?.length ?? 0) > 0
+                      ? '当前侧边栏已生效，调整下方滑块可实时微调模糊度与通透度'
+                      : '当前在网格启动台不展示，切到左侧边栏后自动透出'
                     : '调整下方滑块可实时微调背景模糊度、遮罩与面板通透度'
                   : '点击右侧选图，或直接把本地图片文件拖进此框'
               }}

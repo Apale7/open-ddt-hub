@@ -287,6 +287,110 @@ func TestInsertAfterAboveOwnerPreservesExternalAndSettingsLayers(t *testing.T) {
 	}
 }
 
+func TestInsertAfterAboveOwnerPlacesIncomingWorkerAboveOutgoingSibling(t *testing.T) {
+	type winSet struct {
+		mainHWND     uintptr
+		otherHWND    uintptr
+		settingsHWND uintptr
+		outgoingHW   uintptr
+		incomingHW   uintptr
+		stop         chan struct{}
+		done         chan struct{}
+	}
+	ws := &winSet{stop: make(chan struct{}), done: make(chan struct{})}
+	ready := make(chan struct{})
+
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		defer close(ws.done)
+
+		hInst, _, _ := procGetModuleHandleW.Call(0)
+		clsStatic, _ := syscall.UTF16PtrFromString("STATIC")
+		clsFlash, _ := syscall.UTF16PtrFromString(flashHostWindowClass)
+		procUnregisterClassW := modUser32.NewProc("UnregisterClassW")
+		testDefCB := syscall.NewCallback(func(hw, msg, wp, lp uintptr) uintptr {
+			r, _, _ := procDefWindowProcW.Call(hw, msg, wp, lp)
+			return r
+		})
+		wc := wndClassExW{
+			CbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
+			LpfnWndProc:   testDefCB,
+			HInstance:     hInst,
+			LpszClassName: clsFlash,
+		}
+		regAtom, _, _ := procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
+
+		ws.mainHWND, _, _ = procCreateWindowExW.Call(0, uintptr(unsafe.Pointer(clsStatic)), 0,
+			uintptr(wsOverlappedWindow|wsVisible), 80, 80, 900, 600, 0, 0, hInst, 0)
+		ws.otherHWND, _, _ = procCreateWindowExW.Call(0, uintptr(unsafe.Pointer(clsStatic)), 0,
+			uintptr(wsOverlappedWindow|wsVisible), 100, 100, 800, 500, 0, 0, hInst, 0)
+		ws.settingsHWND, _, _ = procCreateWindowExW.Call(0, uintptr(unsafe.Pointer(clsStatic)), 0,
+			uintptr(wsOverlappedWindow|wsVisible), 140, 140, 500, 350, ws.mainHWND, 0, hInst, 0)
+		ws.outgoingHW, _, _ = procCreateWindowExW.Call(uintptr(wsExToolWindow|wsExNoActivate),
+			uintptr(unsafe.Pointer(clsFlash)), 0, uintptr(wsPopup|wsVisible), 120, 120, 800, 480, ws.mainHWND, 0, hInst, 0)
+		ws.incomingHW, _, _ = procCreateWindowExW.Call(uintptr(wsExToolWindow|wsExNoActivate),
+			uintptr(unsafe.Pointer(clsFlash)), 0, uintptr(wsPopup), 120, 120, 800, 480, 0, 0, hInst, 0)
+
+		close(ready)
+		var m msgStruct
+		for {
+			select {
+			case <-ws.stop:
+				for _, hw := range []uintptr{ws.incomingHW, ws.outgoingHW, ws.settingsHWND, ws.otherHWND, ws.mainHWND} {
+					if hw != 0 {
+						procDestroyWindow.Call(hw)
+					}
+				}
+				if regAtom != 0 {
+					procUnregisterClassW.Call(uintptr(unsafe.Pointer(clsFlash)), hInst)
+				}
+				return
+			default:
+			}
+			if r, _, _ := procPeekMessageWTest.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0, 1); r != 0 {
+				procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
+				procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
+			} else {
+				time.Sleep(5 * time.Millisecond)
+			}
+		}
+	}()
+
+	<-ready
+	defer func() {
+		close(ws.stop)
+		<-ws.done
+	}()
+	if ws.mainHWND == 0 || ws.otherHWND == 0 || ws.settingsHWND == 0 || ws.outgoingHW == 0 || ws.incomingHW == 0 {
+		t.Fatalf("failed to create seamless handoff Z-order test windows")
+	}
+
+	// Arrange stack: otherHWND -> settingsHWND -> outgoingHW -> mainHWND -> incomingHW(hidden)
+	procSetWindowPos.Call(ws.otherHWND, hwndTop, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate)
+	procSetWindowPos.Call(ws.settingsHWND, ws.otherHWND, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate|swpNoOwnerZOrder)
+	procSetWindowPos.Call(ws.outgoingHW, ws.settingsHWND, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate|swpNoOwnerZOrder)
+	procSetWindowPos.Call(ws.mainHWND, ws.outgoingHW, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate|swpNoOwnerZOrder)
+	procSetWindowPos.Call(ws.incomingHW, hwndBottom, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate)
+
+	procSetWindowLongPtrW.Call(ws.incomingHW, gwlpHwndParent, ws.mainHWND)
+	ins := insertAfterAboveOwner(ws.incomingHW, ws.mainHWND)
+	procSetWindowPos.Call(ws.incomingHW, ins, 120, 120, 800, 480, swpShowWindow|swpNoActivate|swpNoOwnerZOrder|swpFrameChanged)
+
+	if isBehindInZOrder(ws.incomingHW, ws.outgoingHW) {
+		t.Fatalf("incomingHW must sit ABOVE outgoingHW during seamless tab handoff")
+	}
+	if isBehindInZOrder(ws.incomingHW, ws.mainHWND) {
+		t.Fatalf("incomingHW must sit ABOVE mainHWND")
+	}
+	if !isBehindInZOrder(ws.incomingHW, ws.settingsHWND) {
+		t.Fatalf("incomingHW must stay BEHIND open settingsHWND")
+	}
+	if !isBehindInZOrder(ws.incomingHW, ws.otherHWND) {
+		t.Fatalf("incomingHW must stay BEHIND external otherHWND")
+	}
+}
+
 // buildSilentKeyProbeSWF generates a minimal silent 1000x600 SWF8 movie that registers
 // Key.addListener({ onKeyDown: function() { getURL("FSCommand:keydown", "" + Key.getCode()); } })
 // so tests can prove Flash 19 ActiveX delivers keyboard input immediately upon focus activation

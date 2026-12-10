@@ -379,6 +379,7 @@ func (c *liveCanvasChannel) RequestShutdown() {
 	}
 	atomic.StoreInt32(&hdr.Shutdown, 1)
 	if hw := uintptr(atomic.LoadUint64(&hdr.CanvasHWND)); hw != 0 {
+		procShowWindowAsyncShell.Call(hw, swHide)
 		procPostMessageW.Call(hw, wmLiveCanvasShutdown, 0, 0)
 	}
 }

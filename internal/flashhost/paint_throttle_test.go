@@ -238,20 +238,20 @@ func TestPaintThrottleRatePolicyAndMultiRectUpdateWindow(t *testing.T) {
 	if got := paintThrottleIntervalForRate(1.2); got != 0 {
 		t.Fatalf("expected 1.2x direct pass-through (0), got %d", got)
 	}
-	if got := paintThrottleIntervalForRate(1.5); got != paintThrottleSmoothIntervalNs {
-		t.Fatalf("expected 1.5x smooth interval %d, got %d", paintThrottleSmoothIntervalNs, got)
+	if got := paintThrottleIntervalForRate(1.5); got != paintThrottleSpeedupIntervalNs {
+		t.Fatalf("expected 1.5x speedup interval %d, got %d", paintThrottleSpeedupIntervalNs, got)
 	}
-	if got := paintThrottleIntervalForRate(2.0); got != paintThrottleSmoothIntervalNs {
-		t.Fatalf("expected 2.0x smooth interval %d, got %d", paintThrottleSmoothIntervalNs, got)
+	if got := paintThrottleIntervalForRate(2.0); got != paintThrottleSpeedupIntervalNs {
+		t.Fatalf("expected 2.0x speedup interval %d, got %d", paintThrottleSpeedupIntervalNs, got)
 	}
-	if got := paintThrottleIntervalForRate(2.4); got != paintThrottleSmoothIntervalNs {
-		t.Fatalf("expected 2.4x smooth interval %d, got %d", paintThrottleSmoothIntervalNs, got)
+	if got := paintThrottleIntervalForRate(2.4); got != paintThrottleSpeedupIntervalNs {
+		t.Fatalf("expected 2.4x speedup interval %d, got %d", paintThrottleSpeedupIntervalNs, got)
 	}
-	if got := paintThrottleIntervalForRate(5.0); got != paintThrottleMidIntervalNs {
-		t.Fatalf("expected 5.0x mid interval %d, got %d", paintThrottleMidIntervalNs, got)
+	if got := paintThrottleIntervalForRate(5.0); got != paintThrottleSpeedupIntervalNs {
+		t.Fatalf("expected 5.0x speedup interval %d, got %d", paintThrottleSpeedupIntervalNs, got)
 	}
-	if got := paintThrottleIntervalForRate(10.0); got != paintThrottleFastIntervalNs {
-		t.Fatalf("expected 10.0x fast interval %d, got %d", paintThrottleFastIntervalNs, got)
+	if got := paintThrottleIntervalForRate(10.0); got != paintThrottleSpeedupIntervalNs {
+		t.Fatalf("expected 10.0x speedup interval %d, got %d", paintThrottleSpeedupIntervalNs, got)
 	}
 
 	// Verify multi-rect frames at >1.2x emit ALL InvalidateRect calls before UpdateWindow commits lastPaintNs.
@@ -290,11 +290,11 @@ func TestPaintThrottleRatePolicyAndMultiRectUpdateWindow(t *testing.T) {
 			invCalls.Load(), updCalls.Load())
 	}
 
-	// Immediately following frame within 33ms window must coalesce InvalidateRect and suppress UpdateWindow.
+	// Immediately following frame within the 12ms window must coalesce InvalidateRect and suppress UpdateWindow.
 	hookedPaintInvalidateRect(0x1234, uintptr(unsafe.Pointer(&rc1)), 0)
 	hookedPaintUpdateWindow(0x1234)
 	if invCalls.Load() != 2 || updCalls.Load() != 1 {
-		t.Fatalf("expected immediate follow-up frame within 33ms to be throttled, got inv=%d upd=%d",
+		t.Fatalf("expected immediate follow-up frame within 12ms to be throttled, got inv=%d upd=%d",
 			invCalls.Load(), updCalls.Load())
 	}
 	gPaintState.mu.Lock()
@@ -494,17 +494,20 @@ func TestPaintThrottleLiveFlashOCX(t *testing.T) {
 	if r2Best.fps < 38 || r2Best.fps > 65 {
 		t.Fatalf("FG 2x fps out of range: %.1f", r2Best.fps)
 	}
+	if r2Best.bp > 90 {
+		t.Fatalf("FG 2x BeginPaint exceeded native ~75Hz cap: %.1f/s", r2Best.bp)
+	}
 	if r10Best.fps < 150 {
 		t.Fatalf("FG 10x fps regressed: %.1f", r10Best.fps)
 	}
-	if r10Best.bp > 55 {
-		t.Fatalf("FG 10x BeginPaint not throttled to ~30Hz: %.1f/s", r10Best.bp)
+	if r10Best.bp > 95 {
+		t.Fatalf("FG 10x BeginPaint not capped near ~75Hz: %.1f/s", r10Best.bp)
 	}
 	if r40Best.fps < 200 || r40High.fps < 200 {
 		t.Fatalf("FG 40x fps regressed: best=%.1f high=%.1f", r40Best.fps, r40High.fps)
 	}
-	if r40Best.bp > 55 || r40High.bp > 55 {
-		t.Fatalf("FG 40x BeginPaint not throttled to ~30Hz: best=%.1f/s high=%.1f/s", r40Best.bp, r40High.bp)
+	if r40Best.bp > 95 || r40High.bp > 95 {
+		t.Fatalf("FG 40x BeginPaint not capped near ~75Hz: best=%.1f/s high=%.1f/s", r40Best.bp, r40High.bp)
 	}
 
 	host.SetMovieSettled(true)
@@ -625,8 +628,8 @@ func TestPaintThrottleLiveFlashOCXHighTick2x(t *testing.T) {
 	if fps < 90 {
 		t.Fatalf("expected 75fps SWF @ 2x AVM2 timeline >= 90fps, got %.1f", fps)
 	}
-	if bp > 68 {
-		t.Fatalf("expected 75fps SWF @ 2x BeginPaint coalesced to <= 68/s (~50-60Hz), got %.1f/s", bp)
+	if bp > 90 || bp < 45 {
+		t.Fatalf("expected 75fps SWF @ 2x BeginPaint capped near native ~70-75Hz ([45..90]/s), got %.1f/s", bp)
 	}
 	if thr < 30 {
 		t.Fatalf("expected 75fps SWF @ 2x to coalesce excess invalidations, got thr=%.1f/s", thr)
@@ -640,15 +643,15 @@ func TestBackgroundCapturePaintCapPolicy(t *testing.T) {
 	gHwndHost.Store(fakeHWND, h)
 	defer gHwndHost.Delete(fakeHWND)
 
-	// Foreground (uncapped): <=1.2x stays direct pass-through (0); 2.0x..2.4x uses smooth ~60Hz cap.
+	// Foreground (uncapped): <=1.2x stays direct pass-through (0); all >1.2x speedups use uniform ~75Hz cap.
 	if got := paintThrottleIntervalForWindow(fakeHWND, 1.0); got != 0 {
 		t.Fatalf("foreground 1.0x expected 0, got %d", got)
 	}
-	if got := paintThrottleIntervalForWindow(fakeHWND, 2.0); got != paintThrottleSmoothIntervalNs {
-		t.Fatalf("foreground 2.0x expected %d, got %d", paintThrottleSmoothIntervalNs, got)
+	if got := paintThrottleIntervalForWindow(fakeHWND, 2.0); got != paintThrottleSpeedupIntervalNs {
+		t.Fatalf("foreground 2.0x expected %d, got %d", paintThrottleSpeedupIntervalNs, got)
 	}
-	if got := paintThrottleIntervalForWindow(fakeHWND, 2.4); got != paintThrottleSmoothIntervalNs {
-		t.Fatalf("foreground 2.4x expected %d, got %d", paintThrottleSmoothIntervalNs, got)
+	if got := paintThrottleIntervalForWindow(fakeHWND, 2.4); got != paintThrottleSpeedupIntervalNs {
+		t.Fatalf("foreground 2.4x expected %d, got %d", paintThrottleSpeedupIntervalNs, got)
 	}
 
 	// Background-parked capturable window: capped at 33ms (~30Hz) even at 1.0x-2.4x.
@@ -669,8 +672,8 @@ func TestBackgroundCapturePaintCapPolicy(t *testing.T) {
 	if got := paintThrottleIntervalForWindow(fakeHWND, 1.0); got != 0 {
 		t.Fatalf("restored foreground 1.0x expected 0, got %d", got)
 	}
-	if got := paintThrottleIntervalForWindow(fakeHWND, 2.0); got != paintThrottleSmoothIntervalNs {
-		t.Fatalf("restored foreground 2.0x expected %d, got %d", paintThrottleSmoothIntervalNs, got)
+	if got := paintThrottleIntervalForWindow(fakeHWND, 2.0); got != paintThrottleSpeedupIntervalNs {
+		t.Fatalf("restored foreground 2.0x expected %d, got %d", paintThrottleSpeedupIntervalNs, got)
 	}
 }
 
@@ -711,6 +714,73 @@ func TestFontHookZeroAllocRemapMatches(t *testing.T) {
 		u, _ := syscall.UTF16FromString(s)
 		if shouldRemapWideFace(u) {
 			t.Fatalf("unexpected Wide remap for %q", s)
+		}
+	}
+}
+
+func TestCallOrigInvalidateRectPtrAndPerfStateFlags(t *testing.T) {
+	prevInv := origPaintInvalidateRect
+	defer func() {
+		origPaintInvalidateRect = prevInv
+		gPaintHasPending.Store(false)
+	}()
+
+	var (
+		gotHWND  uintptr
+		gotLP    uintptr
+		gotRect  rect
+		gotErase uintptr
+	)
+	origPaintInvalidateRect = syscall.NewCallback(func(hwnd, lpRect, bErase uintptr) uintptr {
+		gotHWND = hwnd
+		gotLP = lpRect
+		gotErase = bErase
+		if lpRect != 0 {
+			gotRect = *(*rect)(nativePtr(lpRect))
+		}
+		return 1
+	})
+
+	in := rect{Left: 12, Top: 34, Right: 560, Bottom: 380}
+	if r := callOrigInvalidateRectPtr(0x2222, &in, 1); r != 1 {
+		t.Fatalf("callOrigInvalidateRectPtr non-nil returned %d, want 1", r)
+	}
+	if gotHWND != 0x2222 || gotLP == 0 || gotRect != in || gotErase != 1 {
+		t.Fatalf("unexpected non-nil dispatch: hwnd=0x%X lp=0x%X rect=%+v erase=%d", gotHWND, gotLP, gotRect, gotErase)
+	}
+
+	gotLP = 0xDEAD
+	if r := callOrigInvalidateRectPtr(0x3333, nil, 0); r != 1 {
+		t.Fatalf("callOrigInvalidateRectPtr nil returned %d, want 1", r)
+	}
+	if gotHWND != 0x3333 || gotLP != 0 || gotErase != 0 {
+		t.Fatalf("unexpected nil dispatch: hwnd=0x%X lp=0x%X erase=%d", gotHWND, gotLP, gotErase)
+	}
+
+	gPaintHasPending.Store(true)
+	st := (*Host)(nil).PerfStateSnapshot()
+	if !st.PaintPending {
+		t.Fatalf("expected PerfStateSnapshot().PaintPending=true when gPaintHasPending is set")
+	}
+}
+
+func TestNormalizeFlashQualityDefaultsToHigh(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"", "High"},
+		{"unknown", "High"},
+		{"high", "High"},
+		{"HIGH", "High"},
+		{"best", "Best"},
+		{"BEST", "Best"},
+		{"medium", "Medium"},
+		{"med", "Medium"},
+		{"low", "Low"},
+	} {
+		if got := NormalizeFlashQuality(tc.in); got != tc.want {
+			t.Fatalf("NormalizeFlashQuality(%q) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
 }

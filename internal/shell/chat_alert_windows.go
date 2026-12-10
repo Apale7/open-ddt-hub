@@ -489,7 +489,7 @@ var sampleChatTestMessages = []struct {
 	channel string
 	content string
 }{
-	{sender: "老板小号_01", channel: protocol.ChatChannelPrivate, content: "哥，帮我先清下英雄龙巢，迷宫今天先别扫啦"},
+	{sender: "老板小号_01", channel: protocol.ChatChannelPrivate, content: "哥，帮我先清下英雄龙巢，秘境今天先别扫啦"},
 	{sender: "甜心本尊", channel: protocol.ChatChannelFriend, content: "在吗？我 9 点自己上号打公会战，麻烦提前退下~"},
 	{sender: "金主阿强", channel: protocol.ChatChannelPrivate, content: "背包里那 3 颗 5 级强化石别用，留着我晚上自己强"},
 }

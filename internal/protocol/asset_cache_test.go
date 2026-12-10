@@ -3,6 +3,7 @@ package protocol
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -281,10 +282,19 @@ func TestSharedAssetCacheETag304AndInvalidation(t *testing.T) {
 	if _, _, _, cs, err := c.Fetch(context.Background(), AssetKindFlashSite, icon855, ""); err != nil || cs != "MISS" {
 		t.Fatalf("expected ?lv=855 to miss immediately on version bump, got cs=%s err=%v", cs, err)
 	}
-	// Advance ?lv=854 past 24h -> revalidates via 304.
+	// Advance ?lv=854 display image past 24h (within 7d SWR window) -> HIT_STALE immediately + background 304 refresh.
 	now = now.Add(13 * time.Hour)
+	if _, _, _, cs, err := c.Fetch(context.Background(), AssetKindFlashSite, icon854, ""); err != nil || cs != "HIT_STALE" {
+		t.Fatalf("expected ?lv=854 display image HIT_STALE at +25h, got cs=%s err=%v", cs, err)
+	}
+	c.WaitBackgroundTasks()
+	if _, _, _, cs, err := c.Fetch(context.Background(), AssetKindFlashSite, icon854, ""); err != nil || cs != "HIT_MEM" {
+		t.Fatalf("expected ?lv=854 HIT_MEM immediately after background SWR 304, got cs=%s err=%v", cs, err)
+	}
+	// Advance past 24h + 7d SWR window -> must perform synchronous REVAL_304.
+	now = now.Add(9 * 24 * time.Hour)
 	if _, _, _, cs, err := c.Fetch(context.Background(), AssetKindFlashSite, icon854, ""); err != nil || cs != "REVAL_304" {
-		t.Fatalf("expected ?lv=854 REVAL_304 past +24h, got cs=%s err=%v", cs, err)
+		t.Fatalf("expected ?lv=854 sync REVAL_304 past 24h+7d SWR window, got cs=%s err=%v", cs, err)
 	}
 }
 
@@ -589,5 +599,656 @@ func TestClassicBridgeThreeTierCacheAndAllowlistTap(t *testing.T) {
 	rH.Body.Close()
 	if strings.Contains(string(hBytes), "/asset-cache/") {
 		t.Fatalf("HTTPS MovieURL must NOT rewrite FLASHSITE to http://127.0.0.1! got: %s", string(hBytes))
+	}
+}
+
+func TestSharedAssetCacheTraceReportAndReset(t *testing.T) {
+	payload := bytes.Repeat([]byte("SLOW_UPSTREAM_ASSET_"), 512)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(55 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/x-shockwave-flash")
+		_, _ = w.Write(payload)
+	}))
+	defer up.Close()
+
+	c := NewSharedAssetCacheWithOptions(SharedAssetCacheOptions{
+		DiskDir:              t.TempDir(),
+		AllowLoopbackForTest: true,
+	})
+	c.RegisterOrigin(up.URL)
+	c.SetTraceEnabled(true)
+
+	u := up.URL + "/image/bomb/bullet/bullet101.swf?rnd=0.98765&lv=1"
+	_, _, st1, cs1, err := c.Fetch(context.Background(), AssetKindFlashSite, u, "")
+	if err != nil || st1 != 200 || cs1 != "MISS" {
+		t.Fatalf("first fetch failed: st=%d cs=%s err=%v", st1, cs1, err)
+	}
+	_, _, st2, cs2, err := c.Fetch(context.Background(), AssetKindFlashSite, u, "")
+	if err != nil || st2 != 200 || cs2 != "HIT_MEM" {
+		t.Fatalf("second fetch expected HIT_MEM: st=%d cs=%s err=%v", st2, cs2, err)
+	}
+	// Auth-bearing URL must bypass cache AND still strip sensitive query params in SlowRequests.
+	uAuth := up.URL + "/image/bomb/bullet/bullet102.swf?token=secret123"
+	_, _, stAuth, csAuth, err := c.Fetch(context.Background(), AssetKindFlashSite, uAuth, "")
+	if err != nil || stAuth != 200 || csAuth != "BYPASS" {
+		t.Fatalf("auth fetch expected BYPASS: st=%d cs=%s err=%v", stAuth, csAuth, err)
+	}
+
+	// Wait briefly for async disk persistence goroutine to finish.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if c.TraceReport().DiskWritesTotal >= 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	rep := c.TraceReport()
+	if !rep.TraceEnabled {
+		t.Fatalf("expected TraceEnabled=true")
+	}
+	if rep.PeakInFlight < 1 {
+		t.Fatalf("expected PeakInFlight >= 1, got %d", rep.PeakInFlight)
+	}
+	if rep.DiskWritesTotal < 1 {
+		t.Fatalf("expected DiskWritesTotal >= 1, got %d", rep.DiskWritesTotal)
+	}
+	if rep.ByStatus["MISS"].Count != 1 || rep.ByStatus["HIT_MEM"].Count != 1 || rep.ByStatus["BYPASS"].Count != 1 {
+		t.Fatalf("unexpected ByStatus counts: %+v", rep.ByStatus)
+	}
+	if len(rep.SlowRequests) != 2 {
+		t.Fatalf("expected 2 slow requests (>=40ms), got %d (%+v)", len(rep.SlowRequests), rep.SlowRequests)
+	}
+	for _, ev := range rep.SlowRequests {
+		if strings.Contains(ev.Path, "secret123") || strings.Contains(ev.Path, "rnd=") {
+			t.Fatalf("slow request path leaked query param: %q", ev.Path)
+		}
+	}
+
+	// ResetTrace clears histograms & slow requests without evicting cached memory objects.
+	c.ResetTrace()
+	after := c.TraceReport()
+	if len(after.ByStatus) != 0 || len(after.SlowRequests) != 0 || len(after.RecentRequests) != 0 {
+		t.Fatalf("expected ResetTrace to clear histograms and traces, got %+v", after)
+	}
+	_, _, st3, cs3, err := c.Fetch(context.Background(), AssetKindFlashSite, u, "")
+	if err != nil || st3 != 200 || cs3 != "HIT_MEM" {
+		t.Fatalf("expected asset to stay cached in RAM after ResetTrace: st=%d cs=%s err=%v", st3, cs3, err)
+	}
+}
+
+func TestSharedAssetCacheClearEpochIsolationAndActiveSessions(t *testing.T) {
+	var reqNum atomic.Int32
+	slowStarted := make(chan struct{})
+	releaseSlow := make(chan struct{})
+
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := reqNum.Add(1)
+		w.Header().Set("Content-Type", "image/png")
+		if r.URL.Path == "/image/slow.png" && n == 1 {
+			close(slowStarted)
+			<-releaseSlow
+			_, _ = w.Write([]byte("STALE_PRE_CLEAR_BODY"))
+			return
+		}
+		_, _ = w.Write([]byte("FRESH_POST_CLEAR_BODY"))
+	}))
+	defer up.Close()
+
+	c := NewSharedAssetCacheWithOptions(SharedAssetCacheOptions{
+		DiskDir:              t.TempDir(),
+		AllowLoopbackForTest: true,
+	})
+	defer c.FlushDiskWrites()
+	c.RegisterOrigin(up.URL)
+
+	srv := httptest.NewServer(c.Handler("/asset-cache", "tok"))
+	defer srv.Close()
+	activeProxyBase := srv.URL + "/asset-cache/" + c.Token() + "/proxy/" + EncodeProxyOrigin(up.URL)
+
+	// Start slow pre-Clear fetch (simulating an in-flight download before user clicks Clear).
+	slowDone := make(chan []byte, 1)
+	go func() {
+		b, _, st, _, err := c.Fetch(context.Background(), AssetKindFlashSite, up.URL+"/image/slow.png", "")
+		if err != nil || st != 200 {
+			slowDone <- nil
+			return
+		}
+		slowDone <- b
+	}()
+	<-slowStarted
+
+	// Clear cache while slow request is in-flight!
+	if _, err := c.Clear(); err != nil {
+		t.Fatalf("Clear failed: %v", err)
+	}
+
+	// Online sessions using their existing capability token URL MUST continue receiving 200 (zero 403s)
+	// AND must NOT coalesce onto the pre-Clear slow request!
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			resp, err := http.Get(activeProxyBase + "/image/slow.png")
+			if err != nil {
+				t.Errorf("online session %d request failed: %v", idx, err)
+				return
+			}
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Errorf("online session %d got HTTP %d after Clear (must not break active token)", idx, resp.StatusCode)
+				return
+			}
+			if string(body) != "FRESH_POST_CLEAR_BODY" {
+				t.Errorf("online session %d got %q, want FRESH_POST_CLEAR_BODY", idx, string(body))
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	// Now let the pre-Clear slow request finish — it MUST NOT overwrite RAM or disk with STALE_PRE_CLEAR_BODY!
+	close(releaseSlow)
+	preBody := <-slowDone
+	if string(preBody) != "STALE_PRE_CLEAR_BODY" {
+		t.Fatalf("expected pre-Clear caller to still get its own response, got %q", string(preBody))
+	}
+	c.FlushDiskWrites()
+
+	// Verify cache still holds FRESH_POST_CLEAR_BODY (both RAM and disk).
+	got, _, st, cs, err := c.Fetch(context.Background(), AssetKindFlashSite, up.URL+"/image/slow.png", "")
+	if err != nil || st != 200 || cs != "HIT_MEM" || string(got) != "FRESH_POST_CLEAR_BODY" {
+		t.Fatalf("stale pre-Clear response polluted RAM cache! st=%d cs=%s body=%q err=%v", st, cs, string(got), err)
+	}
+
+	// Verify O(1) Stats() tracks disk files accurately across restarts.
+	st1 := c.Stats()
+	if st1.DiskEntries != 1 || st1.DiskBytes <= 0 {
+		t.Fatalf("expected DiskEntries=1 DiskBytes>0 in O(1) Stats, got %+v", st1)
+	}
+}
+
+func TestSharedAssetCachePrivacyAndAdmissionGuards(t *testing.T) {
+	var seenReferer atomic.Value
+	unauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("UNAUTH_HOST"))
+	}))
+	defer unauthSrv.Close()
+
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenReferer.Store(r.Header.Get("Referer"))
+		switch r.URL.Path {
+		case "/flash/private.png":
+			w.Header().Set("Cache-Control", "private, max-age=60")
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write([]byte("PRIVATE_IMG"))
+		case "/flash/nostore.png":
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write([]byte("NOSTORE_IMG"))
+		case "/flash/varycookie.png":
+			w.Header().Set("Vary", "Accept-Encoding, Cookie")
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write([]byte("VARY_IMG"))
+		case "/flash/html200.png":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte("<!DOCTYPE html><html><body>Login Required</body></html>"))
+		case "/flash/html200_wrongct.png":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write([]byte("<html><body>WAF block</body></html>"))
+		case "/flash/redir_unauth.png":
+			http.Redirect(w, r, unauthSrv.URL+"/stolen.png", http.StatusFound)
+		default:
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write([]byte("OK_PNG_BYTES"))
+		}
+	}))
+	defer up.Close()
+
+	c := NewSharedAssetCacheWithOptions(SharedAssetCacheOptions{
+		DiskDir:              t.TempDir(),
+		AllowLoopbackForTest: true,
+	})
+	defer c.FlushDiskWrites()
+	c.RegisterOrigin(up.URL)
+
+	// 1. Referer query/path must be stripped to scheme://host/
+	_, _, st, cs, err := c.Fetch(context.Background(), AssetKindFlashSite, up.URL+"/flash/ok.png", "https://portal.example.com/game/play?ticket=SECRET_TOK&uid=42#frag")
+	if err != nil || st != 200 || cs != "MISS" {
+		t.Fatalf("ok.png fetch failed: st=%d cs=%s err=%v", st, cs, err)
+	}
+	gotRef, _ := seenReferer.Load().(string)
+	if gotRef != "https://portal.example.com/" {
+		t.Fatalf("expected sanitized origin-only Referer, got %q", gotRef)
+	}
+
+	// 2. Private, no-store, Vary: Cookie, and HTML-200 error pages must return PASS and never populate cache
+	for _, p := range []string{"/flash/private.png", "/flash/nostore.png", "/flash/varycookie.png", "/flash/html200.png", "/flash/html200_wrongct.png"} {
+		_, _, stP, csP, errP := c.Fetch(context.Background(), AssetKindFlashSite, up.URL+p, "")
+		if errP != nil || stP != 200 || csP != "PASS" {
+			t.Fatalf("%s expected PASS (non-shareable), got st=%d cs=%s err=%v", p, stP, csP, errP)
+		}
+	}
+	c.FlushDiskWrites()
+	if stStats := c.Stats(); stStats.MemEntries != 1 || stStats.DiskEntries != 1 {
+		t.Fatalf("only ok.png should be cached; got MemEntries=%d DiskEntries=%d", stStats.MemEntries, stStats.DiskEntries)
+	}
+
+	// 3. Cross-origin redirect to unregistered origin must be blocked
+	if _, _, _, _, errR := c.Fetch(context.Background(), AssetKindFlashSite, up.URL+"/flash/redir_unauth.png", ""); errR == nil {
+		t.Fatalf("expected cross-origin redirect to unregistered origin to be blocked")
+	}
+
+	// 4. HTTPS -> HTTP downgrade redirect must be blocked
+	httpsUp := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, up.URL+"/flash/ok.png", http.StatusFound)
+	}))
+	defer httpsUp.Close()
+	cTLS := NewSharedAssetCacheWithOptions(SharedAssetCacheOptions{
+		DiskDir:              t.TempDir(),
+		AllowLoopbackForTest: true,
+	})
+	cTLS.httpClient.Transport.(*http.Transport).TLSClientConfig = httpsUp.Client().Transport.(*http.Transport).TLSClientConfig
+	cTLS.RegisterOrigin(httpsUp.URL)
+	cTLS.RegisterOrigin(up.URL)
+	if _, _, _, _, errD := cTLS.Fetch(context.Background(), AssetKindFlashSite, httpsUp.URL+"/flash/down.png", ""); errD == nil {
+		t.Fatalf("expected HTTPS -> HTTP downgrade redirect to be blocked")
+	}
+}
+
+func TestSharedAssetCacheConservativeSWRAndQueueCaps(t *testing.T) {
+	var bodyVer atomic.Int32
+	bodyVer.Store(1)
+	var failMode atomic.Bool
+	var upstreamHits atomic.Int64
+	slowStarted := make(chan struct{})
+	releaseSlow := make(chan struct{})
+	var blockNextSWR atomic.Bool
+
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "oversized_icon.png") {
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(bytes.Repeat([]byte("P"), 140<<10))
+			return
+		}
+		upstreamHits.Add(1)
+		if blockNextSWR.CompareAndSwap(true, false) {
+			close(slowStarted)
+			<-releaseSlow
+		}
+		if failMode.Load() {
+			http.Error(w, "upstream down", http.StatusInternalServerError)
+			return
+		}
+		v := bodyVer.Load()
+		etag := `"v1"`
+		payload := []byte("IMG_V1_BYTES")
+		if v == 2 {
+			etag = `"v2"`
+			payload = []byte("IMG_V2_UPDATED_BYTES")
+		}
+		if r.Header.Get("If-None-Match") == etag {
+			w.Header().Set("ETag", etag)
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("Content-Type", "image/png")
+		w.Header().Set("ETag", etag)
+		_, _ = w.Write(payload)
+	}))
+	defer up.Close()
+
+	var nowMu sync.Mutex
+	now := time.Now()
+	getNow := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		nowMu.Lock()
+		now = now.Add(d)
+		nowMu.Unlock()
+	}
+
+	dir := t.TempDir()
+	c := NewSharedAssetCacheWithOptions(SharedAssetCacheOptions{
+		DiskDir:              dir,
+		AllowLoopbackForTest: true,
+	})
+	defer func() {
+		c.WaitBackgroundTasks()
+		c.FlushDiskWrites()
+	}()
+	c.nowFn = getNow
+	c.RegisterOrigin(up.URL)
+
+	// 1. Non-display assets (SWF under /image/ or /flash/, manifests, text) must NEVER use SWR.
+	nonSWR := []string{
+		up.URL + "/image/bomb/bullet/bullet121.swf?lv=854",
+		up.URL + "/flash/ui/zh_cn/foo.swf?lv=854",
+		up.URL + "/flash/partical.xml",
+	}
+	for _, u := range nonSWR {
+		if _, _, st, cs, err := c.Fetch(context.Background(), AssetKindFlashSite, u, ""); err != nil || st != 200 || cs != "MISS" {
+			t.Fatalf("seed %s failed: st=%d cs=%s err=%v", u, st, cs, err)
+		}
+	}
+	advance(25 * time.Hour)
+	for _, u := range nonSWR {
+		if _, _, st, cs, err := c.Fetch(context.Background(), AssetKindFlashSite, u, ""); err != nil || st != 200 || cs != "REVAL_304" {
+			t.Fatalf("non-display asset %s must synchronously REVAL_304 (no SWR), got st=%d cs=%s err=%v", u, st, cs, err)
+		}
+	}
+
+	// 2. Display image /image/.../*.png?lv=854 triggers HIT_STALE + background 200 update from RAM and cold disk.
+	iconURL := up.URL + "/image/goods/10001/icon.png?lv=854"
+	b1, _, _, cs1, err := c.Fetch(context.Background(), AssetKindFlashSite, iconURL, "")
+	if err != nil || cs1 != "MISS" || string(b1) != "IMG_V1_BYTES" {
+		t.Fatalf("seed icon failed: cs=%s body=%q err=%v", cs1, string(b1), err)
+	}
+	c.FlushDiskWrites()
+
+	// Evict RAM only to test cold-disk SWR path!
+	c.memMu.Lock()
+	c.memList = c.memList.Init()
+	clear(c.memMap)
+	c.memBytes = 0
+	c.memMu.Unlock()
+
+	bodyVer.Store(2)
+	advance(26 * time.Hour)
+	b2, _, _, cs2, err := c.Fetch(context.Background(), AssetKindFlashSite, iconURL, "")
+	if err != nil || cs2 != "HIT_STALE" || string(b2) != "IMG_V1_BYTES" {
+		t.Fatalf("cold-disk display image inside 7d SWR window expected HIT_STALE with v1 bytes, got cs=%s body=%q err=%v", cs2, string(b2), err)
+	}
+	c.WaitBackgroundTasks()
+	c.FlushDiskWrites()
+
+	// Next read must serve updated v2 from RAM!
+	b3, _, _, cs3, err := c.Fetch(context.Background(), AssetKindFlashSite, iconURL, "")
+	if err != nil || cs3 != "HIT_MEM" || string(b3) != "IMG_V2_UPDATED_BYTES" {
+		t.Fatalf("expected HIT_MEM with background-refreshed v2 body, got cs=%s body=%q err=%v", cs3, string(b3), err)
+	}
+	if st := c.Stats(); st.StaleHits < 1 || st.SWRRevalidations < 1 {
+		t.Fatalf("expected StaleHits>=1 and SWRRevalidations>=1, got %+v", st)
+	}
+
+	// 3. Error backoff: 1m -> 5m -> 15m prevents hammering broken upstream on repeated stale reads.
+	failMode.Store(true)
+	advance(26 * time.Hour)
+	hitsBefore := upstreamHits.Load()
+	_, _, _, csErr1, _ := c.Fetch(context.Background(), AssetKindFlashSite, iconURL, "")
+	if csErr1 != "HIT_STALE" {
+		t.Fatalf("expected HIT_STALE on 1st failing SWR trigger, got %s", csErr1)
+	}
+	c.WaitBackgroundTasks()
+	if upstreamHits.Load() != hitsBefore+1 {
+		t.Fatalf("expected 1 failing SWR upstream attempt, got delta=%d", upstreamHits.Load()-hitsBefore)
+	}
+	// 30s later (< 1m backoff) -> HIT_STALE served without hitting upstream again!
+	advance(30 * time.Second)
+	_, _, _, _, _ = c.Fetch(context.Background(), AssetKindFlashSite, iconURL, "")
+	c.WaitBackgroundTasks()
+	if upstreamHits.Load() != hitsBefore+1 {
+		t.Fatalf("SWR 1m backoff violated! upstream delta=%d", upstreamHits.Load()-hitsBefore)
+	}
+	// +1m (past 1m backoff) -> 2nd attempt fails, triggering 5m backoff.
+	advance(1 * time.Minute)
+	_, _, _, _, _ = c.Fetch(context.Background(), AssetKindFlashSite, iconURL, "")
+	c.WaitBackgroundTasks()
+	if upstreamHits.Load() != hitsBefore+2 {
+		t.Fatalf("expected 2nd SWR retry after 1m backoff, delta=%d", upstreamHits.Load()-hitsBefore)
+	}
+	// +3m (< 5m backoff) -> still suppressed!
+	advance(3 * time.Minute)
+	_, _, _, _, _ = c.Fetch(context.Background(), AssetKindFlashSite, iconURL, "")
+	c.WaitBackgroundTasks()
+	if upstreamHits.Load() != hitsBefore+2 {
+		t.Fatalf("SWR 5m backoff violated! delta=%d", upstreamHits.Load()-hitsBefore)
+	}
+	failMode.Store(false)
+
+	// 4. SWR epoch isolation on Clear(): slow in-flight SWR must NEVER repopulate cache after Clear().
+	advance(20 * time.Minute) // past backoff
+	blockNextSWR.Store(true)
+	_, _, _, csSlow, _ := c.Fetch(context.Background(), AssetKindFlashSite, iconURL, "")
+	if csSlow != "HIT_STALE" {
+		t.Fatalf("expected HIT_STALE to launch slow SWR, got %s", csSlow)
+	}
+	<-slowStarted
+	if _, err := c.Clear(); err != nil {
+		t.Fatalf("Clear during in-flight SWR failed: %v", err)
+	}
+	close(releaseSlow)
+	c.WaitBackgroundTasks()
+	c.FlushDiskWrites()
+	if st := c.Stats(); st.MemEntries != 0 || st.DiskEntries != 0 {
+		t.Fatalf("pre-Clear in-flight SWR polluted cache after Clear! stats=%+v", st)
+	}
+
+	// 5. /proxy/ HTTP Cache-Control policy: all proxied responses return no-store (verified faster
+	// than immutable WinINet INetCache writes on fresh random ports and guarantees instant Clear()).
+	srv := httptest.NewServer(c.Handler("/asset-cache", "tok"))
+	defer srv.Close()
+	proxyBase := srv.URL + "/asset-cache/" + c.Token() + "/proxy/" + EncodeProxyOrigin(up.URL)
+
+	checkCC := func(relPath, wantCC string) {
+		t.Helper()
+		resp, err := http.Get(proxyBase + relPath)
+		if err != nil {
+			t.Fatalf("GET %s failed: %v", relPath, err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if got := resp.Header.Get("Cache-Control"); got != wantCC {
+			t.Fatalf("Cache-Control for %s = %q, want %q", relPath, got, wantCC)
+		}
+	}
+	checkCC("/flash/ui/zh_cn/swf/2_v3_6_2_u81.png", "no-store")
+	checkCC("/flash/resourceUpFile.xml", "no-store")
+	checkCC("/flash/DDT_Loading.swf", "no-store")
+	checkCC("/flash/ui/zh_cn/language.txt", "no-store")
+	checkCC("/image/goods/10001/icon.png", "no-store")
+	checkCC("/image/goods/10001/oversized_icon.png?lv=854", "no-store")
+	checkCC("/image/goods/10001/icon.png?lv=854", "no-store")
+	checkCC("/image/equip/wing/wing026/wings.swf?lv=854", "no-store")
+
+	// 6. Disk write queue byte/entry caps evict oldest pending items and expose DiskWriteDropped telemetry.
+	cCap := NewSharedAssetCacheWithOptions(SharedAssetCacheOptions{
+		DiskDir:              t.TempDir(),
+		AllowLoopbackForTest: true,
+	})
+	cCap.maxPendingDiskWrites = 3
+	cCap.maxPendingDiskWriteBytes = 2500
+	// Pin diskWriteActive=true so drainDiskWrites doesn't consume while we verify queue caps deterministically.
+	cCap.diskWriteMu.Lock()
+	cCap.diskWriteActive = true
+	cCap.diskWriteMu.Unlock()
+
+	for i := 0; i < 4; i++ {
+		cCap.enqueueDiskWrite(&assetCacheEntry{
+			Key:  "k" + string(rune('0'+i)),
+			Body: bytes.Repeat([]byte{'a'}, 1000),
+		}, cCap.cacheEpoch.Load())
+	}
+	// 4 x 1000B with 2500B cap => at most 2 items fit in queue (2000B <= 2500B), so 2 older items dropped!
+	tr := cCap.TraceReport()
+	if tr.DiskQueueLen != 2 || tr.DiskQueueBytes != 2000 || tr.DiskWriteDropped != 2 {
+		t.Fatalf("unexpected queue cap telemetry: len=%d bytes=%d dropped=%d (want len=2 bytes=2000 dropped=2)",
+			tr.DiskQueueLen, tr.DiskQueueBytes, tr.DiskWriteDropped)
+	}
+	// Release simulated worker cleanly.
+	cCap.diskWriteMu.Lock()
+	cCap.diskWriteActive = false
+	cCap.diskWriteOrder = nil
+	clear(cCap.diskWriteMap)
+	cCap.diskWriteBytes = 0
+	cCap.diskWriteCond.Broadcast()
+	cCap.diskWriteMu.Unlock()
+}
+
+func TestSharedAssetCacheWarmDisplayImagesFromDisk(t *testing.T) {
+	iconPayload := []byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4}
+	swfPayload := []byte("CWS\x0a\x10\x00\x00\x00dummy-swf-body")
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/image/goods/10001/icon.png":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(iconPayload)
+		case "/flash/ui/zh_cn/swf/bagandinfo_v3_6_2_u60.swf":
+			w.Header().Set("Content-Type", "application/x-shockwave-flash")
+			_, _ = w.Write(swfPayload)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer up.Close()
+
+	dir := t.TempDir()
+	c1 := NewSharedAssetCacheWithOptions(SharedAssetCacheOptions{
+		DiskDir:              dir,
+		AllowLoopbackForTest: true,
+	})
+	c1.RegisterOrigin(up.URL)
+	iconURL := up.URL + "/image/goods/10001/icon.png?lv=362"
+	swfURL := up.URL + "/flash/ui/zh_cn/swf/bagandinfo_v3_6_2_u60.swf"
+	if _, _, st, _, err := c1.Fetch(context.Background(), AssetKindFlashSite, iconURL, ""); err != nil || st != 200 {
+		t.Fatalf("seed icon failed: st=%d err=%v", st, err)
+	}
+	if _, _, st, _, err := c1.Fetch(context.Background(), AssetKindFlashSite, swfURL, ""); err != nil || st != 200 {
+		t.Fatalf("seed swf failed: st=%d err=%v", st, err)
+	}
+	c1.FlushDiskWrites()
+
+	// Cold instance over the same DiskDir: WarmDisplayImagesFromDisk should promote ONLY /image/*.png.
+	c2 := NewSharedAssetCacheWithOptions(SharedAssetCacheOptions{
+		DiskDir:              dir,
+		AllowLoopbackForTest: true,
+	})
+	c2.RegisterOrigin(up.URL)
+	warmed := c2.WarmDisplayImagesFromDisk(8<<20, 1500)
+	if warmed != 1 {
+		t.Fatalf("expected WarmDisplayImagesFromDisk to warm 1 icon, got %d", warmed)
+	}
+	gotIcon, _, st, cs, err := c2.Fetch(context.Background(), AssetKindFlashSite, iconURL, "")
+	if err != nil || st != 200 || cs != "HIT_MEM" || !bytes.Equal(gotIcon, iconPayload) {
+		t.Fatalf("expected warmed icon HIT_MEM, got st=%d cs=%s err=%v", st, cs, err)
+	}
+	gotSWF, _, st, cs, err := c2.Fetch(context.Background(), AssetKindFlashSite, swfURL, "")
+	if err != nil || st != 200 || cs != "HIT_DISK" || !bytes.Equal(gotSWF, swfPayload) {
+		t.Fatalf("expected non-image SWF to remain HIT_DISK, got st=%d cs=%s err=%v", st, cs, err)
+	}
+}
+
+func TestSharedAssetCachePackDisplayIconsAndBridgeEndpoint(t *testing.T) {
+	iconA := []byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 'I', 'C', 'O', 'N', 'A'}
+	spriteB := []byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 'G', 'A', 'M', 'E', 'B'}
+	bigImg := bytes.Repeat([]byte("X"), 70<<10) // >64 KiB -> must be skipped
+	swfImg := []byte("CWS\x0a\x10\x00\x00\x00bullet-swf")
+
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/image/goods/10001/icon.png":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(iconA)
+		case "/image/equip/m/hair/hair1/game.png":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(spriteB)
+		case "/image/goods/big/icon.png":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(bigImg)
+		case "/image/bomb/bullet/bullet1.swf":
+			w.Header().Set("Content-Type", "application/x-shockwave-flash")
+			_, _ = w.Write(swfImg)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer up.Close()
+
+	dir := t.TempDir()
+	c1 := NewSharedAssetCacheWithOptions(SharedAssetCacheOptions{
+		DiskDir:              dir,
+		AllowLoopbackForTest: true,
+	})
+	c1.RegisterOrigin(up.URL)
+	for _, p := range []string{
+		"/image/equip/m/hair/hair1/game.png?lv=362",
+		"/image/goods/10001/icon.png?lv=854",
+		"/image/goods/big/icon.png?lv=854",
+		"/image/bomb/bullet/bullet1.swf?lv=854",
+	} {
+		if _, _, st, _, err := c1.Fetch(context.Background(), AssetKindFlashSite, up.URL+p, ""); err != nil || st != 200 {
+			t.Fatalf("seed %s failed: st=%d err=%v", p, st, err)
+		}
+	}
+	c1.FlushDiskWrites()
+
+	// Cold instance over the same DiskDir: PackDisplayIcons should auto-warm from disk,
+	// prioritize icon* ahead of game.png, skip >64 KiB and .swf, and stream cleanly via ClassicBridge.
+	c2 := NewSharedAssetCacheWithOptions(SharedAssetCacheOptions{
+		DiskDir:              dir,
+		AllowLoopbackForTest: true,
+	})
+	const tok = "pack-tok"
+	cacheSrv := httptest.NewServer(c2.Handler("/asset-cache", tok))
+	defer cacheSrv.Close()
+
+	bridge, err := StartClassicBridge(BridgeOptions{
+		SharedAssetCacheURL:   cacheSrv.URL + "/asset-cache/" + c2.Token(),
+		SharedAssetCacheToken: tok,
+		EnableFlashSiteCache:  true,
+		EnableMovieProxy:      true,
+	})
+	if err != nil {
+		t.Fatalf("StartClassicBridge: %v", err)
+	}
+	defer bridge.Close()
+
+	resp, err := http.Get(bridge.ListenURL() + "/__ddthub_icon_pack")
+	if err != nil {
+		t.Fatalf("GET /__ddthub_icon_pack: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("X-DDTHub-Icons") != "2" {
+		t.Fatalf("unexpected /__ddthub_icon_pack response: status=%d icons=%q len=%d",
+			resp.StatusCode, resp.Header.Get("X-DDTHub-Icons"), len(body))
+	}
+
+	// Decode binary stream: [u16 BE keyLen][key][u32 BE bodyLen][body]
+	var keys []string
+	got := make(map[string][]byte)
+	pos := 0
+	for pos < len(body) {
+		if pos+2 > len(body) {
+			t.Fatalf("truncated key length at %d", pos)
+		}
+		kLen := int(binary.BigEndian.Uint16(body[pos : pos+2]))
+		pos += 2
+		if pos+kLen+4 > len(body) {
+			t.Fatalf("truncated key/data header at %d", pos)
+		}
+		k := string(body[pos : pos+kLen])
+		pos += kLen
+		dLen := int(binary.BigEndian.Uint32(body[pos : pos+4]))
+		pos += 4
+		if pos+dLen > len(body) {
+			t.Fatalf("truncated data body at %d", pos)
+		}
+		keys = append(keys, k)
+		got[k] = append([]byte(nil), body[pos:pos+dLen]...)
+		pos += dLen
+	}
+	if len(keys) != 2 {
+		t.Fatalf("expected 2 packed images, got %d (%v)", len(keys), keys)
+	}
+	if keys[0] != "/image/goods/10001/icon.png" {
+		t.Fatalf("expected icon* path prioritized first, got order %v", keys)
+	}
+	if !bytes.Equal(got["/image/goods/10001/icon.png"], iconA) || !bytes.Equal(got["/image/equip/m/hair/hair1/game.png"], spriteB) {
+		t.Fatalf("packed payload mismatch: %+v", got)
 	}
 }

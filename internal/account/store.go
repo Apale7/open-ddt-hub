@@ -402,6 +402,7 @@ type Store struct {
 	path       string
 	mu         sync.RWMutex
 	data       storeFile
+	unknown    unknownStoreFields
 	credByKey  map[string]string // credKey(channel, username) -> DPAPI base64 ciphertext
 	catalogRev uint64
 }
@@ -530,7 +531,7 @@ func (s *Store) load() error {
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			s.data = storeFile{
-				Version:             3,
+				Version:             4,
 				DefaultGroupsSeeded: true,
 				SeededChannels:      []string{protocol.Channel7RoadClassic, protocol.ChannelQQGameClassic, protocol.Channel4399Classic},
 				Groups:              buildDefaultGroups(),
@@ -550,15 +551,17 @@ func (s *Store) load() error {
 	if err := json.Unmarshal(raw, &f); err != nil {
 		return fmt.Errorf("parse store json: %w", err)
 	}
+	s.unknown = captureUnknownStoreFields(raw)
 	needsMigrationSave := false
-	if f.Version < 3 {
-		// One-time v3 performance migration: upgrade legacy default "best" (forced per-frame animated
-		// bitmap resampling, ~3x 1x CPU) to Flash standard "high" (4x4 vector AA + static bitmap smoothing).
-		// Users who explicitly re-select "best" after v3 keep their choice permanently.
+	if f.Version < 4 {
+		// One-time v4 performance migration: migrate existing "best" configs (forced per-frame animated
+		// bitmap resampling, heavy CPU with negligible visual gain on bitmap-based assets) to "high"
+		// (4x4 vector AA + static bitmap smoothing). Users who explicitly re-select "best" after v4
+		// keep their choice permanently.
 		if strings.EqualFold(strings.TrimSpace(f.Preferences.FlashQuality), "best") {
 			f.Preferences.FlashQuality = "high"
 		}
-		f.Version = 3
+		f.Version = 4
 		needsMigrationSave = true
 	}
 	f.Preferences = normalizePreferences(f.Preferences)
@@ -1095,15 +1098,7 @@ func (s *Store) saveLocked() error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("mkdir store dir: %w", err)
 	}
-	var (
-		buf []byte
-		err error
-	)
-	if len(s.data.Accounts) >= 200 {
-		buf, err = json.Marshal(s.data)
-	} else {
-		buf, err = json.MarshalIndent(s.data, "", "  ")
-	}
+	buf, err := marshalStoreFileWithUnknown(s.data, s.unknown, len(s.data.Accounts) >= 200)
 	if err != nil {
 		return fmt.Errorf("marshal store: %w", err)
 	}
@@ -1466,7 +1461,9 @@ func (s *Store) DeleteGroup(id string) error {
 	s.data.Accounts = kept
 	if len(removedIDs) > 0 {
 		s.pruneRemovedAccountsProLocked(removedIDs...)
+		s.unknown.pruneAccounts(removedIDs...)
 	}
+	s.unknown.pruneGroup(id)
 	s.syncCredentialsSliceLocked()
 	s.catalogRev++
 	return s.saveLocked()
@@ -2135,6 +2132,7 @@ func (s *Store) DeleteAccount(id string) error {
 		if a.ID == id {
 			s.data.Accounts = append(s.data.Accounts[:i], s.data.Accounts[i+1:]...)
 			s.pruneRemovedAccountsProLocked(id)
+			s.unknown.pruneAccounts(id)
 			s.syncCredentialsSliceLocked()
 			s.catalogRev++
 			return s.saveLocked()

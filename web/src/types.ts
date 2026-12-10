@@ -512,3 +512,226 @@ export interface TangoImportResult {
   credentials_saved: number
   credentials_updated: number
 }
+
+export interface UIStallEvent {
+  ts_ms: number
+  msg: number
+  msg_name: string
+  dur_ms: number
+  paint_ms: number
+}
+
+export interface WorkerThreadHotspot {
+  tid: number
+  label: string
+  u_ms_s: number
+  k_ms_s: number
+}
+
+export interface BridgeSlowReq {
+  ts_ms: number
+  path: string
+  dur_ms: number
+  status: number
+  cache?: string
+  turbo?: string
+  bytes: number
+}
+
+export interface WorkerLoginWaterfall {
+  direct_login_ms?: number
+  bridge_start_ms?: number
+  flash_ready_ms?: number
+  config_xml_ms?: number
+  boost_on_ms?: number
+  login_ashx_ms?: number
+  tcp_conn_ms?: number
+  tcp_key_ms?: number
+  profile_ms?: number
+}
+
+export interface WorkerPerfSnapshot {
+  session_id: string
+  account_id?: string
+  pid: number
+  timestamp_ms: number
+  sample_sec: number
+  logical_cpus: number
+  foreground: boolean
+  present_mode: string
+  compacted: boolean
+  visible: boolean
+  paint_hidden: boolean
+  bg_sync: boolean
+  settled: boolean
+  scale_healing: boolean
+  stage_w: number
+  stage_h: number
+  quality: string
+  speed_ui: number
+  speed_eff: number
+  cpu_pct: number
+  cpu_user_ms_s: number
+  cpu_kern_ms_s: number
+  ui_thr_u_ms_s?: number
+  ui_thr_k_ms_s?: number
+  top_threads?: WorkerThreadHotspot[]
+  ws_mb: number
+  private_mb: number
+  priv_delta_mb?: number
+  pf_s: number
+  threads: number
+  handles: number
+  gdi_objs?: number
+  user_objs?: number
+  io_r_ops_s?: number
+  io_w_ops_s?: number
+  io_r_kb_s?: number
+  io_w_kb_s?: number
+  swt_s: number
+  swt_1s_s?: number
+  swt_per_s?: number
+  win_tmr_cnt?: number
+  win_tmr_min_ms?: number
+  paint_s: number
+  paint_avg_ms: number
+  paint_max_ms: number
+  ui_msg_s: number
+  msg_tick_s?: number
+  msg_url_s?: number
+  msg_paint_s?: number
+  tick_gap_max_ms?: number
+  tick_drop_s?: number
+  ui_max_ms: number
+  ui_probe_ms: number
+  ui_probe_hung?: boolean
+  ui_stalls: number
+  ui_stall_msg?: number
+  ui_stall_ms?: number
+  sol_r_s?: number
+  sol_w_s?: number
+  sol_dom?: string
+  br_req_s?: number
+  br_if?: number
+  br_max_ms?: number
+  tcp_rx_p_s?: number
+  tcp_tx_p_s?: number
+  rep_post_s?: number
+  rep_max_ms?: number
+  recent_stalls?: UIStallEvent[]
+  bridge_slow_reqs?: BridgeSlowReq[]
+  waterfall?: WorkerLoginWaterfall
+}
+
+export interface SessionPerfEntry {
+  index: number
+  session_id: string
+  channel: string
+  server_key: string
+  stage: string
+  active: boolean
+  in_room: boolean
+  in_battle: boolean
+  perf?: WorkerPerfSnapshot
+}
+
+export interface ShellRuntimePerf {
+  pid: number
+  cpu_pct: number
+  cpu_user_ms_s: number
+  cpu_kern_ms_s: number
+  ws_mb: number
+  private_mb: number
+  heap_alloc_mb: number
+  goroutines: number
+  num_gc: number
+  last_gc_pause_ms: number
+  max_gc_pause_ms: number
+  sse_clients: number
+  sse_broadcasts_total: number
+  sse_broadcasts_s: number
+  worker_reports_total: number
+  worker_reports_s: number
+  chat_alerts_total: number
+  chat_alerts_s: number
+}
+
+export interface AssetCacheStats {
+  enabled: boolean
+  mem_hits: number
+  disk_hits: number
+  stale_hits?: number
+  swr_revalidations?: number
+  revalidated_304: number
+  misses: number
+  coalesced: number
+  bypassed: number
+  upstream_errors: number
+  saved_bytes: number
+  mem_entries: number
+  mem_bytes: number
+  disk_entries: number
+  disk_bytes: number
+}
+
+export interface AssetLatencyBucket {
+  count: number
+  avg_ms: number
+  max_ms: number
+  lt_1ms: number
+  lt_10ms: number
+  lt_50ms: number
+  lt_200ms: number
+  ge_200ms: number
+}
+
+export interface AssetTraceEvent {
+  ts_ms: number
+  kind: string
+  cache: string
+  status: number
+  bytes: number
+  total_ms: number
+  dns_ms?: number
+  conn_ms?: number
+  ttfb_ms?: number
+  disk_ms?: number
+  in_flight: number
+  path: string
+}
+
+export interface AssetCacheTraceReport {
+  trace_enabled: boolean
+  in_flight: number
+  peak_in_flight: number
+  disk_queue_len: number
+  peak_disk_queue_len: number
+  disk_queue_bytes?: number
+  peak_disk_queue_bytes?: number
+  disk_writes_total: number
+  disk_write_errors: number
+  disk_write_dropped?: number
+  disk_write_avg_ms: number
+  disk_write_max_ms: number
+  by_status?: Record<string, AssetLatencyBucket>
+  slow_requests?: AssetTraceEvent[]
+  recent_requests?: AssetTraceEvent[]
+}
+
+export interface PerfOverview {
+  enabled: boolean
+  timestamp_ms: number
+  logical_cpus: number
+  total_ram_mb?: number
+  avail_ram_mb?: number
+  total_worker_cpu_pct: number
+  total_worker_ws_mb: number
+  total_worker_private_mb: number
+  speed_enabled: boolean
+  speed_multiplier: number
+  speed_scope: string
+  shell?: ShellRuntimePerf
+  asset_cache?: AssetCacheStats
+  asset_cache_trace?: AssetCacheTraceReport
+  sessions: SessionPerfEntry[]
+}

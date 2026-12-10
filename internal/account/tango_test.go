@@ -62,8 +62,8 @@ func TestSingleChannelCredentialVaultMigrationSyncAndGC(t *testing.T) {
 	if err := json.Unmarshal(diskRaw, &parsed); err != nil {
 		t.Fatalf("unmarshal migrated store: %v", err)
 	}
-	if parsed.Version != 3 {
-		t.Fatalf("expected migrated version=3, got %d", parsed.Version)
+	if parsed.Version != 4 {
+		t.Fatalf("expected migrated version=4, got %d", parsed.Version)
 	}
 	if len(parsed.Credentials) != 1 {
 		t.Fatalf("expected 1 deduplicated channel credential, got %d: %+v", len(parsed.Credentials), parsed.Credentials)

@@ -287,6 +287,8 @@ type Window struct {
 	settingsCr             *edge.Chromium
 	closeConfirmHWND       uintptr
 	closeConfirmCr         *edge.Chromium
+	closeConfirmAccelRel   func()
+	accelReleases          []func()
 	trayIcon               uintptr
 	trayAdded              bool
 	forceClosing           bool
@@ -331,6 +333,7 @@ type Window struct {
 	inSizeMove        bool
 	lastSizeSync      time.Time
 	focusGen          uint64
+	holdReleaseGen    uint64
 	transferringFocus bool
 
 	// Native sash drag state (UI thread only)
@@ -557,12 +560,22 @@ func (w *Window) createWindowsOnUI(prefs account.Preferences) error {
 	initTaskbarCreatedMsg()
 	w.ensureTrayIconOnUI()
 
-	// 4. Embed WebView2 inside left sidebar container
+	// 4. Embed WebView2 inside left sidebar container (trim unused background browser services when unset)
+	if strings.TrimSpace(os.Getenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")) == "" {
+		_ = os.Setenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "--disable-background-networking --disable-features=msSmartScreenProtection,Translate")
+	}
 	cr := edge.NewChromium()
 	cr.DataPath = filepath.Join(filepath.Dir(w.mgr.Store().Path()), "webview2")
 	cr.SetPermission(edge.CoreWebView2PermissionKindClipboardRead, edge.CoreWebView2PermissionStateAllow)
 	_ = os.MkdirAll(cr.DataPath, 0o755)
-	cr.AcceleratorKeyCallback = func(vk uint) bool {
+	// Keep cr.AcceleratorKeyCallback nil to avoid upstream go-webview2's 12-vs-24-byte
+	// COREWEBVIEW2_PHYSICAL_KEY_STATUS heap overflow; attach our ABI-safe handler after Embed.
+	cr.AcceleratorKeyCallback = nil
+	if !cr.Embed(sideHWND) {
+		return fmt.Errorf("WebView2 初始化失败，请确认系统已安装 Microsoft Edge WebView2 Runtime")
+	}
+	w.chromium = cr
+	w.accelReleases = append(w.accelReleases, wv2AddAcceleratorKeyPressed(cr.GetController(), func(vk uint) bool {
 		if isModKeyDown(vkControl) && !isModKeyDown(vkMenu) && !isModKeyDown(vkShift) && vk == 'F' {
 			if w.chromium != nil {
 				w.chromium.Eval("window.dispatchEvent(new CustomEvent('ddt:focus-search'))")
@@ -570,11 +583,7 @@ func (w *Window) createWindowsOnUI(prefs account.Preferences) error {
 			return true
 		}
 		return w.handleAppAcceleratorKey(vk)
-	}
-	if !cr.Embed(sideHWND) {
-		return fmt.Errorf("WebView2 初始化失败，请确认系统已安装 Microsoft Edge WebView2 Runtime")
-	}
-	w.chromium = cr
+	}))
 	w.applyWebView2ThemeBgOnUI(cr)
 	if settings, err := cr.GetSettings(); err == nil && settings != nil {
 		_ = settings.PutAreDefaultContextMenusEnabled(w.debugUI)
@@ -1181,8 +1190,52 @@ func isWorkerWindowActivable(hwnd uintptr) bool {
 	if vis, _, _ := procIsWindowVisible.Call(hwnd); vis == 0 {
 		return false
 	}
+	// Never treat a DWM-cloaked worker window (still running synchronous RedrawWindow before reveal)
+	// as visible/ready, or outgoing workers will hide before the incoming window is composited!
+	if isWindowCloakedForWGC(hwnd) {
+		return false
+	}
 	ex, _, _ := procGetWindowLongW.Call(hwnd, gwlExStyle)
 	return (ex & 0x08000000) == 0 // ignore parked WS_EX_NOACTIVATE capturable background windows
+}
+
+const seamlessHideReleaseDelay = 20 * time.Millisecond // >= 1 full 60Hz DWM compositor frame after uncloak
+
+func (w *Window) scheduleReleaseInactiveWorkersOnUI(gen uint64, delay time.Duration) {
+	if w.mainHWND == 0 || w.closingMain || w.mgr == nil || w.focusGen != gen {
+		return
+	}
+	if w.holdReleaseGen == gen {
+		return
+	}
+	w.holdReleaseGen = gen
+	if delay <= 0 {
+		w.mgr.WakeInactiveWorkers()
+		return
+	}
+	time.AfterFunc(delay, func() {
+		w.runOnUI(func() {
+			if w.closingMain || w.focusGen != gen || w.mgr == nil {
+				return
+			}
+			w.mgr.WakeInactiveWorkers()
+		})
+	})
+}
+
+func (w *Window) onWorkerPresentedOnUI(presentedHWND uintptr) {
+	if w.mainHWND == 0 || w.closingMain || w.launchpadMode || w.mgr == nil || presentedHWND == 0 {
+		return
+	}
+	ch := w.mgr.ActiveFrameChannel()
+	if ch == nil || ch.FlashHostHWND() != presentedHWND {
+		return
+	}
+	if isWindowCloakedForWGC(presentedHWND) {
+		return
+	}
+	w.tryFocusWorkerOnceOnUI(ch)
+	w.scheduleReleaseInactiveWorkersOnUI(w.focusGen, seamlessHideReleaseDelay)
 }
 
 func (w *Window) tryFocusWorkerOnceOnUI(ch *worker.FrameChannel) bool {
@@ -1198,23 +1251,29 @@ func (w *Window) tryFocusWorkerOnceOnUI(ch *worker.FrameChannel) bool {
 	}
 	fg, _, _ := procGetForegroundWindow.Call()
 
-	// Case 1: Target worker ALREADY owns OS foreground! Ensure child focus & hide outgoing background workers now.
+	// Case 1: Target worker ALREADY owns OS foreground AND is visibly uncloaked!
+	// Ensure child focus and release outgoing background workers after 1 DWM frame.
 	if hostHWND != 0 && fg == hostHWND {
+		if isWindowCloakedForWGC(hostHWND) {
+			return false
+		}
 		procPostMessageW.Call(hostHWND, flashhost.WmHostActivateFocus, 0, 0)
-		w.mgr.WakeInactiveWorkers()
+		w.scheduleReleaseInactiveWorkersOnUI(w.focusGen, seamlessHideReleaseDelay)
 		return true
 	}
 
 	// Case 2: Outgoing sibling Flash worker STILL holds OS foreground (in-game hotkey switch!).
-	// Do NOT touch mainHWND or hide the outgoing worker yet — wake the target worker so it claims foreground
-	// in 1 direct kernel hop via ASFW_ANY, and if target is already visible, also ask the outgoing foreground
-	// worker itself to call SetForegroundWindow(hostHWND) directly!
+	// Grant AllowSetForegroundWindow(targetPID) immediately even while target is still preparing/cloaked
+	// so target claims foreground cleanly on its first ApplyDirectNativeRect pass, and only transfer
+	// SetForegroundWindow directly once target is visible & uncloaked.
 	isAuxFloat := (w.powerFloatHWND != 0 && fg == w.powerFloatHWND) || (w.labyrinthFloatHWND != 0 && fg == w.labyrinthFloatHWND) || w.isStreamerAuxFloatHWND(fg)
 	if fg != 0 && fg != w.mainHWND && !isAuxFloat && w.mgr.HasWorkerHostHWND(fg) {
 		ch.BumpFocus()
 		wakeWorkerHost(ch)
 		if isWorkerWindowActivable(hostHWND) {
 			procPostMessageW.Call(fg, flashhost.WmHostYieldForeground, uintptr(ch.WorkerPID()), hostHWND)
+		} else if pid := ch.WorkerPID(); pid != 0 {
+			procPostMessageW.Call(fg, flashhost.WmHostYieldForeground, uintptr(pid), 0)
 		}
 		return false
 	}
@@ -1243,7 +1302,7 @@ func (w *Window) tryFocusWorkerOnceOnUI(ch *worker.FrameChannel) bool {
 	procPostMessageW.Call(hostHWND, flashhost.WmHostActivateFocus, 0, 0)
 	fgAfter, _, _ := procGetForegroundWindow.Call()
 	if fgAfter == hostHWND {
-		w.mgr.WakeInactiveWorkers()
+		w.scheduleReleaseInactiveWorkersOnUI(w.focusGen, seamlessHideReleaseDelay)
 		return true
 	}
 	return false
@@ -1263,15 +1322,15 @@ func (w *Window) transferFocusToWorkerOnUI(ch *worker.FrameChannel) {
 					return
 				}
 				w.tryFocusWorkerOnceOnUI(ch)
-				w.mgr.WakeInactiveWorkers()
+				w.scheduleReleaseInactiveWorkersOnUI(gen, 0)
 			})
 		})
 		return
 	}
 
-	// Short UI-thread follow-ups complete 1-hop handoff as soon as the target worker finishes showing its HWND,
-	// and deterministically hide all outgoing background workers once handoff completes (or by 90ms max).
-	delays := []time.Duration{15 * time.Millisecond, 45 * time.Millisecond, 90 * time.Millisecond}
+	// Short UI-thread follow-ups complete 1-hop handoff if WmShellWorkerPresented hasn't arrived yet,
+	// while preserving outgoing HoldVisible until the incoming window uncloaks (with a 220ms safety ceiling).
+	delays := []time.Duration{20 * time.Millisecond, 65 * time.Millisecond, 220 * time.Millisecond}
 	for i, delay := range delays {
 		d := delay
 		isLast := i == len(delays)-1
@@ -1284,8 +1343,10 @@ func (w *Window) transferFocusToWorkerOnUI(ch *worker.FrameChannel) {
 					return
 				}
 				done := w.tryFocusWorkerOnceOnUI(ch)
-				if done || isLast {
-					w.mgr.WakeInactiveWorkers()
+				if done {
+					w.scheduleReleaseInactiveWorkersOnUI(gen, seamlessHideReleaseDelay)
+				} else if isLast {
+					w.scheduleReleaseInactiveWorkersOnUI(gen, 0)
 				}
 			})
 		})
@@ -1712,6 +1773,12 @@ func mainWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 		}
 		return 0
 
+	case flashhost.WmShellWorkerPresented:
+		if w != nil {
+			w.onWorkerPresentedOnUI(wParam)
+		}
+		return 0
+
 	case flashhost.WmShellHotkey:
 		if w != nil && w.mgr != nil {
 			switch wParam {
@@ -1783,9 +1850,18 @@ func mainWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 				}
 			}
 			w.closingMain = true
+			w.persistWindowBoundsOnClose()
+			// Hide all Flash worker stages, the tucked live-canvas, overlays, and mainHWND together
+			// in the same frame BEFORE tearing down WebView2 and worker processes in the background.
+			if w.mgr != nil {
+				w.mgr.BeginShutdown()
+			}
+			if w.overlayHWND != 0 {
+				procShowWindow.Call(w.overlayHWND, swHide)
+			}
+			procShowWindow.Call(hwnd, swHide)
 			w.removeTrayIconOnUI()
 			w.closeCloseConfirmOnUI()
-			w.persistWindowBoundsOnClose()
 			w.closeAllChannelBrowsersOnUI()
 			w.closeAllRechargeWindowsOnUI()
 			if w.overlayHWND != 0 {
@@ -1811,6 +1887,12 @@ func mainWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 			}
 			w.destroyChatBubbleOnUI()
 			w.destroyStreamerWindowsOnUI()
+			for _, rel := range w.accelReleases {
+				if rel != nil {
+					rel()
+				}
+			}
+			w.accelReleases = nil
 		}
 		procDestroyWindow.Call(hwnd)
 		return 0

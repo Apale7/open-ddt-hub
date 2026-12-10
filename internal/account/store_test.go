@@ -1061,3 +1061,45 @@ func TestChatAlertPreferencesDefaultOnAndNormalization(t *testing.T) {
 		t.Fatalf("expected persisted ChatAlertEnabled=false to survive reload")
 	}
 }
+
+func TestFlashQualityV4OneTimeMigration(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Existing v3 store with "best" must migrate once to "high" and bump version to 4.
+	v3BestPath := filepath.Join(dir, "v3_best.json")
+	if err := os.WriteFile(v3BestPath, []byte(`{"version":3,"default_groups_seeded":true,"preferences":{"flash_quality":"best"}}`), 0o600); err != nil {
+		t.Fatalf("write v3 best json: %v", err)
+	}
+	st, err := OpenStore(v3BestPath)
+	if err != nil {
+		t.Fatalf("OpenStore v3 best: %v", err)
+	}
+	if got := st.Preferences().FlashQuality; got != "high" {
+		t.Fatalf("expected v3 best migrated to high, got %q", got)
+	}
+
+	// 2. After v4 migration, an explicit user switch back to "best" must persist permanently.
+	if _, err := st.UpdatePreferences(func(p *Preferences) { p.FlashQuality = "best" }); err != nil {
+		t.Fatalf("UpdatePreferences back to best: %v", err)
+	}
+	stReload, err := OpenStore(v3BestPath)
+	if err != nil {
+		t.Fatalf("reopen migrated store: %v", err)
+	}
+	if got := stReload.Preferences().FlashQuality; got != "best" {
+		t.Fatalf("expected explicit post-v4 best choice to persist across reload, got %q", got)
+	}
+
+	// 3. Existing v3 store with "low" or "medium" must remain untouched during v4 migration.
+	v3MedPath := filepath.Join(dir, "v3_med.json")
+	if err := os.WriteFile(v3MedPath, []byte(`{"version":3,"default_groups_seeded":true,"preferences":{"flash_quality":"medium"}}`), 0o600); err != nil {
+		t.Fatalf("write v3 medium json: %v", err)
+	}
+	stMed, err := OpenStore(v3MedPath)
+	if err != nil {
+		t.Fatalf("OpenStore v3 medium: %v", err)
+	}
+	if got := stMed.Preferences().FlashQuality; got != "medium" {
+		t.Fatalf("expected v3 medium to remain medium, got %q", got)
+	}
+}

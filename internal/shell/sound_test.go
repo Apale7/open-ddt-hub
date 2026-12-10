@@ -169,6 +169,41 @@ func TestFindAndReadGameSoundSettingsHostPriority(t *testing.T) {
 	if stAny.Source != "game" || stAny.SoundVolume != 78 {
 		t.Fatalf("expected newest volume=78, got %+v", stAny)
 	}
+
+	// Hostless legacy 127.0.0.1/movie/DDT_Loading.swf/road.sol MUST NOT hijack s2000 even if newer!
+	pLegacyMovie := filepath.Join(root, "SALT1234", "127.0.0.1", "movie", "DDT_Loading.swf", "road.sol")
+	if err := os.MkdirAll(filepath.Dir(pLegacyMovie), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pLegacyMovie, buildSyntheticRoadSOLAMF3(99, false, true), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	future1 := time.Now().Add(2 * time.Minute)
+	_ = os.Chtimes(pLegacyMovie, future1, future1)
+	st2000Still := findAndReadGameSoundSettings(root, "s2000.ddt.7road.net")
+	if st2000Still.Source != "game" || st2000Still.SoundVolume != 12 {
+		t.Fatalf("legacy /movie/ road.sol must not hijack s2000; got %+v", st2000Still)
+	}
+
+	// Per-host proxied path 127.0.0.1/m/s2000.ddt.7road.net/DDT_Loading.swf/road.sol wins for s2000 (both explicit prefix & newest hostMatch)!
+	pProxied2000 := filepath.Join(root, "SALT1234", "127.0.0.1", "m", "s2000.ddt.7road.net", "DDT_Loading.swf", "road.sol")
+	if err := os.MkdirAll(filepath.Dir(pProxied2000), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pProxied2000, buildSyntheticRoadSOLAMF3(33, false, true), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	future2 := time.Now().Add(4 * time.Minute)
+	_ = os.Chtimes(pProxied2000, future2, future2)
+	stProxied := findAndReadGameSoundSettingsWithPrefix(root, "s2000.ddt.7road.net", "/m/s2000.ddt.7road.net/")
+	if stProxied.Source != "game" || stProxied.SoundVolume != 33 {
+		t.Fatalf("expected active proxied s2000 volume=33, got %+v", stProxied)
+	}
+	// s3000 must remain unaffected at 78!
+	st3000 := findAndReadGameSoundSettings(root, "s3000.ddt.7road.net")
+	if st3000.Source != "game" || st3000.SoundVolume != 78 {
+		t.Fatalf("expected s3000 volume=78 isolated from s2000 proxied road.sol, got %+v", st3000)
+	}
 }
 
 func TestParseAndScaleMono16PCM(t *testing.T) {

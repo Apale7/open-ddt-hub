@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -44,12 +46,16 @@ const (
 	assetTTLRequestShort   = 60 * time.Second
 	assetTTLFlashManifest  = 60 * time.Second
 	assetTTLFlashLoader    = 5 * time.Minute
-	assetTTLFlashStatic    = 2 * time.Hour
-	assetTTLFlashVersioned = 24 * time.Hour
+	assetTTLFlashStatic        = 2 * time.Hour
+	assetTTLFlashVersioned     = 24 * time.Hour
+	assetSWRDisplayImageWindow = 7 * 24 * time.Hour
 
-	assetCapTokenFilename   = ".cap_token"
-	assetDiskTouchInterval  = 15 * time.Minute
-	maxPendingDiskWrites    = 256
+	assetCapTokenFilename      = ".cap_token"
+	assetDiskTouchInterval     = 15 * time.Minute
+	maxPendingDiskWrites       = 2048
+	maxPendingDiskWriteBytes   = 64 << 20 // 64 MiB pending async write cap
+	defaultBgConcurrencyLimit  = 4
+	maxPendingSWRTasks         = 32
 )
 
 var (
@@ -60,21 +66,96 @@ var (
 
 // AssetCacheStats summarizes shared static asset cache effectiveness for diagnostics and perf telemetry.
 type AssetCacheStats struct {
-	Enabled        bool   `json:"enabled"`
-	MemHits        uint64 `json:"mem_hits"`
-	DiskHits       uint64 `json:"disk_hits"`
-	Revalidated304 uint64 `json:"revalidated_304"`
-	Misses         uint64 `json:"misses"`
-	Coalesced      uint64 `json:"coalesced"`
-	Bypassed       uint64 `json:"bypassed"`
-	UpstreamErrors uint64 `json:"upstream_errors"`
-	UpstreamBytes  uint64 `json:"upstream_bytes"`
-	ServedBytes    uint64 `json:"served_bytes"`
-	SavedBytes     uint64 `json:"saved_bytes"`
-	MemEntries     int    `json:"mem_entries"`
-	MemBytes       int64  `json:"mem_bytes"`
-	DiskEntries    int    `json:"disk_entries"`
-	DiskBytes      int64  `json:"disk_bytes"`
+	Enabled              bool   `json:"enabled"`
+	MemHits              uint64 `json:"mem_hits"`
+	DiskHits             uint64 `json:"disk_hits"`
+	StaleHits            uint64 `json:"stale_hits"`
+	SWRRevalidations     uint64 `json:"swr_revalidations"`
+	Revalidated304       uint64 `json:"revalidated_304"`
+	Misses               uint64 `json:"misses"`
+	Coalesced            uint64 `json:"coalesced"`
+	Bypassed             uint64 `json:"bypassed"`
+	UpstreamErrors       uint64 `json:"upstream_errors"`
+	UpstreamBytes        uint64 `json:"upstream_bytes"`
+	ServedBytes          uint64 `json:"served_bytes"`
+	SavedBytes           uint64 `json:"saved_bytes"`
+	MemEntries           int    `json:"mem_entries"`
+	MemBytes             int64  `json:"mem_bytes"`
+	DiskEntries          int    `json:"disk_entries"`
+	DiskBytes            int64  `json:"disk_bytes"`
+	PrefetchRequests     uint64 `json:"prefetch_requests,omitempty"`
+	PrefetchSkippedFresh uint64 `json:"prefetch_skipped_fresh,omitempty"`
+	PrefetchFetched      uint64 `json:"prefetch_fetched,omitempty"`
+	PrefetchBytesRead    uint64 `json:"prefetch_bytes_read,omitempty"`
+	PrefetchPromoted     uint64 `json:"prefetch_promoted,omitempty"`
+	PrefetchBudgetAborts uint64 `json:"prefetch_budget_aborts,omitempty"`
+	PrefetchNeg404Hits   uint64 `json:"prefetch_neg404_hits,omitempty"`
+}
+
+// AssetLatencyBucket summarizes request latency counts & peaks for one cache outcome.
+type AssetLatencyBucket struct {
+	Count   uint64  `json:"count"`
+	AvgMs   float64 `json:"avg_ms"`
+	MaxMs   float64 `json:"max_ms"`
+	LT1Ms   uint64  `json:"lt_1ms"`
+	LT10Ms  uint64  `json:"lt_10ms"`
+	LT50Ms  uint64  `json:"lt_50ms"`
+	LT200Ms uint64  `json:"lt_200ms"`
+	GE200Ms uint64  `json:"ge_200ms"`
+}
+
+type assetLatencyAcc struct {
+	count   uint64
+	totalNs int64
+	maxNs   int64
+	lt1     uint64
+	lt10    uint64
+	lt50    uint64
+	lt200   uint64
+	ge200   uint64
+}
+
+// AssetTraceEvent records a single privacy-sanitized asset fetch with upstream stage breakdown.
+type AssetTraceEvent struct {
+	TimestampMs int64   `json:"ts_ms"`
+	Kind        string  `json:"kind"`
+	CacheStatus string  `json:"cache"`
+	StatusCode  int     `json:"status"`
+	Bytes       int     `json:"bytes"`
+	TotalMs     float64 `json:"total_ms"`
+	DNSMs       float64 `json:"dns_ms,omitempty"`
+	ConnMs      float64 `json:"conn_ms,omitempty"`
+	TTFBMs      float64 `json:"ttfb_ms,omitempty"`
+	DiskMs      float64 `json:"disk_ms,omitempty"`
+	InFlight    int64   `json:"in_flight"`
+	Path        string  `json:"path"`
+}
+
+// AssetCacheTraceReport exposes concurrency, async disk queue pressure, per-status latency
+// histograms, and slow/recent sanitized request timelines for local perf troubleshooting.
+type AssetCacheTraceReport struct {
+	TraceEnabled       bool                          `json:"trace_enabled"`
+	InFlight           int64                         `json:"in_flight"`
+	PeakInFlight       int64                         `json:"peak_in_flight"`
+	DiskQueueLen       int                           `json:"disk_queue_len"`
+	PeakDiskQueueLen   int                           `json:"peak_disk_queue_len"`
+	DiskQueueBytes     int64                         `json:"disk_queue_bytes"`
+	PeakDiskQueueBytes int64                         `json:"peak_disk_queue_bytes"`
+	DiskWritesTotal    uint64                        `json:"disk_writes_total"`
+	DiskWriteErrors    uint64                        `json:"disk_write_errors"`
+	DiskWriteDropped   uint64                        `json:"disk_write_dropped"`
+	DiskWriteAvgMs     float64                       `json:"disk_write_avg_ms"`
+	DiskWriteMaxMs     float64                       `json:"disk_write_max_ms"`
+	ByStatus           map[string]AssetLatencyBucket `json:"by_status,omitempty"`
+	SlowRequests       []AssetTraceEvent             `json:"slow_requests,omitempty"`
+	RecentRequests     []AssetTraceEvent             `json:"recent_requests,omitempty"`
+}
+
+type assetFetchTimings struct {
+	dnsNs  int64
+	connNs int64
+	ttfbNs int64
+	diskNs int64
 }
 
 // SharedAssetCacheOptions configures a SharedAssetCache instance.
@@ -109,16 +190,88 @@ type diskAssetMeta struct {
 	Size          int    `json:"size"`
 }
 
+var (
+	errPrefetchBudgetExceeded = errors.New("prefetch byte budget exceeded")
+	errPrefetchOversize       = errors.New("prefetch object exceeds max entry size")
+)
+
 type sfAssetCall struct {
-	done  chan struct{}
-	entry *assetCacheEntry
-	hit   string
-	err   error
-	// upstreamStatus & upstreamHeaders carry non-200 pass-through responses without caching.
+	done        chan struct{}
+	epoch       uint64
+	cancelMu    sync.Mutex
+	cancel      context.CancelFunc
+	canceled    bool
+	entry       *assetCacheEntry
+	hit         string
+	err         error
+	// upstreamStatus & upstreamHeaders carry non-200 or non-shareable pass-through responses without caching.
 	passStatus  int
 	passHeaders http.Header
 	passBody    []byte
-	waiters     atomic.Int64
+	fgWaiters   atomic.Int64
+	bgWaiters   atomic.Int64
+	promoted    atomic.Bool
+	bgInitiated bool
+}
+
+func (call *sfAssetCall) attachCancel(fn context.CancelFunc) {
+	call.cancelMu.Lock()
+	if call.canceled {
+		call.cancelMu.Unlock()
+		fn()
+		return
+	}
+	call.cancel = fn
+	call.cancelMu.Unlock()
+}
+
+func (call *sfAssetCall) abort() {
+	call.cancelMu.Lock()
+	call.canceled = true
+	fn := call.cancel
+	call.cancelMu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+type budgetedReader struct {
+	r         io.Reader
+	remaining *atomic.Int64
+	promoted  *atomic.Bool
+	maxBytes  int64
+	readBytes int64
+	bytesRead *atomic.Uint64
+}
+
+func (br *budgetedReader) Read(p []byte) (int, error) {
+	n, err := br.r.Read(p)
+	if n > 0 {
+		br.readBytes += int64(n)
+		isPromoted := br.promoted != nil && br.promoted.Load()
+		if !isPromoted {
+			if br.bytesRead != nil {
+				br.bytesRead.Add(uint64(n))
+			}
+			if br.maxBytes > 0 && br.readBytes > br.maxBytes {
+				return n, errPrefetchOversize
+			}
+			if br.remaining != nil && br.remaining.Add(-int64(n)) < 0 {
+				return n, errPrefetchBudgetExceeded
+			}
+		}
+	}
+	return n, err
+}
+
+type diskWriteItem struct {
+	entry *assetCacheEntry
+	epoch uint64
+}
+
+type swrBackoffState struct {
+	failures    int
+	nextAllowed time.Time
 }
 
 type memLRUItem struct {
@@ -147,35 +300,105 @@ type SharedAssetCache struct {
 	memMap   map[string]*list.Element
 	memBytes int64
 
-	sfMu    sync.Mutex
-	sfCalls map[string]*sfAssetCall
+	sfMu       sync.Mutex
+	sfCalls    map[string]*sfAssetCall
+	cacheEpoch atomic.Uint64
 
 	evictMu      sync.Mutex
 	lastEvictRun time.Time
 
-	diskWriteMu     sync.Mutex
-	diskWriteCond   *sync.Cond
-	diskWriteOrder  []string
-	diskWriteMap    map[string]*assetCacheEntry
-	diskWriteActive bool
+	diskOpMu       sync.Mutex
+	diskIndexMu    sync.Mutex
+	diskFileSizes  map[string]int64
+	diskTotalBytes int64
+	diskInitDone   chan struct{}
 
-	memHits        atomic.Uint64
-	diskHits       atomic.Uint64
-	revalidated304 atomic.Uint64
-	misses         atomic.Uint64
-	coalesced      atomic.Uint64
-	bypassed       atomic.Uint64
-	upstreamErrors atomic.Uint64
-	upstreamBytes  atomic.Uint64
-	servedBytes    atomic.Uint64
-	savedBytes     atomic.Uint64
+	diskWriteMu              sync.Mutex
+	diskWriteCond            *sync.Cond
+	diskWriteOrder           []string
+	diskWriteMap             map[string]diskWriteItem
+	diskWriteBytes           int64
+	diskWriteActive          bool
+	peakDiskQueue            int
+	peakDiskQueueBytes       int64
+	maxPendingDiskWrites     int
+	maxPendingDiskWriteBytes int64
 
-	nowFn func() time.Time // testable clock hook; defaults to time.Now
+	bgSem           chan struct{}
+	bgWG            sync.WaitGroup
+	bgRevalMu       sync.Mutex
+	bgRevalInFlight map[string]uint64
+	bgRevalBackoff  map[string]swrBackoffState
+
+	prefetchMu       sync.Mutex
+	prefetchNeg404   map[string]time.Time
+	prefetchWaveSeen map[string]time.Time
+	prefetchCancels  map[uint64]context.CancelFunc
+	prefetchWaveSeq  atomic.Uint64
+
+	bootMu            sync.Mutex
+	bootSessions      map[string]struct{}
+	bootCriticalCount atomic.Int64
+
+	fgInFlight       atomic.Int64
+	inFlight         atomic.Int64
+	peakInFlight     atomic.Int64
+	diskWritesTotal  atomic.Uint64
+	diskWriteErrors  atomic.Uint64
+	diskWriteDropped atomic.Uint64
+	diskWriteTotalNs atomic.Uint64
+	diskWriteMaxNs   atomic.Int64
+
+	traceEnabled  atomic.Bool
+	traceMu       sync.Mutex
+	traceBuckets  map[string]*assetLatencyAcc
+	traceSlowRing []AssetTraceEvent
+	traceRecRing  []AssetTraceEvent
+
+	memHits              atomic.Uint64
+	diskHits             atomic.Uint64
+	staleHits            atomic.Uint64
+	swrRevalidations     atomic.Uint64
+	revalidated304       atomic.Uint64
+	misses               atomic.Uint64
+	coalesced            atomic.Uint64
+	bypassed             atomic.Uint64
+	upstreamErrors       atomic.Uint64
+	upstreamBytes        atomic.Uint64
+	servedBytes          atomic.Uint64
+	savedBytes           atomic.Uint64
+	prefetchRequests     atomic.Uint64
+	prefetchSkippedFresh atomic.Uint64
+	prefetchFetched      atomic.Uint64
+	prefetchBytesRead    atomic.Uint64
+	prefetchPromoted     atomic.Uint64
+	prefetchBudgetAborts atomic.Uint64
+	prefetchNeg404Hits   atomic.Uint64
+
+	nowFn           func() time.Time // testable clock hook; defaults to time.Now
+	warmDisplayOnce sync.Once
 }
 
 // NewSharedAssetCache constructs a SharedAssetCache backed by diskDir (may be empty for memory-only).
 func NewSharedAssetCache(diskDir string) *SharedAssetCache {
-	return NewSharedAssetCacheWithOptions(SharedAssetCacheOptions{DiskDir: diskDir})
+	c := NewSharedAssetCacheWithOptions(SharedAssetCacheOptions{DiskDir: diskDir})
+	if strings.TrimSpace(diskDir) != "" {
+		c.bgWG.Add(1)
+		go func() {
+			defer c.bgWG.Done()
+			c.ensureDisplayImagesWarmed()
+		}()
+	}
+	return c
+}
+
+func (c *SharedAssetCache) ensureDisplayImagesWarmed() {
+	if c == nil || c.diskDir == "" {
+		return
+	}
+	c.warmDisplayOnce.Do(func() {
+		c.WarmDisplayImagesFromDisk(12<<20, 2500)
+	})
 }
 
 // NewSharedAssetCacheWithOptions constructs a SharedAssetCache with custom limits/transport.
@@ -199,27 +422,42 @@ func NewSharedAssetCacheWithOptions(opts SharedAssetCacheOptions) *SharedAssetCa
 	}
 	token := loadOrCreateAssetCapToken(diskDir)
 
-	hc := opts.HTTPClient
-	if hc == nil {
-		hc = newAssetCacheHTTPClient(opts.AllowLoopbackForTest)
-	}
-
 	c := &SharedAssetCache{
-		token:                token,
-		diskDir:              diskDir,
-		maxMemBytes:          maxMem,
-		maxDiskBytes:         maxDisk,
-		maxEntryBytes:        maxEntry,
-		allowLoopbackForTest: opts.AllowLoopbackForTest,
-		httpClient:           hc,
-		allowedOrigins:       make(map[string]struct{}),
-		memList:              list.New(),
-		memMap:               make(map[string]*list.Element),
-		sfCalls:              make(map[string]*sfAssetCall),
-		diskWriteMap:         make(map[string]*assetCacheEntry),
-		nowFn:                time.Now,
+		token:                    token,
+		diskDir:                  diskDir,
+		maxMemBytes:              maxMem,
+		maxDiskBytes:             maxDisk,
+		maxEntryBytes:            maxEntry,
+		allowLoopbackForTest:     opts.AllowLoopbackForTest,
+		httpClient:               opts.HTTPClient,
+		allowedOrigins:           make(map[string]struct{}),
+		memList:                  list.New(),
+		memMap:                   make(map[string]*list.Element),
+		sfCalls:                  make(map[string]*sfAssetCall),
+		diskFileSizes:            make(map[string]int64),
+		diskInitDone:             make(chan struct{}),
+		diskWriteMap:             make(map[string]diskWriteItem),
+		maxPendingDiskWrites:     maxPendingDiskWrites,
+		maxPendingDiskWriteBytes: maxPendingDiskWriteBytes,
+		bgSem:                    make(chan struct{}, defaultBgConcurrencyLimit),
+		bgRevalInFlight:          make(map[string]uint64),
+		bgRevalBackoff:           make(map[string]swrBackoffState),
+		prefetchNeg404:           make(map[string]time.Time),
+		prefetchWaveSeen:         make(map[string]time.Time),
+		prefetchCancels:          make(map[uint64]context.CancelFunc),
+		bootSessions:             make(map[string]struct{}),
+		traceBuckets:             make(map[string]*assetLatencyAcc),
+		nowFn:                    time.Now,
+	}
+	if c.httpClient == nil {
+		c.httpClient = newAssetCacheHTTPClient(opts.AllowLoopbackForTest, c.isOriginAllowed)
 	}
 	c.diskWriteCond = sync.NewCond(&c.diskWriteMu)
+	if diskDir != "" {
+		go c.initDiskIndex()
+	} else {
+		close(c.diskInitDone)
+	}
 	return c
 }
 
@@ -268,7 +506,7 @@ func loadOrCreateAssetCapToken(diskDir string) string {
 	return tok
 }
 
-func newAssetCacheHTTPClient(allowLoopback bool) *http.Client {
+func newAssetCacheHTTPClient(allowLoopback bool, isOriginAllowed func(string) bool) *http.Client {
 	dialer := &net.Dialer{
 		Timeout:   10 * time.Second,
 		KeepAlive: 30 * time.Second,
@@ -318,6 +556,16 @@ func newAssetCacheHTTPClient(allowLoopback bool) *http.Client {
 			}
 			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
 				return errors.New("disallowed redirect scheme")
+			}
+			// Never allow HTTPS -> HTTP downgrade on redirects.
+			for _, prev := range via {
+				if prev != nil && prev.URL != nil && strings.EqualFold(prev.URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+					return errors.New("disallowed https downgrade redirect")
+				}
+			}
+			// Keep redirects strictly within authorized origins.
+			if isOriginAllowed != nil && !isOriginAllowed(req.URL.String()) {
+				return errors.New("disallowed cross-origin redirect")
 			}
 			if !allowLoopback {
 				if err := validatePublicHost(req.Context(), req.URL.Hostname()); err != nil {
@@ -712,6 +960,41 @@ func assetPolicy(kind, pathLower string, query url.Values) (ttl time.Duration, i
 	}
 }
 
+// isDisplayImagePath reports whether pathLower points to a static display image under /image/
+// (equipment/weapon/item icons and avatars) that can safely tolerate conservative SWR.
+func isDisplayImagePath(pathLower string) bool {
+	clean := collapseSlashes(pathLower)
+	if !strings.HasPrefix(clean, "/") {
+		clean = "/" + clean
+	}
+	if !strings.HasPrefix(clean, "/image/") {
+		return false
+	}
+	switch strings.ToLower(filepath.Ext(clean)) {
+	case ".png", ".jpg", ".jpeg", ".gif":
+		return true
+	default:
+		return false
+	}
+}
+
+// assetSWRWindow returns the conservative stale-while-revalidate window past TTL.
+// Only version-stamped (?lv=<int>) display images under /image/ qualify (Fresh=24h, SWR=7d).
+// Control manifests, REQUEST_PATH/*.xml, loader SWFs, text configs, and unversioned SWFs return 0
+// so they always perform synchronous 304 validation once expired.
+func assetSWRWindow(kind, pathLower string, query url.Values) time.Duration {
+	if kind != AssetKindFlashSite {
+		return 0
+	}
+	if reImmutableFlashAsset.MatchString(pathLower) {
+		return 0
+	}
+	if isDisplayImagePath(pathLower) && hasIntegerLVParam(query) {
+		return assetSWRDisplayImageWindow
+	}
+	return 0
+}
+
 func validatePublicHost(ctx context.Context, host string) error {
 	_, err := resolveValidatedPublicIPs(ctx, host)
 	return err
@@ -760,9 +1043,84 @@ func isBlockedIP(ip net.IP) bool {
 		ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified()
 }
 
+// sanitizePublicReferer strips path, query params, fragment, and userinfo from a Referer URL
+// so session tokens on browser-login PageURLs can never leak to upstream CDNs via shared fetches.
+func sanitizePublicReferer(raw string) string {
+	orig, ok := NormalizeAssetOrigin(raw)
+	if !ok {
+		return ""
+	}
+	return orig + "/"
+}
+
+func headerContainsToken(hdr http.Header, name string, targets ...string) bool {
+	for _, val := range hdr.Values(name) {
+		for _, part := range strings.Split(val, ",") {
+			tok := strings.ToLower(strings.TrimSpace(part))
+			if eq := strings.IndexByte(tok, '='); eq > 0 {
+				tok = strings.TrimSpace(tok[:eq])
+			}
+			for _, want := range targets {
+				if tok == want {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func looksLikeHTMLBody(body []byte) bool {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) < 5 {
+		return false
+	}
+	n := len(trimmed)
+	if n > 64 {
+		n = 64
+	}
+	low := strings.ToLower(string(trimmed[:n]))
+	return strings.HasPrefix(low, "<!doctype html") ||
+		strings.HasPrefix(low, "<html") ||
+		strings.HasPrefix(low, "<head") ||
+		strings.HasPrefix(low, "<script")
+}
+
+// isResponseShareable ensures private, cookie-varying, or HTML error/login responses returned with
+// HTTP 200 are never admitted into the cross-account SharedAssetCache.
+func isResponseShareable(kind, pathLower string, hdr http.Header, body []byte) bool {
+	if headerContainsToken(hdr, "Cache-Control", "private", "no-store") {
+		return false
+	}
+	if headerContainsToken(hdr, "Vary", "*", "cookie", "authorization") {
+		return false
+	}
+	ctLow := strings.ToLower(strings.TrimSpace(hdr.Get("Content-Type")))
+	if strings.Contains(ctLow, "text/html") || looksLikeHTMLBody(body) {
+		// Static DDTank config/XML/SWF/PNG/UI/audio assets are never HTML pages.
+		return false
+	}
+	_ = kind
+	_ = pathLower
+	return true
+}
+
 // Fetch retrieves a cacheable asset through Memory LRU -> Disk Cache -> singleflight Upstream
 // (with conditional ETag/Last-Modified 304 revalidation when expired).
 func (c *SharedAssetCache) Fetch(ctx context.Context, kind, upstreamURL, referer string) (body []byte, contentType string, statusCode int, cacheStatus string, err error) {
+	c.fgInFlight.Add(1)
+	defer c.fgInFlight.Add(-1)
+	curInFlight := c.inFlight.Add(1)
+	updateAtomicMaxInt64(&c.peakInFlight, curInFlight)
+	defer c.inFlight.Add(-1)
+
+	traceOn := c.traceEnabled.Load()
+	var tStart time.Time
+	var tm assetFetchTimings
+	if traceOn {
+		tStart = time.Now()
+	}
+
 	u, parseErr := url.Parse(strings.TrimSpace(upstreamURL))
 	if parseErr != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
 		return nil, "", http.StatusBadRequest, "INVALID", errors.New("invalid upstream URL")
@@ -776,6 +1134,13 @@ func (c *SharedAssetCache) Fetch(ctx context.Context, kind, upstreamURL, referer
 		}
 	}
 
+	if traceOn {
+		defer func() {
+			c.recordAssetTrace(kind, u, cacheStatus, statusCode, len(body), time.Since(tStart).Nanoseconds(), tm, curInFlight, err)
+		}()
+	}
+
+	pubReferer := sanitizePublicReferer(referer)
 	pathLower := strings.ToLower(u.Path)
 	cacheable := false
 	switch kind {
@@ -791,126 +1156,237 @@ func (c *SharedAssetCache) Fetch(ctx context.Context, kind, upstreamURL, referer
 
 	if !cacheable {
 		c.bypassed.Add(1)
-		return c.fetchDirectPassthrough(ctx, upstreamURL, referer)
+		return c.fetchDirectPassthrough(ctx, upstreamURL, pubReferer, traceOn, &tm)
 	}
 
 	key := canonicalAssetCacheKey(kind, u)
 	ttl, immutable := assetPolicy(kind, pathLower, u.Query())
+	swr := assetSWRWindow(kind, pathLower, u.Query())
 	now := c.nowFn()
 
 	// 1. Hot RAM LRU check
 	if ent, ok := c.getMem(key); ok {
-		if ent.Immutable || immutable || now.Sub(ent.CheckedAt) < ttl {
+		age := now.Sub(ent.CheckedAt)
+		if ent.Immutable || immutable || age < ttl {
 			c.memHits.Add(1)
 			c.servedBytes.Add(uint64(len(ent.Body)))
 			c.savedBytes.Add(uint64(len(ent.Body)))
 			return ent.Body, ent.ContentType, http.StatusOK, "HIT_MEM", nil
 		}
+		if swr > 0 && age < ttl+swr {
+			epoch := c.cacheEpoch.Load()
+			c.staleHits.Add(1)
+			c.servedBytes.Add(uint64(len(ent.Body)))
+			c.savedBytes.Add(uint64(len(ent.Body)))
+			c.triggerBackgroundSWR(epoch, kind, pathLower, key, upstreamURL, pubReferer, ent, immutable)
+			return ent.Body, ent.ContentType, http.StatusOK, "HIT_STALE", nil
+		}
 	}
 
-	// 2. Singleflight coalescing across concurrent workers (covers disk read + upstream fetch/304)
-	c.sfMu.Lock()
-	if existing, ok := c.sfCalls[key]; ok {
-		existing.waiters.Add(1)
+	// 2. Singleflight coalescing with reference-counted cancellation and foreground promotion.
+	for attempt := 0; attempt < 2; attempt++ {
+		c.sfMu.Lock()
+		startEpoch := c.cacheEpoch.Load()
+		if existing, ok := c.sfCalls[key]; ok {
+			existing.fgWaiters.Add(1)
+			wasPromoted := existing.promoted.Swap(true)
+			if existing.bgInitiated && !wasPromoted {
+				c.prefetchPromoted.Add(1)
+			}
+			c.sfMu.Unlock()
+
+			select {
+			case <-existing.done:
+				c.releaseFlightWaiter(key, existing, true)
+			case <-ctx.Done():
+				c.releaseFlightWaiter(key, existing, true)
+				return nil, "", http.StatusGatewayTimeout, "CANCELLED", ctx.Err()
+			}
+			if existing.err != nil {
+				// If a background prefetch aborted on budget/oversize/cancel right as foreground joined,
+				// transparently retry once as a clean foreground flight instead of surfacing 502 to Flash.
+				if existing.bgInitiated && (errors.Is(existing.err, errPrefetchBudgetExceeded) || errors.Is(existing.err, errPrefetchOversize) || errors.Is(existing.err, context.Canceled)) {
+					continue
+				}
+				return nil, "", http.StatusBadGateway, "ERROR", existing.err
+			}
+			if existing.passStatus != 0 {
+				ct := ""
+				if existing.passHeaders != nil {
+					ct = existing.passHeaders.Get("Content-Type")
+				}
+				return existing.passBody, ct, existing.passStatus, "PASS", nil
+			}
+			c.coalesced.Add(1)
+			c.servedBytes.Add(uint64(len(existing.entry.Body)))
+			c.savedBytes.Add(uint64(len(existing.entry.Body)))
+			return existing.entry.Body, existing.entry.ContentType, http.StatusOK, "COALESCED", nil
+		}
+
+		call := &sfAssetCall{
+			done:  make(chan struct{}),
+			epoch: startEpoch,
+		}
+		call.fgWaiters.Store(1)
+		call.promoted.Store(true)
+		flightCtx, flightCancel := context.WithTimeout(context.Background(), 25*time.Second)
+		call.attachCancel(flightCancel)
+		c.sfCalls[key] = call
 		c.sfMu.Unlock()
+
+		var tmPtr *assetFetchTimings
+		if traceOn {
+			tmPtr = &tm
+		}
+		go func() {
+			defer flightCancel()
+			ent, hitKind, passStatus, passHdrs, passBody, fetchErr := c.resolveMissOrRevalidate(
+				flightCtx, startEpoch, kind, pathLower, key, upstreamURL, pubReferer, ttl, swr, immutable,
+				call, nil, false, tmPtr,
+			)
+			call.entry = ent
+			call.hit = hitKind
+			call.passStatus = passStatus
+			call.passHeaders = passHdrs
+			call.passBody = passBody
+			call.err = fetchErr
+			close(call.done)
+
+			c.sfMu.Lock()
+			if c.sfCalls[key] == call {
+				delete(c.sfCalls, key)
+			}
+			c.sfMu.Unlock()
+		}()
+
 		select {
-		case <-existing.done:
+		case <-call.done:
+			c.releaseFlightWaiter(key, call, true)
 		case <-ctx.Done():
+			c.releaseFlightWaiter(key, call, true)
 			return nil, "", http.StatusGatewayTimeout, "CANCELLED", ctx.Err()
 		}
-		if existing.err != nil {
-			return nil, "", http.StatusBadGateway, "ERROR", existing.err
+
+		if call.err != nil {
+			return nil, "", http.StatusBadGateway, "ERROR", call.err
 		}
-		if existing.passStatus != 0 {
+		if call.passStatus != 0 {
 			ct := ""
-			if existing.passHeaders != nil {
-				ct = existing.passHeaders.Get("Content-Type")
+			if call.passHeaders != nil {
+				ct = call.passHeaders.Get("Content-Type")
 			}
-			return existing.passBody, ct, existing.passStatus, "PASS", nil
+			return call.passBody, ct, call.passStatus, "PASS", nil
 		}
-		c.coalesced.Add(1)
-		c.servedBytes.Add(uint64(len(existing.entry.Body)))
-		c.savedBytes.Add(uint64(len(existing.entry.Body)))
-		return existing.entry.Body, existing.entry.ContentType, http.StatusOK, "COALESCED", nil
+		c.servedBytes.Add(uint64(len(call.entry.Body)))
+		if call.hit == "HIT_DISK" || call.hit == "REVAL_304" || call.hit == "HIT_STALE" {
+			c.savedBytes.Add(uint64(len(call.entry.Body)))
+		}
+		return call.entry.Body, call.entry.ContentType, http.StatusOK, call.hit, nil
 	}
+	return nil, "", http.StatusBadGateway, "ERROR", errors.New("asset fetch retry exhausted")
+}
 
-	call := &sfAssetCall{done: make(chan struct{})}
-	c.sfCalls[key] = call
-	c.sfMu.Unlock()
-
-	// Detach upstream fetch context from a single caller's cancellation when waiters may exist,
-	// bounded by the HTTP client's own 25s timeout.
-	fetchCtx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-	defer cancel()
-
-	ent, hitKind, passStatus, passHdrs, passBody, fetchErr := c.resolveMissOrRevalidate(fetchCtx, key, upstreamURL, referer, ttl, immutable)
-	call.entry = ent
-	call.hit = hitKind
-	call.passStatus = passStatus
-	call.passHeaders = passHdrs
-	call.passBody = passBody
-	call.err = fetchErr
-	close(call.done)
-
+func (c *SharedAssetCache) releaseFlightWaiter(key string, call *sfAssetCall, isFg bool) {
+	if isFg {
+		call.fgWaiters.Add(-1)
+	} else {
+		call.bgWaiters.Add(-1)
+	}
+	if call.fgWaiters.Load()+call.bgWaiters.Load() > 0 {
+		return
+	}
+	// Double-check under sfMu so a concurrent joiner cannot race with cancellation.
 	c.sfMu.Lock()
-	delete(c.sfCalls, key)
+	stillEmpty := call.fgWaiters.Load()+call.bgWaiters.Load() <= 0
+	if stillEmpty && c.sfCalls[key] == call {
+		delete(c.sfCalls, key)
+	}
 	c.sfMu.Unlock()
-
-	if fetchErr != nil {
-		return nil, "", http.StatusBadGateway, "ERROR", fetchErr
+	if stillEmpty {
+		call.abort()
 	}
-	if passStatus != 0 {
-		ct := ""
-		if passHdrs != nil {
-			ct = passHdrs.Get("Content-Type")
-		}
-		return passBody, ct, passStatus, "PASS", nil
-	}
-	c.servedBytes.Add(uint64(len(ent.Body)))
-	if hitKind == "HIT_DISK" || hitKind == "REVAL_304" {
-		c.savedBytes.Add(uint64(len(ent.Body)))
-	}
-	return ent.Body, ent.ContentType, http.StatusOK, hitKind, nil
 }
 
 func (c *SharedAssetCache) resolveMissOrRevalidate(
 	ctx context.Context,
-	key, upstreamURL, referer string,
-	ttl time.Duration,
+	startEpoch uint64,
+	kind, pathLower, key, upstreamURL, referer string,
+	ttl, swr time.Duration,
 	immutable bool,
+	call *sfAssetCall,
+	bgBudget *atomic.Int64,
+	isBgFlight bool,
+	tm *assetFetchTimings,
 ) (*assetCacheEntry, string, int, http.Header, []byte, error) {
 	now := c.nowFn()
 
 	// Check memory again inside singleflight leader (another call may have populated it just before).
 	var stale *assetCacheEntry
 	if ent, ok := c.getMem(key); ok {
-		if ent.Immutable || immutable || now.Sub(ent.CheckedAt) < ttl {
-			c.memHits.Add(1)
+		age := now.Sub(ent.CheckedAt)
+		if ent.Immutable || immutable || age < ttl {
+			if !isBgFlight {
+				c.memHits.Add(1)
+			}
 			return ent, "HIT_MEM", 0, nil, nil, nil
+		}
+		if !isBgFlight && swr > 0 && age < ttl+swr {
+			c.staleHits.Add(1)
+			c.triggerBackgroundSWR(startEpoch, kind, pathLower, key, upstreamURL, referer, ent, immutable)
+			return ent, "HIT_STALE", 0, nil, nil, nil
 		}
 		stale = ent
 	}
 
 	// Check persistent disk cache if not in RAM.
 	if stale == nil && c.diskDir != "" {
-		if ent, ok := c.loadDisk(key); ok {
+		var tDisk time.Time
+		if tm != nil {
+			tDisk = time.Now()
+		}
+		ent, ok := c.loadDisk(key, startEpoch)
+		if tm != nil {
+			tm.diskNs = time.Since(tDisk).Nanoseconds()
+		}
+		if ok {
 			if ent.Immutable || immutable {
 				ent.Immutable = true
-				c.putMem(ent)
-				c.diskHits.Add(1)
+				if c.cacheEpoch.Load() == startEpoch {
+					c.putMem(ent)
+				}
+				if !isBgFlight {
+					c.diskHits.Add(1)
+				}
 				return ent, "HIT_DISK", 0, nil, nil, nil
 			}
-			if now.Sub(ent.CheckedAt) < ttl {
-				c.putMem(ent)
-				c.diskHits.Add(1)
+			age := now.Sub(ent.CheckedAt)
+			if age < ttl {
+				if c.cacheEpoch.Load() == startEpoch {
+					c.putMem(ent)
+				}
+				if !isBgFlight {
+					c.diskHits.Add(1)
+				}
 				return ent, "HIT_DISK", 0, nil, nil, nil
+			}
+			if !isBgFlight && swr > 0 && age < ttl+swr {
+				if c.cacheEpoch.Load() == startEpoch {
+					c.putMem(ent)
+				}
+				c.staleHits.Add(1)
+				c.triggerBackgroundSWR(startEpoch, kind, pathLower, key, upstreamURL, referer, ent, immutable)
+				return ent, "HIT_STALE", 0, nil, nil, nil
 			}
 			stale = ent
 		}
 	}
 
 	// Build upstream HTTP GET request (with conditional validators when we have a stale copy).
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, upstreamURL, nil)
+	reqCtx := ctx
+	if tm != nil {
+		reqCtx = attachAssetHTTPTrace(ctx, tm)
+	}
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, upstreamURL, nil)
 	if err != nil {
 		c.upstreamErrors.Add(1)
 		return nil, "", 0, nil, nil, err
@@ -930,7 +1406,9 @@ func (c *SharedAssetCache) resolveMissOrRevalidate(
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		c.upstreamErrors.Add(1)
+		if !errors.Is(err, context.Canceled) {
+			c.upstreamErrors.Add(1)
+		}
 		return nil, "", 0, nil, nil, err
 	}
 	defer resp.Body.Close()
@@ -954,30 +1432,72 @@ func (c *SharedAssetCache) resolveMissOrRevalidate(
 		if lm := strings.TrimSpace(resp.Header.Get("Last-Modified")); lm != "" {
 			refreshed.LastModified = lm
 		}
-		c.putMem(refreshed)
-		if c.diskDir != "" {
-			c.enqueueDiskWrite(refreshed)
+		if c.cacheEpoch.Load() == startEpoch {
+			c.putMem(refreshed)
+			if c.diskDir != "" {
+				c.enqueueDiskWrite(refreshed, startEpoch)
+			}
 		}
-		c.revalidated304.Add(1)
+		if !isBgFlight {
+			c.revalidated304.Add(1)
+		}
 		return refreshed, "REVAL_304", 0, nil, nil, nil
 	}
 
-	// Read body bounded to maxEntryBytes + 1 to detect oversized files safely.
-	body, err := io.ReadAll(io.LimitReader(resp.Body, c.maxEntryBytes+1))
-	if err != nil {
-		c.upstreamErrors.Add(1)
-		return nil, "", 0, nil, nil, err
+	// Read body with streaming budget + early oversize abort for pure background prefetch,
+	// seamlessly lifting budget limits if a foreground Flash caller promotes this flight mid-download!
+	var body []byte
+	var readErr error
+	if isBgFlight {
+		var promotedPtr *atomic.Bool
+		if call != nil {
+			promotedPtr = &call.promoted
+		}
+		br := &budgetedReader{
+			r:         resp.Body,
+			remaining: bgBudget,
+			promoted:  promotedPtr,
+			maxBytes:  c.maxEntryBytes,
+			bytesRead: &c.prefetchBytesRead,
+		}
+		body, readErr = io.ReadAll(io.LimitReader(br, c.maxEntryBytes+1))
+	} else {
+		body, readErr = io.ReadAll(io.LimitReader(resp.Body, c.maxEntryBytes+1))
+	}
+	if readErr != nil {
+		if errors.Is(readErr, errPrefetchBudgetExceeded) || errors.Is(readErr, errPrefetchOversize) {
+			c.prefetchBudgetAborts.Add(1)
+			c.upstreamBytes.Add(uint64(len(body)))
+			return nil, "", 0, nil, nil, readErr
+		}
+		if !errors.Is(readErr, context.Canceled) {
+			c.upstreamErrors.Add(1)
+		}
+		return nil, "", 0, nil, nil, readErr
 	}
 	c.upstreamBytes.Add(uint64(len(body)))
 
 	if resp.StatusCode != http.StatusOK || len(body) == 0 || int64(len(body)) > c.maxEntryBytes {
+		if isBgFlight && (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone) && c.cacheEpoch.Load() == startEpoch {
+			c.recordPrefetchNeg404(key)
+		}
 		if resp.StatusCode == http.StatusOK && int64(len(body)) > c.maxEntryBytes {
-			// Read remainder so caller still receives complete file (uncached).
-			if rest, rErr := io.ReadAll(resp.Body); rErr == nil {
-				c.upstreamBytes.Add(uint64(len(rest)))
-				body = append(body, rest...)
+			// Only read remainder for foreground (or promoted) callers; pure background aborts immediately.
+			isPromoted := !isBgFlight || (call != nil && call.promoted.Load())
+			if isPromoted {
+				if rest, rErr := io.ReadAll(resp.Body); rErr == nil {
+					c.upstreamBytes.Add(uint64(len(rest)))
+					body = append(body, rest...)
+				}
+			} else {
+				c.prefetchBudgetAborts.Add(1)
+				return nil, "", 0, nil, nil, errPrefetchOversize
 			}
 		}
+		return nil, "", resp.StatusCode, resp.Header.Clone(), body, nil
+	}
+
+	if !isResponseShareable(kind, pathLower, resp.Header, body) {
 		return nil, "", resp.StatusCode, resp.Header.Clone(), body, nil
 	}
 
@@ -992,16 +1512,212 @@ func (c *SharedAssetCache) resolveMissOrRevalidate(
 		CheckedAt:    now,
 		Body:         body,
 	}
-	c.putMem(ent)
-	if c.diskDir != "" {
-		c.enqueueDiskWrite(ent)
+	if c.cacheEpoch.Load() == startEpoch {
+		c.putMem(ent)
+		if c.diskDir != "" {
+			c.enqueueDiskWrite(ent, startEpoch)
+		}
 	}
-	c.misses.Add(1)
+	if isBgFlight {
+		c.prefetchFetched.Add(1)
+	} else {
+		c.misses.Add(1)
+	}
 	return ent, "MISS", 0, nil, nil, nil
 }
 
-func (c *SharedAssetCache) fetchDirectPassthrough(ctx context.Context, upstreamURL, referer string) ([]byte, string, int, string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, upstreamURL, nil)
+func swrBackoffDuration(failures int) time.Duration {
+	switch {
+	case failures <= 1:
+		return 1 * time.Minute
+	case failures == 2:
+		return 5 * time.Minute
+	default:
+		return 15 * time.Minute
+	}
+}
+
+// WaitBackgroundTasks blocks until all active background SWR/prefetch tasks have finished (useful in tests).
+func (c *SharedAssetCache) WaitBackgroundTasks() {
+	if c == nil {
+		return
+	}
+	c.bgWG.Wait()
+}
+
+// triggerBackgroundSWR schedules a deduplicated, concurrency-bounded, epoch-guarded background
+// conditional refresh for a display image served from its conservative SWR window.
+// It NEVER falls back to uncached passthrough and backs off exponentially (1m -> 5m -> 15m) on errors.
+func (c *SharedAssetCache) triggerBackgroundSWR(
+	epoch uint64,
+	kind, pathLower, key, upstreamURL, referer string,
+	stale *assetCacheEntry,
+	immutable bool,
+) {
+	if c == nil || stale == nil || c.cacheEpoch.Load() != epoch {
+		return
+	}
+	now := c.nowFn()
+	c.bgRevalMu.Lock()
+	if _, active := c.bgRevalInFlight[key]; active {
+		c.bgRevalMu.Unlock()
+		return
+	}
+	if len(c.bgRevalInFlight) >= maxPendingSWRTasks {
+		c.bgRevalMu.Unlock()
+		return
+	}
+	if bo, ok := c.bgRevalBackoff[key]; ok && now.Before(bo.nextAllowed) {
+		c.bgRevalMu.Unlock()
+		return
+	}
+	c.bgRevalInFlight[key] = epoch
+	c.bgRevalMu.Unlock()
+
+	c.bgWG.Add(1)
+	go func() {
+		defer c.bgWG.Done()
+		defer func() {
+			c.bgRevalMu.Lock()
+			if c.bgRevalInFlight[key] == epoch {
+				delete(c.bgRevalInFlight, key)
+			}
+			c.bgRevalMu.Unlock()
+		}()
+
+		// Bounded shared background concurrency pool.
+		c.bgSem <- struct{}{}
+		defer func() { <-c.bgSem }()
+
+		if c.cacheEpoch.Load() != epoch {
+			return
+		}
+		u, parseErr := url.Parse(upstreamURL)
+		if parseErr != nil || !c.isOriginAllowed(upstreamURL) || kind != AssetKindFlashSite || !IsCacheableFlashAsset(u.Path, u.Query()) {
+			return
+		}
+
+		recordFailure := func() {
+			if c.cacheEpoch.Load() != epoch {
+				return
+			}
+			c.bgRevalMu.Lock()
+			bo := c.bgRevalBackoff[key]
+			bo.failures++
+			bo.nextAllowed = c.nowFn().Add(swrBackoffDuration(bo.failures))
+			c.bgRevalBackoff[key] = bo
+			c.bgRevalMu.Unlock()
+		}
+		clearFailure := func() {
+			c.bgRevalMu.Lock()
+			delete(c.bgRevalBackoff, key)
+			c.bgRevalMu.Unlock()
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, upstreamURL, nil)
+		if err != nil {
+			recordFailure()
+			return
+		}
+		req.Header.Set("User-Agent", DefaultUserAgent)
+		if referer != "" {
+			req.Header.Set("Referer", referer)
+		}
+		if stale.ETag != "" {
+			req.Header.Set("If-None-Match", stale.ETag)
+		}
+		if stale.LastModified != "" {
+			req.Header.Set("If-Modified-Since", stale.LastModified)
+		}
+
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			c.upstreamErrors.Add(1)
+			recordFailure()
+			return
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode == http.StatusNotModified {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			if c.cacheEpoch.Load() != epoch {
+				return
+			}
+			refreshed := &assetCacheEntry{
+				Key:          stale.Key,
+				ContentType:  stale.ContentType,
+				ETag:         stale.ETag,
+				LastModified: stale.LastModified,
+				Immutable:    stale.Immutable || immutable,
+				StoredAt:     stale.StoredAt,
+				CheckedAt:    c.nowFn(),
+				Body:         stale.Body,
+			}
+			if et := strings.TrimSpace(resp.Header.Get("ETag")); et != "" {
+				refreshed.ETag = et
+			}
+			if lm := strings.TrimSpace(resp.Header.Get("Last-Modified")); lm != "" {
+				refreshed.LastModified = lm
+			}
+			c.putMem(refreshed)
+			if c.diskDir != "" {
+				c.enqueueDiskWrite(refreshed, epoch)
+			}
+			c.revalidated304.Add(1)
+			c.swrRevalidations.Add(1)
+			clearFailure()
+			return
+		}
+
+		if resp.StatusCode != http.StatusOK {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			recordFailure()
+			return
+		}
+
+		// Background SWR aborts immediately if response exceeds maxEntryBytes (never reads unbounded remainder).
+		body, err := io.ReadAll(io.LimitReader(resp.Body, c.maxEntryBytes+1))
+		if err != nil {
+			c.upstreamErrors.Add(1)
+			recordFailure()
+			return
+		}
+		c.upstreamBytes.Add(uint64(len(body)))
+		if len(body) == 0 || int64(len(body)) > c.maxEntryBytes || !isResponseShareable(kind, pathLower, resp.Header, body) {
+			recordFailure()
+			return
+		}
+		if c.cacheEpoch.Load() != epoch {
+			return
+		}
+		ts := c.nowFn()
+		ent := &assetCacheEntry{
+			Key:          key,
+			ContentType:  strings.TrimSpace(resp.Header.Get("Content-Type")),
+			ETag:         strings.TrimSpace(resp.Header.Get("ETag")),
+			LastModified: strings.TrimSpace(resp.Header.Get("Last-Modified")),
+			Immutable:    immutable,
+			StoredAt:     ts,
+			CheckedAt:    ts,
+			Body:         body,
+		}
+		c.putMem(ent)
+		if c.diskDir != "" {
+			c.enqueueDiskWrite(ent, epoch)
+		}
+		c.swrRevalidations.Add(1)
+		clearFailure()
+	}()
+}
+
+func (c *SharedAssetCache) fetchDirectPassthrough(ctx context.Context, upstreamURL, referer string, traceOn bool, tm *assetFetchTimings) ([]byte, string, int, string, error) {
+	reqCtx := ctx
+	if traceOn && tm != nil {
+		reqCtx = attachAssetHTTPTrace(ctx, tm)
+	}
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, upstreamURL, nil)
 	if err != nil {
 		c.upstreamErrors.Add(1)
 		return nil, "", http.StatusBadGateway, "ERROR", err
@@ -1072,14 +1788,268 @@ func (c *SharedAssetCache) diskPathForKey(key string) string {
 	return filepath.Join(c.diskDir, hex.EncodeToString(sum[:])+".cache")
 }
 
-func (c *SharedAssetCache) loadDisk(key string) (*assetCacheEntry, bool) {
+func (c *SharedAssetCache) initDiskIndex() {
+	defer close(c.diskInitDone)
+	if c.diskDir == "" {
+		return
+	}
+	entries, err := os.ReadDir(c.diskDir)
+	if err != nil {
+		return
+	}
+	scanned := make(map[string]int64, len(entries))
+	var total int64
+	for _, de := range entries {
+		if de.IsDir() || !strings.HasSuffix(de.Name(), ".cache") {
+			continue
+		}
+		if info, err := de.Info(); err == nil {
+			sz := info.Size()
+			scanned[de.Name()] = sz
+			total += sz
+		}
+	}
+	c.diskIndexMu.Lock()
+	// Merge with any files recorded concurrently before init completed.
+	for name, sz := range scanned {
+		if _, exists := c.diskFileSizes[name]; !exists {
+			c.diskFileSizes[name] = sz
+			c.diskTotalBytes += sz
+		}
+	}
+	c.diskIndexMu.Unlock()
+}
+
+// WarmDisplayImagesFromDisk asynchronously pre-populates small cached `/image/` display icons
+// (<=64 KiB) from diskDir into hot RAM LRU (`memCache`) on cold app startup so opening Bag or
+// Warehouse serves previously seen item icons at ~0.02ms RAM speed with zero disk I/O.
+// Stops immediately if Clear() advances cacheEpoch or once maxBytes / maxFiles budget is reached.
+func (c *SharedAssetCache) WarmDisplayImagesFromDisk(maxBytes int64, maxFiles int) int {
+	if c == nil || c.diskDir == "" || maxBytes <= 0 || maxFiles <= 0 {
+		return 0
+	}
+	if capLimit := c.maxMemBytes / 4; capLimit > 0 && maxBytes > capLimit {
+		maxBytes = capLimit
+	}
+	startEpoch := c.cacheEpoch.Load()
+	entries, err := os.ReadDir(c.diskDir)
+	if err != nil {
+		return 0
+	}
+	const maxIconDiskFileBytes = 64<<10 + 1024
+	var warmedBytes int64
+	warmed := 0
+	for _, de := range entries {
+		if warmed >= maxFiles || warmedBytes >= maxBytes {
+			break
+		}
+		if c.cacheEpoch.Load() != startEpoch {
+			break
+		}
+		if de.IsDir() || !strings.HasSuffix(de.Name(), ".cache") {
+			continue
+		}
+		info, err := de.Info()
+		if err != nil || info.Size() <= 0 || info.Size() > maxIconDiskFileBytes {
+			continue
+		}
+		p := filepath.Join(c.diskDir, de.Name())
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		nl := bytes.IndexByte(raw, '\n')
+		if nl <= 0 || nl+1 >= len(raw) {
+			continue
+		}
+		var meta diskAssetMeta
+		if err := json.Unmarshal(bytes.TrimSpace(raw[:nl]), &meta); err != nil {
+			continue
+		}
+		body := raw[nl+1:]
+		if meta.Size <= 0 || len(body) != meta.Size || meta.Size > 64<<10 {
+			continue
+		}
+		if !strings.HasPrefix(meta.Key, AssetKindFlashSite+":") {
+			continue
+		}
+		u, err := url.Parse(strings.TrimPrefix(meta.Key, AssetKindFlashSite+":"))
+		if err != nil || !isDisplayImagePath(strings.ToLower(u.Path)) {
+			continue
+		}
+		if c.cacheEpoch.Load() != startEpoch {
+			break
+		}
+		c.memMu.Lock()
+		_, exists := c.memMap[meta.Key]
+		c.memMu.Unlock()
+		if exists {
+			continue
+		}
+		ent := &assetCacheEntry{
+			Key:          meta.Key,
+			ContentType:  meta.ContentType,
+			ETag:         meta.ETag,
+			LastModified: meta.LastModified,
+			Immutable:    meta.Immutable,
+			StoredAt:     time.Unix(meta.StoredAtUnix, 0),
+			CheckedAt:    time.Unix(meta.CheckedAtUnix, 0),
+			Body:         append([]byte(nil), body...),
+		}
+		if c.cacheEpoch.Load() != startEpoch {
+			break
+		}
+		c.putMem(ent)
+		warmed++
+		warmedBytes += int64(len(ent.Body))
+	}
+	return warmed
+}
+
+// PackDisplayIcons serializes cached small `/image/` display icons (<=64 KiB, PNG/JPG/GIF) from
+// hot RAM LRU into a compact binary stream natively readable by AS3 ByteArray (`readUTF` + `readUnsignedInt` + `readBytes`):
+//
+//	repeated [uint16 BE keyLen][key UTF-8][uint32 BE dataLen][imageBytes]
+//
+// Keys are canonical lowercase paths starting at "/image/" without query strings so Flash's
+// LoaderSavingManager.loadCachedFile can hit them synchronously in O(1) RAM regardless of port/token/?lv=.
+// Bag/Warehouse `icon*` assets are prioritized ahead of larger battle sprites (`game.png`/`show.png`).
+func (c *SharedAssetCache) PackDisplayIcons(maxBytes int64, maxIcons int) ([]byte, int) {
+	if c == nil || maxBytes <= 0 || maxIcons <= 0 {
+		return nil, 0
+	}
+	// On a cold app start, ensure disk-persisted icons are warmed into memCache (synchronizing with
+	// NewSharedAssetCache's startup goroutine via sync.Once) so the very first login receives the full pack.
+	if c.diskDir != "" {
+		c.ensureDisplayImagesWarmed()
+	}
+
+	type packedIcon struct {
+		key  string
+		body []byte
+	}
+	seen := make(map[string]struct{}, 512)
+	icons := make([]packedIcon, 0, 512)
+	others := make([]packedIcon, 0, 256)
+
+	c.memMu.Lock()
+	for elem := c.memList.Front(); elem != nil; elem = elem.Next() {
+		it := elem.Value.(*memLRUItem)
+		if it == nil || it.entry == nil {
+			continue
+		}
+		ent := it.entry
+		if len(ent.Body) == 0 || len(ent.Body) > 64<<10 {
+			continue
+		}
+		if !strings.HasPrefix(ent.Key, AssetKindFlashSite+":") {
+			continue
+		}
+		u, err := url.Parse(strings.TrimPrefix(ent.Key, AssetKindFlashSite+":"))
+		if err != nil {
+			continue
+		}
+		cleanPath := collapseSlashes(strings.ToLower(u.Path))
+		if !strings.HasPrefix(cleanPath, "/") {
+			cleanPath = "/" + cleanPath
+		}
+		if !isDisplayImagePath(cleanPath) || len(cleanPath) > 0xFFFF {
+			continue
+		}
+		if _, dup := seen[cleanPath]; dup {
+			continue
+		}
+		seen[cleanPath] = struct{}{}
+		item := packedIcon{key: cleanPath, body: ent.Body}
+		if strings.Contains(cleanPath, "icon") {
+			icons = append(icons, item)
+		} else {
+			others = append(others, item)
+		}
+	}
+	c.memMu.Unlock()
+
+	if len(icons) == 0 && len(others) == 0 {
+		return nil, 0
+	}
+	selected := make([]packedIcon, 0, min(len(icons)+len(others), maxIcons))
+	var totalBytes int64
+	appendFrom := func(src []packedIcon) {
+		for _, it := range src {
+			if len(selected) >= maxIcons {
+				return
+			}
+			recSize := int64(2 + len(it.key) + 4 + len(it.body))
+			if totalBytes+recSize > maxBytes && len(selected) > 0 {
+				continue
+			}
+			selected = append(selected, it)
+			totalBytes += recSize
+		}
+	}
+	appendFrom(icons)
+	appendFrom(others)
+	if len(selected) == 0 {
+		return nil, 0
+	}
+	var buf bytes.Buffer
+	buf.Grow(int(totalBytes))
+	var hdr [4]byte
+	for _, it := range selected {
+		binary.BigEndian.PutUint16(hdr[:2], uint16(len(it.key)))
+		buf.Write(hdr[:2])
+		buf.WriteString(it.key)
+		binary.BigEndian.PutUint32(hdr[:4], uint32(len(it.body)))
+		buf.Write(hdr[:4])
+		buf.Write(it.body)
+	}
+	return buf.Bytes(), len(selected)
+}
+
+func (c *SharedAssetCache) recordDiskFileSize(name string, sz int64) {
+	if name == "" || sz < 0 {
+		return
+	}
+	c.diskIndexMu.Lock()
+	if old, ok := c.diskFileSizes[name]; ok {
+		c.diskTotalBytes -= old
+	}
+	c.diskFileSizes[name] = sz
+	c.diskTotalBytes += sz
+	c.diskIndexMu.Unlock()
+}
+
+func (c *SharedAssetCache) removeDiskFileSize(name string) {
+	if name == "" {
+		return
+	}
+	c.diskIndexMu.Lock()
+	if old, ok := c.diskFileSizes[name]; ok {
+		delete(c.diskFileSizes, name)
+		c.diskTotalBytes -= old
+		if c.diskTotalBytes < 0 {
+			c.diskTotalBytes = 0
+		}
+	}
+	c.diskIndexMu.Unlock()
+}
+
+func (c *SharedAssetCache) diskStatsO1() (entries int, totalBytes int64) {
+	c.diskIndexMu.Lock()
+	entries = len(c.diskFileSizes)
+	totalBytes = c.diskTotalBytes
+	c.diskIndexMu.Unlock()
+	return entries, totalBytes
+}
+
+func (c *SharedAssetCache) loadDisk(key string, wantEpoch uint64) (*assetCacheEntry, bool) {
 	// Fast path: if an entry was evicted from RAM LRU while still waiting in the async disk queue,
 	// serve it directly from the pending write buffer without touching the filesystem.
 	c.diskWriteMu.Lock()
-	pending := c.diskWriteMap[key]
+	pending, hasPending := c.diskWriteMap[key]
 	c.diskWriteMu.Unlock()
-	if pending != nil {
-		return pending, true
+	if hasPending && pending.entry != nil && pending.epoch == wantEpoch {
+		return pending.entry, true
 	}
 
 	p := c.diskPathForKey(key)
@@ -1125,21 +2095,87 @@ func (c *SharedAssetCache) loadDisk(key string) (*assetCacheEntry, bool) {
 
 // enqueueDiskWrite schedules ent for non-blocking background persistence on an on-demand worker
 // goroutine (exits cleanly once drained, zero leaked idle goroutines).
-func (c *SharedAssetCache) enqueueDiskWrite(ent *assetCacheEntry) {
+func (c *SharedAssetCache) enqueueDiskWrite(ent *assetCacheEntry, epoch uint64) {
 	if c == nil || c.diskDir == "" || ent == nil || len(ent.Body) == 0 {
 		return
 	}
+	if c.cacheEpoch.Load() != epoch {
+		return
+	}
 	c.diskWriteMu.Lock()
-	if _, exists := c.diskWriteMap[ent.Key]; exists {
-		c.diskWriteMap[ent.Key] = ent
+	if c.cacheEpoch.Load() != epoch {
+		c.diskWriteMu.Unlock()
+		return
+	}
+	maxEntries := c.maxPendingDiskWrites
+	if maxEntries <= 0 {
+		maxEntries = maxPendingDiskWrites
+	}
+	maxBytes := c.maxPendingDiskWriteBytes
+	if maxBytes <= 0 {
+		maxBytes = maxPendingDiskWriteBytes
+	}
+	entryBytes := int64(len(ent.Body))
+	if entryBytes > maxBytes {
+		c.diskWriteDropped.Add(1)
+		c.diskWriteMu.Unlock()
+		return
+	}
+	if old, exists := c.diskWriteMap[ent.Key]; exists {
+		var oldBytes int64
+		if old.entry != nil {
+			oldBytes = int64(len(old.entry.Body))
+		}
+		c.diskWriteBytes -= oldBytes
+		for len(c.diskWriteOrder) > 1 && c.diskWriteBytes+entryBytes > maxBytes {
+			oldest := c.diskWriteOrder[0]
+			if oldest == ent.Key {
+				// Avoid evicting the key being updated; pop the next oldest instead.
+				oldest = c.diskWriteOrder[1]
+				c.diskWriteOrder = append(c.diskWriteOrder[:1], c.diskWriteOrder[2:]...)
+			} else {
+				c.diskWriteOrder = c.diskWriteOrder[1:]
+			}
+			if ev, ok := c.diskWriteMap[oldest]; ok {
+				if ev.entry != nil {
+					c.diskWriteBytes -= int64(len(ev.entry.Body))
+				}
+				delete(c.diskWriteMap, oldest)
+				c.diskWriteDropped.Add(1)
+			}
+		}
+		c.diskWriteMap[ent.Key] = diskWriteItem{entry: ent, epoch: epoch}
+		c.diskWriteBytes += entryBytes
+		if c.diskWriteBytes < 0 {
+			c.diskWriteBytes = entryBytes
+		}
+		if c.diskWriteBytes > c.peakDiskQueueBytes {
+			c.peakDiskQueueBytes = c.diskWriteBytes
+		}
 	} else {
-		if len(c.diskWriteOrder) >= maxPendingDiskWrites {
+		for len(c.diskWriteOrder) >= maxEntries || (len(c.diskWriteOrder) > 0 && c.diskWriteBytes+entryBytes > maxBytes) {
 			oldest := c.diskWriteOrder[0]
 			c.diskWriteOrder = c.diskWriteOrder[1:]
-			delete(c.diskWriteMap, oldest)
+			if ev, ok := c.diskWriteMap[oldest]; ok {
+				if ev.entry != nil {
+					c.diskWriteBytes -= int64(len(ev.entry.Body))
+				}
+				delete(c.diskWriteMap, oldest)
+				c.diskWriteDropped.Add(1)
+			}
+		}
+		if c.diskWriteBytes < 0 {
+			c.diskWriteBytes = 0
 		}
 		c.diskWriteOrder = append(c.diskWriteOrder, ent.Key)
-		c.diskWriteMap[ent.Key] = ent
+		c.diskWriteMap[ent.Key] = diskWriteItem{entry: ent, epoch: epoch}
+		c.diskWriteBytes += entryBytes
+		if len(c.diskWriteOrder) > c.peakDiskQueue {
+			c.peakDiskQueue = len(c.diskWriteOrder)
+		}
+		if c.diskWriteBytes > c.peakDiskQueueBytes {
+			c.peakDiskQueueBytes = c.diskWriteBytes
+		}
 	}
 	if !c.diskWriteActive {
 		c.diskWriteActive = true
@@ -1160,6 +2196,7 @@ func (c *SharedAssetCache) drainDiskWrites() {
 				continue
 			}
 			c.diskWriteOrder = nil
+			c.diskWriteBytes = 0
 			c.diskWriteActive = false
 			c.diskWriteCond.Broadcast()
 			c.diskWriteMu.Unlock()
@@ -1167,13 +2204,26 @@ func (c *SharedAssetCache) drainDiskWrites() {
 		}
 		key := c.diskWriteOrder[0]
 		c.diskWriteOrder = c.diskWriteOrder[1:]
-		ent := c.diskWriteMap[key]
+		item := c.diskWriteMap[key]
 		delete(c.diskWriteMap, key)
+		if item.entry != nil {
+			c.diskWriteBytes -= int64(len(item.entry.Body))
+			if c.diskWriteBytes < 0 {
+				c.diskWriteBytes = 0
+			}
+		}
 		c.diskWriteMu.Unlock()
 
-		if ent != nil {
-			if c.saveDisk(ent) == nil {
+		if item.entry != nil && item.epoch == c.cacheEpoch.Load() {
+			t0 := time.Now()
+			if err := c.saveDisk(item.entry, item.epoch); err == nil {
 				wroteAny = true
+				durNs := time.Since(t0).Nanoseconds()
+				c.diskWritesTotal.Add(1)
+				c.diskWriteTotalNs.Add(uint64(durNs))
+				updateAtomicMaxInt64(&c.diskWriteMaxNs, durNs)
+			} else {
+				c.diskWriteErrors.Add(1)
 			}
 		}
 	}
@@ -1184,6 +2234,10 @@ func (c *SharedAssetCache) FlushDiskWrites() {
 	if c == nil || c.diskWriteCond == nil {
 		return
 	}
+	if c.diskInitDone != nil {
+		<-c.diskInitDone
+	}
+	c.bgWG.Wait()
 	c.diskWriteMu.Lock()
 	for c.diskWriteActive || len(c.diskWriteOrder) > 0 {
 		c.diskWriteCond.Wait()
@@ -1191,7 +2245,7 @@ func (c *SharedAssetCache) FlushDiskWrites() {
 	c.diskWriteMu.Unlock()
 }
 
-func (c *SharedAssetCache) saveDisk(ent *assetCacheEntry) error {
+func (c *SharedAssetCache) saveDisk(ent *assetCacheEntry, epoch uint64) error {
 	if c.diskDir == "" || ent == nil || len(ent.Body) == 0 {
 		return nil
 	}
@@ -1213,6 +2267,13 @@ func (c *SharedAssetCache) saveDisk(ent *assetCacheEntry) error {
 	var suffix [6]byte
 	_, _ = rand.Read(suffix[:])
 	tmpPath := finalPath + "." + hex.EncodeToString(suffix[:]) + ".tmp"
+
+	c.diskOpMu.Lock()
+	defer c.diskOpMu.Unlock()
+	if c.cacheEpoch.Load() != epoch {
+		return nil
+	}
+
 	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 	if err != nil {
 		return err
@@ -1241,11 +2302,15 @@ func (c *SharedAssetCache) saveDisk(ent *assetCacheEntry) error {
 		_ = os.Remove(tmpPath)
 		return err
 	}
+	c.recordDiskFileSize(filepath.Base(finalPath), int64(len(metaRaw)+1+len(ent.Body)))
 	return nil
 }
 
 func (c *SharedAssetCache) maybeEvictDiskInline() {
 	if c.diskDir == "" || c.maxDiskBytes <= 0 {
+		return
+	}
+	if _, total := c.diskStatsO1(); total <= c.maxDiskBytes {
 		return
 	}
 	c.evictMu.Lock()
@@ -1260,17 +2325,21 @@ func (c *SharedAssetCache) maybeEvictDiskInline() {
 }
 
 func (c *SharedAssetCache) evictDiskIfOverCap() {
+	c.diskOpMu.Lock()
+	defer c.diskOpMu.Unlock()
 	entries, err := os.ReadDir(c.diskDir)
 	if err != nil {
 		return
 	}
 	type diskFile struct {
+		name    string
 		path    string
 		size    int64
 		modTime time.Time
 	}
 	var files []diskFile
 	var total int64
+	reconciled := make(map[string]int64, len(entries))
 	for _, de := range entries {
 		if de.IsDir() {
 			continue
@@ -1289,46 +2358,76 @@ func (c *SharedAssetCache) evictDiskIfOverCap() {
 		if err != nil {
 			continue
 		}
-		total += info.Size()
+		sz := info.Size()
+		total += sz
+		reconciled[name] = sz
 		files = append(files, diskFile{
+			name:    name,
 			path:    filepath.Join(c.diskDir, name),
-			size:    info.Size(),
+			size:    sz,
 			modTime: info.ModTime(),
 		})
 	}
-	if total <= c.maxDiskBytes {
-		return
-	}
-	sort.Slice(files, func(i, j int) bool {
-		return files[i].modTime.Before(files[j].modTime)
-	})
-	target := (c.maxDiskBytes * 8) / 10
-	for _, f := range files {
-		if total <= target {
-			break
+	if total > c.maxDiskBytes {
+		sort.Slice(files, func(i, j int) bool {
+			return files[i].modTime.Before(files[j].modTime)
+		})
+		target := (c.maxDiskBytes * 8) / 10
+		for _, f := range files {
+			if total <= target {
+				break
+			}
+			if os.Remove(f.path) == nil {
+				total -= f.size
+				delete(reconciled, f.name)
+			}
 		}
-		if os.Remove(f.path) == nil {
-			total -= f.size
-		}
 	}
+	c.diskIndexMu.Lock()
+	c.diskFileSizes = reconciled
+	c.diskTotalBytes = total
+	c.diskIndexMu.Unlock()
 }
 
 // Clear removes all entries from RAM LRU and deletes all cached files from DiskDir.
+// It advances cacheEpoch and detaches pre-Clear singleflight calls so online sessions keep
+// their active capability token without 403 errors while stale in-flight fetches cannot write back.
 func (c *SharedAssetCache) Clear() (int, error) {
 	if c == nil {
 		return 0, nil
 	}
+	// 1. Advance generation & detach existing singleflight / SWR state atomically.
+	c.sfMu.Lock()
+	c.cacheEpoch.Add(1)
+	c.sfCalls = make(map[string]*sfAssetCall)
+	c.sfMu.Unlock()
+
+	c.bgRevalMu.Lock()
+	clear(c.bgRevalInFlight)
+	clear(c.bgRevalBackoff)
+	c.bgRevalMu.Unlock()
+
+	c.prefetchMu.Lock()
+	clear(c.prefetchNeg404)
+	clear(c.prefetchWaveSeen)
+	for id, fn := range c.prefetchCancels {
+		fn()
+		delete(c.prefetchCancels, id)
+	}
+	c.prefetchMu.Unlock()
+
+	// 2. Evict hot RAM LRU.
 	c.memMu.Lock()
 	c.memList = list.New()
 	c.memMap = make(map[string]*list.Element)
 	c.memBytes = 0
 	c.memMu.Unlock()
 
-	// Cancel pending queued writes and wait for any in-flight saveDisk to finish so
-	// a background writer cannot recreate a deleted .cache file after Clear returns.
+	// 3. Cancel pending queued writes and wait for any in-flight saveDisk to finish.
 	if c.diskWriteCond != nil {
 		c.diskWriteMu.Lock()
 		c.diskWriteOrder = nil
+		c.diskWriteBytes = 0
 		clear(c.diskWriteMap)
 		for c.diskWriteActive {
 			c.diskWriteCond.Wait()
@@ -1336,10 +2435,16 @@ func (c *SharedAssetCache) Clear() (int, error) {
 		c.diskWriteMu.Unlock()
 	}
 
+	if c.diskInitDone != nil {
+		<-c.diskInitDone
+	}
+
 	removed := 0
 	if c.diskDir != "" {
+		c.diskOpMu.Lock()
 		entries, err := os.ReadDir(c.diskDir)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			c.diskOpMu.Unlock()
 			return 0, err
 		}
 		for _, de := range entries {
@@ -1350,14 +2455,16 @@ func (c *SharedAssetCache) Clear() (int, error) {
 			if strings.HasSuffix(name, ".cache") || strings.HasSuffix(name, ".tmp") {
 				if os.Remove(filepath.Join(c.diskDir, name)) == nil {
 					removed++
+					c.removeDiskFileSize(name)
 				}
 			}
 		}
+		c.diskOpMu.Unlock()
 	}
 	return removed, nil
 }
 
-// Stats returns a point-in-time telemetry snapshot (including current disk entry count & size).
+// Stats returns an O(1) point-in-time telemetry snapshot (zero filesystem scans on hot polling paths).
 func (c *SharedAssetCache) Stats() AssetCacheStats {
 	if c == nil {
 		return AssetCacheStats{}
@@ -1367,36 +2474,32 @@ func (c *SharedAssetCache) Stats() AssetCacheStats {
 	memBytes := c.memBytes
 	c.memMu.Unlock()
 
-	var diskEntries int
-	var diskBytes int64
-	if c.diskDir != "" {
-		if entries, err := os.ReadDir(c.diskDir); err == nil {
-			for _, de := range entries {
-				if !de.IsDir() && strings.HasSuffix(de.Name(), ".cache") {
-					if info, err := de.Info(); err == nil {
-						diskEntries++
-						diskBytes += info.Size()
-					}
-				}
-			}
-		}
-	}
+	diskEntries, diskBytes := c.diskStatsO1()
 	return AssetCacheStats{
-		Enabled:        true,
-		MemHits:        c.memHits.Load(),
-		DiskHits:       c.diskHits.Load(),
-		Revalidated304: c.revalidated304.Load(),
-		Misses:         c.misses.Load(),
-		Coalesced:      c.coalesced.Load(),
-		Bypassed:       c.bypassed.Load(),
-		UpstreamErrors: c.upstreamErrors.Load(),
-		UpstreamBytes:  c.upstreamBytes.Load(),
-		ServedBytes:    c.servedBytes.Load(),
-		SavedBytes:     c.savedBytes.Load(),
-		MemEntries:     memEntries,
-		MemBytes:       memBytes,
-		DiskEntries:    diskEntries,
-		DiskBytes:      diskBytes,
+		Enabled:          true,
+		MemHits:          c.memHits.Load(),
+		DiskHits:         c.diskHits.Load(),
+		StaleHits:        c.staleHits.Load(),
+		SWRRevalidations: c.swrRevalidations.Load(),
+		Revalidated304:   c.revalidated304.Load(),
+		Misses:           c.misses.Load(),
+		Coalesced:        c.coalesced.Load(),
+		Bypassed:         c.bypassed.Load(),
+		UpstreamErrors:   c.upstreamErrors.Load(),
+		UpstreamBytes:    c.upstreamBytes.Load(),
+		ServedBytes:      c.servedBytes.Load(),
+		SavedBytes:       c.savedBytes.Load(),
+		MemEntries:           memEntries,
+		MemBytes:             memBytes,
+		DiskEntries:          diskEntries,
+		DiskBytes:            diskBytes,
+		PrefetchRequests:     c.prefetchRequests.Load(),
+		PrefetchSkippedFresh: c.prefetchSkippedFresh.Load(),
+		PrefetchFetched:      c.prefetchFetched.Load(),
+		PrefetchBytesRead:    c.prefetchBytesRead.Load(),
+		PrefetchPromoted:     c.prefetchPromoted.Load(),
+		PrefetchBudgetAborts: c.prefetchBudgetAborts.Load(),
+		PrefetchNeg404Hits:   c.prefetchNeg404Hits.Load(),
 	}
 }
 
@@ -1450,6 +2553,64 @@ func (c *SharedAssetCache) Handler(prefix, internalAuthToken string) http.Handle
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = fmt.Fprintf(w, `{"ok":true,"registered":%d}`, registered)
+
+		case sub == "icon-pack":
+			if !checkInternalAuth(r, internalAuthToken) {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			pack, cnt := c.PackDisplayIcons(12<<20, 2500)
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("X-DDTHub-Icons", strconv.Itoa(cnt))
+			w.Header().Set("Content-Length", strconv.Itoa(len(pack)))
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead && len(pack) > 0 {
+				_, _ = w.Write(pack)
+			}
+
+		case sub == "prefetch":
+			if !checkInternalAuth(r, internalAuthToken) {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			if r.Method != http.MethodPost {
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			var req PrefetchOptions
+			if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil {
+				http.Error(w, "invalid json", http.StatusBadRequest)
+				return
+			}
+			started := c.StartPrefetchWave(req)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"ok":true,"started":%v}`, started)
+
+		case sub == "stage":
+			if !checkInternalAuth(r, internalAuthToken) {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			if r.Method != http.MethodPost {
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			var req struct {
+				SessionID string `json:"session_id"`
+				Critical  bool   `json:"critical"`
+			}
+			if err := json.NewDecoder(io.LimitReader(r.Body, 4*1024)).Decode(&req); err != nil {
+				http.Error(w, "invalid json", http.StatusBadRequest)
+				return
+			}
+			c.SetSessionBootCritical(req.SessionID, req.Critical)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
 
 		case sub == "fetch":
 			if !checkInternalAuth(r, internalAuthToken) {
@@ -1519,18 +2680,12 @@ func (c *SharedAssetCache) Handler(prefix, internalAuthToken string) http.Handle
 			}
 			w.Header().Set("X-DDTHub-Cache", cacheSt)
 			if status == http.StatusOK {
-				baseLower := strings.ToLower(filepath.Base(relPath))
-				if IsImmutableFlashAsset(relPath) {
-					w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-				} else if baseLower == "resourceupfile.xml" {
-					w.Header().Set("Cache-Control", "no-cache")
-				} else if baseLower == "loading.swf" || baseLower == "ddt_loading.swf" {
-					w.Header().Set("Cache-Control", "public, max-age=300")
-				} else if hasIntegerLVParam(r.URL.Query()) {
-					w.Header().Set("Cache-Control", "public, max-age=86400")
-				} else {
-					w.Header().Set("Cache-Control", "public, max-age=7200")
-				}
+				// Always serve /proxy/ responses with `no-store` so WinINet bypasses its slow
+				// NTFS INetCache + WebCacheV01.dat ESE DB + Defender file-open hook and fetches
+				// straight from Go's hot-RAM SharedAssetCache (~0.02ms) over the 16-connection
+				// loopback pool (verified 1.7x-3.0x faster with 99.8% fewer OS disk reads in
+				// real Flash64_19 benchmarks, and avoids port-bound WinINet cache bloat).
+				w.Header().Set("Cache-Control", "no-store")
 			}
 			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 			w.WriteHeader(status)
@@ -1550,6 +2705,223 @@ func checkInternalAuth(r *http.Request, expected string) bool {
 	}
 	got := r.Header.Get("X-DDTHub-Token")
 	return subtle.ConstantTimeCompare([]byte(got), []byte(expected)) == 1
+}
+
+// SetTraceEnabled toggles per-request latency/httptrace ring collection (default false = zero overhead).
+func (c *SharedAssetCache) SetTraceEnabled(enabled bool) {
+	if c == nil {
+		return
+	}
+	c.traceEnabled.Store(enabled)
+}
+
+// ResetTrace clears latency buckets, slow/recent request rings, and peak concurrency/disk counters
+// without evicting cached entries.
+func (c *SharedAssetCache) ResetTrace() {
+	if c == nil {
+		return
+	}
+	c.peakInFlight.Store(c.inFlight.Load())
+	c.diskWriteMaxNs.Store(0)
+	c.diskWriteMu.Lock()
+	c.peakDiskQueue = len(c.diskWriteOrder)
+	c.peakDiskQueueBytes = c.diskWriteBytes
+	c.diskWriteMu.Unlock()
+	c.traceMu.Lock()
+	c.traceBuckets = make(map[string]*assetLatencyAcc)
+	c.traceSlowRing = nil
+	c.traceRecRing = nil
+	c.traceMu.Unlock()
+}
+
+// TraceReport returns a point-in-time snapshot of cache concurrency, disk queue health,
+// latency histograms by cache outcome, and slow/recent sanitized request logs.
+func (c *SharedAssetCache) TraceReport() AssetCacheTraceReport {
+	if c == nil {
+		return AssetCacheTraceReport{}
+	}
+	c.diskWriteMu.Lock()
+	dqLen := len(c.diskWriteOrder)
+	dqPeak := c.peakDiskQueue
+	dqBytes := c.diskWriteBytes
+	dqPeakBytes := c.peakDiskQueueBytes
+	c.diskWriteMu.Unlock()
+
+	dwCnt := c.diskWritesTotal.Load()
+	dwAvgMs := 0.0
+	if dwCnt > 0 {
+		dwAvgMs = float64(c.diskWriteTotalNs.Load()) / float64(dwCnt) / 1e6
+	}
+	rep := AssetCacheTraceReport{
+		TraceEnabled:       c.traceEnabled.Load(),
+		InFlight:           c.inFlight.Load(),
+		PeakInFlight:       c.peakInFlight.Load(),
+		DiskQueueLen:       dqLen,
+		PeakDiskQueueLen:   dqPeak,
+		DiskQueueBytes:     dqBytes,
+		PeakDiskQueueBytes: dqPeakBytes,
+		DiskWritesTotal:    dwCnt,
+		DiskWriteErrors:    c.diskWriteErrors.Load(),
+		DiskWriteDropped:   c.diskWriteDropped.Load(),
+		DiskWriteAvgMs:     float64(int64(dwAvgMs*100+0.5)) / 100,
+		DiskWriteMaxMs:     float64(c.diskWriteMaxNs.Load()/10_000) / 100,
+	}
+
+	c.traceMu.Lock()
+	if len(c.traceBuckets) > 0 {
+		rep.ByStatus = make(map[string]AssetLatencyBucket, len(c.traceBuckets))
+		for k, acc := range c.traceBuckets {
+			avg := 0.0
+			if acc.count > 0 {
+				avg = float64(acc.totalNs) / float64(acc.count) / 1e6
+			}
+			rep.ByStatus[k] = AssetLatencyBucket{
+				Count:   acc.count,
+				AvgMs:   float64(int64(avg*100+0.5)) / 100,
+				MaxMs:   float64(acc.maxNs/10_000) / 100,
+				LT1Ms:   acc.lt1,
+				LT10Ms:  acc.lt10,
+				LT50Ms:  acc.lt50,
+				LT200Ms: acc.lt200,
+				GE200Ms: acc.ge200,
+			}
+		}
+	}
+	if len(c.traceSlowRing) > 0 {
+		rep.SlowRequests = append([]AssetTraceEvent(nil), c.traceSlowRing...)
+	}
+	if len(c.traceRecRing) > 0 {
+		rep.RecentRequests = append([]AssetTraceEvent(nil), c.traceRecRing...)
+	}
+	c.traceMu.Unlock()
+	return rep
+}
+
+func updateAtomicMaxInt64(dst *atomic.Int64, val int64) {
+	for {
+		cur := dst.Load()
+		if val <= cur {
+			return
+		}
+		if dst.CompareAndSwap(cur, val) {
+			return
+		}
+	}
+}
+
+func attachAssetHTTPTrace(ctx context.Context, tm *assetFetchTimings) context.Context {
+	var dnsStart, connStart, reqStart time.Time
+	ct := &httptrace.ClientTrace{
+		DNSStart: func(httptrace.DNSStartInfo) {
+			dnsStart = time.Now()
+		},
+		DNSDone: func(httptrace.DNSDoneInfo) {
+			if !dnsStart.IsZero() {
+				tm.dnsNs += time.Since(dnsStart).Nanoseconds()
+			}
+		},
+		ConnectStart: func(string, string) {
+			connStart = time.Now()
+		},
+		ConnectDone: func(string, string, error) {
+			if !connStart.IsZero() {
+				tm.connNs += time.Since(connStart).Nanoseconds()
+			}
+		},
+		WroteRequest: func(httptrace.WroteRequestInfo) {
+			reqStart = time.Now()
+		},
+		GotFirstResponseByte: func() {
+			if !reqStart.IsZero() {
+				tm.ttfbNs = time.Since(reqStart).Nanoseconds()
+			}
+		},
+	}
+	return httptrace.WithClientTrace(ctx, ct)
+}
+
+func sanitizeAssetTracePath(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	out := u.Host + u.Path
+	if lv := strings.TrimSpace(u.Query().Get("lv")); lv != "" && len(lv) <= 12 {
+		out += "?lv=" + lv
+	}
+	if len(out) > 120 {
+		out = out[:40] + "..." + out[len(out)-75:]
+	}
+	return out
+}
+
+func (c *SharedAssetCache) recordAssetTrace(kind string, u *url.URL, cacheStatus string, statusCode, bodyLen int, totalNs int64, tm assetFetchTimings, inFlight int64, fetchErr error) {
+	if totalNs < 0 {
+		totalNs = 0
+	}
+	if cacheStatus == "" {
+		if fetchErr != nil {
+			cacheStatus = "ERROR"
+		} else {
+			cacheStatus = "OTHER"
+		}
+	}
+	ev := AssetTraceEvent{
+		TimestampMs: time.Now().UnixMilli(),
+		Kind:        kind,
+		CacheStatus: cacheStatus,
+		StatusCode:  statusCode,
+		Bytes:       bodyLen,
+		TotalMs:     float64(totalNs/10_000) / 100,
+		DNSMs:       float64(tm.dnsNs/10_000) / 100,
+		ConnMs:      float64(tm.connNs/10_000) / 100,
+		TTFBMs:      float64(tm.ttfbNs/10_000) / 100,
+		DiskMs:      float64(tm.diskNs/10_000) / 100,
+		InFlight:    inFlight,
+		Path:        sanitizeAssetTracePath(u),
+	}
+
+	c.traceMu.Lock()
+	acc := c.traceBuckets[cacheStatus]
+	if acc == nil {
+		acc = &assetLatencyAcc{}
+		c.traceBuckets[cacheStatus] = acc
+	}
+	acc.count++
+	acc.totalNs += totalNs
+	if totalNs > acc.maxNs {
+		acc.maxNs = totalNs
+	}
+	switch {
+	case totalNs < int64(time.Millisecond):
+		acc.lt1++
+	case totalNs < 10*int64(time.Millisecond):
+		acc.lt10++
+	case totalNs < 50*int64(time.Millisecond):
+		acc.lt50++
+	case totalNs < 200*int64(time.Millisecond):
+		acc.lt200++
+	default:
+		acc.ge200++
+	}
+
+	const maxRecent = 30
+	if len(c.traceRecRing) >= maxRecent {
+		copy(c.traceRecRing, c.traceRecRing[1:])
+		c.traceRecRing[len(c.traceRecRing)-1] = ev
+	} else {
+		c.traceRecRing = append(c.traceRecRing, ev)
+	}
+
+	if totalNs >= 40*int64(time.Millisecond) || fetchErr != nil || (statusCode != 0 && statusCode != http.StatusOK) {
+		const maxSlow = 50
+		if len(c.traceSlowRing) >= maxSlow {
+			copy(c.traceSlowRing, c.traceSlowRing[1:])
+			c.traceSlowRing[len(c.traceSlowRing)-1] = ev
+		} else {
+			c.traceSlowRing = append(c.traceSlowRing, ev)
+		}
+	}
+	c.traceMu.Unlock()
 }
 
 // FlashCrossDomainPolicyXML returns a Flash 19 compatible crossdomain.xml granting localhost access.

@@ -8,7 +8,7 @@ import TangoImportPanel from './components/TangoImportPanel.vue'
 import ChannelImportPanel from './components/ChannelImportPanel.vue'
 import { api } from './api'
 import { edition } from './edition'
-import { syncAppTheme } from './theme/engine'
+import { isLaunchpadLayout, syncAppTheme } from './theme/engine'
 import type {
   AccountOnlineStatusResult,
   AccountView,
@@ -291,7 +291,7 @@ const stateStream = useStateStream({
   onState: applyIncomingState,
   onInitialState: (s) => {
     localPaneHeight.value = s.preferences.active_pane_height || 164
-    const initLaunchpad = s.sessions.length === 0 && (s.preferences.home_layout || 'launchpad') !== 'sidebar'
+    const initLaunchpad = isLaunchpadLayout(s)
     const viewName =
       initLaunchpad
         ? 'launchpad'
@@ -538,7 +538,7 @@ const hasAnyVisibleSidebarFooterTool = computed(() =>
 )
 const isLaunchpad = computed(() => {
   if (!state.value) return rootWidth.value > 450
-  return state.value.sessions.length === 0 && (state.value.preferences.home_layout || 'launchpad') !== 'sidebar'
+  return isLaunchpadLayout(state.value)
 })
 const isCollapsed = computed(() => {
   if (!state.value || isLaunchpad.value) return false

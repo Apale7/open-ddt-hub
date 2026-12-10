@@ -81,10 +81,11 @@ type managedSession struct {
 	view         SessionView
 	roleID       string
 	manualMuted  bool // preserved per-session mute preference when GlobalMute overrides audio
-	speedEnabled bool
-	speedTarget  float64
-	movieHost    string
-	room         protocol.RoomState
+	speedEnabled     bool
+	speedTarget      float64
+	movieHost        string
+	movieProxyPrefix string
+	room             protocol.RoomState
 	unreadChats  []protocol.ChatMessage
 	perf         *worker.WorkerPerfSnapshot
 	shm          *worker.FrameChannel
@@ -216,12 +217,49 @@ type ShellHooks interface {
 	OpenRechargeWindow(req RechargeWindowRequest)
 }
 
+var procShowWindowAsyncShell = modUser32.NewProc("ShowWindowAsync")
+
 func wakeWorkerHost(ch *worker.FrameChannel) {
 	if ch == nil {
 		return
 	}
 	if hostHWND := ch.FlashHostHWND(); hostHWND != 0 {
 		procPostMessageW.Call(hostHWND, flashhost.WmHostSyncLayout, 0, 0)
+	}
+}
+
+func hideWorkerHostAsync(ch *worker.FrameChannel) {
+	if ch == nil {
+		return
+	}
+	if hostHWND := ch.FlashHostHWND(); hostHWND != 0 {
+		procShowWindowAsyncShell.Call(hostHWND, swHide)
+	}
+}
+
+// BeginShutdown asynchronously hides all visible Flash worker windows and the tucked live-canvas
+// window and broadcasts shutdown to every worker in parallel. Safe to call directly on mainHWND's
+// WM_CLOSE UI thread so the main window, Flash stages, and live canvas vanish together in 1 frame.
+func (m *Manager) BeginShutdown() {
+	if m == nil {
+		return
+	}
+	m.mu.RLock()
+	list := append([]*managedSession(nil), m.sessions...)
+	m.mu.RUnlock()
+
+	for _, ms := range list {
+		if ms != nil && ms.shm != nil {
+			ms.shm.SetHoldVisible(false)
+			ms.shm.RequestShutdown()
+			hideWorkerHostAsync(ms.shm)
+			wakeWorkerHost(ms.shm)
+		}
+	}
+	if m.liveCanvas != nil {
+		if ch := m.liveCanvas.Channel(); ch != nil {
+			ch.RequestShutdown()
+		}
 	}
 }
 
@@ -257,6 +295,15 @@ type Manager struct {
 
 	broadcastMu sync.Mutex
 	stateRev    atomic.Uint64
+	shellPerf   shellPerfTracker
+
+	sseStaticMu         sync.Mutex
+	sseStaticCatalogRev uint64
+	sseStaticSrvCount   int
+	sseStaticChCount    int
+	sseServersJSON      json.RawMessage
+	sseChannelsJSON     json.RawMessage
+	solGCWG             sync.WaitGroup
 
 	subMu       sync.RWMutex
 	subscribers map[chan *StateBroadcast]struct{}
@@ -286,9 +333,23 @@ func NewManager(store *account.Store) (*Manager, error) {
 		subscribers:       make(map[chan *StateBroadcast]struct{}),
 	}
 	m.stateRev.Store(1)
+	m.shellPerf.InitBaseline()
 	m.liveCanvas = newLiveCanvasHost(m.BroadcastState)
 	if strings.TrimSpace(os.Getenv("DDTHUB_DISABLE_ASSET_CACHE")) != "1" {
-		m.assetCache = protocol.NewSharedAssetCache(filepath.Join(filepath.Dir(store.Path()), "cache", "game_assets"))
+		cacheRoot := filepath.Join(filepath.Dir(store.Path()), "cache")
+		m.assetCache = protocol.NewSharedAssetCache(filepath.Join(cacheRoot, "game_assets"))
+		m.assetCache.SetTraceEnabled(store.Preferences().PerfTelemetryEnabled)
+		m.solGCWG.Add(1)
+		go func() {
+			defer m.solGCWG.Done()
+			removed, failed, freed, skipped := protocol.RunLegacyLoopbackSOLGCOnce(
+				defaultFlashSharedObjectsRoot(),
+				filepath.Join(cacheRoot, ".sol_gc_v1"),
+			)
+			if !skipped && (removed > 0 || failed > 0) {
+				recordDiagEvent("[cache] legacy loopback SOL GC removed=%d failed=%d freed=%.2fMB", removed, failed, float64(freed)/1024/1024)
+			}
+		}()
 	}
 	m.turnSound = newTurnSoundPlayer(filepath.Join(filepath.Dir(store.Path()), "cache"))
 	m.chatAlert = newChatAlertState()
@@ -331,9 +392,18 @@ func (m *Manager) AssetCache() *protocol.SharedAssetCache {
 }
 
 func (m *Manager) SetAssetCacheBaseURL(u string) {
+	trimmed := strings.TrimRight(strings.TrimSpace(u), "/")
 	m.mu.Lock()
-	m.assetCacheBaseURL = strings.TrimRight(strings.TrimSpace(u), "/")
+	m.assetCacheBaseURL = trimmed
 	m.mu.Unlock()
+	if trimmed != "" {
+		go func() {
+			removed := purgeLoopbackWinINetAssetCache(trimmed)
+			if removed > 0 {
+				recordDiagEvent("[cache] purged %d stale WinINet loopback asset cache entries", removed)
+			}
+		}()
+	}
 }
 
 func (m *Manager) AuthToken() string { return m.authToken }
@@ -413,12 +483,21 @@ func (m *Manager) Close() {
 	if hooks != nil {
 		hooks.OnActiveChannelChanged(nil, nil, false)
 	}
-	for _, ms := range list {
-		terminateSession(ms)
+	if len(list) > 0 {
+		var wg sync.WaitGroup
+		wg.Add(len(list))
+		for _, ms := range list {
+			go func(sess *managedSession) {
+				defer wg.Done()
+				terminateSession(sess)
+			}(ms)
+		}
+		wg.Wait()
 	}
 	if m.assetCache != nil {
 		m.assetCache.FlushDiskWrites()
 	}
+	m.solGCWG.Wait()
 	if m.job != nil {
 		m.job.Close()
 	}
@@ -430,7 +509,9 @@ func terminateSession(ms *managedSession) {
 		return
 	}
 	if ms.shm != nil {
+		ms.shm.SetHoldVisible(false)
 		ms.shm.RequestShutdown()
+		hideWorkerHostAsync(ms.shm)
 		wakeWorkerHost(ms.shm)
 	}
 	if ms.cmd != nil && ms.cmd.Process != nil {
@@ -597,9 +678,76 @@ func marshalSSEStateFrame(payload any) []byte {
 	return buf
 }
 
-// LiteSSEFrame returns the shared pre-formatted SSE frame for lite/delta-unchanged subscribers.
+type appStateLiteWire struct {
+	AppVersion             string              `json:"app_version,omitempty"`
+	StateRev               uint64              `json:"state_rev,omitempty"`
+	CatalogRev             uint64              `json:"catalog_rev"`
+	CatalogUnchanged       bool                `json:"catalog_unchanged"`
+	Servers                json.RawMessage     `json:"servers"`
+	Channels               json.RawMessage     `json:"channels"`
+	Preferences            account.Preferences `json:"preferences"`
+	Runtime                appruntime.Status   `json:"runtime"`
+	Sessions               []SessionView       `json:"sessions"`
+	ActiveSessionID        string              `json:"active_session_id"`
+	SessionOrderCustomized bool                `json:"session_order_customized"`
+	Theme                  theme.State         `json:"theme"`
+	LiveCapture            LiveCaptureStatus   `json:"live_capture"`
+	ProAppState
+	StreamerAppState
+}
+
+func (m *Manager) cachedStaticSSEArrays(catalogRev uint64, servers []protocol.ClassicServerOption, channels []protocol.ChannelOption) (json.RawMessage, json.RawMessage) {
+	if m == nil {
+		return nil, nil
+	}
+	m.sseStaticMu.Lock()
+	defer m.sseStaticMu.Unlock()
+	if m.sseServersJSON != nil && m.sseChannelsJSON != nil &&
+		m.sseStaticCatalogRev == catalogRev &&
+		m.sseStaticSrvCount == len(servers) &&
+		m.sseStaticChCount == len(channels) {
+		return m.sseServersJSON, m.sseChannelsJSON
+	}
+	srvRaw, err1 := json.Marshal(servers)
+	chRaw, err2 := json.Marshal(channels)
+	if err1 != nil || err2 != nil {
+		return nil, nil
+	}
+	m.sseStaticCatalogRev = catalogRev
+	m.sseStaticSrvCount = len(servers)
+	m.sseStaticChCount = len(channels)
+	m.sseServersJSON = json.RawMessage(srvRaw)
+	m.sseChannelsJSON = json.RawMessage(chRaw)
+	return m.sseServersJSON, m.sseChannelsJSON
+}
+
+// LiteSSEFrame returns the shared pre-formatted SSE frame for lite/delta-unchanged subscribers,
+// reusing pre-marshaled JSON slices for static Servers and Channels to avoid per-broadcast reflection.
 func (b *StateBroadcast) LiteSSEFrame() []byte {
 	b.liteOnce.Do(func() {
+		if b.mgr != nil {
+			if srvRaw, chRaw := b.mgr.cachedStaticSSEArrays(b.lite.CatalogRev, b.lite.Servers, b.lite.Channels); srvRaw != nil && chRaw != nil {
+				wire := appStateLiteWire{
+					AppVersion:             b.lite.AppVersion,
+					StateRev:               b.lite.StateRev,
+					CatalogRev:             b.lite.CatalogRev,
+					CatalogUnchanged:       b.lite.CatalogUnchanged,
+					Servers:                srvRaw,
+					Channels:               chRaw,
+					Preferences:            b.lite.Preferences,
+					Runtime:                b.lite.Runtime,
+					Sessions:               b.lite.Sessions,
+					ActiveSessionID:        b.lite.ActiveSessionID,
+					SessionOrderCustomized: b.lite.SessionOrderCustomized,
+					Theme:                  b.lite.Theme,
+					LiveCapture:            b.lite.LiveCapture,
+					ProAppState:            b.lite.ProAppState,
+					StreamerAppState:       b.lite.StreamerAppState,
+				}
+				b.liteFrame = marshalSSEStateFrame(wire)
+				return
+			}
+		}
 		b.liteFrame = marshalSSEStateFrame(b.lite)
 	})
 	return b.liteFrame
@@ -639,6 +787,7 @@ func (m *Manager) Subscribe() (<-chan *StateBroadcast, func()) {
 }
 
 func (m *Manager) BroadcastState() {
+	m.shellPerf.IncSSEBroadcast()
 	m.broadcastMu.Lock()
 	m.subMu.RLock()
 	hasSubs := len(m.subscribers) > 0
@@ -1071,6 +1220,9 @@ func (m *Manager) FailBrowserLogin(sessionID, msg string) {
 
 func (m *Manager) watchWorkerExit(sessID string, cmd *exec.Cmd, outCap *workerOutputCapture) {
 	err := cmd.Wait()
+	if m.assetCache != nil {
+		m.assetCache.SetSessionBootCritical(sessID, false)
+	}
 	if outCap != nil {
 		outCap.Wait(350 * time.Millisecond)
 	}
@@ -1544,17 +1696,29 @@ func (m *Manager) ActivateRelativeSession(delta int) {
 
 func (m *Manager) syncActiveAndAudioLocked(globalMute bool, audioFollow bool, bumpFocus bool) {
 	// Update all shared-memory flags first, then wake & focus the NEW active worker BEFORE hiding
-	// inactive workers so OS foreground transfers smoothly without a momentary zero-foreground gap.
+	// inactive workers so OS foreground and DWM frames transfer seamlessly without exposing the backdrop.
 	var activeCh *worker.FrameChannel
 	var inactiveChs []*worker.FrameChannel
+	for _, ms := range m.sessions {
+		if ms.view.ID == m.activeSessionID && ms.shm != nil {
+			activeCh = ms.shm
+			break
+		}
+	}
+	seamlessHandoff := bumpFocus && activeCh != nil && activeCh.FlashHostHWND() != 0
+
 	for _, ms := range m.sessions {
 		isAct := ms.view.ID == m.activeSessionID
 		ms.view.Active = isAct
 		if ms.shm != nil {
-			ms.shm.SetActive(isAct)
 			if isAct {
-				activeCh = ms.shm
+				ms.shm.SetHoldVisible(false)
+				ms.shm.SetActive(true)
 			} else {
+				// Set HoldVisible BEFORE clearing Active so a concurrent worker ticker or bgCapture
+				// wakeup can never race ahead of the incoming worker and hide the outgoing frame early.
+				ms.shm.SetHoldVisible(seamlessHandoff)
+				ms.shm.SetActive(false)
 				inactiveChs = append(inactiveChs, ms.shm)
 			}
 		}
@@ -1585,23 +1749,23 @@ func (m *Manager) syncActiveAndAudioLocked(globalMute bool, audioFollow bool, bu
 		}
 		wakeWorkerHost(activeCh)
 	}
-	// When switching focus to activeCh, defer waking inactiveChs by a few milliseconds (via WakeInactiveWorkers
-	// once activeCh has presented & claimed foreground) so the outgoing foreground worker NEVER hides with
-	// SWP_NOACTIVATE before activeCh claims SetForegroundWindow!
-	if !bumpFocus || activeCh == nil {
+	// When switching focus to an online activeCh, defer waking inactiveChs until activeCh has painted,
+	// uncloaked above the outgoing window, and committed to DWM (via WakeInactiveWorkers).
+	if !seamlessHandoff {
 		for _, ch := range inactiveChs {
 			wakeWorkerHost(ch)
 		}
 	}
 }
 
-// WakeInactiveWorkers immediately wakes all non-active worker processes so they execute HideOwned()
-// once the newly active worker has presented above them and claimed foreground focus.
+// WakeInactiveWorkers releases HoldVisible and wakes all non-active worker processes so they
+// execute HideOwned() silently behind the newly presented active worker window.
 func (m *Manager) WakeInactiveWorkers() {
 	m.mu.RLock()
 	var inactiveChs []*worker.FrameChannel
 	for _, ms := range m.sessions {
 		if ms.view.ID != m.activeSessionID && ms.shm != nil {
+			ms.shm.SetHoldVisible(false)
 			inactiveChs = append(inactiveChs, ms.shm)
 		}
 	}
@@ -1668,6 +1832,9 @@ func (m *Manager) SyncStageLayout(info StageLayoutInfo) {
 	lockedID := m.liveCaptureLockedSessionID
 	for _, ms := range m.sessions {
 		if ms.shm != nil {
+			if !info.HostVisible {
+				ms.shm.SetHoldVisible(false)
+			}
 			ms.shm.SetStageLayout(info.MainHWND, info.HostVisible, info.StageX, info.StageY, info.StageW, info.StageH)
 			if !info.HostVisible || prefs.BackgroundCapture || ms.view.ID == activeID || (prefs.LiveCaptureEnabled && lockedID != "" && ms.view.ID == lockedID) {
 				wakeWorkerHost(ms.shm)
@@ -1789,14 +1956,16 @@ func (m *Manager) TestTurnAlertSound(ctx context.Context) TurnSoundResult {
 	}
 	m.mu.RLock()
 	activeHost := ""
+	activePrefix := ""
 	for _, ms := range m.sessions {
 		if ms.view.ID == m.activeSessionID {
 			activeHost = ms.movieHost
+			activePrefix = ms.movieProxyPrefix
 			break
 		}
 	}
 	m.mu.RUnlock()
-	return m.turnSound.PlayTest(ctx, activeHost)
+	return m.turnSound.PlayTest(ctx, activeHost, activePrefix)
 }
 
 func (m *Manager) ReloadSession(sessionID string) error {
@@ -1873,6 +2042,9 @@ func (m *Manager) closeSessionInternal(sessionID string, recordClosed bool) erro
 	closing := m.sessions[idx]
 	hooks := m.hooks
 	m.sessions = append(m.sessions[:idx], m.sessions[idx+1:]...)
+	if m.assetCache != nil {
+		m.assetCache.SetSessionBootCritical(sessionID, false)
+	}
 	m.clearSessionChatsLocked(closing)
 
 	if recordClosed && closing.view.AccountID != "" {
@@ -2056,9 +2228,11 @@ type PerfOverview struct {
 	SpeedEnabled      bool                `json:"speed_enabled"`
 	SpeedMultiplier   float64             `json:"speed_multiplier"`
 	SpeedScope        string                    `json:"speed_scope"`
-	LiveCanvas        *LiveCanvasPerfView       `json:"live_canvas,omitempty"`
-	AssetCache        *protocol.AssetCacheStats `json:"asset_cache,omitempty"`
-	Sessions          []SessionPerfEntry        `json:"sessions"`
+	LiveCanvas        *LiveCanvasPerfView             `json:"live_canvas,omitempty"`
+	Shell             *ShellRuntimePerf               `json:"shell,omitempty"`
+	AssetCache        *protocol.AssetCacheStats       `json:"asset_cache,omitempty"`
+	AssetCacheTrace   *protocol.AssetCacheTraceReport `json:"asset_cache_trace,omitempty"`
+	Sessions          []SessionPerfEntry              `json:"sessions"`
 }
 
 // HandleWorkerPerf stores the latest periodic performance sample for a worker without triggering SSE broadcasts.
@@ -2107,10 +2281,7 @@ func (m *Manager) PerfSnapshot() PerfOverview {
 			}
 		}
 	}
-	if m.assetCache != nil {
-		acs := m.assetCache.Stats()
-		out.AssetCache = &acs
-	}
+	ac := m.assetCache
 	var totalCPU, totalWS, totalPriv float64
 	for i, ms := range m.sessions {
 		entry := SessionPerfEntry{
@@ -2133,13 +2304,48 @@ func (m *Manager) PerfSnapshot() PerfOverview {
 		out.Sessions = append(out.Sessions, entry)
 	}
 	m.mu.RUnlock()
+	// Sample shared asset cache metrics outside m.mu.RLock() so 3s UI perf polling never contends with Manager writers.
+	if ac != nil {
+		acs := ac.Stats()
+		out.AssetCache = &acs
+		act := ac.TraceReport()
+		out.AssetCacheTrace = &act
+	}
+	m.subMu.RLock()
+	sseClients := len(m.subscribers)
+	m.subMu.RUnlock()
+	out.Shell = m.shellPerf.Sample(sseClients)
 	out.TotalWorkerCPUPct = float64(int64(totalCPU*100+0.5)) / 100
 	out.TotalWorkerWSMB = float64(int64(totalWS*10+0.5)) / 10
 	out.TotalWorkerPrivMB = float64(int64(totalPriv*10+0.5)) / 10
 	return out
 }
 
+// ResetPerfTelemetry clears accumulated local perf traces, latency histograms, stall rings, and peaks
+// across the main shell, shared asset cache, and all running workers without evicting cached assets.
+func (m *Manager) ResetPerfTelemetry() PerfOverview {
+	m.shellPerf.Reset()
+	if m.assetCache != nil {
+		m.assetCache.ResetTrace()
+	}
+	m.mu.Lock()
+	sessions := append([]*managedSession(nil), m.sessions...)
+	for _, ms := range m.sessions {
+		ms.perf = nil
+	}
+	m.mu.Unlock()
+	for _, ms := range sessions {
+		if ms.shm != nil {
+			ms.shm.BumpPerfReset()
+			wakeWorkerHost(ms.shm)
+		}
+	}
+	recordDiagEvent("[perf] telemetry counters & traces reset")
+	return m.PerfSnapshot()
+}
+
 func (m *Manager) HandleWorkerReport(rep worker.WorkerReport) {
+	m.shellPerf.IncWorkerReport()
 	if rep.FlashSite != "" {
 		m.WarmTurnAlertSound(rep.FlashSite)
 		if derivedSite := normalizeLabyrinthSiteFromFlashSite(rep.FlashSite); derivedSite != "" {
@@ -2170,6 +2376,7 @@ func (m *Manager) HandleWorkerReport(rep worker.WorkerReport) {
 	pvpAutoOpenTrigger := false
 	bgMutedNewTurn := false
 	bgMovieHost := ""
+	bgMovieProxyPrefix := ""
 	chatAlertTriggered := false
 	var funnelEvent any
 	chatPrefs := m.store.Preferences()
@@ -2214,9 +2421,15 @@ func (m *Manager) HandleWorkerReport(rep worker.WorkerReport) {
 		}
 		if rep.Stage != "" {
 			found.view.Stage = rep.Stage
+			if m.assetCache != nil {
+				m.assetCache.SetSessionBootCritical(found.view.ID, rep.Stage == "logging_in" || rep.Stage == "loading")
+			}
 		}
 		if rep.MovieHost != "" {
 			found.movieHost = normalizeMovieHost(rep.MovieHost)
+		}
+		if rep.MovieProxyPrefix != "" {
+			found.movieProxyPrefix = rep.MovieProxyPrefix
 		}
 		if rep.Error != "" {
 			found.view.Error = diaglog.SanitizeLine(rep.Error, 0)
@@ -2295,6 +2508,7 @@ func (m *Manager) HandleWorkerReport(rep worker.WorkerReport) {
 		if !isAct && found.view.Muted && becameNewTurn {
 			bgMutedNewTurn = true
 			bgMovieHost = found.movieHost
+			bgMovieProxyPrefix = found.movieProxyPrefix
 		}
 		if rep.Chat != nil {
 			if m.ingestChatMessageLocked(found, *rep.Chat, isAct, chatPrefs) {
@@ -2347,7 +2561,7 @@ func (m *Manager) HandleWorkerReport(rep worker.WorkerReport) {
 		// L3 TurnAlertEnabled: master switch for turn alerts.
 		// L4 TurnAlertSound: independent audio toggle.
 		if !prefs.GlobalMute && prefs.AudioFollow && prefs.TurnAlertEnabled && prefs.TurnAlertSound {
-			m.turnSound.Play(bgMovieHost)
+			m.turnSound.Play(bgMovieHost, bgMovieProxyPrefix)
 		}
 	}
 	if stageOrBattleChanged {
@@ -2360,6 +2574,7 @@ func (m *Manager) HandleWorkerReport(rep worker.WorkerReport) {
 		m.nudgeLiveCapture()
 	}
 	if chatAlertTriggered {
+		m.shellPerf.IncChatAlert()
 		m.notifyChatBubbleHooks()
 	}
 	m.flushFunnelEventPro(funnelEvent)
@@ -2513,6 +2728,13 @@ func (m *Manager) SetPerfTelemetryEnabled(enabled bool) (account.Preferences, er
 		return p, err
 	}
 
+	if m.assetCache != nil {
+		m.assetCache.SetTraceEnabled(enabled)
+	}
+	if enabled {
+		m.shellPerf.Reset()
+	}
+
 	m.mu.Lock()
 	sessions := append([]*managedSession(nil), m.sessions...)
 	if !enabled {
@@ -2572,7 +2794,9 @@ func (m *Manager) syncWorkersBackgroundCaptureLocked(prefs account.Preferences) 
 		want := m.effectiveSessionBgCaptureLocked(ms.view.ID, prefs)
 		if ms.shm.BackgroundCapture() != want {
 			ms.shm.SetBackgroundCapture(want)
-			wakeWorkerHost(ms.shm)
+			if !ms.shm.HoldVisible() {
+				wakeWorkerHost(ms.shm)
+			}
 		}
 	}
 }
@@ -3679,23 +3903,18 @@ func (m *Manager) CopySessionSecondaryPassword(sessionID string) error {
 	return m.CopyAccountSecondaryPassword(accID)
 }
 
-// ClearFlashCache removes Adobe Flash SharedObjects & temporary cache files safely for the current user.
+// ClearFlashCache clears DDT Hub's shared static game asset cache and any positively attributable
+// legacy localhost proxy asset `.sol` files while strictly preserving user settings (`road.sol`),
+// Flash permissions (`settings.sol`), and third-party SharedObjects.
 func (m *Manager) ClearFlashCache() (int, error) {
 	removed := 0
-	if appData, err := os.UserConfigDir(); err == nil && appData != "" {
-		flashCache := filepath.Join(appData, "Macromedia", "Flash Player", "#SharedObjects")
-		if entries, err := os.ReadDir(flashCache); err == nil {
-			for _, e := range entries {
-				if err := os.RemoveAll(filepath.Join(flashCache, e.Name())); err == nil {
-					removed++
-				}
-			}
-		}
-	}
+	solRemoved, _, _ := protocol.GCLegacyLoopbackAssetSOLs(defaultFlashSharedObjectsRoot())
+	removed += solRemoved
 	if m.assetCache != nil {
 		if n, err := m.assetCache.Clear(); err == nil {
 			removed += n
 		}
 	}
+	removed += purgeLoopbackWinINetAssetCache("")
 	return removed, nil
 }

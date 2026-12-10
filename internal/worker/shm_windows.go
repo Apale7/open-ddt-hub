@@ -123,6 +123,8 @@ type ShmHeader struct {
 	PerfTelemetry         int32 // 0=off (default, zero telemetry overhead), 1=on (opt-in diagnostic sampling)
 	ExtObserverActive     int32 // 0=idle (no companion listening; skip Snapshot+POST), 1=active (companion connected)
 	PlaymodActive         int32 // 0=idle (no ruleset/effects/panel active; bypass input observation & 25ms ticker), 1=active
+	PerfResetSeq          uint32
+	HoldVisible           int32 // 1=keep outgoing foreground window visible until incoming active worker finishes uncloaking
 }
 
 // FrameChannel is a lock-free 256-byte shared-memory control channel between the main shell and one worker.
@@ -524,4 +526,36 @@ func (c *FrameChannel) PlaymodActive() bool {
 		return false
 	}
 	return atomic.LoadInt32(&c.hdr.PlaymodActive) != 0
+}
+
+func (c *FrameChannel) BumpPerfReset() {
+	if c == nil || c.hdr == nil {
+		return
+	}
+	atomic.AddUint32(&c.hdr.PerfResetSeq, 1)
+}
+
+func (c *FrameChannel) PerfResetSeq() uint32 {
+	if c == nil || c.hdr == nil {
+		return 0
+	}
+	return atomic.LoadUint32(&c.hdr.PerfResetSeq)
+}
+
+func (c *FrameChannel) SetHoldVisible(hold bool) {
+	if c == nil || c.hdr == nil {
+		return
+	}
+	var v int32
+	if hold {
+		v = 1
+	}
+	atomic.StoreInt32(&c.hdr.HoldVisible, v)
+}
+
+func (c *FrameChannel) HoldVisible() bool {
+	if c == nil || c.hdr == nil {
+		return false
+	}
+	return atomic.LoadInt32(&c.hdr.HoldVisible) != 0
 }

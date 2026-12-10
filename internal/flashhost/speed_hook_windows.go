@@ -5,6 +5,7 @@ package flashhost
 import (
 	"errors"
 	"math"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -230,6 +231,7 @@ func init() {
 		gQPCFreq = 10_000_000
 	}
 	gMsPerQPC = 1000.0 / float64(gQPCFreq)
+	syncHotpathClockAddrs()
 }
 
 func registerHostUIThread(tid uint32) {
@@ -272,6 +274,7 @@ func rawQPC() (int64, uintptr) {
 		return 0, 0
 	}
 	r, _, _ := syscall.SyscallN(fn, uintptr(unsafe.Pointer(&raw)))
+	runtime.KeepAlive(&raw)
 	return raw, r
 }
 
@@ -337,6 +340,7 @@ func SetSpeedMultiplier(uiMult float64) {
 				virtGTC64:  float64(gtc64),
 				rate:       eff,
 			})
+			publishHotpathClockSnapshot(true, gClockSnap.Load())
 		} else {
 			if ok == 0 || raw < prev.baseQPC {
 				raw = prev.baseQPC
@@ -362,6 +366,7 @@ func SetSpeedMultiplier(uiMult float64) {
 				virtGTC64:  prev.virtGTC64 + dms*prev.rate,
 				rate:       eff,
 			})
+			publishHotpathClockSnapshot(true, gClockSnap.Load())
 		}
 		gSpeedAdjusted.Store(true)
 	}
@@ -407,15 +412,30 @@ func hookedSpeedQPC(lpCount uintptr) uintptr {
 	if fn == 0 {
 		return 0
 	}
-	ok, _, _ := syscall.SyscallN(fn, lpCount)
-	if ok == 0 || !gSpeedAdjusted.Load() {
+	// CRITICAL: Always query hardware QPC into a private per-call local `raw` instead of passing
+	// Flash's `lpCount` directly to QueryPerformanceCounter!
+	// When the virtual clock is offset from hardware QPC (after 16x load_boost or any speedup),
+	// writing unscaled hardware QPC into `*lpCount` and then reading it back to overwrite with
+	// virtual QPC creates a catastrophic multi-thread race on shared QPC fields inside Flash OCX:
+	//   1) Reader threads observe a massive backward time jump (-(virtQPC - rawQPC), e.g. -40s..-70s).
+	//   2) Concurrent QPC callers read another thread's already-transformed `virtQPC` back as `raw`
+	//      and apply the offset a SECOND time (+40s..+200s into the future), causing Flash's frame
+	//      scheduler to stall ENTER_FRAME / InvalidateRect / C->S packets for tens of seconds or forever!
+	var raw int64
+	ok, _, _ := syscall.SyscallN(fn, uintptr(unsafe.Pointer(&raw)))
+	runtime.KeepAlive(&raw)
+	if ok == 0 {
+		return 0
+	}
+	if !gSpeedAdjusted.Load() {
+		*(*int64)(nativePtr(lpCount)) = raw
 		return ok
 	}
 	snap := gClockSnap.Load()
 	if snap == nil {
+		*(*int64)(nativePtr(lpCount)) = raw
 		return ok
 	}
-	raw := *(*int64)(nativePtr(lpCount))
 	if snap.rate == 1.0 {
 		dqInt := raw - snap.baseQPC
 		if dqInt < 0 {
@@ -554,14 +574,20 @@ func scaleWaitableTimerArgs(lpDueTime uintptr, lPeriod int32, tolerable uint32) 
 }
 
 func hookedSpeedSetWaitableTimer(hTimer, lpDueTime, lPeriod, pfnCompletion, lpArg, fResume uintptr) uintptr {
-	if gPerfTelemetryEnabled.Load() {
+	perfOn := gPerfTelemetryEnabled.Load()
+	if perfOn {
 		gPerfSwtCalls.Add(1)
+		if int32(lPeriod) > 0 {
+			gPerfSwtPeriodic.Add(1)
+		} else {
+			gPerfSwtOneShot.Add(1)
+		}
+	}
+	var origDue int64
+	if lpDueTime != 0 {
+		origDue = *(*int64)(nativePtr(lpDueTime))
 	}
 	sd, useDue, sp, _ := scaleWaitableTimerArgs(lpDueTime, int32(lPeriod), 0)
-	duePtr := lpDueTime
-	if useDue {
-		duePtr = uintptr(unsafe.Pointer(&sd))
-	}
 	fn := origSpeedSetWaitableTimer
 	if fn == 0 {
 		fn = addrSpeedSetWaitableTimer
@@ -569,21 +595,53 @@ func hookedSpeedSetWaitableTimer(hTimer, lpDueTime, lPeriod, pfnCompletion, lpAr
 	if fn == 0 {
 		return 0
 	}
-	r, _, _ := syscall.SyscallN(fn, hTimer, duePtr, uintptr(uint32(sp)), pfnCompletion, lpArg, fResume)
+	if perfOn && useDue {
+		recordSwtDuePerf(sd)
+	}
+	var r uintptr
+	if useDue && (lpDueTime == 0 || sd != origDue) {
+		sdVal := sd
+		r, _, _ = syscall.SyscallN(fn, hTimer, uintptr(unsafe.Pointer(&sdVal)), uintptr(uint32(sp)), pfnCompletion, lpArg, fResume)
+		runtime.KeepAlive(&sdVal)
+	} else {
+		r, _, _ = syscall.SyscallN(fn, hTimer, lpDueTime, uintptr(uint32(sp)), pfnCompletion, lpArg, fResume)
+	}
+	if perfOn && r == 0 {
+		gPerfSwtFail.Add(1)
+	}
 	return r
 }
 
 func hookedSpeedSetWaitableTimerEx(hTimer, lpDueTime, lPeriod, pfnCompletion, lpArg, wakeCtx, tolerable uintptr) uintptr {
-	if gPerfTelemetryEnabled.Load() {
+	perfOn := gPerfTelemetryEnabled.Load()
+	if perfOn {
 		gPerfSwtCalls.Add(1)
+		if int32(lPeriod) > 0 {
+			gPerfSwtPeriodic.Add(1)
+		} else {
+			gPerfSwtOneShot.Add(1)
+		}
+	}
+	var origDue int64
+	if lpDueTime != 0 {
+		origDue = *(*int64)(nativePtr(lpDueTime))
 	}
 	sd, useDue, sp, st := scaleWaitableTimerArgs(lpDueTime, int32(lPeriod), uint32(tolerable))
-	duePtr := lpDueTime
-	if useDue {
-		duePtr = uintptr(unsafe.Pointer(&sd))
-	}
 	if origSpeedSetWaitableTimerEx != 0 {
-		r, _, _ := syscall.SyscallN(origSpeedSetWaitableTimerEx, hTimer, duePtr, uintptr(uint32(sp)), pfnCompletion, lpArg, wakeCtx, uintptr(st))
+		if perfOn && useDue {
+			recordSwtDuePerf(sd)
+		}
+		var r uintptr
+		if useDue && (lpDueTime == 0 || sd != origDue) {
+			sdVal := sd
+			r, _, _ = syscall.SyscallN(origSpeedSetWaitableTimerEx, hTimer, uintptr(unsafe.Pointer(&sdVal)), uintptr(uint32(sp)), pfnCompletion, lpArg, wakeCtx, uintptr(st))
+			runtime.KeepAlive(&sdVal)
+		} else {
+			r, _, _ = syscall.SyscallN(origSpeedSetWaitableTimerEx, hTimer, lpDueTime, uintptr(uint32(sp)), pfnCompletion, lpArg, wakeCtx, uintptr(st))
+		}
+		if perfOn && r == 0 {
+			gPerfSwtFail.Add(1)
+		}
 		return r
 	}
 	return hookedSpeedSetWaitableTimer(hTimer, lpDueTime, lPeriod, pfnCompletion, lpArg, 0)
@@ -612,6 +670,7 @@ func hookedSpeedGetProcAddress(hModule, lpProcName uintptr) uintptr {
 	case "GetTickCount64":
 		if origSpeedGetTickCount64 == 0 && origAddr != cbSpeedGetTickCount64 {
 			origSpeedGetTickCount64 = origAddr
+			syncHotpathSpeedOrigPtrs()
 		}
 		return cbSpeedGetTickCount64
 	}
@@ -674,7 +733,22 @@ func reconcileTrackedWinTimers(rate float64, isWindowFn func(uintptr) bool, appl
 	}
 }
 
+func activeWinTimerSummary() (count int, minElapseMs uint32) {
+	gWinTimerMu.Lock()
+	defer gWinTimerMu.Unlock()
+	for _, ent := range gScaledWinTimers {
+		count++
+		if ent.appliedElapse > 0 && (minElapseMs == 0 || ent.appliedElapse < minElapseMs) {
+			minElapseMs = ent.appliedElapse
+		}
+	}
+	return count, minElapseMs
+}
+
 func hookedSpeedSetTimer(hwnd, nIDEvent, uElapse, lpTimerFunc uintptr) uintptr {
+	if gPerfTelemetryEnabled.Load() {
+		gPerfSetTimerCalls.Add(1)
+	}
 	origElapse := uint32(uElapse)
 	fn := origSpeedSetTimer
 	if fn == 0 {
@@ -742,10 +816,11 @@ func InstallFlashSpeedIATHook(ocxModuleHandle uintptr) (int, error) {
 	}
 
 	speedInstallOnce.Do(func() {
-		cbSpeedQPC = syscall.NewCallback(hookedSpeedQPC)
-		cbSpeedGetTickCount = syscall.NewCallback(hookedSpeedGetTickCount)
-		cbSpeedGetTickCount64 = syscall.NewCallback(hookedSpeedGetTickCount64)
-		cbSpeedTimeGetTime = syscall.NewCallback(hookedSpeedTimeGetTime)
+		goQPC := syscall.NewCallback(hookedSpeedQPC)
+		goGTC := syscall.NewCallback(hookedSpeedGetTickCount)
+		goGTC64 := syscall.NewCallback(hookedSpeedGetTickCount64)
+		goTGT := syscall.NewCallback(hookedSpeedTimeGetTime)
+		cbSpeedQPC, cbSpeedTimeGetTime, cbSpeedGetTickCount, cbSpeedGetTickCount64 = speedClockCallbacks(goQPC, goTGT, goGTC, goGTC64)
 		cbSpeedSetWaitableTimer = syscall.NewCallback(hookedSpeedSetWaitableTimer)
 		cbSpeedSetWaitableTimerEx = syscall.NewCallback(hookedSpeedSetWaitableTimerEx)
 		cbSpeedGetProcAddress = syscall.NewCallback(hookedSpeedGetProcAddress)
@@ -792,6 +867,7 @@ func InstallFlashSpeedIATHook(ocxModuleHandle uintptr) (int, error) {
 	if errU != nil {
 		return total, errU
 	}
+	syncHotpathSpeedOrigPtrs()
 	return total, nil
 }
 

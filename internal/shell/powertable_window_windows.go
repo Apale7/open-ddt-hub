@@ -181,9 +181,7 @@ func (w *Window) syncPowerDockOnUI() {
 	cr := edge.NewChromium()
 	cr.DataPath = filepath.Join(filepath.Dir(w.mgr.Store().Path()), "webview2")
 	_ = os.MkdirAll(cr.DataPath, 0o755)
-	cr.AcceleratorKeyCallback = func(vk uint) bool {
-		return w.handleAppAcceleratorKey(vk)
-	}
+	cr.AcceleratorKeyCallback = nil
 	ok := cr.Embed(hwnd)
 	w.powerDockCreating = false
 
@@ -203,6 +201,9 @@ func (w *Window) syncPowerDockOnUI() {
 	}
 	w.powerDockHWND = hwnd
 	w.powerDockCr = cr
+	w.accelReleases = append(w.accelReleases, wv2AddAcceleratorKeyPressed(cr.GetController(), func(vk uint) bool {
+		return w.handleAppAcceleratorKey(vk)
+	}))
 	w.applyWebView2ThemeBgOnUI(cr)
 	_ = cr.Show()
 	cr.Resize()
@@ -306,9 +307,7 @@ func (w *Window) syncPowerFloatOnUI() {
 		cr := edge.NewChromium()
 		cr.DataPath = filepath.Join(filepath.Dir(w.mgr.Store().Path()), "webview2")
 		_ = os.MkdirAll(cr.DataPath, 0o755)
-		cr.AcceleratorKeyCallback = func(vk uint) bool {
-			return w.handleAppAcceleratorKey(vk)
-		}
+		cr.AcceleratorKeyCallback = nil
 		ok := cr.Embed(hwnd)
 		w.powerFloatCreating = false
 
@@ -328,6 +327,9 @@ func (w *Window) syncPowerFloatOnUI() {
 		}
 		w.powerFloatHWND = hwnd
 		w.powerFloatCr = cr
+		w.accelReleases = append(w.accelReleases, wv2AddAcceleratorKeyPressed(cr.GetController(), func(vk uint) bool {
+			return w.handleAppAcceleratorKey(vk)
+		}))
 		w.applyWebView2ThemeBgOnUI(cr)
 		_ = cr.Show()
 		cr.Resize()

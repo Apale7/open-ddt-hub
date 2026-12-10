@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"ddt-hub/internal/protocol"
 )
 
 const (
@@ -60,8 +62,17 @@ func normalizeMovieHost(raw string) string {
 
 // findAndReadGameSoundSettings locates the active/most-recent DDTank road.sol inside Flash's
 // #SharedObjects directory and parses its in-game SFX volume (soundVolumn, 0..100).
-// If movieHost is provided (e.g. "s2000.ddt.7road.net"), road.sol files under that host take priority.
+// If movieHost is provided (e.g. "s2000.ddt.7road.net"), road.sol files belonging to that host take priority.
 func findAndReadGameSoundSettings(sharedObjectsRoot, movieHost string) gameSoundSettings {
+	return findAndReadGameSoundSettingsWithPrefix(sharedObjectsRoot, movieHost, "")
+}
+
+// findAndReadGameSoundSettingsWithPrefix resolves the active session's road.sol with strict precedence:
+//  1. Active proxied movie path under 127.0.0.1 (when activeProxyPrefix is set, e.g. "/m/s2000.ddt.7road.net/" or "/movie/");
+//  2. Per-host exact matches: `<targetHost>/.../road.sol` and `127.0.0.1/m/<targetHost>/DDT_Loading.swf/road.sol` (newest wins;
+//     hostless `127.0.0.1/movie/road.sol` is NEVER mixed into per-host matches so server A cannot overwrite server B);
+//  3. Most recent valid road.sol across all hosts as fallback.
+func findAndReadGameSoundSettingsWithPrefix(sharedObjectsRoot, movieHost, activeProxyPrefix string) gameSoundSettings {
 	fallback := gameSoundSettings{
 		SoundVolume: defaultGameSFXVolume,
 		AllowSound:  true,
@@ -72,39 +83,42 @@ func findAndReadGameSoundSettings(sharedObjectsRoot, movieHost string) gameSound
 		return fallback
 	}
 	targetHost := normalizeMovieHost(movieHost)
+	activeSegs, hasActivePrefix := protocol.MoviePrefixRelSegments(activeProxyPrefix)
 
 	type solCandidate struct {
-		path      string
-		modTime   time.Time
-		hostMatch bool
+		path    string
+		modTime time.Time
 	}
-	var bestMatch *solCandidate
+	var bestActive *solCandidate
+	var bestHostMatch *solCandidate
 	var bestAny *solCandidate
 
-	consider := func(solPath string, hostMatch bool) {
+	pickNewer := func(dst **solCandidate, cand solCandidate) {
+		if *dst == nil || cand.modTime.After((*dst).modTime) {
+			cp := cand
+			*dst = &cp
+		}
+	}
+	consider := func(solPath string, isActive, isHostMatch bool) {
 		info, err := os.Stat(solPath)
 		if err != nil || info.IsDir() || info.Size() <= 16 || info.Size() > maxRoadSOLBytes {
 			return
 		}
 		cand := solCandidate{
-			path:      solPath,
-			modTime:   info.ModTime(),
-			hostMatch: hostMatch,
+			path:    solPath,
+			modTime: info.ModTime(),
 		}
-		if hostMatch {
-			if bestMatch == nil || cand.modTime.After(bestMatch.modTime) {
-				cp := cand
-				bestMatch = &cp
-			}
+		if isActive {
+			pickNewer(&bestActive, cand)
 		}
-		if bestAny == nil || cand.modTime.After(bestAny.modTime) {
-			cp := cand
-			bestAny = &cp
+		if isHostMatch {
+			pickNewer(&bestHostMatch, cand)
 		}
+		pickNewer(&bestAny, cand)
 	}
 
 	// Flash layout: #SharedObjects/<8-char-salt>/<host>/<swf-or-path>/road.sol
-	// Only walk subdirectories (skipping hundreds of flat http---*.sol asset cache files).
+	// Only walk subdirectories (skipping hundreds of flat asset-cache-*.sol / http---*.sol files).
 	saltDirs, err := os.ReadDir(root)
 	if err != nil {
 		return fallback
@@ -114,6 +128,19 @@ func findAndReadGameSoundSettings(sharedObjectsRoot, movieHost string) gameSound
 			continue
 		}
 		saltPath := filepath.Join(root, salt.Name())
+
+		// Priority 1: Exact active proxied session path under 127.0.0.1
+		if hasActivePrefix {
+			parts := append([]string{saltPath, "127.0.0.1"}, activeSegs...)
+			parts = append(parts, "DDT_Loading.swf", "road.sol")
+			consider(filepath.Join(parts...), true, targetHost != "" && len(activeSegs) == 2 && activeSegs[0] == "m" && strings.EqualFold(activeSegs[1], targetHost))
+		}
+		// Priority 2a: Per-host proxied path `127.0.0.1/m/<targetHost>/DDT_Loading.swf/road.sol`
+		if targetHost != "" {
+			perHostProxied := filepath.Join(saltPath, "127.0.0.1", "m", targetHost, "DDT_Loading.swf", "road.sol")
+			consider(perHostProxied, false, true)
+		}
+
 		hostDirs, err := os.ReadDir(saltPath)
 		if err != nil {
 			continue
@@ -127,7 +154,7 @@ func findAndReadGameSoundSettings(sharedObjectsRoot, movieHost string) gameSound
 			hostPath := filepath.Join(saltPath, hostEntry.Name())
 
 			// Depth 0 inside host dir
-			consider(filepath.Join(hostPath, "road.sol"), hostMatch)
+			consider(filepath.Join(hostPath, "road.sol"), false, hostMatch)
 
 			// Depth 1 inside host dir (e.g. DDT_Loading.swf/road.sol)
 			sub1Entries, err := os.ReadDir(hostPath)
@@ -139,9 +166,9 @@ func findAndReadGameSoundSettings(sharedObjectsRoot, movieHost string) gameSound
 					continue
 				}
 				sub1Path := filepath.Join(hostPath, sub1.Name())
-				consider(filepath.Join(sub1Path, "road.sol"), hostMatch)
+				consider(filepath.Join(sub1Path, "road.sol"), false, hostMatch)
 
-				// Depth 2 inside host dir (e.g. flash/DDT_Loading.swf/road.sol)
+				// Depth 2 inside host dir (e.g. flash/DDT_Loading.swf/road.sol, movie/DDT_Loading.swf/road.sol)
 				sub2Entries, err := os.ReadDir(sub1Path)
 				if err != nil {
 					continue
@@ -150,7 +177,13 @@ func findAndReadGameSoundSettings(sharedObjectsRoot, movieHost string) gameSound
 					if !sub2.IsDir() {
 						continue
 					}
-					consider(filepath.Join(sub1Path, sub2.Name(), "road.sol"), hostMatch)
+					sub2Path := filepath.Join(sub1Path, sub2.Name())
+					consider(filepath.Join(sub2Path, "road.sol"), false, hostMatch)
+					// Depth 3 under 127.0.0.1/m/<host>/DDT_Loading.swf/road.sol for fallback discovery
+					if hostName == "127.0.0.1" && strings.EqualFold(sub1.Name(), "m") {
+						isProxiedTarget := targetHost != "" && strings.EqualFold(sub2.Name(), targetHost)
+						consider(filepath.Join(sub2Path, "DDT_Loading.swf", "road.sol"), false, isProxiedTarget)
+					}
 				}
 			}
 		}
@@ -176,13 +209,8 @@ func findAndReadGameSoundSettings(sharedObjectsRoot, movieHost string) gameSound
 		return parsed, true
 	}
 
-	if bestMatch != nil {
-		if st, ok := tryRead(bestMatch); ok {
-			return st
-		}
-	}
-	if bestAny != nil && (bestMatch == nil || bestAny.path != bestMatch.path) {
-		if st, ok := tryRead(bestAny); ok {
+	for _, cand := range []*solCandidate{bestActive, bestHostMatch, bestAny} {
+		if st, ok := tryRead(cand); ok {
 			return st
 		}
 	}

@@ -3,6 +3,7 @@
 *.dll
 *.ocx
 *.zst
+*.xz
 *.syso
 /ddthub
 /OpenDDTHub

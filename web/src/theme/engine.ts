@@ -6,7 +6,29 @@ const RUNTIME_TWEAK_ID = 'ddt-runtime-tweaks'
 let lastLoadedCSSKey = ''
 let cachedUserCSS = ''
 let pendingFetchKey = ''
+let pendingFetchSeq = 0
+let cssFetchSeq = 0
+let latestSyncState: AppState | null = null
+let latestSyncOptions: { allowCustomCSS: boolean; allowWallpaper: boolean } = {
+  allowCustomCSS: false,
+  allowWallpaper: false,
+}
 let lastRuntimeTweaksKey = ''
+
+export function isLaunchpadLayout(state: AppState | null): boolean {
+  if (!state) return false
+  return (state.sessions?.length ?? 0) === 0 && (state.preferences?.home_layout || 'launchpad') !== 'sidebar'
+}
+
+export function shouldApplyWallpaper(state: AppState | null, allowWallpaper: boolean): boolean {
+  const wall = state?.theme?.wallpaper
+  if (!allowWallpaper || !wall?.exists) return false
+  const scope = state?.preferences?.theme_wallpaper_scope === 'sidebar' ? 'sidebar' : 'global'
+  if (scope === 'sidebar' && isLaunchpadLayout(state)) {
+    return false
+  }
+  return true
+}
 
 const SCALED_SURFACE_VARS = [
   '--ddt-bg-toolbar',
@@ -60,9 +82,7 @@ function applyRuntimeTweaks(state: AppState | null, allowWallpaper: boolean) {
   const tweakEl = ensureStyleTag(RUNTIME_TWEAK_ID)
   const prefs = state?.preferences
   const wall = state?.theme?.wallpaper
-  const scope = prefs?.theme_wallpaper_scope === 'sidebar' ? 'sidebar' : 'global'
-  const inLaunchpad = (state?.sessions?.length ?? 0) === 0
-  const hasWallpaper = Boolean(allowWallpaper && wall?.exists && !(scope === 'sidebar' && inLaunchpad))
+  const hasWallpaper = shouldApplyWallpaper(state, allowWallpaper)
 
   const blurPx = Math.max(0, Math.min(24, prefs?.theme_wallpaper_blur ?? 0))
   const dimPct = Math.max(0, Math.min(85, prefs?.theme_wallpaper_dim ?? 25))
@@ -115,7 +135,13 @@ export async function syncAppTheme(
   state: AppState | null,
   options: { allowCustomCSS: boolean; allowWallpaper: boolean }
 ): Promise<void> {
+  latestSyncState = state
+  latestSyncOptions = options
+
   if (!state?.theme) {
+    cssFetchSeq++
+    pendingFetchKey = ''
+    pendingFetchSeq = 0
     document.documentElement.dataset.ddtMode = 'light'
     applyRuntimeTweaks(state, false)
     return
@@ -124,6 +150,9 @@ export async function syncAppTheme(
   document.documentElement.dataset.ddtMode = state.theme.active_mode === 'dark' ? 'dark' : 'light'
 
   if (!options.allowCustomCSS) {
+    cssFetchSeq++
+    pendingFetchKey = ''
+    pendingFetchSeq = 0
     const userEl = document.getElementById(USER_STYLE_ID)
     if (userEl) userEl.textContent = ''
     applyRuntimeTweaks(state, false)
@@ -132,25 +161,43 @@ export async function syncAppTheme(
 
   const key = `${state.theme.active_id}:${state.theme.revision}`
   if (key !== lastLoadedCSSKey && pendingFetchKey !== key) {
-    pendingFetchKey = key
-    try {
-      if (state.theme.active_id === 'light') {
-        cachedUserCSS = ''
-        lastLoadedCSSKey = key
-      } else {
+    if (state.theme.active_id === 'light') {
+      cssFetchSeq++
+      pendingFetchKey = ''
+      pendingFetchSeq = 0
+      cachedUserCSS = ''
+      lastLoadedCSSKey = key
+    } else {
+      const seq = ++cssFetchSeq
+      pendingFetchKey = key
+      pendingFetchSeq = seq
+      try {
         const res = await fetch(`/api/theme/css?rev=${state.theme.revision}`, { cache: 'no-store' })
         if (res.ok) {
-          cachedUserCSS = await res.text()
-          lastLoadedCSSKey = key
+          const cssText = await res.text()
+          if (seq === cssFetchSeq) {
+            cachedUserCSS = cssText
+            lastLoadedCSSKey = key
+          }
+        }
+      } catch {
+        // keep existing style on transient fetch error
+      } finally {
+        if (pendingFetchSeq === seq) {
+          pendingFetchKey = ''
+          pendingFetchSeq = 0
         }
       }
-    } catch {
-      // keep existing style on transient fetch error
-    } finally {
-      if (pendingFetchKey === key) {
-        pendingFetchKey = ''
+      if (seq !== cssFetchSeq) {
+        return
       }
     }
+  }
+
+  const curState = latestSyncState
+  const curOptions = latestSyncOptions
+  if (!curState?.theme || !curOptions.allowCustomCSS) {
+    return
   }
 
   const userEl = ensureStyleTag(USER_STYLE_ID)
@@ -158,5 +205,5 @@ export async function syncAppTheme(
     userEl.textContent = cachedUserCSS
   }
 
-  applyRuntimeTweaks(state, options.allowWallpaper)
+  applyRuntimeTweaks(curState, curOptions.allowWallpaper)
 }

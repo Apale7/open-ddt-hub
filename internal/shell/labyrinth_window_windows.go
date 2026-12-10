@@ -151,9 +151,7 @@ func (w *Window) syncLabyrinthFloatOnUI() {
 		cr := edge.NewChromium()
 		cr.DataPath = filepath.Join(filepath.Dir(w.mgr.Store().Path()), "webview2")
 		_ = os.MkdirAll(cr.DataPath, 0o755)
-		cr.AcceleratorKeyCallback = func(vk uint) bool {
-			return w.handleAppAcceleratorKey(vk)
-		}
+		cr.AcceleratorKeyCallback = nil
 		ok := cr.Embed(hwnd)
 		w.labyrinthFloatCreating = false
 
@@ -173,6 +171,9 @@ func (w *Window) syncLabyrinthFloatOnUI() {
 		}
 		w.labyrinthFloatHWND = hwnd
 		w.labyrinthFloatCr = cr
+		w.accelReleases = append(w.accelReleases, wv2AddAcceleratorKeyPressed(cr.GetController(), func(vk uint) bool {
+			return w.handleAppAcceleratorKey(vk)
+		}))
 		w.applyWebView2ThemeBgOnUI(cr)
 		_ = cr.Show()
 		cr.Resize()

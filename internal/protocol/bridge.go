@@ -3,6 +3,7 @@ package protocol
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -85,6 +86,36 @@ type BridgeSnapshot struct {
 	TCPPacketCount      uint64         `json:"tcp_packet_count"`
 }
 
+// LoadAttemptSummary reports the outcome and timing of PrepareLoadAttempt's pre-flight gate.
+type LoadAttemptSummary struct {
+	Gen              uint64
+	MovieProxied     bool
+	SOLPatchVerified bool
+	TurboCapable     bool
+	StageRefLocked   bool
+	MoviePrefix      string // "" | "/movie/" | "/m/<host>/"
+	PreFlightFetchMs int64
+	PreFlightPatchMs int64
+	FallbackReason   string
+}
+
+type loadAttempt struct {
+	gen                     uint64
+	moviePrefix             string
+	origHost                string
+	movieProxied            bool
+	allowFlashSiteOnServe   bool
+	pinnedPatchedBootLoader []byte
+	pinnedBootSOLDisabled   bool
+	pinnedPatchedLoader     []byte
+	pinnedLoaderSHA256      [32]byte
+	pinnedTurboCapable      bool
+	loadingServed           atomic.Bool
+	ddtLoadingServed        atomic.Bool
+	turboActivated          atomic.Bool
+	retired                 atomic.Bool
+}
+
 // ClassicBridge provides zero-system-intrusion localhost HTTP + TCP transparent proxying
 // for 7road Classic DDTank (怀旧版弹弹堂). It never modifies game wire payloads, never touches
 // Flash memory or OS drivers, and streams all decoded HTTP and TCP protocol data to subscribers.
@@ -103,8 +134,13 @@ type ClassicBridge struct {
 	sharedCacheToken         string            // X-DDTHub-Token for internal register/fetch calls
 	enableFlashSiteCache     bool
 	enableMovieProxy         bool
+	enableSOLDisable         bool
 	enableTurboAMF3          bool
+	usePerHostMoviePath      bool
+	solDisabledReady         atomic.Bool
 	turboSWFReady            atomic.Bool
+	loadGen                  atomic.Uint64
+	curAttempt               atomic.Pointer[loadAttempt]
 	httpXMLTapAll            bool
 	enableStreamerCatalogTap bool
 	rawStreamTapCount        atomic.Int32
@@ -132,7 +168,7 @@ type ClassicBridge struct {
 	tcpConnected        bool
 	tcpChannel          string
 	tcpKeyRecovered     bool
-	tcpPacketCount      uint64
+	tcpPacketCount      atomic.Uint64
 
 	relayMu  sync.Mutex
 	relays   map[string]int // "realIP:realPort" -> localPort
@@ -140,6 +176,204 @@ type ClassicBridge struct {
 
 	subMu       sync.RWMutex
 	subscribers map[chan StreamEvent]struct{}
+
+	// Opt-in bridge HTTP/TCP perf counters (zero allocation on hot path; slow-req ring active only when traceEnabled)
+	perfTraceEnabled   atomic.Bool
+	perfReqCount       atomic.Uint64
+	perfReqInFlight    atomic.Int64
+	perfReqMaxInFlight atomic.Int64
+	perfReqTotalNs     atomic.Uint64
+	perfReqMaxNs       atomic.Int64
+	perfMovieCount     atomic.Uint64
+	perfTurboHits      atomic.Uint64
+	perfTCPRxPackets   atomic.Uint64
+	perfTCPRxBytes     atomic.Uint64
+	perfTCPTxPackets   atomic.Uint64
+	perfTCPTxBytes     atomic.Uint64
+	perfSlowMu         sync.Mutex
+	perfSlowReqs       []BridgeSlowReq
+	perfTCPMu          sync.Mutex
+	perfTCPRecent      []BridgeTCPEvent
+	perfTCPLastErr     string
+}
+
+// BridgeTCPEvent captures a compact, privacy-free TCP packet header for freeze forensics.
+type BridgeTCPEvent struct {
+	TimestampMs int64  `json:"ts_ms"`
+	Dir         string `json:"dir"` // "S->C" | "C->S"
+	Code        uint16 `json:"code"`
+	Size        int    `json:"size"`
+	ChecksumOK  bool   `json:"ok"`
+}
+
+// BridgeSlowReq captures a slow (>=40ms) or errored HTTP proxy call inside a worker's ClassicBridge.
+type BridgeSlowReq struct {
+	TimestampMs int64   `json:"ts_ms"`
+	Path        string  `json:"path"`
+	DurMs       float64 `json:"dur_ms"`
+	Status      int     `json:"status"`
+	Cache       string  `json:"cache,omitempty"`
+	Turbo       string  `json:"turbo,omitempty"`
+	Bytes       int     `json:"bytes"`
+}
+
+// BridgePerfStats captures cumulative HTTP/TCP proxy activity for a single worker bridge.
+type BridgePerfStats struct {
+	ReqCount       uint64          `json:"req_count"`
+	ReqInFlight    int64           `json:"req_in_flight"`
+	ReqMaxInFlight int64           `json:"req_max_in_flight"`
+	ReqTotalNs     uint64          `json:"req_total_ns"`
+	ReqMaxNs       int64           `json:"req_max_ns"`
+	MovieCount     uint64          `json:"movie_count"`
+	TurboHits      uint64          `json:"turbo_hits"`
+	TCPRxPackets    uint64           `json:"tcp_rx_packets"`
+	TCPRxBytes      uint64           `json:"tcp_rx_bytes"`
+	TCPTxPackets    uint64           `json:"tcp_tx_packets"`
+	TCPTxBytes      uint64           `json:"tcp_tx_bytes"`
+	TCPConnected    bool             `json:"tcp_connected,omitempty"`
+	TCPKeyRecovered bool             `json:"tcp_key_recovered,omitempty"`
+	TCPLastErr      string           `json:"tcp_last_err,omitempty"`
+	SlowReqs        []BridgeSlowReq  `json:"slow_reqs,omitempty"`
+	RecentTCP       []BridgeTCPEvent `json:"recent_tcp,omitempty"`
+}
+
+// SetPerfTraceEnabled enables or disables detailed slow-request recording on this ClassicBridge.
+func (b *ClassicBridge) SetPerfTraceEnabled(enabled bool) {
+	if b == nil {
+		return
+	}
+	b.perfTraceEnabled.Store(enabled)
+}
+
+// ResetPerfTrace clears peak gauges and the slow-request ring buffer.
+func (b *ClassicBridge) ResetPerfTrace() {
+	if b == nil {
+		return
+	}
+	b.perfReqMaxInFlight.Store(b.perfReqInFlight.Load())
+	b.perfReqMaxNs.Store(0)
+	b.perfSlowMu.Lock()
+	b.perfSlowReqs = nil
+	b.perfSlowMu.Unlock()
+	b.perfTCPMu.Lock()
+	b.perfTCPRecent = nil
+	b.perfTCPLastErr = ""
+	b.perfTCPMu.Unlock()
+}
+
+// PerfStats snapshots cumulative bridge HTTP/TCP counters and optional peak resets.
+func (b *ClassicBridge) PerfStats(resetPeaks bool) BridgePerfStats {
+	if b == nil {
+		return BridgePerfStats{}
+	}
+	st := BridgePerfStats{
+		ReqCount:       b.perfReqCount.Load(),
+		ReqInFlight:    b.perfReqInFlight.Load(),
+		ReqMaxInFlight: b.perfReqMaxInFlight.Load(),
+		ReqTotalNs:     b.perfReqTotalNs.Load(),
+		MovieCount:     b.perfMovieCount.Load(),
+		TurboHits:      b.perfTurboHits.Load(),
+		TCPRxPackets:   b.perfTCPRxPackets.Load(),
+		TCPRxBytes:     b.perfTCPRxBytes.Load(),
+		TCPTxPackets:   b.perfTCPTxPackets.Load(),
+		TCPTxBytes:     b.perfTCPTxBytes.Load(),
+	}
+	if resetPeaks {
+		st.ReqMaxNs = b.perfReqMaxNs.Swap(0)
+	} else {
+		st.ReqMaxNs = b.perfReqMaxNs.Load()
+	}
+	b.mu.RLock()
+	st.TCPConnected = b.tcpConnected
+	st.TCPKeyRecovered = b.tcpKeyRecovered
+	b.mu.RUnlock()
+	b.perfSlowMu.Lock()
+	if len(b.perfSlowReqs) > 0 {
+		st.SlowReqs = append([]BridgeSlowReq(nil), b.perfSlowReqs...)
+	}
+	b.perfSlowMu.Unlock()
+	b.perfTCPMu.Lock()
+	if len(b.perfTCPRecent) > 0 {
+		st.RecentTCP = append([]BridgeTCPEvent(nil), b.perfTCPRecent...)
+	}
+	st.TCPLastErr = b.perfTCPLastErr
+	b.perfTCPMu.Unlock()
+	return st
+}
+
+func (b *ClassicBridge) recordBridgeTCPPacket(pkt TCPPacket) {
+	if !b.perfTraceEnabled.Load() {
+		return
+	}
+	ev := BridgeTCPEvent{
+		TimestampMs: time.Now().UnixMilli(),
+		Dir:         pkt.Direction,
+		Code:        pkt.Code,
+		Size:        int(pkt.Length),
+		ChecksumOK:  pkt.ChecksumOK,
+	}
+	b.perfTCPMu.Lock()
+	const maxTCP = 20
+	if len(b.perfTCPRecent) >= maxTCP {
+		copy(b.perfTCPRecent, b.perfTCPRecent[1:])
+		b.perfTCPRecent[len(b.perfTCPRecent)-1] = ev
+	} else {
+		b.perfTCPRecent = append(b.perfTCPRecent, ev)
+	}
+	b.perfTCPMu.Unlock()
+}
+
+func (b *ClassicBridge) recordBridgeTCPErr(stage string, err error) {
+	if err == nil {
+		return
+	}
+	msg := fmt.Sprintf("%s %s: %v", time.Now().Format("15:04:05.000"), stage, err)
+	if len(msg) > 120 {
+		msg = msg[:120]
+	}
+	b.perfTCPMu.Lock()
+	b.perfTCPLastErr = msg
+	b.perfTCPMu.Unlock()
+}
+
+func (b *ClassicBridge) recordBridgeReq(path string, durNs int64, status, bytesLen int, cache, turbo string) {
+	if durNs < 0 {
+		durNs = 0
+	}
+	b.perfReqCount.Add(1)
+	b.perfReqTotalNs.Add(uint64(durNs))
+	updateAtomicMaxInt64(&b.perfReqMaxNs, durNs)
+	if !b.perfTraceEnabled.Load() {
+		return
+	}
+	if durNs < 40*int64(time.Millisecond) && (status == 0 || status == http.StatusOK) {
+		return
+	}
+	cleanPath := path
+	if idx := strings.IndexByte(cleanPath, '?'); idx >= 0 {
+		cleanPath = cleanPath[:idx]
+	}
+	if len(cleanPath) > 96 {
+		cleanPath = cleanPath[len(cleanPath)-96:]
+	}
+	ev := BridgeSlowReq{
+		TimestampMs: time.Now().UnixMilli(),
+		Path:        cleanPath,
+		DurMs:       float64(durNs/10_000) / 100,
+		Status:      status,
+		Cache:       cache,
+		Turbo:       turbo,
+		Bytes:       bytesLen,
+	}
+	b.perfSlowMu.Lock()
+	const maxSlow = 25
+	if len(b.perfSlowReqs) >= maxSlow {
+		copy(b.perfSlowReqs, b.perfSlowReqs[1:])
+		b.perfSlowReqs[len(b.perfSlowReqs)-1] = ev
+	} else {
+		b.perfSlowReqs = append(b.perfSlowReqs, ev)
+	}
+	b.perfSlowMu.Unlock()
 }
 
 type BridgeOptions struct {
@@ -154,7 +388,10 @@ type BridgeOptions struct {
 	SharedAssetCacheToken    string            // optional X-DDTHub-Token for internal /register & /fetch calls
 	EnableFlashSiteCache     bool              // if true and SharedAssetCacheURL is set, proxy HTTP FLASHSITE/SITE via main shell cache
 	EnableMovieProxy         bool              // if true and SharedAssetCacheURL is set, proxy & cache HTTP Loading.swf / DDT_Loading.swf locally
+	EnableSOLDisable         bool              // fail-closed gate: pre-verify LoaderSavingManager SOL-disable patch & activate FLASHSITE/AMF3 only upon delivery
 	EnableTurboAMF3          bool              // experimental: patch DDT_Loading.swf CompressTextLoader in memory & serve AMF3 for heavy XMLs (with automatic fallback)
+	UsePerHostMoviePath      bool              // route proxied Loading.swf/DDT_Loading.swf under /m/<origHost>/ for per-server road.sol isolation
+	OnHTTPTrace              func(path string, status int, hdr http.Header, body []byte) // optional test-only observer (nil in production = zero overhead)
 }
 
 func newBridgeHTTPClient() *http.Client {
@@ -231,8 +468,10 @@ func StartClassicBridge(opts BridgeOptions) (*ClassicBridge, error) {
 		sharedCacheOrigin:        cacheOrigin,
 		sharedCacheToken:         strings.TrimSpace(opts.SharedAssetCacheToken),
 		enableFlashSiteCache:     opts.EnableFlashSiteCache && cacheURL != "",
-		enableMovieProxy:         (opts.EnableMovieProxy || opts.EnableTurboAMF3) && cacheURL != "",
+		enableMovieProxy:         (opts.EnableMovieProxy || opts.EnableSOLDisable || opts.EnableTurboAMF3) && cacheURL != "",
+		enableSOLDisable:         opts.EnableSOLDisable && cacheURL != "",
 		enableTurboAMF3:          opts.EnableTurboAMF3 && cacheURL != "",
+		usePerHostMoviePath:      opts.UsePerHostMoviePath,
 		httpXMLTapAll:            opts.HTTPXMLTapAll,
 		enableStreamerCatalogTap: opts.EnableStreamerCatalogTap,
 		registeredOrigins:        make(map[string]bool),
@@ -255,28 +494,75 @@ func StartClassicBridge(opts BridgeOptions) (*ClassicBridge, error) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/crossdomain.xml", b.handleCrossDomain)
 	mux.HandleFunc("/config.xml", b.handleConfigXML)
+	mux.HandleFunc("/__ddthub_icon_pack", b.handleIconPack)
 	mux.HandleFunc("/movie/", b.handleMovieProxy)
+	mux.HandleFunc("/m/", b.handleMovieProxy)
 	mux.HandleFunc("/req/", b.handleReqProxy)
-	b.srv = &http.Server{Handler: mux}
+	var rootHandler http.Handler = mux
+	if opts.OnHTTPTrace != nil {
+		traceFn := opts.OnHTTPTrace
+		rootHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rec := &bridgeTraceResponseWriter{ResponseWriter: w, status: http.StatusOK}
+			mux.ServeHTTP(rec, r)
+			traceFn(r.URL.Path, rec.status, w.Header().Clone(), rec.buf.Bytes())
+		})
+	}
+	b.srv = &http.Server{Handler: rootHandler}
 	go func() { _ = b.srv.Serve(ln) }()
 
 	return b, nil
 }
 
-// TurboSWFActive reports whether the experimental Turbo AMF3 SWF patch succeeded for this bridge session.
+type bridgeTraceResponseWriter struct {
+	http.ResponseWriter
+	status int
+	buf    bytes.Buffer
+}
+
+func (w *bridgeTraceResponseWriter) WriteHeader(code int) {
+	w.status = code
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *bridgeTraceResponseWriter) Write(p []byte) (int, error) {
+	_, _ = w.buf.Write(p)
+	return w.ResponseWriter.Write(p)
+}
+
+// TurboSWFActive reports whether the experimental Turbo AMF3 SWF patch was actually delivered for this load attempt.
 func (b *ClassicBridge) TurboSWFActive() bool {
 	if b == nil {
 		return false
 	}
+	if b.enableSOLDisable {
+		att := b.curAttempt.Load()
+		return att != nil && !att.retired.Load() && att.turboActivated.Load()
+	}
 	return b.turboSWFReady.Load()
 }
 
-// ResetLoadCycle clears per-boot counters (e.g. on explicit movie reload) so load-phase hints re-arm cleanly.
+// SOLDisabledActive reports whether a verified LoaderSavingManager SOL-disable patch was actually delivered.
+func (b *ClassicBridge) SOLDisabledActive() bool {
+	if b == nil {
+		return false
+	}
+	att := b.curAttempt.Load()
+	if att != nil {
+		return !att.retired.Load() && att.ddtLoadingServed.Load()
+	}
+	return b.solDisabledReady.Load()
+}
+
+// ResetLoadCycle clears per-boot counters and retires the active loadAttempt before a reload.
 func (b *ClassicBridge) ResetLoadCycle() {
 	if b == nil {
 		return
 	}
+	if prev := b.curAttempt.Swap(nil); prev != nil {
+		prev.retired.Store(true)
+	}
 	b.configFetchCount.Store(0)
+	b.solDisabledReady.Store(false)
 	b.turboSWFReady.Store(false)
 }
 
@@ -334,19 +620,131 @@ func (b *ClassicBridge) Close() error {
 	return srvErr
 }
 
+func sanitizeMovieHostSegment(host string) string {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "" || len(h) > 96 || strings.Contains(h, "..") {
+		return ""
+	}
+	for i := 0; i < len(h); i++ {
+		ch := h[i]
+		if !((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '-' || ch == '_') {
+			return ""
+		}
+	}
+	return h
+}
+
 // RewriteLaunchParams extracts the upstream config.xml URL from launch params, configures the bridge,
-// and surgically replaces ONLY the config= parameter so all auth tokens remain byte-for-byte untouched.
+// and surgically replaces ONLY the config= parameter (and MovieURL/BaseURL when local movie proxying is active).
 func (b *ClassicBridge) RewriteLaunchParams(launch *GameLaunchParams) (*GameLaunchParams, error) {
+	if b.enableSOLDisable {
+		ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+		defer cancel()
+		rewritten, _, err := b.PrepareLoadAttempt(ctx, launch)
+		return rewritten, err
+	}
+	rewritten, _, err := b.prepareLaunchInternal(context.Background(), launch, false)
+	return rewritten, err
+}
+
+// PrepareLoadAttempt executes the fail-closed pre-flight gate (when EnableSOLDisable is enabled),
+// pins verified patched DDT_Loading.swf bytes to a fresh loadAttempt generation, and returns
+// consistent (MovieURL, FlashVars, BaseURL) ready for flashhost.Start / Host.LoadMovie.
+func (b *ClassicBridge) PrepareLoadAttempt(ctx context.Context, launch *GameLaunchParams) (*GameLaunchParams, LoadAttemptSummary, error) {
+	return b.prepareLaunchInternal(ctx, launch, b.enableSOLDisable)
+}
+
+// TriggerPrefetch posts a conservative, strictly public-origin prefetch wave request to the Main Shell's
+// SharedAssetCache (/prefetch). It never sends credentials or cookies, skips authenticated origins, and
+// only requests FLASHSITE prefetch when enableFlashSite is true and the loader is non-HTTPS.
+func (b *ClassicBridge) TriggerPrefetch(ctx context.Context, sessionID string, enableFlashSite bool) bool {
+	if b == nil || b.sharedCacheURL == "" || b.cacheClient == nil {
+		return false
+	}
+	b.mu.RLock()
+	upCfg := b.upstreamConfigURL
+	movieBase := b.upstreamMovieBase
+	movieHTTPS := b.movieIsHTTPS
+	b.mu.RUnlock()
+
+	if upCfg == "" || b.lookupUpstreamCookie(upCfg) != "" {
+		return false
+	}
+	useFlash := enableFlashSite && !movieHTTPS && (movieBase == "" || b.lookupUpstreamCookie(movieBase) == "")
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	origins := []string{upCfg}
+	movieURL := ""
+	if useFlash && movieBase != "" {
+		origins = append(origins, movieBase)
+		movieURL = movieBase + "Loading.swf"
+	}
+	if !b.registerSharedCacheOrigins(reqCtx, origins...) {
+		return false
+	}
+
+	payload, err := json.Marshal(PrefetchOptions{
+		SessionID:        sessionID,
+		ConfigURL:        upCfg,
+		MovieURL:         movieURL,
+		Referer:          sanitizePublicReferer(b.upstreamReferer),
+		EnableFlashSite:  useFlash,
+		EnableRequestXML: true,
+		MaxPerHost:       defaultPrefetchMaxPerHost,
+		MaxBytes:         defaultPrefetchMaxBytes,
+		TimeoutMs:        int(defaultPrefetchTimeout / time.Millisecond),
+	})
+	if err != nil {
+		return false
+	}
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, b.sharedCacheURL+"/prefetch", bytes.NewReader(payload))
+	if err != nil {
+		return false
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if b.sharedCacheToken != "" {
+		req.Header.Set("X-DDTHub-Token", b.sharedCacheToken)
+	}
+	resp, err := b.cacheClient.Do(req)
+	if err != nil {
+		return false
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+	return resp.StatusCode == http.StatusOK
+}
+
+func (b *ClassicBridge) prepareLaunchInternal(ctx context.Context, launch *GameLaunchParams, runSOLGate bool) (*GameLaunchParams, LoadAttemptSummary, error) {
+	var summary LoadAttemptSummary
 	if launch == nil {
-		return nil, errors.New("launch params is nil")
+		return nil, summary, errors.New("launch params is nil")
 	}
 	upCfg := extractBridgeConfigURL(launch)
 	if upCfg == "" {
-		return nil, errors.New("could not extract config.xml URL from launch params")
+		return nil, summary, errors.New("could not extract config.xml URL from launch params")
 	}
+
+	if prev := b.curAttempt.Swap(nil); prev != nil {
+		prev.retired.Store(true)
+	}
+	b.configFetchCount.Store(0)
+	b.solDisabledReady.Store(false)
+	b.turboSWFReady.Store(false)
+
+	gen := b.loadGen.Add(1)
+	summary.Gen = gen
+
 	movieHTTPS := strings.HasPrefix(strings.ToLower(strings.TrimSpace(launch.MovieURL)), "https://")
 	var movieBase string
+	var moviePrefix string
 	var rewrittenMovieURL string
+	var rewrittenBaseURL string
+	var origHost string
+
 	if b.enableMovieProxy && !movieHTTPS && b.lookupUpstreamCookie(launch.MovieURL) == "" {
 		if mu, mErr := url.Parse(strings.TrimSpace(launch.MovieURL)); mErr == nil && strings.EqualFold(mu.Scheme, "http") && mu.Host != "" {
 			lowPath := strings.ToLower(mu.Path)
@@ -358,14 +756,137 @@ func (b *ClassicBridge) RewriteLaunchParams(launch *GameLaunchParams) (*GameLaun
 					dirPath = mu.Path[:lastSlash+1]
 					fileName = mu.Path[lastSlash+1:]
 				}
+				origHost = sanitizeMovieHostSegment(mu.Hostname())
 				movieBase = "http://" + mu.Host + dirPath
-				rewrittenMovieURL = b.listenURL + "/movie/" + fileName
-				if mu.RawQuery != "" {
-					rewrittenMovieURL += "?" + mu.RawQuery
+				moviePrefix = "/movie/"
+				if b.usePerHostMoviePath && origHost != "" {
+					moviePrefix = "/m/" + origHost + "/"
 				}
+				if runSOLGate {
+					// Fail-closed pre-flight gate: fetch & patch DDT_Loading.swf BEFORE rewriting MovieURL/BaseURL.
+					if ctx == nil {
+						ctx = context.Background()
+					}
+					gateCtx := ctx
+					var cancel context.CancelFunc
+					if _, hasDL := ctx.Deadline(); !hasDL {
+						gateCtx, cancel = context.WithTimeout(ctx, 2500*time.Millisecond)
+						defer cancel()
+					}
+					tFetch := time.Now()
+					bootTarget := movieBase + fileName
+					ddtTarget := movieBase + "DDT_Loading.swf"
+					var rawBoot, rawDDT []byte
+					if b.registerSharedCacheOrigins(gateCtx, movieBase) {
+						var wg sync.WaitGroup
+						wg.Add(2)
+						go func() {
+							defer wg.Done()
+							if cached, _, _, _, ok := b.fetchViaSharedCache(gateCtx, AssetKindFlashSite, bootTarget, b.upstreamReferer); ok {
+								rawBoot = cached
+							}
+						}()
+						go func() {
+							defer wg.Done()
+							if cached, _, _, _, ok := b.fetchViaSharedCache(gateCtx, AssetKindFlashSite, ddtTarget, b.upstreamReferer); ok {
+								rawDDT = cached
+							}
+						}()
+						wg.Wait()
+					}
+					summary.PreFlightFetchMs = time.Since(tFetch).Milliseconds()
+					if len(rawBoot) == 0 {
+						summary.FallbackReason = "loading_swf_fetch_failed"
+					} else if len(rawDDT) == 0 {
+						summary.FallbackReason = "ddt_loading_fetch_failed"
+					} else {
+						tPatch := time.Now()
+						bootRes, bErr := PatchBootLoaderSOL(rawBoot)
+						patchRes, pErr := PatchDDTLoading(rawDDT, DDTPatchOptions{
+							DisableSOLCache: true,
+							EnableTurboAMF3: b.enableTurboAMF3,
+						})
+						summary.PreFlightPatchMs = time.Since(tPatch).Milliseconds()
+						if bErr != nil || bootRes == nil || len(bootRes.Bytes) == 0 {
+							if bErr != nil {
+								summary.FallbackReason = "loading_patch_failed:" + bErr.Error()
+							} else {
+								summary.FallbackReason = "loading_patch_empty"
+							}
+						} else if pErr != nil || patchRes == nil || !patchRes.SOLDisabled || len(patchRes.Bytes) == 0 {
+							if pErr != nil {
+								summary.FallbackReason = "patch_failed:" + pErr.Error()
+							} else {
+								summary.FallbackReason = "patch_sol_not_verified"
+							}
+						} else {
+							att := &loadAttempt{
+								gen:                     gen,
+								moviePrefix:             moviePrefix,
+								origHost:                origHost,
+								movieProxied:            true,
+								allowFlashSiteOnServe:   b.enableFlashSiteCache,
+								pinnedPatchedBootLoader: bootRes.Bytes,
+								pinnedBootSOLDisabled:   bootRes.SOLDisabled,
+								pinnedPatchedLoader:     patchRes.Bytes,
+								pinnedLoaderSHA256:      sha256.Sum256(rawDDT),
+								pinnedTurboCapable:      patchRes.TurboActive,
+							}
+							b.curAttempt.Store(att)
+							summary.MovieProxied = true
+							summary.SOLPatchVerified = true
+							summary.TurboCapable = patchRes.TurboActive
+							summary.StageRefLocked = patchRes.StageRefLocked
+							summary.MoviePrefix = moviePrefix
+							rewrittenMovieURL = b.listenURL + moviePrefix + fileName
+							if mu.RawQuery != "" {
+								rewrittenMovieURL += "?" + mu.RawQuery
+							}
+							rewrittenBaseURL = b.listenURL + moviePrefix
+						}
+					}
+					if !summary.MovieProxied {
+						// Fail-closed: keep original host MovieURL & BaseURL, store disabled attempt.
+						b.curAttempt.Store(&loadAttempt{
+							gen:                   gen,
+							origHost:              origHost,
+							movieProxied:          false,
+							allowFlashSiteOnServe: false,
+						})
+						movieBase = ""
+						moviePrefix = ""
+					}
+				} else {
+					rewrittenMovieURL = b.listenURL + moviePrefix + fileName
+					if mu.RawQuery != "" {
+						rewrittenMovieURL += "?" + mu.RawQuery
+					}
+					rewrittenBaseURL = b.listenURL + moviePrefix
+					summary.MovieProxied = true
+					summary.MoviePrefix = moviePrefix
+				}
+			} else if runSOLGate {
+				summary.FallbackReason = "non_loading_swf_entry"
 			}
+		} else if runSOLGate {
+			summary.FallbackReason = "invalid_movie_url"
 		}
+	} else if runSOLGate {
+		switch {
+		case movieHTTPS:
+			summary.FallbackReason = "https_movie"
+		case b.lookupUpstreamCookie(launch.MovieURL) != "":
+			summary.FallbackReason = "cookie_bound_movie"
+		default:
+			summary.FallbackReason = "proxy_disabled"
+		}
+		b.curAttempt.Store(&loadAttempt{
+			gen:                   gen,
+			movieProxied:          false,
+			allowFlashSiteOnServe: false,
+		})
 	}
+
 	b.mu.Lock()
 	b.upstreamConfigURL = upCfg
 	b.upstreamMovieBase = movieBase
@@ -376,6 +897,9 @@ func (b *ClassicBridge) RewriteLaunchParams(launch *GameLaunchParams) (*GameLaun
 	if rewrittenMovieURL != "" {
 		cp.MovieURL = rewrittenMovieURL
 	}
+	if rewrittenBaseURL != "" {
+		cp.BaseURL = rewrittenBaseURL
+	}
 	localCfg := b.ConfigURL()
 	cp.MovieURL = replaceBridgeConfigParam(cp.MovieURL, localCfg)
 	cp.FlashVars = replaceBridgeConfigParam(cp.FlashVars, localCfg)
@@ -385,7 +909,7 @@ func (b *ClassicBridge) RewriteLaunchParams(launch *GameLaunchParams) (*GameLaun
 		}
 		cp.FlashVars += "config=" + localCfg
 	}
-	return &cp, nil
+	return &cp, summary, nil
 }
 
 // ActiveClient returns a read-only RequestClient wired to upstream REQUEST_PATH and live captured SessionAuth.
@@ -416,7 +940,7 @@ func (b *ClassicBridge) Snapshot() BridgeSnapshot {
 		TCPConnected:        b.tcpConnected,
 		TCPChannel:          b.tcpChannel,
 		TCPKeyRecovered:     b.tcpKeyRecovered,
-		TCPPacketCount:      b.tcpPacketCount,
+		TCPPacketCount:      b.tcpPacketCount.Load(),
 	}
 }
 
@@ -445,6 +969,53 @@ func (b *ClassicBridge) emit(ev StreamEvent) {
 		}
 	}
 	b.subMu.RUnlock()
+}
+
+// handleIconPack streams a single packed binary bundle of cached `/image/` display icons from
+// the main shell's SharedAssetCache so Flash's patched LoaderSavingManager can unpack them into
+// in-VM RAM once during login (~5ms) and serve Bag/Warehouse icons via synchronous loadFromBytes
+// (1-frame ~34ms decode, zero URLLoader HTTP queue, zero spinning animation, zero .sol disk I/O).
+func (b *ClassicBridge) handleIconPack(w http.ResponseWriter, r *http.Request) {
+	t0 := time.Now()
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	if b.sharedCacheURL == "" || b.cacheClient == nil {
+		w.Header().Set("X-DDTHub-Icons", "0")
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, b.sharedCacheURL+"/icon-pack", nil)
+	if err != nil {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	if b.sharedCacheToken != "" {
+		req.Header.Set("X-DDTHub-Token", b.sharedCacheToken)
+	}
+	resp, err := b.cacheClient.Do(req)
+	if err != nil {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	if cnt := resp.Header.Get("X-DDTHub-Icons"); cnt != "" {
+		w.Header().Set("X-DDTHub-Icons", cnt)
+	}
+	if cl := resp.Header.Get("Content-Length"); cl != "" {
+		w.Header().Set("Content-Length", cl)
+	}
+	w.WriteHeader(http.StatusOK)
+	var written int64
+	if r.Method != http.MethodHead {
+		written, _ = io.Copy(w, resp.Body)
+	}
+	b.recordBridgeReq("/__ddthub_icon_pack", time.Since(t0).Nanoseconds(), http.StatusOK, int(written), "ICON_PACK", "")
 }
 
 func (b *ClassicBridge) handleCrossDomain(w http.ResponseWriter, r *http.Request) {
@@ -573,8 +1144,8 @@ func (b *ClassicBridge) fetchViaSharedCache(ctx context.Context, kind, upstreamU
 	if b.sharedCacheToken != "" {
 		req.Header.Set("X-DDTHub-Token", b.sharedCacheToken)
 	}
-	if referer != "" {
-		req.Header.Set("X-DDTHub-Referer", referer)
+	if pubRef := sanitizePublicReferer(referer); pubRef != "" {
+		req.Header.Set("X-DDTHub-Referer", pubRef)
 	}
 	resp, err := b.cacheClient.Do(req)
 	if err != nil {
@@ -662,12 +1233,19 @@ func (b *ClassicBridge) handleConfigXML(w http.ResponseWriter, r *http.Request) 
 
 	// Pre-register REQUEST_PATH (Layer 2) and optionally FLASHSITE/SITE/RESOURCE_SITE (Layer 3)
 	// synchronously before replying so Flash's immediate asset requests are authorized with zero race.
+	// When EnableSOLDisable is enabled, Layer-3 FLASHSITE rewriting is gated on ACTUAL delivery of
+	// the verified SOL-disabled DDT_Loading.swf for the active loadAttempt (fail-closed Invariant I1).
+	allowFlashRewrite := b.enableFlashSiteCache
+	if b.enableSOLDisable {
+		att := b.curAttempt.Load()
+		allowFlashRewrite = att != nil && !att.retired.Load() && att.allowFlashSiteOnServe && att.ddtLoadingServed.Load()
+	}
 	rewriteFlashSite := false
 	if b.sharedCacheURL != "" && parsedCfg != nil {
 		if parsedCfg.RequestPath != "" && b.lookupUpstreamCookie(parsedCfg.RequestPath) == "" {
 			b.registerSharedCacheOrigins(r.Context(), parsedCfg.RequestPath)
 		}
-		if b.enableFlashSiteCache && !movieIsHTTPS &&
+		if allowFlashRewrite && !movieIsHTTPS &&
 			strings.HasPrefix(strings.ToLower(parsedCfg.FlashSite), "http://") &&
 			b.lookupUpstreamCookie(parsedCfg.FlashSite) == "" {
 			var flashOrigins []string
@@ -717,6 +1295,7 @@ func (b *ClassicBridge) handleConfigXML(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
 	_, _ = w.Write([]byte(rewritten))
 	if b.configFetchCount.Add(1) >= 2 {
 		b.emit(StreamEvent{
@@ -727,7 +1306,28 @@ func (b *ClassicBridge) handleConfigXML(w http.ResponseWriter, r *http.Request) 
 	}
 }
 
+func extractMovieProxyRel(urlPath string) (prefix, rel string, ok bool) {
+	if strings.HasPrefix(urlPath, "/movie/") {
+		return "/movie/", strings.TrimPrefix(urlPath, "/movie/"), true
+	}
+	if strings.HasPrefix(urlPath, "/m/") {
+		rest := strings.TrimPrefix(urlPath, "/m/")
+		slash := strings.IndexByte(rest, '/')
+		if slash <= 0 || slash+1 >= len(rest) {
+			return "", "", false
+		}
+		return "/m/" + rest[:slash+1], rest[slash+1:], true
+	}
+	return "", "", false
+}
+
 func (b *ClassicBridge) handleMovieProxy(w http.ResponseWriter, r *http.Request) {
+	t0 := time.Now()
+	b.perfMovieCount.Add(1)
+	curIF := b.perfReqInFlight.Add(1)
+	updateAtomicMaxInt64(&b.perfReqMaxInFlight, curIF)
+	defer b.perfReqInFlight.Add(-1)
+
 	b.mu.RLock()
 	upBase := b.upstreamMovieBase
 	b.mu.RUnlock()
@@ -735,13 +1335,57 @@ func (b *ClassicBridge) handleMovieProxy(w http.ResponseWriter, r *http.Request)
 		http.NotFound(w, r)
 		return
 	}
-	rel := strings.TrimPrefix(r.URL.Path, "/movie/")
-	if rel == "" || strings.Contains(rel, "..") || strings.Contains(rel, "\\") {
+	reqPrefix, rel, pathOK := extractMovieProxyRel(r.URL.Path)
+	if !pathOK || rel == "" || strings.Contains(rel, "..") || strings.Contains(rel, "\\") {
 		http.Error(w, "invalid movie path", http.StatusBadRequest)
 		return
 	}
 	lowRel := strings.ToLower(rel)
 	isStaticLoaderSWF := lowRel == "loading.swf" || lowRel == "ddt_loading.swf"
+
+	att := b.curAttempt.Load()
+	attMatches := att != nil && !att.retired.Load() && att.movieProxied && att.moviePrefix == reqPrefix
+
+	// Delivery-bound fast path: serve the exact pre-verified patched Loading.swf and DDT_Loading.swf pinned to this loadAttempt
+	// (eliminates TOCTOU race and ensures Loading.swf cannot register an unpatched LoaderSavingManager before DDT_Loading.swf).
+	if attMatches && lowRel == "loading.swf" && len(att.pinnedPatchedBootLoader) > 0 {
+		outBody := att.pinnedPatchedBootLoader
+		w.Header().Set("Content-Type", "application/x-shockwave-flash")
+		w.Header().Set("Cache-Control", "no-store")
+		if att.pinnedBootSOLDisabled {
+			w.Header().Set("X-DDTHub-SOL", "DISABLED")
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(outBody)))
+		w.WriteHeader(http.StatusOK)
+		if _, wErr := w.Write(outBody); wErr == nil && !att.retired.Load() {
+			att.loadingServed.Store(true)
+		}
+		b.recordBridgeReq(reqPrefix+rel, time.Since(t0).Nanoseconds(), http.StatusOK, len(outBody), "PINNED", "")
+		return
+	}
+	if attMatches && lowRel == "ddt_loading.swf" && len(att.pinnedPatchedLoader) > 0 {
+		outBody := att.pinnedPatchedLoader
+		w.Header().Set("Content-Type", "application/x-shockwave-flash")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-DDTHub-SOL", "DISABLED")
+		turboHdr := ""
+		if att.pinnedTurboCapable {
+			turboHdr = "SWF_PATCHED"
+			w.Header().Set("X-DDTHub-Turbo", turboHdr)
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(outBody)))
+		w.WriteHeader(http.StatusOK)
+		if _, wErr := w.Write(outBody); wErr == nil && !att.retired.Load() {
+			att.ddtLoadingServed.Store(true)
+			b.solDisabledReady.Store(true)
+			if att.pinnedTurboCapable {
+				att.turboActivated.Store(true)
+				b.turboSWFReady.Store(true)
+			}
+		}
+		b.recordBridgeReq(reqPrefix+rel, time.Since(t0).Nanoseconds(), http.StatusOK, len(outBody), "PINNED", turboHdr)
+		return
+	}
 
 	var raw []byte
 	var ct string
@@ -789,7 +1433,7 @@ func (b *ClassicBridge) handleMovieProxy(w http.ResponseWriter, r *http.Request)
 	}
 
 	outBody := raw
-	if b.enableTurboAMF3 && lowRel == "ddt_loading.swf" {
+	if !b.enableSOLDisable && b.enableTurboAMF3 && lowRel == "ddt_loading.swf" {
 		if patched, pErr := PatchDDTLoadingForTurbo(raw); pErr == nil && len(patched) > 0 {
 			outBody = patched
 			b.turboSWFReady.Store(true)
@@ -797,6 +1441,9 @@ func (b *ClassicBridge) handleMovieProxy(w http.ResponseWriter, r *http.Request)
 		} else {
 			b.turboSWFReady.Store(false)
 		}
+	}
+	if attMatches && lowRel == "loading.swf" {
+		att.loadingServed.Store(true)
 	}
 	if ct == "" && strings.HasSuffix(lowRel, ".swf") {
 		ct = "application/x-shockwave-flash"
@@ -809,9 +1456,15 @@ func (b *ClassicBridge) handleMovieProxy(w http.ResponseWriter, r *http.Request)
 	w.Header().Set("Content-Length", strconv.Itoa(len(outBody)))
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(outBody)
+	b.recordBridgeReq(reqPrefix+rel, time.Since(t0).Nanoseconds(), http.StatusOK, len(outBody), "", w.Header().Get("X-DDTHub-Turbo"))
 }
 
 func (b *ClassicBridge) handleReqProxy(w http.ResponseWriter, r *http.Request) {
+	t0 := time.Now()
+	curIF := b.perfReqInFlight.Add(1)
+	updateAtomicMaxInt64(&b.perfReqMaxInFlight, curIF)
+	defer b.perfReqInFlight.Add(-1)
+
 	b.mu.RLock()
 	upBase := b.upstreamRequestPath
 	b.mu.RUnlock()
@@ -850,12 +1503,13 @@ func (b *ClassicBridge) handleReqProxy(w http.ResponseWriter, r *http.Request) {
 		}
 		if respBody, ct, cacheSt, _, ok := b.fetchViaSharedCache(r.Context(), AssetKindRequestXML, target, ref); ok {
 			outBody := respBody
-			if b.enableTurboAMF3 && b.turboSWFReady.Load() {
+			if b.enableTurboAMF3 && b.TurboSWFActive() {
 				if amfBody, turboOK := CompileTurboXMLForEndpoint(rel, respBody); turboOK {
 					outBody = amfBody
 					ct = "application/octet-stream"
 					w.Header().Set("X-DDTHub-Turbo", "AMF3")
 					w.Header().Set("Cache-Control", "no-store")
+					b.perfTurboHits.Add(1)
 				}
 			}
 			if ct != "" {
@@ -867,6 +1521,7 @@ func (b *ClassicBridge) handleReqProxy(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Length", strconv.Itoa(len(outBody)))
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write(outBody)
+			b.recordBridgeReq("/req/"+rel, time.Since(t0).Nanoseconds(), http.StatusOK, len(outBody), cacheSt, w.Header().Get("X-DDTHub-Turbo"))
 			b.tapHTTPResponse(rel, http.StatusOK, respBody)
 			return
 		}
@@ -921,7 +1576,7 @@ func (b *ClassicBridge) handleReqProxy(w http.ResponseWriter, r *http.Request) {
 				outBody = []byte(rewritten)
 			}
 		}
-	} else if b.enableTurboAMF3 && b.turboSWFReady.Load() && resp.StatusCode == http.StatusOK &&
+	} else if b.enableTurboAMF3 && b.TurboSWFActive() && resp.StatusCode == http.StatusOK &&
 		r.Method == http.MethodGet && IsCacheableRequestXML(rel, r.URL.Query()) {
 		if amfBody, turboOK := CompileTurboXMLForEndpoint(rel, respBody); turboOK {
 			outBody = amfBody
@@ -949,6 +1604,12 @@ func (b *ClassicBridge) handleReqProxy(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Length", strconv.Itoa(len(outBody)))
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(outBody)
+	turboLbl := ""
+	if turboEncoded {
+		turboLbl = "AMF3"
+		b.perfTurboHits.Add(1)
+	}
+	b.recordBridgeReq("/req/"+rel, time.Since(t0).Nanoseconds(), resp.StatusCode, len(outBody), "UPSTREAM", turboLbl)
 
 	// Passively parse & stream HTTP data event to external shell
 	b.tapHTTPResponse(rel, resp.StatusCode, respBody)
@@ -1246,9 +1907,13 @@ func (b *ClassicBridge) handleTCPConn(clientConn net.Conn, realAddr, channelName
 	decoder := NewClassicTCPDecoder(
 		channelName,
 		func(pkt TCPPacket) {
-			b.mu.Lock()
-			b.tcpPacketCount++
-			b.mu.Unlock()
+			b.tcpPacketCount.Add(1)
+			if pkt.Direction == "S->C" {
+				b.perfTCPRxPackets.Add(1)
+			} else {
+				b.perfTCPTxPackets.Add(1)
+			}
+			b.recordBridgeTCPPacket(pkt)
 			b.emit(StreamEvent{
 				Source:   "tcp",
 				Type:     EventTCPPacket,
@@ -1285,12 +1950,17 @@ func (b *ClassicBridge) handleTCPConn(clientConn net.Conn, realAddr, channelName
 		for {
 			rn, rerr := clientConn.Read(buf)
 			if rn > 0 {
+				b.perfTCPTxBytes.Add(uint64(rn))
 				if _, werr := upConn.Write(buf[:rn]); werr != nil {
+					b.recordBridgeTCPErr("cs_write", werr)
 					return
 				}
 				decoder.FeedCS(buf[:rn])
 			}
 			if rerr != nil {
+				if !errors.Is(rerr, io.EOF) {
+					b.recordBridgeTCPErr("cs_read", rerr)
+				}
 				return
 			}
 		}
@@ -1302,12 +1972,17 @@ func (b *ClassicBridge) handleTCPConn(clientConn net.Conn, realAddr, channelName
 		for {
 			rn, rerr := upConn.Read(buf)
 			if rn > 0 {
+				b.perfTCPRxBytes.Add(uint64(rn))
 				if _, werr := clientConn.Write(buf[:rn]); werr != nil {
+					b.recordBridgeTCPErr("sc_write", werr)
 					return
 				}
 				decoder.FeedSC(buf[:rn])
 			}
 			if rerr != nil {
+				if !errors.Is(rerr, io.EOF) {
+					b.recordBridgeTCPErr("sc_read", rerr)
+				}
 				return
 			}
 		}

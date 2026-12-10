@@ -1280,9 +1280,7 @@ func (w *Window) openChannelBrowserOnUI(req ChannelBrowserRequest) {
 	_ = os.MkdirAll(req.ProfileDir, 0o755)
 	cr := edge.NewChromium()
 	cr.DataPath = req.ProfileDir
-	cr.AcceleratorKeyCallback = func(vk uint) bool {
-		return w.handleAppAcceleratorKey(vk)
-	}
+	cr.AcceleratorKeyCallback = nil
 	cr.MessageCallback = func(raw string) {
 		bv.onJSMessageOnUI(raw)
 	}
@@ -1327,8 +1325,11 @@ func (w *Window) openChannelBrowserOnUI(req ChannelBrowserRequest) {
 	cr.AddWebResourceRequestedFilter("*.swf*", edge.COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)
 	cr.AddWebResourceRequestedFilter("*.SWF*", edge.COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)
 
-	// Attach native COM hooks for popup suppression, committed HTML response inspection, and CookieManager access.
+	// Attach native COM hooks for accelerator keys, popup suppression, committed HTML response inspection, and CookieManager access.
 	ctrl := cr.GetController()
+	bv.releaseHandlers = append(bv.releaseHandlers, wv2AddAcceleratorKeyPressed(ctrl, func(vk uint) bool {
+		return w.handleAppAcceleratorKey(vk)
+	}))
 	bv.wv = wv2GetCoreWebView2(ctrl)
 	if bv.wv != 0 {
 		bv.releaseHandlers = append(bv.releaseHandlers, wv2AddNewWindowRequested(bv.wv, func(popupURI string) {
