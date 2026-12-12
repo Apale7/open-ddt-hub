@@ -124,7 +124,7 @@ func StartServer(mgr *Manager, uiFS fs.FS) (*Server, error) {
 	})
 	if ac := mgr.AssetCache(); ac != nil {
 		mux.Handle("/asset-cache/", ac.Handler("/asset-cache", mgr.AuthToken()))
-		mgr.SetAssetCacheBaseURL(s.url + "/asset-cache/" + ac.Token())
+		mgr.SetAssetCacheBaseURL(s.url + "/asset-cache")
 	}
 
 	if uiFS != nil {
@@ -934,6 +934,7 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 		FlashOCXPath       *string `json:"flash_ocx_path"`
 		LoadingAccelMode   *string `json:"loading_accel_mode"`
 		BackgroundSyncMode *string `json:"background_sync_mode"`
+		SpeedBattleSync    *bool   `json:"speed_battle_sync"`
 		BackgroundCapture  *bool   `json:"background_capture"`
 		LiveCaptureEnabled    *bool   `json:"live_capture_enabled"`
 		LiveCaptureResolution *string `json:"live_capture_resolution"`
@@ -1127,8 +1128,8 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if req.BackgroundSyncMode != nil {
-		if _, err := s.mgr.SetBackgroundSyncMode(*req.BackgroundSyncMode); err != nil {
+	if req.BackgroundSyncMode != nil || req.SpeedBattleSync != nil {
+		if _, err := s.mgr.SetBackgroundSyncPreferences(req.BackgroundSyncMode, req.SpeedBattleSync); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -1510,6 +1511,11 @@ func (s *Server) handleWorkerReport(w http.ResponseWriter, r *http.Request) {
 	var rep worker.WorkerReport
 	if err := json.NewDecoder(r.Body).Decode(&rep); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if rep.PerfIncident != nil {
+		s.mgr.trackPerfIncidentPro(rep.SessionID, *rep.PerfIncident)
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	s.mgr.HandleWorkerReport(rep)

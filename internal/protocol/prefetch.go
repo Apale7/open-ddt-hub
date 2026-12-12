@@ -24,6 +24,7 @@ const (
 	defaultPrefetchTimeout     = 15 * time.Second
 	defaultPrefetchNeg404TTL   = 10 * time.Minute
 	defaultPrefetchWaveWindow  = 30 * time.Second
+	bootCriticalTimeout        = time.Minute
 )
 
 // ResourceUpFileEntry represents one parsed <file> entry from resourceUpFile.xml.
@@ -185,6 +186,7 @@ func ParseResourceUpFileXML(flashSite string, raw []byte) ([]ResourceUpFileEntry
 // PrefetchOptions controls a single conservative background prefetch wave in SharedAssetCache.
 type PrefetchOptions struct {
 	SessionID        string `json:"session_id,omitempty"`
+	LoginXMLOnly     bool   `json:"login_xml_only,omitempty"`
 	ConfigURL        string `json:"config_url"`
 	MovieURL         string `json:"movie_url,omitempty"`
 	Referer          string `json:"referer,omitempty"`
@@ -288,11 +290,10 @@ func (c *SharedAssetCache) SetSessionBootCritical(sessionID string, critical boo
 	}
 	c.bootMu.Lock()
 	if critical {
-		c.bootSessions[id] = struct{}{}
+		c.bootSessions[id] = c.nowFn().Add(bootCriticalTimeout)
 	} else {
 		delete(c.bootSessions, id)
 	}
-	c.bootCriticalCount.Store(int64(len(c.bootSessions)))
 	c.bootMu.Unlock()
 }
 
@@ -301,7 +302,17 @@ func (c *SharedAssetCache) BootCriticalCount() int64 {
 	if c == nil {
 		return 0
 	}
-	return c.bootCriticalCount.Load()
+	// A character creation screen or a failed login can stay open without
+	// producing any further reports. Avoid a permanent gate on other accounts.
+	now := c.nowFn()
+	c.bootMu.Lock()
+	defer c.bootMu.Unlock()
+	for id, until := range c.bootSessions {
+		if !now.Before(until) {
+			delete(c.bootSessions, id)
+		}
+	}
+	return int64(len(c.bootSessions))
 }
 
 func (c *SharedAssetCache) recordPrefetchNeg404(key string) {
@@ -528,7 +539,13 @@ func (c *SharedAssetCache) PrefetchOne(
 // StartPrefetchWave launches an asynchronous, deduplicated conservative prefetch wave in the background.
 // Returns true if a new wave was scheduled, or false if skipped (e.g. invalid input or active cooldown).
 func (c *SharedAssetCache) StartPrefetchWave(opts PrefetchOptions) bool {
-	if c == nil {
+	return c.startPrefetchWave(context.Background(), opts, false)
+}
+
+// A login-only HTTP request stays attached to the worker. Closing it on login,
+// reload or shutdown also releases the wave's outstanding singleflight waiters.
+func (c *SharedAssetCache) startPrefetchWave(parent context.Context, opts PrefetchOptions, wait bool) bool {
+	if c == nil || parent.Err() != nil {
 		return false
 	}
 	cfgURL := strings.TrimSpace(opts.ConfigURL)
@@ -544,7 +561,7 @@ func (c *SharedAssetCache) StartPrefetchWave(opts PrefetchOptions) bool {
 		opts.EnableFlashSite = false
 	}
 
-	dedupKey := strings.ToLower(cfgURL) + "|" + boolTag(opts.EnableFlashSite) + "|" + boolTag(opts.EnableRequestXML)
+	dedupKey := strings.ToLower(cfgURL) + "|" + boolTag(opts.EnableFlashSite) + "|" + boolTag(opts.EnableRequestXML) + "|" + boolTag(opts.LoginXMLOnly)
 	if !opts.SkipCooldown {
 		now := c.nowFn()
 		c.prefetchMu.Lock()
@@ -564,13 +581,13 @@ func (c *SharedAssetCache) StartPrefetchWave(opts PrefetchOptions) bool {
 		}
 	}
 	waveID := c.prefetchWaveSeq.Add(1)
-	waveCtx, waveCancel := context.WithTimeout(context.Background(), timeout)
+	waveCtx, waveCancel := context.WithTimeout(parent, timeout)
 	c.prefetchMu.Lock()
 	c.prefetchCancels[waveID] = waveCancel
 	c.prefetchMu.Unlock()
 
 	c.bgWG.Add(1)
-	go func() {
+	run := func() {
 		defer c.bgWG.Done()
 		defer func() {
 			waveCancel()
@@ -579,7 +596,12 @@ func (c *SharedAssetCache) StartPrefetchWave(opts PrefetchOptions) bool {
 			c.prefetchMu.Unlock()
 		}()
 		_ = c.RunPrefetchWave(waveCtx, opts)
-	}()
+	}
+	if wait {
+		run()
+	} else {
+		go run()
+	}
 	return true
 }
 
@@ -598,6 +620,9 @@ func (c *SharedAssetCache) RunPrefetchWave(ctx context.Context, opts PrefetchOpt
 	var sum PrefetchWaveSummary
 	if c == nil || ctx.Err() != nil {
 		return sum
+	}
+	if opts.LoginXMLOnly {
+		opts.EnableFlashSite = false
 	}
 	cfgURL := strings.TrimSpace(opts.ConfigURL)
 	cu, err := url.Parse(cfgURL)
@@ -741,8 +766,10 @@ func (c *SharedAssetCache) RunPrefetchWave(ctx context.Context, opts PrefetchOpt
 		for _, ep := range prefetchP1RequestXMLs {
 			addTarget(&p1Targets, AssetKindRequestXML, reqBase+ep)
 		}
-		for _, ep := range prefetchP2RequestXMLs {
-			addTarget(&p2Targets, AssetKindRequestXML, reqBase+ep)
+		if !opts.LoginXMLOnly {
+			for _, ep := range prefetchP2RequestXMLs {
+				addTarget(&p2Targets, AssetKindRequestXML, reqBase+ep)
+			}
 		}
 	}
 
@@ -798,7 +825,7 @@ func (c *SharedAssetCache) RunPrefetchWave(ctx context.Context, opts PrefetchOpt
 			}
 
 			perHostCap := maxPerHost
-			if isP2 && !opts.DisableBootGate && c.bootCriticalCount.Load() > 0 {
+			if isP2 && !opts.DisableBootGate && c.BootCriticalCount() > 0 {
 				perHostCap = 1
 			}
 			hSem := getHostSem(t.url, maxPerHost)

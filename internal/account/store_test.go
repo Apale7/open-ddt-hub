@@ -10,6 +10,35 @@ import (
 	"ddt-hub/internal/protocol"
 )
 
+func TestSpeedBattleSyncLegacyPreferences(t *testing.T) {
+	for _, mode := range []string{"off", "smart", "always"} {
+		t.Run(mode, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "store.json")
+			data := `{"version":4,"preferences":{"background_sync_mode":"` + mode + `","speed_enabled":false}}`
+			if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+				t.Fatal(err)
+			}
+			open := func(want bool) *Store {
+				t.Helper()
+				s, err := OpenStore(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				p := s.Preferences()
+				if p.SpeedBattleSync != want || p.BackgroundSyncMode != mode || p.SpeedEnabled {
+					t.Fatalf("guard=%v mode=%q speed=%v", p.SpeedBattleSync, p.BackgroundSyncMode, p.SpeedEnabled)
+				}
+				return s
+			}
+			s := open(true)
+			if _, err := s.UpdatePreferences(func(p *Preferences) { p.SpeedBattleSync = false }); err != nil {
+				t.Fatal(err)
+			}
+			open(false)
+		})
+	}
+}
+
 func TestStoreDPAPIEncryptionAndGroupCRUD(t *testing.T) {
 	dir := t.TempDir()
 	storePath := filepath.Join(dir, "store.json")

@@ -82,7 +82,7 @@ type Config struct {
 	WMode             string
 	Scale             string
 	Quality           string      // Flash Quality2: "Low" | "Medium" | "High" | "Best" (default "Best")
-	FontEnhance       *bool       // Nil or true = upgrade SimSun -> Microsoft YaHei UI + AA; false = native SimSun
+	FontEnhance       *bool       // Nil or true = enhance device fonts + AA; false = native SimSun
 	InitialSpeed         float64     // Initial timeline/timer speed multiplier (0 defaults to 1.0x)
 	InitialPerfTelemetry bool        // Opt-in in-process performance telemetry (default false)
 	InitialBgSync        bool        // Keep full 25fps while initially hidden (prevents startup background 3fps throttle)
@@ -276,6 +276,7 @@ const (
 	wmDDTRunUI      = wmApp + 101
 	wmDDTClose      = wmApp + 102
 	wmDDTCheckScale = wmApp + 103
+	wmDDTPaintDue   = wmApp + 104
 
 	timerIDScaleGuard           = 1
 	timerIDScaleHeal            = 2
@@ -1112,6 +1113,8 @@ type Host struct {
 	scaleCheckPosted     atomic.Bool
 	trimFastGuardPending atomic.Bool
 	paintFlushTimerArmed atomic.Bool
+	paintWake            paintWake
+	hiddenWait           hiddenFrameWait
 	movieSettled         atomic.Bool
 	bgSync               atomic.Bool
 	paintHidden          atomic.Bool
@@ -1609,6 +1612,12 @@ func flashHostWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 			}
 		}
 
+	case wmDDTPaintDue:
+		if h != nil {
+			h.onPaintWakeOnUI()
+		}
+		return 0
+
 	case wmDDTCheckScale:
 		if h != nil {
 			h.scaleCheckPosted.Store(false)
@@ -1668,6 +1677,8 @@ func flashHostWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 
 	case wmDestroy:
 		if h != nil {
+			h.paintWake.close()
+			h.hiddenWait.close()
 			if h.scaleGuardActive {
 				procKillTimer.Call(hwnd, timerIDScaleGuard)
 				h.scaleGuardActive = false
@@ -1839,7 +1850,6 @@ const (
 // creates the native host window, and activates the ShockwaveFlash control.
 func Start(cfg Config) (*Host, error) {
 	initCOMVTables()
-	ConfigureProcessWinINetConcurrency()
 
 	absOCX, err := filepath.Abs(cfg.OCXPath)
 	if err != nil {
@@ -2055,22 +2065,40 @@ func Start(cfg Config) (*Host, error) {
 				if h.site != nil && h.site.activeObj != 0 {
 					if comCall1(h.site.activeObj, 5, uintptr(unsafe.Pointer(&m))) == sOK {
 						paintDelta := int64(gPerfPaintTotalNs.Load() - paintBefore)
-						recordUIDispatchPerf(m.Message, time.Since(tDisp).Nanoseconds(), paintDelta)
+						elapsed := time.Since(tDisp)
+						recordUIDispatchPerf(m.Message, elapsed.Nanoseconds(), paintDelta)
+						if incidentCapture.enabled.Load() && incidentDispatchObserved(m.Message) {
+							recordIncidentDispatch(m.Message, elapsed)
+						}
 						continue
 					}
 				}
 				syscall.SyscallN(fnTransMsg, uintptr(unsafe.Pointer(&m)))
 				syscall.SyscallN(fnDispMsg, uintptr(unsafe.Pointer(&m)))
 				paintDelta := int64(gPerfPaintTotalNs.Load() - paintBefore)
-				recordUIDispatchPerf(m.Message, time.Since(tDisp).Nanoseconds(), paintDelta)
+				elapsed := time.Since(tDisp)
+				recordUIDispatchPerf(m.Message, elapsed.Nanoseconds(), paintDelta)
+				if incidentCapture.enabled.Load() && incidentDispatchObserved(m.Message) {
+					recordIncidentDispatch(m.Message, elapsed)
+				}
 			} else {
+				var tDisp time.Time
+				if incidentCapture.enabled.Load() && incidentDispatchObserved(m.Message) {
+					tDisp = time.Now()
+				}
 				if h.site != nil && h.site.activeObj != 0 {
 					if comCall1(h.site.activeObj, 5, uintptr(unsafe.Pointer(&m))) == sOK {
+						if !tDisp.IsZero() {
+							recordIncidentDispatch(m.Message, time.Since(tDisp))
+						}
 						continue
 					}
 				}
 				syscall.SyscallN(fnTransMsg, uintptr(unsafe.Pointer(&m)))
 				syscall.SyscallN(fnDispMsg, uintptr(unsafe.Pointer(&m)))
+				if !tDisp.IsZero() {
+					recordIncidentDispatch(m.Message, time.Since(tDisp))
+				}
 			}
 			// During initial SWF boot/login or while hidden-owned (where ScaleGuard timer may be 0Hz when compacted),
 			// catch Loading.swf / 2.png flipping Stage.scaleMode = "noScale" after Flash frame ticks (0x0401).
@@ -2287,7 +2315,7 @@ func (h *Host) initOnUIThread(absOCX string, cfg Config) error {
 	}
 	SetFontEnhanceEnabled(fontEnhance)
 	if fontEnhance {
-		// Upgrade legacy bitmap SimSun -> crisp vector Microsoft YaHei UI + grayscale AA before Flash creates any fonts (0ms overhead)
+		// Resolve the enhanced family before Flash first measures device fonts.
 		diaglog.SetBreadcrumb("flash:iat_font")
 		if nFnt, errFnt := InstallFlashFontIATHook(hOcx); errFnt != nil {
 			log.Printf("[flashhost] font IAT hook warn (patched=%d): %v", nFnt, errFnt)
@@ -2458,6 +2486,8 @@ func (h *Host) releaseCaptureSurfaceOnUI() {
 
 func (h *Host) cleanupOnUIThread() {
 	h.quitPosted = true
+	h.paintWake.close()
+	h.hiddenWait.close()
 	if h.hwnd != 0 {
 		// Hide immediately before tearing down Flash ActiveX so the solid-black host HWND
 		// never lingers on screen while COM/OCX unloads.

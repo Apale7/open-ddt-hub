@@ -26,6 +26,10 @@ func (m *Manager) closeProBeforeWorkers() {}
 
 func (m *Manager) closeProAfterWorkers() {}
 
+func (m *Manager) incidentCaptureEnabledPro(account.Preferences) bool { return false }
+
+func (m *Manager) trackPerfIncidentPro(string, worker.PerfIncident) {}
+
 func (m *Manager) fillProAppState(_ *ProAppState, _ bool, _, _ int) {}
 
 func (m *Manager) checkLaunchAllowedPro() error {

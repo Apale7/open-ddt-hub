@@ -1862,7 +1862,10 @@ func TestBackgroundSyncModePreferencesAndSHMHotSwitch(t *testing.T) {
 	}
 	defer srv.Close()
 
-	// Default must be "off" (boot loading guard only)
+	// The independent speedup guard defaults on, without promoting the 1x mode.
+	if !store.Preferences().SpeedBattleSync {
+		t.Fatal("manual speedup guard should default on")
+	}
 	if got := store.Preferences().BackgroundSyncMode; got != "off" {
 		t.Fatalf("expected default background_sync_mode='off', got %q", got)
 	}
@@ -1912,6 +1915,32 @@ func TestBackgroundSyncModePreferencesAndSHMHotSwitch(t *testing.T) {
 	_ = badResp.Body.Close()
 	if badResp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 for invalid background_sync_mode, got %d", badResp.StatusCode)
+	}
+
+	for _, tc := range []struct {
+		body string
+		mode string
+		want bool
+	}{
+		{`{"speed_battle_sync":false}`, "off", false},
+		{`{"background_sync_mode":"smart"}`, "smart", false},
+		{`{"speed_battle_sync":true}`, "smart", true},
+		{`{"background_sync_mode":"always","speed_battle_sync":false}`, "always", false},
+		{`{"background_sync_mode":"off","speed_battle_sync":true}`, "off", true},
+	} {
+		resp, err := http.Post(srv.URL()+"/api/preferences", "application/json", strings.NewReader(tc.body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got account.Preferences
+		err = json.NewDecoder(resp.Body).Decode(&got)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != http.StatusOK || got.BackgroundSyncMode != tc.mode || got.SpeedBattleSync != tc.want {
+			t.Fatalf("patch %s: status=%d err=%v mode=%s guard=%t", tc.body, resp.StatusCode, err, got.BackgroundSyncMode, got.SpeedBattleSync)
+		}
+		if fc.SpeedBattleSync() != tc.want || fc.BackgroundSyncMode() != worker.BackgroundSyncCode(tc.mode) {
+			t.Fatalf("patch %s not applied to running worker", tc.body)
+		}
 	}
 }
 
@@ -3625,9 +3654,13 @@ func TestShellPerfResetAndDeepDiagnosticsReport(t *testing.T) {
 		RecentStalls: []flashhost.UIStallEvent{
 			{TimestampMs: time.Now().UnixMilli(), Msg: 0x0401, MsgName: "WM_FLASH_TICK", DurMs: 145.5, PaintMs: 110.0},
 		},
+		UICadence: []flashhost.UICadenceSample{
+			{StartMs: time.Now().Truncate(time.Second).UnixMilli(), Paints: 32, PaintGapUs: 57000, PaintGapEndMs: time.Now().UnixMilli(), Dispatch16Ms: 1, DispatchUs: 24800, DispatchMsg: 0x0465, DispatchEndMs: time.Now().UnixMilli()},
+		},
 		BridgeSlowReqs: []protocol.BridgeSlowReq{
 			{TimestampMs: time.Now().UnixMilli(), Path: "/image/bomb/bullet.swf", DurMs: 88.2, Status: 200, Cache: "MISS", Bytes: 24576},
 		},
+		IconPack: &protocol.BridgeIconPackSample{StartedMs: time.Now().UnixMilli(), Result: "ok", Icons: 128, Bytes: 98304, HeadersMs: 2, TotalMs: 8},
 	})
 
 	resp, err := http.Get(srv.URL() + "/api/perf")
@@ -3651,6 +3684,11 @@ func TestShellPerfResetAndDeepDiagnosticsReport(t *testing.T) {
 		"各会话登录瀑布、线程热点、UI卡顿与桥接慢请求明细 (Worker Deep Perf)",
 		"WM_FLASH_TICK",
 		"nonPaint=",
+		"Flash UI 逐秒采样",
+		"paints=32 gap=",
+		"max=24.8ms(URLMON_HTTP end=",
+		"图标包请求",
+		"128 张 / 96.0KB",
 		"/image/bomb/bullet.swf",
 		"UI#9001",
 		"tcpKey=980",

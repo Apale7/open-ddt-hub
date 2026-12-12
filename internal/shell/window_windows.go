@@ -728,6 +728,7 @@ func (w *Window) layoutChildrenOnUI() {
 		w.syncPowerFloatOnUI()
 		w.syncLabyrinthFloatOnUI()
 		w.syncPVPFloatOnUI()
+		w.syncMapPickerFloatOnUI()
 		return
 	}
 
@@ -908,12 +909,14 @@ func (w *Window) syncAnchorOnUI() {
 		w.syncPowerFloatOnUI()
 		w.syncLabyrinthFloatOnUI()
 		w.syncPVPFloatOnUI()
+		w.syncMapPickerFloatOnUI()
 		w.syncChatBubbleWindowOnUI()
 		w.keepSettingsAboveStageOnUI()
 		w.keepRechargeWindowsAboveStageOnUI()
 		w.keepPowerFloatAboveStageOnUI()
 		w.keepLabyrinthFloatAboveStageOnUI()
 		w.keepPVPFloatAboveStageOnUI()
+		w.keepMapPickerFloatAboveStageOnUI()
 		return
 	}
 	lay := w.computeStageLayoutOnUI()
@@ -925,12 +928,14 @@ func (w *Window) syncAnchorOnUI() {
 	w.syncPowerFloatOnUI()
 	w.syncLabyrinthFloatOnUI()
 	w.syncPVPFloatOnUI()
+	w.syncMapPickerFloatOnUI()
 	w.syncChatBubbleWindowOnUI()
 	w.keepSettingsAboveStageOnUI()
 	w.keepRechargeWindowsAboveStageOnUI()
 	w.keepPowerFloatAboveStageOnUI()
 	w.keepLabyrinthFloatAboveStageOnUI()
 	w.keepPVPFloatAboveStageOnUI()
+	w.keepMapPickerFloatAboveStageOnUI()
 }
 
 func isModKeyDown(vk uintptr) bool {

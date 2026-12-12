@@ -101,6 +101,8 @@ type LoadAttemptSummary struct {
 
 type loadAttempt struct {
 	gen                     uint64
+	loginCtx                context.Context
+	finishLogin             context.CancelFunc
 	moviePrefix             string
 	origHost                string
 	movieProxied            bool
@@ -132,6 +134,7 @@ type ClassicBridge struct {
 	sharedCacheURL           string            // e.g. http://127.0.0.1:<shellPort>/asset-cache/<capToken>
 	sharedCacheOrigin        string            // e.g. http://127.0.0.1:<shellPort> (for /crossdomain.xml)
 	sharedCacheToken         string            // X-DDTHub-Token for internal register/fetch calls
+	loginXMLOnly             bool
 	enableFlashSiteCache     bool
 	enableMovieProxy         bool
 	enableSOLDisable         bool
@@ -192,6 +195,7 @@ type ClassicBridge struct {
 	perfTCPTxBytes     atomic.Uint64
 	perfSlowMu         sync.Mutex
 	perfSlowReqs       []BridgeSlowReq
+	perfIconPack       BridgeIconPackSample
 	perfTCPMu          sync.Mutex
 	perfTCPRecent      []BridgeTCPEvent
 	perfTCPLastErr     string
@@ -217,6 +221,16 @@ type BridgeSlowReq struct {
 	Bytes       int     `json:"bytes"`
 }
 
+// BridgeIconPackSample records the last icon bundle sent (or attempted) for one Flash worker.
+type BridgeIconPackSample struct {
+	StartedMs int64   `json:"started_ms"`
+	HeadersMs float64 `json:"headers_ms,omitempty"`
+	TotalMs   float64 `json:"total_ms"`
+	Icons     int     `json:"icons"`
+	Bytes     int64   `json:"bytes"`
+	Result    string  `json:"result"`
+}
+
 // BridgePerfStats captures cumulative HTTP/TCP proxy activity for a single worker bridge.
 type BridgePerfStats struct {
 	ReqCount       uint64          `json:"req_count"`
@@ -235,6 +249,7 @@ type BridgePerfStats struct {
 	TCPLastErr      string           `json:"tcp_last_err,omitempty"`
 	SlowReqs        []BridgeSlowReq  `json:"slow_reqs,omitempty"`
 	RecentTCP       []BridgeTCPEvent `json:"recent_tcp,omitempty"`
+	IconPack        *BridgeIconPackSample `json:"icon_pack,omitempty"`
 }
 
 // SetPerfTraceEnabled enables or disables detailed slow-request recording on this ClassicBridge.
@@ -254,6 +269,7 @@ func (b *ClassicBridge) ResetPerfTrace() {
 	b.perfReqMaxNs.Store(0)
 	b.perfSlowMu.Lock()
 	b.perfSlowReqs = nil
+	b.perfIconPack = BridgeIconPackSample{}
 	b.perfSlowMu.Unlock()
 	b.perfTCPMu.Lock()
 	b.perfTCPRecent = nil
@@ -290,6 +306,10 @@ func (b *ClassicBridge) PerfStats(resetPeaks bool) BridgePerfStats {
 	b.perfSlowMu.Lock()
 	if len(b.perfSlowReqs) > 0 {
 		st.SlowReqs = append([]BridgeSlowReq(nil), b.perfSlowReqs...)
+	}
+	if b.perfIconPack.StartedMs != 0 {
+		sample := b.perfIconPack
+		st.IconPack = &sample
 	}
 	b.perfSlowMu.Unlock()
 	b.perfTCPMu.Lock()
@@ -386,6 +406,7 @@ type BridgeOptions struct {
 	EnableStreamerCatalogTap bool              // if true, also parse loadmapsitems/loadallmaps/balllist & lightweight templatealllist
 	SharedAssetCacheURL      string            // optional main-shell /asset-cache/<token> base URL for cross-worker reuse
 	SharedAssetCacheToken    string            // optional X-DDTHub-Token for internal /register & /fetch calls
+	LoginXMLOnly             bool              // cache raw config and XML only until the first successful login or TCP connection
 	EnableFlashSiteCache     bool              // if true and SharedAssetCacheURL is set, proxy HTTP FLASHSITE/SITE via main shell cache
 	EnableMovieProxy         bool              // if true and SharedAssetCacheURL is set, proxy & cache HTTP Loading.swf / DDT_Loading.swf locally
 	EnableSOLDisable         bool              // fail-closed gate: pre-verify LoaderSavingManager SOL-disable patch & activate FLASHSITE/AMF3 only upon delivery
@@ -429,6 +450,12 @@ func newLocalCacheHTTPClient() *http.Client {
 }
 
 func StartClassicBridge(opts BridgeOptions) (*ClassicBridge, error) {
+	// The recommended profile never modifies the movie, even if another
+	// caller accidentally supplies experimental options at the same time.
+	if opts.LoginXMLOnly {
+		opts.EnableMovieProxy, opts.EnableFlashSiteCache = false, false
+		opts.EnableSOLDisable, opts.EnableTurboAMF3, opts.UsePerHostMoviePath = false, false, false
+	}
 	hc := opts.HTTPClient
 	if hc == nil {
 		hc = newBridgeHTTPClient()
@@ -467,6 +494,7 @@ func StartClassicBridge(opts BridgeOptions) (*ClassicBridge, error) {
 		sharedCacheURL:           cacheURL,
 		sharedCacheOrigin:        cacheOrigin,
 		sharedCacheToken:         strings.TrimSpace(opts.SharedAssetCacheToken),
+		loginXMLOnly:             opts.LoginXMLOnly,
 		enableFlashSiteCache:     opts.EnableFlashSiteCache && cacheURL != "",
 		enableMovieProxy:         (opts.EnableMovieProxy || opts.EnableSOLDisable || opts.EnableTurboAMF3) && cacheURL != "",
 		enableSOLDisable:         opts.EnableSOLDisable && cacheURL != "",
@@ -494,7 +522,9 @@ func StartClassicBridge(opts BridgeOptions) (*ClassicBridge, error) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/crossdomain.xml", b.handleCrossDomain)
 	mux.HandleFunc("/config.xml", b.handleConfigXML)
-	mux.HandleFunc("/__ddthub_icon_pack", b.handleIconPack)
+	if !b.loginXMLOnly && cacheURL != "" {
+		mux.HandleFunc("/__ddthub_icon_pack", b.handleIconPack)
+	}
 	mux.HandleFunc("/movie/", b.handleMovieProxy)
 	mux.HandleFunc("/m/", b.handleMovieProxy)
 	mux.HandleFunc("/req/", b.handleReqProxy)
@@ -553,6 +583,25 @@ func (b *ClassicBridge) SOLDisabledActive() bool {
 	return b.solDisabledReady.Load()
 }
 
+func (b *ClassicBridge) useXMLCache() bool {
+	if b.sharedCacheURL == "" {
+		return false
+	}
+	if !b.loginXMLOnly {
+		return true
+	}
+	att := b.curAttempt.Load()
+	return att != nil && att.loginCtx != nil && att.loginCtx.Err() == nil
+}
+
+// finishLogin stops speculative work without aborting foreground loads already
+// using the same cache entry. Reloading creates an independent context.
+func (b *ClassicBridge) finishLogin() {
+	if att := b.curAttempt.Load(); att != nil && att.finishLogin != nil {
+		att.finishLogin()
+	}
+}
+
 // ResetLoadCycle clears per-boot counters and retires the active loadAttempt before a reload.
 func (b *ClassicBridge) ResetLoadCycle() {
 	if b == nil {
@@ -560,6 +609,9 @@ func (b *ClassicBridge) ResetLoadCycle() {
 	}
 	if prev := b.curAttempt.Swap(nil); prev != nil {
 		prev.retired.Store(true)
+		if prev.finishLogin != nil {
+			prev.finishLogin()
+		}
 	}
 	b.configFetchCount.Store(0)
 	b.solDisabledReady.Store(false)
@@ -591,6 +643,7 @@ func (b *ClassicBridge) ListenURL() string { return b.listenURL }
 func (b *ClassicBridge) ConfigURL() string { return b.listenURL + "/config.xml" }
 
 func (b *ClassicBridge) Close() error {
+	b.finishLogin()
 	if b.stopPolicy843 != nil {
 		b.stopPolicy843()
 	}
@@ -656,8 +709,9 @@ func (b *ClassicBridge) PrepareLoadAttempt(ctx context.Context, launch *GameLaun
 
 // TriggerPrefetch posts a conservative, strictly public-origin prefetch wave request to the Main Shell's
 // SharedAssetCache (/prefetch). It never sends credentials or cookies, skips authenticated origins, and
-// only requests FLASHSITE prefetch when enableFlashSite is true and the loader is non-HTTPS.
-func (b *ClassicBridge) TriggerPrefetch(ctx context.Context, sessionID string, enableFlashSite bool) bool {
+// only requests FLASHSITE prefetch for a proxied, non-HTTPS loader. A queued
+// goroutine from a previous launch must not attach to the new login window.
+func (b *ClassicBridge) TriggerPrefetch(ctx context.Context, sessionID string, attempt LoadAttemptSummary) bool {
 	if b == nil || b.sharedCacheURL == "" || b.cacheClient == nil {
 		return false
 	}
@@ -667,15 +721,28 @@ func (b *ClassicBridge) TriggerPrefetch(ctx context.Context, sessionID string, e
 	movieHTTPS := b.movieIsHTTPS
 	b.mu.RUnlock()
 
-	if upCfg == "" || b.lookupUpstreamCookie(upCfg) != "" {
+	if attempt.Gen != b.loadGen.Load() || upCfg == "" || b.lookupUpstreamCookie(upCfg) != "" {
 		return false
 	}
-	useFlash := enableFlashSite && !movieHTTPS && (movieBase == "" || b.lookupUpstreamCookie(movieBase) == "")
+	useFlash := !b.loginXMLOnly && attempt.MovieProxied && !movieHTTPS && (movieBase == "" || b.lookupUpstreamCookie(movieBase) == "")
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	timeout := 2 * time.Second
+	if b.loginXMLOnly {
+		// The shell holds the HTTP request open for this short, cancellable wave.
+		timeout = defaultPrefetchTimeout
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	if b.loginXMLOnly {
+		att := b.curAttempt.Load()
+		if att == nil || att.gen != attempt.Gen || att.loginCtx == nil || att.loginCtx.Err() != nil {
+			return false
+		}
+		stop := context.AfterFunc(att.loginCtx, cancel)
+		defer stop()
+	}
 
 	origins := []string{upCfg}
 	movieURL := ""
@@ -689,6 +756,7 @@ func (b *ClassicBridge) TriggerPrefetch(ctx context.Context, sessionID string, e
 
 	payload, err := json.Marshal(PrefetchOptions{
 		SessionID:        sessionID,
+		LoginXMLOnly:     b.loginXMLOnly,
 		ConfigURL:        upCfg,
 		MovieURL:         movieURL,
 		Referer:          sanitizePublicReferer(b.upstreamReferer),
@@ -720,6 +788,7 @@ func (b *ClassicBridge) TriggerPrefetch(ctx context.Context, sessionID string, e
 
 func (b *ClassicBridge) prepareLaunchInternal(ctx context.Context, launch *GameLaunchParams, runSOLGate bool) (*GameLaunchParams, LoadAttemptSummary, error) {
 	var summary LoadAttemptSummary
+	b.ResetLoadCycle()
 	if launch == nil {
 		return nil, summary, errors.New("launch params is nil")
 	}
@@ -727,13 +796,6 @@ func (b *ClassicBridge) prepareLaunchInternal(ctx context.Context, launch *GameL
 	if upCfg == "" {
 		return nil, summary, errors.New("could not extract config.xml URL from launch params")
 	}
-
-	if prev := b.curAttempt.Swap(nil); prev != nil {
-		prev.retired.Store(true)
-	}
-	b.configFetchCount.Store(0)
-	b.solDisabledReady.Store(false)
-	b.turboSWFReady.Store(false)
 
 	gen := b.loadGen.Add(1)
 	summary.Gen = gen
@@ -892,6 +954,12 @@ func (b *ClassicBridge) prepareLaunchInternal(ctx context.Context, launch *GameL
 	b.upstreamMovieBase = movieBase
 	b.movieIsHTTPS = movieHTTPS
 	b.mu.Unlock()
+	if b.loginXMLOnly && b.sharedCacheURL != "" {
+		// The pre-flight context ends before Flash starts. Bound a separate
+		// window in case a failed login never produces a completion event.
+		loginCtx, finish := context.WithTimeout(context.Background(), defaultPrefetchTimeout)
+		b.curAttempt.Store(&loadAttempt{gen: gen, loginCtx: loginCtx, finishLogin: finish})
+	}
 
 	cp := *launch
 	if rewrittenMovieURL != "" {
@@ -958,6 +1026,9 @@ func (b *ClassicBridge) Subscribe() (<-chan StreamEvent, func()) {
 }
 
 func (b *ClassicBridge) emit(ev StreamEvent) {
+	if b.loginXMLOnly && (ev.Type == EventPlayerProfile || ev.Type == EventTCPConnected || ev.Type == EventTCPKeyRecovered) {
+		b.finishLogin()
+	}
 	if ev.Timestamp.IsZero() {
 		ev.Timestamp = time.Now()
 	}
@@ -977,9 +1048,21 @@ func (b *ClassicBridge) emit(ev StreamEvent) {
 // (1-frame ~34ms decode, zero URLLoader HTTP queue, zero spinning animation, zero .sol disk I/O).
 func (b *ClassicBridge) handleIconPack(w http.ResponseWriter, r *http.Request) {
 	t0 := time.Now()
+	var sample BridgeIconPackSample
+	traceOn := b.perfTraceEnabled.Load()
+	if traceOn {
+		sample.StartedMs = t0.UnixMilli()
+		defer func() {
+			sample.TotalMs = float64(time.Since(t0).Microseconds()) / 1000
+			b.perfSlowMu.Lock()
+			b.perfIconPack = sample
+			b.perfSlowMu.Unlock()
+		}()
+	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Cache-Control", "no-store")
 	if b.sharedCacheURL == "" || b.cacheClient == nil {
+		sample.Result = "cache_unavailable"
 		w.Header().Set("X-DDTHub-Icons", "0")
 		w.WriteHeader(http.StatusOK)
 		return
@@ -988,6 +1071,7 @@ func (b *ClassicBridge) handleIconPack(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, b.sharedCacheURL+"/icon-pack", nil)
 	if err != nil {
+		sample.Result = "request_error"
 		w.WriteHeader(http.StatusOK)
 		return
 	}
@@ -996,16 +1080,24 @@ func (b *ClassicBridge) handleIconPack(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, err := b.cacheClient.Do(req)
 	if err != nil {
+		sample.Result = "cache_request_error"
 		w.WriteHeader(http.StatusOK)
 		return
 	}
 	defer resp.Body.Close()
+	if traceOn {
+		sample.HeadersMs = float64(time.Since(t0).Microseconds()) / 1000
+	}
 	if resp.StatusCode != http.StatusOK {
+		sample.Result = "cache_http_error"
 		w.WriteHeader(http.StatusOK)
 		return
 	}
 	if cnt := resp.Header.Get("X-DDTHub-Icons"); cnt != "" {
 		w.Header().Set("X-DDTHub-Icons", cnt)
+		if traceOn {
+			sample.Icons, _ = strconv.Atoi(cnt)
+		}
 	}
 	if cl := resp.Header.Get("Content-Length"); cl != "" {
 		w.Header().Set("Content-Length", cl)
@@ -1013,7 +1105,20 @@ func (b *ClassicBridge) handleIconPack(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	var written int64
 	if r.Method != http.MethodHead {
-		written, _ = io.Copy(w, resp.Body)
+		written, err = io.Copy(w, resp.Body)
+	}
+	if traceOn {
+		sample.Bytes = written
+		switch {
+		case err != nil:
+			sample.Result = "copy_error"
+		case r.Method == http.MethodHead:
+			sample.Result = "head"
+		case written == 0:
+			sample.Result = "empty"
+		default:
+			sample.Result = "ok"
+		}
 	}
 	b.recordBridgeReq("/__ddthub_icon_pack", time.Since(t0).Nanoseconds(), http.StatusOK, int(written), "ICON_PACK", "")
 }
@@ -1175,7 +1280,7 @@ func (b *ClassicBridge) handleConfigXML(w http.ResponseWriter, r *http.Request) 
 
 	var raw []byte
 	ck := b.lookupUpstreamCookie(upCfg)
-	if b.sharedCacheURL != "" && ck == "" && b.registerSharedCacheOrigins(r.Context(), upCfg) {
+	if b.useXMLCache() && ck == "" && b.registerSharedCacheOrigins(r.Context(), upCfg) {
 		if cached, _, _, _, ok := b.fetchViaSharedCache(r.Context(), AssetKindConfig, upCfg, b.upstreamReferer); ok {
 			raw = cached
 		}
@@ -1241,7 +1346,7 @@ func (b *ClassicBridge) handleConfigXML(w http.ResponseWriter, r *http.Request) 
 		allowFlashRewrite = att != nil && !att.retired.Load() && att.allowFlashSiteOnServe && att.ddtLoadingServed.Load()
 	}
 	rewriteFlashSite := false
-	if b.sharedCacheURL != "" && parsedCfg != nil {
+	if b.useXMLCache() && parsedCfg != nil {
 		if parsedCfg.RequestPath != "" && b.lookupUpstreamCookie(parsedCfg.RequestPath) == "" {
 			b.registerSharedCacheOrigins(r.Context(), parsedCfg.RequestPath)
 		}
@@ -1494,7 +1599,7 @@ func (b *ClassicBridge) handleReqProxy(w http.ResponseWriter, r *http.Request) {
 	// local requests and upstream CLB/IIS responses (e.g. tgw_l7_route, ASP.NET_SessionId) pollute
 	// every /req/*.xml request with a harmless loopback cookie. Static *.xml assets never require cookies;
 	// channel-specific authenticated hosts remain protected by b.lookupUpstreamCookie(target) == "".
-	if b.sharedCacheURL != "" && r.Method == http.MethodGet &&
+	if b.useXMLCache() && r.Method == http.MethodGet &&
 		IsCacheableRequestXML(rel, r.URL.Query()) &&
 		b.lookupUpstreamCookie(target) == "" {
 		ref := r.Header.Get("Referer")
@@ -1692,6 +1797,7 @@ func (b *ClassicBridge) httpXMLTapMode(lowRel string) httpTapMode {
 	if b.enableStreamerCatalogTap {
 		if strings.Contains(lowRel, "loadmapsitems") ||
 			strings.Contains(lowRel, "loadallmaps") ||
+			strings.Contains(lowRel, "mapserverlist") ||
 			strings.Contains(lowRel, "balllist") {
 			return tapModeFull
 		}

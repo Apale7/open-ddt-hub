@@ -203,7 +203,9 @@ type WorkerPerfSnapshot struct {
 	ReportPostPerS    float64                  `json:"rep_post_s,omitempty"`
 	ReportPostMaxMs   float64                  `json:"rep_max_ms,omitempty"`
 	RecentStalls      []flashhost.UIStallEvent `json:"recent_stalls,omitempty"`
+	UICadence         []flashhost.UICadenceSample    `json:"ui_cadence,omitempty"`
 	BridgeSlowReqs    []protocol.BridgeSlowReq `json:"bridge_slow_reqs,omitempty"`
+	IconPack          *protocol.BridgeIconPackSample `json:"icon_pack,omitempty"`
 	RecentTCP         []protocol.BridgeTCPEvent `json:"recent_tcp,omitempty"`
 	Waterfall         *WorkerLoginWaterfall    `json:"waterfall,omitempty"`
 }
@@ -237,7 +239,7 @@ func (s WorkerPerfSnapshot) FormatLogLine() string {
 		fmt.Fprintf(&extra, " stallMsg=0x%X(%dms)", s.UILastStallMsg, s.UILastStallMs)
 	}
 	if s.TickGapMaxMs > 0 || s.MsgFlashTickPerS > 0 {
-		fmt.Fprintf(&extra, " | tick[fps=%.1f drop=%.1f/s gapMax=%.1fms]", s.MsgFlashTickPerS, s.TickDropPerS, s.TickGapMaxMs)
+		fmt.Fprintf(&extra, " | tick[msg=%.1f/s gaps>=65ms=%.1f/s gapMax=%.1fms]", s.MsgFlashTickPerS, s.TickDropPerS, s.TickGapMaxMs)
 	}
 	if s.SwtOneShotPerS > 0 || s.SwtPeriodicPerS > 0 || s.ActiveWinTimers > 0 || s.SwtFailCount > 0 || s.SwtMaxDueMs > 0 {
 		fmt.Fprintf(&extra, " tmr[1s=%.0f per=%.0f win=%d(min=%dms)", s.SwtOneShotPerS, s.SwtPeriodicPerS, s.ActiveWinTimers, s.MinWinTimerMs)
@@ -1153,7 +1155,9 @@ func (c *workerPerfCollector) run(stopCh <-chan struct{}, doneCh chan<- struct{}
 				ReportPostPerS:    round1(repPerS),
 				ReportPostMaxMs:   round1(repMaxMs),
 				RecentStalls:      recentStalls,
+				UICadence:         flashhost.ReadUICadence(time.Now()),
 				BridgeSlowReqs:    brSlow,
+				IconPack:          br.IconPack,
 				RecentTCP:         br.RecentTCP,
 				Waterfall:         c.waterfall.snapshot(),
 			}

@@ -91,6 +91,8 @@ func (h *Host) SetBackgroundSyncActive(active bool) {
 			gFastBgRootHWND.Store(0)
 			gFastBgChildHWND.Store(0)
 		}
+		// Publish the visibility override before waking the waiting timeline.
+		h.hiddenWait.release(manualPaintPacing.Load() && h.paintHidden.Load() && currentEffRateAtomic() > 1)
 	} else {
 		gBgSyncActiveCnt.Add(-1)
 		if gFastBgHost.Load() == h {

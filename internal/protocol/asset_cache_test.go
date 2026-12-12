@@ -677,6 +677,47 @@ func TestSharedAssetCacheTraceReportAndReset(t *testing.T) {
 	}
 }
 
+func TestSharedAssetCacheCharacterTraceKeepsQuickRequests(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write([]byte("fixture"))
+	}))
+	defer up.Close()
+	c := NewSharedAssetCacheWithOptions(SharedAssetCacheOptions{AllowLoopbackForTest: true})
+	c.RegisterOrigin(up.URL)
+	c.SetTraceEnabled(true)
+	for _, path := range []string{"/image/equip/m/hair/hair1/show.png?lv=123", "/image/panel/background.png?lv=123", "/image/equip/m/hair/hair1/show.png?lv=123"} {
+		if _, _, status, _, err := c.Fetch(context.Background(), AssetKindFlashSite, up.URL+path, ""); err != nil || status != 200 {
+			t.Fatalf("fetch %s: status=%d err=%v", path, status, err)
+		}
+	}
+	events := c.TraceReport().CharacterRequests
+	if len(events) != 2 || events[0].CacheStatus != "MISS" || events[1].CacheStatus != "HIT_MEM" {
+		t.Fatalf("unexpected character request timeline: %+v", events)
+	}
+	for _, ev := range events {
+		if ev.StartedMs == 0 || ev.StartedMs > ev.TimestampMs || strings.Contains(ev.Path, "?") {
+			t.Fatalf("expected ordered timestamps and a query-free path, got %+v", ev)
+		}
+	}
+	c.ResetTrace()
+	c.SetTraceEnabled(false)
+	c.SetAssetIncidentTiming(true)
+	_, _, _, _, _ = c.Fetch(context.Background(), AssetKindFlashSite, up.URL+"/image/arm/example/icon.png?lv=123", "")
+	if after := c.TraceReport().CharacterRequests; len(after) != 0 {
+		t.Fatalf("reset or opt-out left character samples: %+v", after)
+	}
+	now := time.Now()
+	if totals := c.AssetIncidentTimings(now.Add(-time.Second), now); totals.Requests != 1 || totals.Misses != 1 {
+		t.Fatalf("missing lightweight asset counters: %+v", totals)
+	}
+	c.SetAssetIncidentTiming(false)
+	c.SetAssetIncidentTiming(true)
+	if totals := c.AssetIncidentTimings(now.Add(-time.Second), now); totals.Requests != 0 {
+		t.Fatalf("opt-out left lightweight asset counters: %+v", totals)
+	}
+}
+
 func TestSharedAssetCacheClearEpochIsolationAndActiveSessions(t *testing.T) {
 	var reqNum atomic.Int32
 	slowStarted := make(chan struct{})
@@ -1250,5 +1291,33 @@ func TestSharedAssetCachePackDisplayIconsAndBridgeEndpoint(t *testing.T) {
 	}
 	if !bytes.Equal(got["/image/goods/10001/icon.png"], iconA) || !bytes.Equal(got["/image/equip/m/hair/hair1/game.png"], spriteB) {
 		t.Fatalf("packed payload mismatch: %+v", got)
+	}
+}
+
+func TestIncidentSlowAssetSignals(t *testing.T) {
+	for _, elapsed := range []time.Duration{500 * time.Millisecond, 80 * time.Millisecond} {
+		now := time.Now().Truncate(time.Second)
+		ch := make(chan time.Time, 8)
+		h := assetIncidentHistory{onSlow: func(end time.Time) { ch <- end }}
+		n := 1
+		if elapsed < 500*time.Millisecond {
+			n = 5
+		}
+		for i := 0; i < n-1; i++ {
+			h.add(now, now.Add(-elapsed), "MISS", 200)
+		}
+		if !h.lastSignal.IsZero() {
+			t.Fatal("early signal")
+		}
+		h.add(now, now.Add(-elapsed), "MISS", 200)
+		select {
+		case <-ch:
+		case <-time.After(time.Second):
+			t.Fatal("missing signal")
+		}
+		h.add(now.Add(time.Second), now, "MISS", 200)
+		if h.lastSignal != now {
+			t.Fatal("cooldown ignored")
+		}
 	}
 }

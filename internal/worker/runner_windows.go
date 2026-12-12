@@ -20,6 +20,7 @@ import (
 
 	"ddt-hub/internal/diaglog"
 	"ddt-hub/internal/flashhost"
+	"ddt-hub/internal/loading"
 	"ddt-hub/internal/protocol"
 )
 
@@ -43,7 +44,7 @@ type LaunchPayload struct {
 	LoadingAccelMode   string                     `json:"loading_accel_mode,omitempty"`   // "standard" | "fast" (default) | "turbo"
 	BackgroundSyncMode string                     `json:"background_sync_mode,omitempty"` // "off" | "smart" | "always"
 	BackgroundCapture  bool                       `json:"background_capture,omitempty"`   // Keep background/minimized workers WS_VISIBLE for external capture
-	FontEnhance        bool                       `json:"font_enhance"`                   // true = Microsoft YaHei UI + AA, false = native SimSun
+	FontEnhance        bool                       `json:"font_enhance"`                   // true = enhanced device fonts + AA, false = native SimSun
 	InitialSpeed        float64                    `json:"initial_speed,omitempty"`
 	OwnerHWND           uint64                     `json:"owner_hwnd,omitempty"`
 	SharedAssetCacheURL string                     `json:"shared_asset_cache_url,omitempty"`
@@ -51,6 +52,7 @@ type LaunchPayload struct {
 
 // WorkerReport is pushed to the main shell over localhost HTTP to keep UI & state synchronized.
 type WorkerReport struct {
+	PerfIncident     *PerfIncident            `json:"perf_incident,omitempty"`
 	SessionID      string              `json:"session_id"`
 	AccountID      string              `json:"account_id"`
 	Stage          string              `json:"stage"` // "logging_in" | "resolving" | "loading" | "online" | "error" | "closed"
@@ -90,24 +92,12 @@ func fillReportTurnFields(rep *WorkerReport, r protocol.RoomState) {
 	}
 }
 
-func normalizeWorkerLoadingAccelMode(mode string) string {
-	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "standard":
-		return "standard"
-	case "turbo":
-		return "turbo"
-	default:
-		return "fast"
-	}
-}
-
 // RunWorker executes inside `ddthub.exe --worker ...` as an isolated pure DirectNative Flash 19 host process.
 func RunWorker(shmName, reportURL, authToken string) int {
 	// Keep Go's default GOMAXPROCS (NumCPU) so Flash OCX native threads entering Go IAT callbacks
 	// (QPC/SetWaitableTimer/Paint) tens of thousands of times/sec never stall waiting for a Go P.
 	diaglog.SetBreadcrumb("worker:dpi_init")
 	log.Printf("[worker] boot pid=%d", os.Getpid())
-	TuneWorkerRuntimeMemory()
 	flashhost.EnablePerMonitorDPIv2()
 
 	diaglog.SetBreadcrumb("worker:read_stdin")
@@ -122,8 +112,13 @@ func RunWorker(shmName, reportURL, authToken string) int {
 		log.Printf("[worker] invalid launch payload: %v", err)
 		return 2
 	}
-	accelMode := normalizeWorkerLoadingAccelMode(payload.LoadingAccelMode)
+	policy := loading.For(payload.LoadingAccelMode)
+	accelMode := policy.Mode
 	payload.LoadingAccelMode = accelMode
+	if policy.TuneWorker {
+		TuneWorkerRuntimeMemory()
+	}
+	flashhost.SetForegroundDirectPaintThrough(policy.DirectPaintThrough)
 	log.Printf("[worker] payload ok ch=%s srv=%s ocx=%s quality=%s accel=%s bgsync=%s bgcap=%v fontEnhance=%v speed=%.2f preResolved=%v",
 		payload.Channel, payload.ServerKey, filepath.Base(payload.OCXPath),
 		payload.FlashQuality, accelMode, payload.BackgroundSyncMode, payload.BackgroundCapture, payload.FontEnhance,
@@ -187,11 +182,14 @@ func RunWorker(shmName, reportURL, authToken string) int {
 	var bridgeReferer string
 	var directWebCookies []protocol.SessionCookie
 
-	// Overlap Flash OCX DLL mapping and WinINet connection-pool setup with login/preflight network I/O.
-	go func(ocxPath string) {
+	// Network concurrency is process-wide and cannot be scoped to a single
+	// login. Only the experimental worker changes the WinINet defaults.
+	if policy.ExtendedWinINet {
 		flashhost.ConfigureProcessWinINetConcurrency()
-		flashhost.PreloadOCX(ocxPath)
-	}(payload.OCXPath)
+	}
+	if policy.PreloadOCX {
+		go flashhost.PreloadOCX(payload.OCXPath)
+	}
 
 	if payload.PreResolvedLaunch != nil && strings.TrimSpace(payload.PreResolvedLaunch.MovieURL) != "" {
 		// Pre-resolved browser-login channel (e.g. qqgame_classic): skip 7road direct login completely.
@@ -296,32 +294,12 @@ func RunWorker(shmName, reportURL, authToken string) int {
 	// Step 3: Start isolated per-account Classic HTTP + TCP transparent streaming bridge
 	diaglog.SetBreadcrumb("worker:bridge_start")
 	sendReport(WorkerReport{Stage: "loading", MovieHost: movieHost})
-	// Standard mode also uses Layer 1 (config.xml) & Layer 2 (REQUEST_PATH/*.xml) shared static cache
-	// while keeping 1.0x clock, real server host, and zero SWF modification.
-	hasSharedCache := strings.TrimSpace(payload.SharedAssetCacheURL) != ""
-	sharedCacheURL := ""
-	if hasSharedCache {
-		sharedCacheURL = payload.SharedAssetCacheURL
-	}
-	// Phase 2 (verified on real Flash 19 OCX): both fast and turbo modes enable delivery-bound
-	// LoaderSavingManager SOL-disable + per-host /m/<origHost>/ movie proxy + Layer-3 FLASHSITE cache.
-	// Standard mode remains the zero-SWF-modification, 1.0x clock, real-host fallback (Layer 1/2 cache only).
-	enableUnifiedAssetCache := hasSharedCache && accelMode != "standard"
-	enableTurboAMF3 := hasSharedCache && accelMode == "turbo"
-	bridge, err := protocol.StartClassicBridge(protocol.BridgeOptions{
-		EnableTCPRelay:           true,
-		BindPolicyPort843:        true,
-		UpstreamCookies:          bridgeCookies,
-		UpstreamReferer:          bridgeReferer,
-		EnableStreamerCatalogTap: needsStreamerCatalogTap(),
-		SharedAssetCacheURL:      sharedCacheURL,
-		SharedAssetCacheToken:    authToken,
-		EnableFlashSiteCache:     enableUnifiedAssetCache,
-		EnableMovieProxy:         enableUnifiedAssetCache,
-		EnableSOLDisable:         enableUnifiedAssetCache,
-		EnableTurboAMF3:          enableTurboAMF3,
-		UsePerHostMoviePath:      enableUnifiedAssetCache,
-	})
+	bridgeOpts := workerBridgeOptions(policy, payload.SharedAssetCacheURL, authToken)
+	bridgeOpts.UpstreamCookies = bridgeCookies
+	bridgeOpts.UpstreamReferer = bridgeReferer
+	cacheEnabled := bridgeOpts.SharedAssetCacheURL != ""
+	prefetchEnabled := cacheEnabled && len(bridgeCookies) == 0 && strings.TrimSpace(os.Getenv("DDTHUB_DISABLE_PREFETCH")) != "1"
+	bridge, err := protocol.StartClassicBridge(bridgeOpts)
 	if err != nil {
 		log.Printf("[worker] bridge_start_failed: %v", err)
 		sendReport(WorkerReport{Stage: "error", ErrorCode: "bridge_start_failed", Error: fmt.Sprintf("启动本地协议桥接失败: %v", err)})
@@ -348,6 +326,9 @@ func RunWorker(shmName, reportURL, authToken string) int {
 			flashVars = rewritten.FlashVars
 			base = rewritten.BaseURL
 			sum = s
+			if prefetchEnabled {
+				go bridge.TriggerPrefetch(context.Background(), payload.SessionID, s)
+			}
 		}
 		return movie, flashVars, base, sum
 	}
@@ -358,13 +339,10 @@ func RunWorker(shmName, reportURL, authToken string) int {
 		}
 		sendReport(WorkerReport{Stage: "loading", MovieHost: movieHost, MovieProxyPrefix: attemptSum.MoviePrefix})
 	}
-	if enableUnifiedAssetCache {
+	if cacheEnabled {
 		log.Printf("[worker] load_attempt mode=%s gen=%d proxied=%v sol_ok=%v turbo=%v prefix=%q fetch=%dms patch=%dms fallback=%q",
 			accelMode, attemptSum.Gen, attemptSum.MovieProxied, attemptSum.SOLPatchVerified, attemptSum.TurboCapable,
 			attemptSum.MoviePrefix, attemptSum.PreFlightFetchMs, attemptSum.PreFlightPatchMs, attemptSum.FallbackReason)
-		if len(bridgeCookies) == 0 && strings.TrimSpace(os.Getenv("DDTHUB_DISABLE_PREFETCH")) != "1" {
-			go bridge.TriggerPrefetch(context.Background(), payload.SessionID, attemptSum.MovieProxied)
-		}
 	}
 
 	// Stream profile, TCP state, and passive room/channel awareness back to main shell
@@ -389,22 +367,34 @@ func RunWorker(shmName, reportURL, authToken string) int {
 	pmBridge.SetActive(lastPlaymodActive)
 	turnFallback := newFlashCallTurnFallback()
 	bgPolicy := newBgSyncPolicy(time.Now())
-	loadBoostEnabled := accelMode != "standard" && strings.TrimSpace(os.Getenv("DDTHUB_DISABLE_LOAD_BOOST")) != "1"
+	bgPolicy.skipLoadingGuard = !policy.StartupSync
+	loadBoostEnabled := policy.LoadBoost && strings.TrimSpace(os.Getenv("DDTHUB_DISABLE_LOAD_BOOST")) != "1"
 	loadBoost := newLoadBoostPolicy(loadBoostEnabled)
 	var hostPtr atomic.Pointer[flashhost.Host]
 	var speedMu sync.Mutex
+	timing := newSpeedTiming(policy.TuneWorker)
+	defer func() {
+		speedMu.Lock()
+		timing.close()
+		speedMu.Unlock()
+	}()
 	lastAppliedSpeedCenti := flashhost.SpeedToCenti(flashhost.SpeedFromCenti(fc.SpeedCenti()))
 	applyEffectiveSpeed := func(now time.Time, userSpeedCenti uint32) bool {
+		// The event subscriber can finish login while the periodic sync is
+		// running. Serialize selection and publication of the effective speed.
+		speedMu.Lock()
+		defer speedMu.Unlock()
+		if timing.closed {
+			return false
+		}
 		userSpeed := flashhost.SpeedFromCenti(userSpeedCenti)
 		effSpeed, boostActive := loadBoost.EffectiveSpeed(now, userSpeed)
+		// The same effective rate can come from login boost or from the
+		// user's preset. Switch presentation even if the clock is unchanged.
+		timing.apply(userSpeed, boostActive)
 		effCenti := flashhost.SpeedToCenti(effSpeed)
-		speedMu.Lock()
-		changed := effCenti != lastAppliedSpeedCenti
-		if changed {
+		if effCenti != lastAppliedSpeedCenti {
 			lastAppliedSpeedCenti = effCenti
-		}
-		speedMu.Unlock()
-		if changed {
 			if h := hostPtr.Load(); h != nil {
 				h.SetSpeedMultiplier(effSpeed)
 			} else {
@@ -575,7 +565,14 @@ func RunWorker(shmName, reportURL, authToken string) int {
 	if payload.InitialSpeed > 0 && initSpeed == 1.0 {
 		initSpeed = flashhost.NormalizeSpeedMultiplier(payload.InitialSpeed)
 	}
+	if initSpeed > 1 {
+		speedMu.Lock()
+		timing.apply(initSpeed, false)
+		speedMu.Unlock()
+	}
+	initialBgSync := policy.StartupSync || fc.BackgroundCapture() || fc.BackgroundSyncMode() == BackgroundSyncAlways
 	initPerfTelemetry := fc.PerfTelemetry()
+	bridge.SetPerfTraceEnabled(initPerfTelemetry)
 
 	diaglog.SetBreadcrumb("worker:flash_start")
 	log.Printf("[worker] starting flashhost ocx=%s", filepath.Base(payload.OCXPath))
@@ -592,7 +589,7 @@ func RunWorker(shmName, reportURL, authToken string) int {
 		FontEnhance:          &fontEnhance,
 		InitialSpeed:         initSpeed,
 		InitialPerfTelemetry: initPerfTelemetry,
-		InitialBgSync:        true,
+		InitialBgSync:        initialBgSync,
 		BGColor:         "000000",
 		Width:           FrameWidth,
 		Height:          FrameHeight,
@@ -689,21 +686,9 @@ func RunWorker(shmName, reportURL, authToken string) int {
 		}
 	}
 	lastSettled := false
-	lastBgSync := true
+	var incidents incidentCollector
+	lastBgSync := initialBgSync
 	presentMode := presentHidden
-	// Keep 1ms multimedia timer precision steady and permanently opt this PC game worker out of
-	// Windows 10/11 EcoQoS (E-core downclocking / timer-resolution throttling) instead of toggling
-	// OS scheduler QoS on every hall tab switch.
-	highResTimer := flashhost.SetHighResTimer(true)
-	powerThrottleDisabled := flashhost.SetProcessPowerThrottlingDisabled(true)
-	defer func() {
-		if highResTimer {
-			flashhost.SetHighResTimer(false)
-		}
-		if powerThrottleDisabled {
-			flashhost.SetProcessPowerThrottlingDisabled(false)
-		}
-	}()
 	var lastSX, lastSY, lastSW, lastSH int32
 	var lastMainHWND uintptr
 
@@ -711,6 +696,10 @@ func RunWorker(shmName, reportURL, authToken string) int {
 		syncStart := time.Now()
 		now := syncStart
 		lastFg := false
+		boosting := false
+		defer func() {
+			incidents.setActive(now, fc.IncidentCapture(), !boosting && lastFg && lastSettled && presentMode == presentForeground, fc.SpeedCenti(), lastQuality)
+		}()
 		defer func() {
 			perfCol.UpdateState(lastFg, presentModeName(presentMode), false, FlashQualityName(lastQuality), time.Since(syncStart).Nanoseconds())
 		}()
@@ -731,7 +720,7 @@ func RunWorker(shmName, reportURL, authToken string) int {
 			}
 			lastSpeedCenti = wantSpeedCenti
 		}
-		applyEffectiveSpeed(now, wantSpeedCenti)
+		boosting = applyEffectiveSpeed(now, wantSpeedCenti)
 		wantPerfTelemetry := fc.PerfTelemetry()
 		if wantPerfTelemetry != lastPerfTelemetry {
 			flashhost.SetPerfTelemetryEnabled(wantPerfTelemetry)
@@ -762,18 +751,18 @@ func RunWorker(shmName, reportURL, authToken string) int {
 		if rSeq := fc.ReloadSeq(); rSeq != lastReload {
 			lastReload = rSeq
 			childHWND = 0
+			tcpKeyReady.Store(false)
 			tcpConnectedAtNano.Store(0)
 			movieSettled.Store(false)
 			lastSettled = false
 			lastSX, lastSY, lastSW, lastSH = 0, 0, 0, 0
-			bridge.ResetLoadCycle()
 			var rSum protocol.LoadAttemptSummary
 			targetMovie, targetFlashVars, targetBase, rSum = prepareBridgeLaunch()
 			if rSum.MovieProxied && rSum.MoviePrefix != "" {
 				_, _ = protocol.SeedProxiedRoadSOL(protocol.DefaultFlashSharedObjectsRoot(), movieHost, rSum.MoviePrefix)
 				sendReport(WorkerReport{MovieHost: movieHost, MovieProxyPrefix: rSum.MoviePrefix})
 			}
-			if enableUnifiedAssetCache {
+			if cacheEnabled {
 				log.Printf("[worker] reload_attempt mode=%s gen=%d proxied=%v sol_ok=%v turbo=%v prefix=%q fallback=%q",
 					accelMode, rSum.Gen, rSum.MovieProxied, rSum.SOLPatchVerified, rSum.TurboCapable, rSum.MoviePrefix, rSum.FallbackReason)
 			}
@@ -807,7 +796,7 @@ func RunWorker(shmName, reportURL, authToken string) int {
 
 		// Toggle in-process Flash 19 invisible-window anti-throttle BEFORE HideOwned() / ParkCapturableBackground()
 		// so transitioning from foreground -> background under active sync or capture has zero dropped/throttled frames.
-		wantBgSync := !foreground && (bgCapture || bgPolicy.ShouldSync(now, fc.BackgroundSyncMode()))
+		wantBgSync := !foreground && (bgCapture || bgPolicy.shouldSyncWorker(now, fc.BackgroundSyncMode(), wantSpeedCenti, fc.SpeedBattleSync()))
 		if wantBgSync != lastBgSync {
 			host.SetBackgroundSyncActive(wantBgSync)
 			lastBgSync = wantBgSync
@@ -907,6 +896,19 @@ func RunWorker(shmName, reportURL, authToken string) int {
 				return 0
 			}
 			syncState()
+			now := time.Now()
+			enabled := fc.IncidentCapture()
+			if report := incidents.sample(now, enabled, fc.IncidentMarkSeq()); report != nil {
+				go sendReport(WorkerReport{PerfIncident: report})
+			}
+			if enabled {
+				if sec := fc.takeSlowAsset(); sec != 0 {
+					incidents.slowAsset(now, time.Unix(int64(sec), 0))
+				}
+				if report := incidents.window(now); report != nil {
+					go sendReport(WorkerReport{PerfIncident: report})
+				}
+			}
 		}
 	}
 }

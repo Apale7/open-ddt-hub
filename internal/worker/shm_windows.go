@@ -109,11 +109,12 @@ type ShmHeader struct {
 	HotkeyPrevTab uint32
 	HotkeyNextTab uint32
 
-	// Written by worker, read by main shell
-	WorkerPID      uint32
-	Pad2           uint32
-	FlashChildHWND uint64
-	FlashHostHWND  uint64
+	// Worker handles. The shell writes the opt-out into the old padding
+	// without moving any handles. A zeroed channel defaults to protection.
+	WorkerPID              uint32
+	DisableSpeedBattleSync uint32
+	FlashChildHWND         uint64
+	FlashHostHWND          uint64
 
 	// Extended main->worker hotkey bindings & background sync/capture policy
 	HotkeyPowerTable      uint32
@@ -125,6 +126,37 @@ type ShmHeader struct {
 	PlaymodActive         int32 // 0=idle (no ruleset/effects/panel active; bypass input observation & 25ms ticker), 1=active
 	PerfResetSeq          uint32
 	HoldVisible           int32 // 1=keep outgoing foreground window visible until incoming active worker finishes uncloaking
+	IncidentCapture       int32
+	IncidentMarkSeq       uint32
+	SlowAssetSec          uint32
+}
+
+func (c *FrameChannel) SetIncidentCapture(enabled bool) {
+	var value int32
+	if enabled {
+		value = 1
+	}
+	atomic.StoreInt32(&c.hdr.IncidentCapture, value)
+}
+
+func (c *FrameChannel) IncidentCapture() bool {
+	return atomic.LoadInt32(&c.hdr.IncidentCapture) != 0
+}
+
+func (c *FrameChannel) SignalSlowAsset(sec uint32) {
+	atomic.StoreUint32(&c.hdr.SlowAssetSec, sec)
+}
+
+func (c *FrameChannel) takeSlowAsset() uint32 {
+	return atomic.SwapUint32(&c.hdr.SlowAssetSec, 0)
+}
+
+func (c *FrameChannel) MarkIncident() {
+	atomic.AddUint32(&c.hdr.IncidentMarkSeq, 1)
+}
+
+func (c *FrameChannel) IncidentMarkSeq() uint32 {
+	return atomic.LoadUint32(&c.hdr.IncidentMarkSeq)
 }
 
 // FrameChannel is a lock-free 256-byte shared-memory control channel between the main shell and one worker.
@@ -454,6 +486,21 @@ func (c *FrameChannel) BackgroundSyncMode() int32 {
 		return BackgroundSyncOff
 	}
 	return v
+}
+
+func (c *FrameChannel) SetSpeedBattleSync(enabled bool) {
+	if c == nil || c.hdr == nil {
+		return
+	}
+	var disabled uint32
+	if !enabled {
+		disabled = 1
+	}
+	atomic.StoreUint32(&c.hdr.DisableSpeedBattleSync, disabled)
+}
+
+func (c *FrameChannel) SpeedBattleSync() bool {
+	return c != nil && c.hdr != nil && atomic.LoadUint32(&c.hdr.DisableSpeedBattleSync) == 0
 }
 
 func (c *FrameChannel) SetBackgroundCapture(enabled bool) {

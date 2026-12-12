@@ -199,7 +199,9 @@ func buildAnimatedDirtyVectorSWF(fps uint8) []byte {
 	tags.Write(makeTag(1, nil))
 	tags.Write(makeTag(0, nil))
 
-	rectBytes := []byte{0x80, 0x00, 0x27, 0x10, 0x00, 0x00, 0xBB, 0x80, 0x00}
+	// SWF RECT is bit-packed: nBits=16 then 0, 20000, 0, 12000 twips.
+	// Match the 1000x600 stage used by the host and the click probes.
+	rectBytes := []byte{0x80, 0x00, 0x02, 0x71, 0x00, 0x00, 0x01, 0x77, 0x00}
 	var body bytes.Buffer
 	body.Write(rectBytes)
 	_ = binary.Write(&body, binary.LittleEndian, uint16(fps)<<8)
@@ -344,8 +346,7 @@ func TestPaintThrottleLiveFlashOCX(t *testing.T) {
 		t.Skip("Flash OCX not present")
 	}
 	defer SetSpeedMultiplier(1.0)
-	SetHighResTimer(true)
-	defer SetHighResTimer(false)
+	useAcceleratedWorkerTiming(t)
 
 	swfPath := filepath.Join(t.TempDir(), "anim_vec_pt.swf")
 	if err := os.WriteFile(swfPath, buildAnimatedDirtyVectorSWF(25), 0o600); err != nil {
@@ -544,8 +545,7 @@ func TestPaintThrottleLiveFlashOCXHighTick2x(t *testing.T) {
 		t.Skip("Flash OCX not present")
 	}
 	defer SetSpeedMultiplier(1.0)
-	SetHighResTimer(true)
-	defer SetHighResTimer(false)
+	useAcceleratedWorkerTiming(t)
 
 	// Simulate real Classic DDTank's ~75Hz invalidation cadence -> ~150Hz at 2.0x speed.
 	swfPath := filepath.Join(t.TempDir(), "anim_vec_75fps.swf")

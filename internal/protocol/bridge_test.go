@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -358,6 +359,40 @@ func TestClassicBridgeSecurePolicyAndUpstreamCookieReferer(t *testing.T) {
 	}
 	if got := bridge.lookupUpstreamCookie("https://s1.qqopenapp.com/config.xml"); got != "sid=S1" {
 		t.Fatalf("expected exact origin cookie priority over parent domain, got %q", got)
+	}
+}
+
+func TestBridgeIconPackPerfTracksSuccessAndFallback(t *testing.T) {
+	var status atomic.Int32
+	status.Store(http.StatusOK)
+	cache := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-DDTHub-Icons", "2")
+		w.WriteHeader(int(status.Load()))
+		_, _ = io.WriteString(w, "icons")
+	}))
+	defer cache.Close()
+	bridge := &ClassicBridge{sharedCacheURL: cache.URL, cacheClient: cache.Client()}
+	req := httptest.NewRequest(http.MethodGet, "/__ddthub_icon_pack", nil)
+	bridge.handleIconPack(httptest.NewRecorder(), req)
+	if sample := bridge.PerfStats(false).IconPack; sample != nil {
+		t.Fatalf("unexpected sample with trace disabled: %+v", sample)
+	}
+	bridge.SetPerfTraceEnabled(true)
+	result := httptest.NewRecorder()
+	bridge.handleIconPack(result, req)
+	if sample := bridge.PerfStats(false).IconPack; sample == nil || sample.Result != "ok" || sample.Icons != 2 ||
+		sample.Bytes != 5 || sample.StartedMs == 0 || sample.TotalMs < sample.HeadersMs || result.Body.String() != "icons" {
+		t.Fatalf("unexpected icon pack outcome: %+v, body=%q", sample, result.Body.String())
+	}
+	status.Store(http.StatusServiceUnavailable)
+	result = httptest.NewRecorder()
+	bridge.handleIconPack(result, req)
+	if sample := bridge.PerfStats(false).IconPack; sample == nil || sample.Result != "cache_http_error" || result.Code != http.StatusOK || result.Body.Len() != 0 {
+		t.Fatalf("unexpected icon pack fallback: %+v, status=%d body=%q", sample, result.Code, result.Body.String())
+	}
+	bridge.ResetPerfTrace()
+	if sample := bridge.PerfStats(false).IconPack; sample != nil {
+		t.Fatalf("unexpected sample after reset: %+v", sample)
 	}
 }
 

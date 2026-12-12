@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"ddt-hub/internal/loading"
 	"ddt-hub/internal/protocol"
 	appruntime "ddt-hub/internal/runtime"
 )
@@ -89,15 +90,16 @@ type ResolvedCredentials struct {
 type Preferences struct {
 	FlashQuality       string `json:"flash_quality"`            // "low" | "medium" | "high" | "best"
 	FlashOCXPath       string `json:"flash_ocx_path,omitempty"`   // "" / "auto" = automatic priority, or explicit OCX file path
-	LoadingAccelMode   string `json:"loading_accel_mode,omitempty"` // "standard" (cache only, 1.0x) | "fast" (default: cache + 16x load boost + login pool) | "turbo" (experimental: fast + Go AMF3 precompile)
+	LoadingAccelMode   string `json:"loading_accel_mode,omitempty"` // standard (baseline), fast (login only), turbo (experimental)
 	BackgroundSyncMode string `json:"background_sync_mode"`       // "off" (default, boot loading guard only) | "smart" (room/battle) | "always"
+	SpeedBattleSync    bool   `json:"speed_battle_sync"`          // Keep hidden rooms/battles in sync during manual speedup, independent of the 1x policy.
 	BackgroundCapture  bool   `json:"background_capture"`       // Keep background & minimized Flash workers WS_VISIBLE (parked behind shell / off-screen) for external WGC capture
 	LiveCaptureEnabled    bool   `json:"live_capture_enabled"`             // Enable out-of-band WGC live capture onto tucked fixed-size canvas ("直播画布")
 	LiveCaptureResolution string `json:"live_capture_resolution,omitempty"` // Fixed 5:3 canvas pixels: "1000x600" (default) | "1250x750" | "1500x900"
 	LiveCaptureCursor     bool   `json:"live_capture_cursor"`              // Draw live mouse cursor on capture canvas (auto-hidden when locked in background)
 	LiveCaptureBackdrop   bool   `json:"live_capture_backdrop"`            // Optional fallback: also mirror frames onto main stage backdrop
 	LiveCaptureCompat     bool   `json:"live_capture_compat"`              // Compatibility capture mode: use D3D11 DXGI_SWAP_EFFECT_DISCARD (BufferCount=1) for BitBlt capture
-	FontEnhance        bool   `json:"font_enhance"`             // true = Microsoft YaHei UI + AA (default), false = native SimSun
+	FontEnhance        bool   `json:"font_enhance"`             // true = enhanced device fonts + AA (default), false = native SimSun
 	WindowPreset       string `json:"window_preset"`        // "compact" | "medium" | "large" | "maximized" | "custom"
 	WindowWidth        int    `json:"window_width"`         // Logical DIP width
 	WindowHeight       int    `json:"window_height"`        // Logical DIP height
@@ -212,6 +214,7 @@ func DefaultPreferences() Preferences {
 		FlashQuality:       "high",
 		LoadingAccelMode:   "fast",
 		BackgroundSyncMode: "off",
+		SpeedBattleSync:    true,
 		BackgroundCapture:  false,
 		LiveCaptureEnabled:    false,
 		LiveCaptureResolution: "1000x600",
@@ -987,14 +990,7 @@ func NormalizeCloseAction(action string) string {
 
 // NormalizeLoadingAccelMode normalizes the 3-tier login loading acceleration mode ("standard" | "fast" | "turbo").
 func NormalizeLoadingAccelMode(mode string) string {
-	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "standard":
-		return "standard"
-	case "turbo":
-		return "turbo"
-	default:
-		return "fast"
-	}
+	return loading.For(mode).Mode
 }
 
 // NormalizeBackgroundSyncMode normalizes the 3-tier background sync mode ("off" | "smart" | "always").

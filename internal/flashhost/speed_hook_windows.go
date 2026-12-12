@@ -393,7 +393,7 @@ func CurrentSpeedMultiplier() (uiMult, effMult float64) {
 // SetSpeedMultiplier on Host sets the process-local Flash OCX speed multiplier.
 func (h *Host) SetSpeedMultiplier(uiMult float64) {
 	SetSpeedMultiplier(uiMult)
-	if h != nil && EffectiveEngineMultiplier(uiMult) <= paintThrottleRateThreshold && gPaintHasPending.Load() {
+	if h != nil && paintThrottleIntervalForRate(EffectiveEngineMultiplier(uiMult)) == 0 && gPaintHasPending.Load() {
 		h.scheduleScaleCheckAsync()
 	}
 }
@@ -574,6 +574,9 @@ func scaleWaitableTimerArgs(lpDueTime uintptr, lPeriod int32, tolerable uint32) 
 }
 
 func hookedSpeedSetWaitableTimer(hTimer, lpDueTime, lPeriod, pfnCompletion, lpArg, fResume uintptr) uintptr {
+	if h := gSingleActiveHost.Load(); h != nil {
+		h.hiddenWait.forgetIfReused(hTimer)
+	}
 	perfOn := gPerfTelemetryEnabled.Load()
 	if perfOn {
 		gPerfSwtCalls.Add(1)
@@ -628,6 +631,15 @@ func hookedSpeedSetWaitableTimerEx(hTimer, lpDueTime, lPeriod, pfnCompletion, lp
 	}
 	sd, useDue, sp, st := scaleWaitableTimerArgs(lpDueTime, int32(lPeriod), uint32(tolerable))
 	if origSpeedSetWaitableTimerEx != 0 {
+		var idle *hiddenFrameWait
+		if h := gSingleActiveHost.Load(); h != nil {
+			if hTimer != 0 && isHiddenFrameWait(origDue, int32(lPeriod), pfnCompletion, lpArg, wakeCtx, uint32(tolerable)) {
+				idle = h.beginHiddenWait(hTimer)
+			}
+			if idle == nil {
+				h.hiddenWait.forgetIfReused(hTimer)
+			}
+		}
 		if perfOn && useDue {
 			recordSwtDuePerf(sd)
 		}
@@ -638,6 +650,9 @@ func hookedSpeedSetWaitableTimerEx(hTimer, lpDueTime, lPeriod, pfnCompletion, lp
 			runtime.KeepAlive(&sdVal)
 		} else {
 			r, _, _ = syscall.SyscallN(origSpeedSetWaitableTimerEx, hTimer, lpDueTime, uintptr(uint32(sp)), pfnCompletion, lpArg, wakeCtx, uintptr(st))
+		}
+		if idle != nil {
+			idle.finishRegistration(r != 0, sd)
 		}
 		if perfOn && r == 0 {
 			gPerfSwtFail.Add(1)

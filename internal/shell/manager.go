@@ -24,6 +24,7 @@ import (
 	"ddt-hub/internal/account"
 	"ddt-hub/internal/diaglog"
 	"ddt-hub/internal/flashhost"
+	"ddt-hub/internal/loading"
 	"ddt-hub/internal/protocol"
 	appruntime "ddt-hub/internal/runtime"
 	"ddt-hub/internal/theme"
@@ -38,6 +39,7 @@ var ErrSessionNotFound = errors.New("会话不存在")
 
 // SessionView is the UI-facing snapshot of one running multi-account worker or channel browser-login instance.
 type SessionView struct {
+	LoadingAccelMode string `json:"loading_accel_mode,omitempty"` // fixed for the lifetime of the worker
 	ID              string  `json:"id"`
 	AccountID       string  `json:"account_id"`
 	Channel         string  `json:"channel"`
@@ -303,7 +305,9 @@ type Manager struct {
 	sseStaticChCount    int
 	sseServersJSON      json.RawMessage
 	sseChannelsJSON     json.RawMessage
-	solGCWG             sync.WaitGroup
+	turboCacheOnce      sync.Once
+	cacheInitWG         sync.WaitGroup
+	closing             bool
 
 	subMu       sync.RWMutex
 	subscribers map[chan *StateBroadcast]struct{}
@@ -337,19 +341,10 @@ func NewManager(store *account.Store) (*Manager, error) {
 	m.liveCanvas = newLiveCanvasHost(m.BroadcastState)
 	if strings.TrimSpace(os.Getenv("DDTHUB_DISABLE_ASSET_CACHE")) != "1" {
 		cacheRoot := filepath.Join(filepath.Dir(store.Path()), "cache")
-		m.assetCache = protocol.NewSharedAssetCache(filepath.Join(cacheRoot, "game_assets"))
+		m.assetCache = protocol.NewSharedAssetCacheWithOptions(protocol.SharedAssetCacheOptions{
+			DiskDir: filepath.Join(cacheRoot, "game_assets"), DeferDiskInit: true,
+		})
 		m.assetCache.SetTraceEnabled(store.Preferences().PerfTelemetryEnabled)
-		m.solGCWG.Add(1)
-		go func() {
-			defer m.solGCWG.Done()
-			removed, failed, freed, skipped := protocol.RunLegacyLoopbackSOLGCOnce(
-				defaultFlashSharedObjectsRoot(),
-				filepath.Join(cacheRoot, ".sol_gc_v1"),
-			)
-			if !skipped && (removed > 0 || failed > 0) {
-				recordDiagEvent("[cache] legacy loopback SOL GC removed=%d failed=%d freed=%.2fMB", removed, failed, float64(freed)/1024/1024)
-			}
-		}()
 	}
 	m.turnSound = newTurnSoundPlayer(filepath.Join(filepath.Dir(store.Path()), "cache"))
 	m.chatAlert = newChatAlertState()
@@ -391,19 +386,61 @@ func (m *Manager) AssetCache() *protocol.SharedAssetCache {
 	return m.assetCache
 }
 
-func (m *Manager) SetAssetCacheBaseURL(u string) {
-	trimmed := strings.TrimRight(strings.TrimSpace(u), "/")
-	m.mu.Lock()
-	m.assetCacheBaseURL = trimmed
-	m.mu.Unlock()
-	if trimmed != "" {
-		go func() {
-			removed := purgeLoopbackWinINetAssetCache(trimmed)
-			if removed > 0 {
-				recordDiagEvent("[cache] purged %d stale WinINet loopback asset cache entries", removed)
-			}
-		}()
+func cacheInUseOrSelected(sessions []SessionView, mode string) bool {
+	if loading.For(mode).LoginXML {
+		return true
 	}
+	for _, s := range sessions {
+		if s.LoadingAccelMode != "" && loading.For(s.LoadingAccelMode).LoginXML {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) SetAssetCacheBaseURL(u string) {
+	m.mu.Lock()
+	m.assetCacheBaseURL = strings.TrimRight(strings.TrimSpace(u), "/")
+	m.mu.Unlock()
+}
+
+func (m *Manager) workerCacheURL(mode string) string {
+	p := loading.For(mode)
+	if !p.LoginXML || m.assetCache == nil {
+		return ""
+	}
+	m.mu.RLock()
+	if m.closing || m.assetCacheBaseURL == "" {
+		m.mu.RUnlock()
+		return ""
+	}
+	prefix := m.assetCacheBaseURL
+	m.cacheInitWG.Add(1)
+	m.mu.RUnlock()
+	defer m.cacheInitWG.Done()
+	// Creating the disk index and reading the capability file must not
+	// hold the manager lock while other accounts are playing.
+	url := prefix + "/" + m.assetCache.Token()
+	if p.GameAssets {
+		m.turboCacheOnce.Do(func() {
+			m.cacheInitWG.Add(1)
+			go func() {
+				defer m.cacheInitWG.Done()
+				m.assetCache.WarmDisplayImages()
+				cacheRoot := filepath.Join(filepath.Dir(m.store.Path()), "cache")
+				removed, failed, freed, skipped := protocol.RunLegacyLoopbackSOLGCOnce(
+					defaultFlashSharedObjectsRoot(), filepath.Join(cacheRoot, ".sol_gc_v1"),
+				)
+				if !skipped && (removed > 0 || failed > 0) {
+					recordDiagEvent("[cache] legacy loopback SOL GC removed=%d failed=%d freed=%.2fMB", removed, failed, float64(freed)/1024/1024)
+				}
+				if n := purgeLoopbackWinINetAssetCache(url); n > 0 {
+					recordDiagEvent("[cache] purged %d stale WinINet loopback asset cache entries", n)
+				}
+			}()
+		})
+	}
+	return url
 }
 
 func (m *Manager) AuthToken() string { return m.authToken }
@@ -457,6 +494,7 @@ func (m *Manager) RefreshRuntime() appruntime.Status {
 func (m *Manager) Close() {
 	m.closePlaymodManager()
 	m.mu.Lock()
+	m.closing = true
 	list := append([]*managedSession(nil), m.sessions...)
 	m.sessions = nil
 	m.sessionsManualOrder = false
@@ -494,10 +532,10 @@ func (m *Manager) Close() {
 		}
 		wg.Wait()
 	}
+	m.cacheInitWG.Wait()
 	if m.assetCache != nil {
 		m.assetCache.FlushDiskWrites()
 	}
-	m.solGCWG.Wait()
 	if m.job != nil {
 		m.job.Close()
 	}
@@ -831,6 +869,18 @@ func (m *Manager) BroadcastState() {
 
 // LaunchAccount starts a new isolated worker process or browser-login view for accountID, or activates it if already running.
 func (m *Manager) LaunchAccount(accountID string, focus bool) (*SessionView, error) {
+	return m.launchAccount(accountID, focus, nil)
+}
+
+// A mode change requires a new worker. Carry only user controls across this
+// boundary, never a previous worker's effective boost or gameplay state.
+type reloadControls struct {
+	manualMuted  bool
+	speedEnabled bool
+	speedTarget  float64
+}
+
+func (m *Manager) launchAccount(accountID string, focus bool, previous *reloadControls) (*SessionView, error) {
 	if err := m.checkLaunchAllowedPro(); err != nil {
 		return nil, err
 	}
@@ -894,9 +944,17 @@ func (m *Manager) LaunchAccount(accountID string, focus bool) (*SessionView, err
 	sessID := "sess_" + hex.EncodeToString(idBytes[:])
 
 	manualMuted := prefs.AudioFollow && !focus
-	initialMuted := prefs.GlobalMute || manualMuted
 	sessSpeedTarget := account.NormalizeSpeedValue(prefs.SpeedMultiplier)
 	sessSpeedEnabled := prefs.SpeedEnabled && prefs.SpeedScope != "active"
+	if previous != nil {
+		if !prefs.AudioFollow {
+			manualMuted = previous.manualMuted
+		}
+		if prefs.SpeedScope == "active" && previous.speedTarget > 0 {
+			sessSpeedEnabled, sessSpeedTarget = previous.speedEnabled, previous.speedTarget
+		}
+	}
+	initialMuted := prefs.GlobalMute || manualMuted
 	effSpeed := 1.0
 	if sessSpeedEnabled {
 		effSpeed = sessSpeedTarget
@@ -1016,17 +1074,16 @@ func (m *Manager) startWorkerSubprocess(
 	fc.SetActive(active)
 	fc.SetFlashQuality(worker.FlashQualityCode(prefs.FlashQuality))
 	fc.SetBackgroundSyncMode(worker.BackgroundSyncCode(prefs.BackgroundSyncMode))
+	fc.SetSpeedBattleSync(prefs.SpeedBattleSync)
 	m.mu.RLock()
 	effBgCap := m.effectiveSessionBgCaptureLocked(sessID, prefs)
-	cacheBaseURL := m.assetCacheBaseURL
 	m.mu.RUnlock()
 	fc.SetBackgroundCapture(effBgCap)
-	if payload.SharedAssetCacheURL == "" && cacheBaseURL != "" {
-		payload.SharedAssetCacheURL = cacheBaseURL
-	}
+	payload.SharedAssetCacheURL = m.workerCacheURL(payload.LoadingAccelMode)
 	fc.SetMuted(initialMuted)
 	fc.SetSpeedCenti(flashhost.SpeedToCenti(effSpeed))
 	fc.SetPerfTelemetry(prefs.PerfTelemetryEnabled)
+	fc.SetIncidentCapture(m.incidentCaptureEnabledPro(prefs))
 	fc.SetExtObserverActive(m.isExtObserverDemandedPro())
 	fc.SetPlaymodActive(m.isPlaymodDemanded())
 	fc.SetHotkeyBindings(packHotkeyBindings(prefs))
@@ -1089,6 +1146,7 @@ func (m *Manager) CompleteBrowserLogin(sessionID string, launch *protocol.GameLa
 		return
 	}
 
+	prefs := m.store.Preferences()
 	m.mu.Lock()
 	var target *managedSession
 	for _, ms := range m.sessions {
@@ -1116,6 +1174,7 @@ func (m *Manager) CompleteBrowserLogin(sessionID string, launch *protocol.GameLa
 		effSpeed = 1.0
 	}
 	target.view.Stage = "loading"
+	target.view.LoadingAccelMode = account.NormalizeLoadingAccelMode(prefs.LoadingAccelMode)
 	target.view.Error = ""
 	target.view.ErrorCode = ""
 	target.markLaunchedNowPro()
@@ -1133,7 +1192,6 @@ func (m *Manager) CompleteBrowserLogin(sessionID string, launch *protocol.GameLa
 		}
 	}
 
-	prefs := m.store.Preferences()
 	payload := worker.LaunchPayload{
 		SessionID:         sessionID,
 		AccountID:         accID,
@@ -1969,7 +2027,17 @@ func (m *Manager) TestTurnAlertSound(ctx context.Context) TurnSoundResult {
 }
 
 func (m *Manager) ReloadSession(sessionID string) error {
-	m.mu.RLock()
+	return m.reloadSession(sessionID, false)
+}
+
+// RestartSession always reopens the account, e.g. to apply a new font mode.
+func (m *Manager) RestartSession(sessionID string) error {
+	return m.reloadSession(sessionID, true)
+}
+
+func (m *Manager) reloadSession(sessionID string, forceRestart bool) error {
+	selectedMode := m.store.Preferences().LoadingAccelMode
+	m.mu.Lock()
 	var target *managedSession
 	hooks := m.hooks
 	for _, ms := range m.sessions {
@@ -1978,46 +2046,51 @@ func (m *Manager) ReloadSession(sessionID string) error {
 			break
 		}
 	}
-	var stage, chID, srvKey, accID, sid string
-	var shm *worker.FrameChannel
-	if target != nil {
-		stage = target.view.Stage
-		chID = target.view.Channel
-		srvKey = target.view.ServerKey
-		accID = target.view.AccountID
-		sid = target.view.ID
-		shm = target.shm
-	}
-	m.mu.RUnlock()
 	if target == nil {
+		m.mu.Unlock()
 		return errors.New("暂无可刷新的运行中账号")
 	}
 
-	if stage == "browser_login" {
+	view := target.view
+	if !forceRestart && view.Stage == "browser_login" {
+		m.mu.Unlock()
 		if hooks != nil {
-			hooks.ReloadChannelBrowser(sid, protocol.ResolveChannelEntryURL(chID, srvKey))
+			hooks.ReloadChannelBrowser(view.ID, protocol.ResolveChannelEntryURL(view.Channel, view.ServerKey))
 		}
 		return nil
 	}
 
-	// Browser-login channels (e.g. QQ Game Hall / 4399 Classic) use short-lived / one-time launch tickets,
-	// so refreshing must re-enter the isolated profile WebView2 login/server-selection flow.
-	if chOpt, ok := protocol.ResolveChannel(chID); ok && chOpt.AuthMode == protocol.AuthModeBrowserLogin {
-		_ = m.closeSessionInternal(sid, false)
-		_, err := m.LaunchAccount(accID, true)
+	// A different policy needs a fresh process: a movie reload cannot undo
+	// WinINet settings, virtual clocks, or a previously loaded SWF. Browser
+	// channels already require a fresh launch for their one-time tickets.
+	chOpt, _ := protocol.ResolveChannel(view.Channel)
+	modeChanged := view.LoadingAccelMode != "" && view.LoadingAccelMode != selectedMode
+	if !forceRestart && !modeChanged && chOpt.AuthMode != protocol.AuthModeBrowserLogin && view.Stage != "error" {
+		// Keep the live host visible. An in-process movie reload is not a
+		// new window and should not display the startup placeholder again.
+		if target.shm != nil {
+			target.movieProxyPrefix = ""
+			target.view.TCPKeyReady = false
+			if m.assetCache != nil && view.LoadingAccelMode != loading.Standard {
+				m.assetCache.SetSessionBootCritical(view.ID, true)
+			}
+			target.shm.RequestReload()
+		}
+		m.mu.Unlock()
+		return nil
+	}
+	focus := forceRestart || view.ID == m.activeSessionID
+	wasLocked := m.liveCaptureLockedSessionID == view.ID
+	controls := reloadControls{manualMuted: target.manualMuted, speedEnabled: target.speedEnabled, speedTarget: target.speedTarget}
+	m.mu.Unlock()
+	if err := m.closeSessionInternal(view.ID, false); err != nil {
 		return err
 	}
-
-	if stage == "error" {
-		// Relaunch cleanly if previous worker crashed/errored
-		_ = m.closeSessionInternal(sid, false)
-		_, err := m.LaunchAccount(accID, true)
-		return err
+	sv, err := m.launchAccount(view.AccountID, focus, &controls)
+	if err == nil && wasLocked && sv != nil && sv.ID != "" {
+		_ = m.SetLiveCaptureLock(sv.ID)
 	}
-	if shm != nil {
-		shm.RequestReload()
-	}
-	return nil
+	return err
 }
 
 func (m *Manager) CloseSession(sessionID string) error {
@@ -2066,7 +2139,8 @@ func (m *Manager) closeSessionInternal(sessionID string, recordClosed bool) erro
 		m.liveCaptureLockedSessionID = ""
 		m.syncWorkersBackgroundCaptureLocked(prefs)
 	}
-	if len(m.sessions) == 0 {
+	hasOtherSessions := len(m.sessions) > 0
+	if !hasOtherSessions {
 		m.activeSessionID = ""
 		m.sessionsManualOrder = false
 		m.manualAccountOrder = nil
@@ -2087,7 +2161,7 @@ func (m *Manager) closeSessionInternal(sessionID string, recordClosed bool) erro
 
 	// Detach foreground renderer from closing shared memory BEFORE unmapping it!
 	m.syncEditionSessionContext()
-	m.notifyActiveHooks(len(m.sessions) > 0)
+	m.notifyActiveHooks(hasOtherSessions)
 	m.pushLiveCanvasMetadata()
 	m.nudgeLiveCapture()
 	go terminateSession(closing)
@@ -2194,6 +2268,7 @@ func normalizeLabyrinthSiteFromFlashSite(flashSite string) string {
 
 // SessionPerfEntry associates a running session's sanitized metadata with its latest live perf snapshot.
 type SessionPerfEntry struct {
+	LoadingAccelMode string `json:"loading_accel_mode,omitempty"`
 	Index      int                        `json:"index"`
 	SessionID  string                     `json:"session_id"`
 	Channel    string                     `json:"channel"`
@@ -2282,9 +2357,14 @@ func (m *Manager) PerfSnapshot() PerfOverview {
 		}
 	}
 	ac := m.assetCache
+	cacheEnabled := loading.For(prefs.LoadingAccelMode).LoginXML
 	var totalCPU, totalWS, totalPriv float64
 	for i, ms := range m.sessions {
+		if ms.view.LoadingAccelMode != "" && loading.For(ms.view.LoadingAccelMode).LoginXML {
+			cacheEnabled = true
+		}
 		entry := SessionPerfEntry{
+			LoadingAccelMode: ms.view.LoadingAccelMode,
 			Index:     i + 1,
 			SessionID: ms.view.ID,
 			Channel:   ms.view.Channel,
@@ -2305,7 +2385,7 @@ func (m *Manager) PerfSnapshot() PerfOverview {
 	}
 	m.mu.RUnlock()
 	// Sample shared asset cache metrics outside m.mu.RLock() so 3s UI perf polling never contends with Manager writers.
-	if ac != nil {
+	if ac != nil && cacheEnabled {
 		acs := ac.Stats()
 		out.AssetCache = &acs
 		act := ac.TraceReport()
@@ -2421,14 +2501,21 @@ func (m *Manager) HandleWorkerReport(rep worker.WorkerReport) {
 		}
 		if rep.Stage != "" {
 			found.view.Stage = rep.Stage
-			if m.assetCache != nil {
-				m.assetCache.SetSessionBootCritical(found.view.ID, rep.Stage == "logging_in" || rep.Stage == "loading")
+		}
+		if m.assetCache != nil && found.view.LoadingAccelMode != loading.Standard {
+			// The first "online" only means the window is ready. Do not
+			// release the startup gate until the game has actually logged in.
+			switch {
+			case rep.Stage == "closed" || rep.Stage == "error" || rep.RoleID != "" || rep.TCPKeyReady:
+				m.assetCache.SetSessionBootCritical(found.view.ID, false)
+			case rep.Stage == "logging_in" || rep.Stage == "loading":
+				m.assetCache.SetSessionBootCritical(found.view.ID, true)
 			}
 		}
 		if rep.MovieHost != "" {
 			found.movieHost = normalizeMovieHost(rep.MovieHost)
 		}
-		if rep.MovieProxyPrefix != "" {
+		if rep.MovieProxyPrefix != "" || rep.Stage == "loading" {
 			found.movieProxyPrefix = rep.MovieProxyPrefix
 		}
 		if rep.Error != "" {
@@ -2609,33 +2696,6 @@ func (m *Manager) RefreshAccountLabels() {
 	m.mu.Unlock()
 }
 
-// RestartSession cleanly terminates and relaunches a running session (e.g. to apply a new font mode).
-func (m *Manager) RestartSession(sessionID string) error {
-	m.mu.RLock()
-	var target *managedSession
-	for _, ms := range m.sessions {
-		if ms.view.ID == sessionID || (sessionID == "" && ms.view.ID == m.activeSessionID) {
-			target = ms
-			break
-		}
-	}
-	wasLocked := target != nil && m.liveCaptureLockedSessionID != "" && m.liveCaptureLockedSessionID == target.view.ID
-	m.mu.RUnlock()
-	if target == nil {
-		return errors.New("暂无可重启的运行中账号")
-	}
-	accID := target.view.AccountID
-	sid := target.view.ID
-	if err := m.closeSessionInternal(sid, false); err != nil {
-		return err
-	}
-	sv, err := m.LaunchAccount(accID, true)
-	if err == nil && wasLocked && sv != nil && sv.ID != "" {
-		_ = m.SetLiveCaptureLock(sv.ID)
-	}
-	return err
-}
-
 // SetFlashQuality persists Flash Quality2 ("low"|"medium"|"high"|"best") and hot-switches all running workers live!
 func (m *Manager) SetFlashQuality(quality string) (account.Preferences, error) {
 	q := strings.ToLower(strings.TrimSpace(quality))
@@ -2668,11 +2728,11 @@ func (m *Manager) SetFlashQuality(quality string) (account.Preferences, error) {
 }
 
 // SetLoadingAccelMode persists the 3-tier login loading acceleration mode ("standard" | "fast" | "turbo").
-// Changes apply cleanly on the next account login or reload.
+// Running sessions keep their policy until an explicit refresh or new login.
 func (m *Manager) SetLoadingAccelMode(mode string) (account.Preferences, error) {
 	norm := strings.ToLower(strings.TrimSpace(mode))
 	switch norm {
-	case "standard", "fast", "turbo":
+	case loading.Standard, loading.Fast, loading.Turbo:
 	default:
 		return m.store.Preferences(), fmt.Errorf("无效加载加速模式: %q", mode)
 	}
@@ -2686,33 +2746,39 @@ func (m *Manager) SetLoadingAccelMode(mode string) (account.Preferences, error) 
 	return p, nil
 }
 
-// SetBackgroundSyncMode persists the 3-tier background sync policy ("off" | "smart" | "always")
-// and hot-switches all running Flash workers live without restarting accounts.
-func (m *Manager) SetBackgroundSyncMode(mode string) (account.Preferences, error) {
-	norm := strings.ToLower(strings.TrimSpace(mode))
-	switch norm {
-	case "off", "smart", "always":
-	default:
-		return m.store.Preferences(), fmt.Errorf("无效后台同步模式: %q", mode)
+// Keep the normal-speed policy and the optional manual speedup guard independent.
+func (m *Manager) SetBackgroundSyncPreferences(mode *string, speedBattleSync *bool) (account.Preferences, error) {
+	var norm string
+	if mode != nil {
+		norm = strings.ToLower(strings.TrimSpace(*mode))
+		switch norm {
+		case "off", "smart", "always":
+		default:
+			return m.store.Preferences(), fmt.Errorf("无效后台同步模式: %q", *mode)
+		}
 	}
 	p, err := m.store.UpdatePreferences(func(pref *account.Preferences) {
-		pref.BackgroundSyncMode = norm
+		if mode != nil {
+			pref.BackgroundSyncMode = norm
+		}
+		if speedBattleSync != nil {
+			pref.SpeedBattleSync = *speedBattleSync
+		}
 	})
 	if err != nil {
 		return p, err
 	}
 
-	code := worker.BackgroundSyncCode(norm)
+	code := worker.BackgroundSyncCode(p.BackgroundSyncMode)
 	m.mu.RLock()
-	sessions := append([]*managedSession(nil), m.sessions...)
-	m.mu.RUnlock()
-
-	for _, ms := range sessions {
+	for _, ms := range m.sessions {
 		if ms.shm != nil {
 			ms.shm.SetBackgroundSyncMode(code)
+			ms.shm.SetSpeedBattleSync(p.SpeedBattleSync)
 			wakeWorkerHost(ms.shm)
 		}
 	}
+	m.mu.RUnlock()
 
 	m.BroadcastState()
 	return p, nil
@@ -3201,7 +3267,7 @@ func (m *Manager) SetLiveCaptureLock(sessionID string) error {
 	return nil
 }
 
-// SetFontEnhance persists whether newly launched Flash worker processes upgrade legacy SimSun to Microsoft YaHei UI.
+// SetFontEnhance persists whether newly launched Flash worker processes enhance legacy device fonts.
 func (m *Manager) SetFontEnhance(enabled bool) (account.Preferences, error) {
 	p, err := m.store.UpdatePreferences(func(pref *account.Preferences) {
 		pref.FontEnhance = enabled

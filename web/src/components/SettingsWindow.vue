@@ -159,20 +159,20 @@ const LOADING_ACCEL_MODES: { key: LoadingAccelMode; label: string; sub: string; 
   {
     key: 'standard',
     label: '标准',
-    sub: '纯净兼容',
-    desc: '仅共享 config.xml 与静态 XML 缓存，保持 1.0× 原生时钟与原服加载器零修改，兼容性最高。',
+    sub: '原生基线',
+    desc: '沿用原服加载器和游戏缓存，关闭自动提速、共享资源缓存与预取。保留房间识别、提醒和手动变速等辅助功能。',
   },
   {
     key: 'fast',
     label: '高速',
-    sub: '统一缓存 + 提速',
-    desc: '推荐：由本地共享仓库统一接管游戏图标与静态资源缓存（停用受限的旧版 .sol 资源缓存并保留音量配置），配合加载期 16× 提速与组件预载，进服更快且背包出图无需反复拉取。',
+    sub: '仅加速登录',
+    desc: '预载组件，复用登录配置与静态 XML，加载期间临时提速。进服后恢复所选速度，人物、背包和战斗资源由原服加载器管理。',
   },
   {
     key: 'turbo',
     label: '极速',
-    sub: 'AMF3 预解析',
-    desc: '实验性：在高速模式基础上由 Go 端预编译核心物品/商城表为 AMF3 二进制并内存注入加载器直读（异常自动回退原版 XML），约 2 秒极速进服。',
+    sub: '预解析与共享缓存',
+    desc: '尝试并发加载、资源预解析和内存图标包。进服后仍会接管部分资源。若感觉卡顿，可切回高速或标准。',
   },
 ]
 
@@ -180,14 +180,14 @@ const BG_SYNC_MODES: { key: BackgroundSyncMode; label: string; sub: string; desc
   {
     key: 'off',
     label: '关闭',
-    sub: '仅过图期防卡',
-    desc: '仅在登录、刷新与进主城加载期间保持流畅防卡死，进服稳定后自动降耗，挂机最省资源。',
+    sub: '后台节能',
+    desc: '后台账号可自然降帧。高速和极速档在登录及刷新期间会短暂保持同步。',
   },
   {
     key: 'smart',
     label: '智能同步',
     sub: '房间与战斗同步',
-    desc: '多开刷本推荐：过图、房间及战斗期间保持满帧同步（后台自动降画质省电），回主城后自动降耗休眠。',
+    desc: '房间及战斗期间保持后台同步，回主城后允许自然降帧，适合多开刷副本。',
   },
   {
     key: 'always',
@@ -451,6 +451,8 @@ const activeBgSyncMode = computed<BackgroundSyncMode>(() => prefs.value?.backgro
 const activeBgSyncDesc = computed(() => BG_SYNC_MODES.find((m) => m.key === activeBgSyncMode.value)?.desc || BG_SYNC_MODES[0].desc)
 const activeSessionId = computed(() => state.value?.active_session_id || '')
 const activeSession = computed(() => state.value?.sessions.find((s) => s.id === activeSessionId.value) || null)
+const loadingModeLabel = (mode?: LoadingAccelMode) => LOADING_ACCEL_MODES.find((m) => m.key === mode)?.label
+const runningModeLabel = computed(() => loadingModeLabel(activeSession.value?.loading_accel_mode))
 const activeInBattle = computed(() => Boolean(activeSession.value?.stage === 'online' && activeSession.value?.in_battle))
 const liveCapture = computed(() => state.value?.live_capture)
 const lockableSessions = computed(() =>
@@ -1084,7 +1086,7 @@ async function onExportErrorLog() {
               当前已开启「后台画面保活」，后台账号将保持当前画质并持续渲染。
             </template>
             <template v-else>
-              多开挂机在后台的非活跃账号会自动降为「低画质」以节省 CPU 资源，切回前台瞬间恢复。
+              切换账号时保留所选画质。
             </template>
           </p>
         </section>
@@ -1093,7 +1095,9 @@ async function onExportErrorLog() {
         <section id="sec-loading-accel" class="space-y-2 pb-4 border-b border-[var(--ddt-border)]">
           <div class="flex items-center justify-between">
             <span class="font-medium text-[var(--ddt-text-primary)]">登录加载加速</span>
-            <span class="text-[11px] text-[var(--ddt-text-muted)]">下次登录生效</span>
+            <span class="text-[11px] text-[var(--ddt-text-muted)]">
+              <template v-if="runningModeLabel">当前账号使用{{ runningModeLabel }}档 · </template>下次登录或刷新生效
+            </span>
           </div>
           <div class="grid grid-cols-3 gap-1.5">
             <button
@@ -1107,7 +1111,8 @@ async function onExportErrorLog() {
                   : 'bg-[var(--ddt-bg-subtle)] border-[var(--ddt-border)] text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card)]'
               "
               :title="m.desc"
-              @click="patchPref({ loading_accel_mode: m.key }, `登录加载加速已切换为「${m.label}」（下次登录生效）`)"
+              :aria-pressed="activeLoadingAccelMode === m.key"
+              @click="patchPref({ loading_accel_mode: m.key }, `已选择「${m.label}」，下次登录或刷新时生效`)"
             >
               <div class="text-[12px] flex items-center justify-center gap-1">
                 <span>{{ m.label }}</span>
@@ -1129,6 +1134,12 @@ async function onExportErrorLog() {
           </div>
           <p class="text-[11px] text-[var(--ddt-text-muted)] leading-relaxed">
             {{ activeLoadingAccelDesc }}
+          </p>
+          <p
+            v-if="runningModeLabel && activeSession?.loading_accel_mode !== activeLoadingAccelMode"
+            class="text-[11px] text-[var(--ddt-text-muted)] leading-relaxed"
+          >
+            当前游戏不受影响。刷新此账号将重新登录并应用新档位。
           </p>
         </section>
 
@@ -1152,6 +1163,7 @@ async function onExportErrorLog() {
                   : 'bg-[var(--ddt-bg-subtle)] border-[var(--ddt-border)] text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card)]'
               "
               :title="m.desc"
+              :aria-pressed="activeBgSyncMode === m.key"
               @click="patchPref({ background_sync_mode: m.key })"
             >
               <div class="text-[12px] flex items-center justify-center gap-1">
@@ -1169,6 +1181,24 @@ async function onExportErrorLog() {
           <p class="text-[11px] text-[var(--ddt-text-muted)] leading-relaxed">
             {{ activeBgSyncDesc }}
           </p>
+          <label
+            v-if="!isMacOS && activeBgSyncMode === 'off' && !prefs?.background_capture"
+            class="flex items-center justify-between gap-3 cursor-pointer pt-1"
+          >
+            <div>
+              <div class="font-medium text-[var(--ddt-text-primary)]">加速时同步房间和战斗</div>
+              <p class="text-[11px] text-[var(--ddt-text-muted)] mt-0.5 leading-relaxed">
+                加速时保持后台战斗进度，可能增加 CPU 占用。恢复原速或离房后可继续降帧。
+              </p>
+            </div>
+            <input
+              type="checkbox"
+              class="w-4 h-4 accent-[var(--ddt-accent)] cursor-pointer shrink-0"
+              aria-label="加速时同步房间和战斗"
+              :checked="prefs?.speed_battle_sync ?? true"
+              @change="patchPref({ speed_battle_sync: ($event.target as HTMLInputElement).checked })"
+            />
+          </label>
         </section>
 
         <!-- Background Capture / Keep-Alive (Live Hot-Switch, Windows only) -->
@@ -1225,7 +1255,7 @@ async function onExportErrorLog() {
                 <Icon v-if="prefs?.font_enhance ?? true" name="check" :size="13" class="text-[var(--ddt-accent)]" />
               </div>
               <div class="text-[11px] text-[var(--ddt-text-muted)] mt-0.5">
-                {{ isMacOS ? '苹方-简 (PingFang SC) 平滑抗锯齿，Retina 文字清晰' : '微软雅黑 UI 平滑抗锯齿，文字清晰' }}
+                {{ isMacOS ? '苹方-简 (PingFang SC) 平滑抗锯齿，Retina 文字清晰' : '内置高清字体，优化数字间距和多行排版' }}
               </div>
             </button>
 
@@ -2947,6 +2977,7 @@ async function onExportErrorLog() {
                     <div class="flex items-center justify-between gap-2">
                       <span class="text-[var(--ddt-text-primary)] font-semibold">
                         #{{ se.index }}{{ se.active ? ' ★' : '' }} [{{ se.server_key }}]
+                        <span v-if="se.loading_accel_mode" class="ml-1">{{ loadingModeLabel(se.loading_accel_mode) }}档</span>
                         <span v-if="se.in_battle" class="text-rose-500 ml-1">战斗中</span>
                         <span v-else-if="se.in_room" class="text-amber-500 ml-1">房间内</span>
                         <span v-else class="text-[var(--ddt-text-muted)] ml-1">{{ se.stage }}</span>

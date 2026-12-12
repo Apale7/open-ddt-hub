@@ -95,3 +95,39 @@ func TestBgSyncPolicySmartAndAlwaysModes(t *testing.T) {
 		t.Fatalf("expected fallback battle cue grace to expire after 20s")
 	}
 }
+
+func TestManualSpeedBattleSync(t *testing.T) {
+	t0 := time.Unix(1700000000, 0)
+	p := newBgSyncPolicy(t0)
+	p.skipLoadingGuard = true // standard, including immediately after a reload
+	assert := func(now time.Time, mode int32, speed uint32, enabled, want bool) {
+		t.Helper()
+		if got := p.shouldSyncWorker(now, mode, speed, enabled); got != want {
+			t.Fatalf("t=%s mode=%d speed=%d enabled=%v sync=%v want %v", now.Sub(t0), mode, speed, enabled, got, want)
+		}
+	}
+	assert(t0, BackgroundSyncOff, 200, true, false) // idle hall
+	for _, flags := range [][2]bool{{true, false}, {true, true}, {false, true}} {
+		p.UpdateRoom(t0, flags[0], flags[1])
+		for _, rate := range []uint32{1, 50, 99, 100, 110, 150, 200, 240, 250, 280, 300, 1000, 25600} {
+			assert(t0, BackgroundSyncOff, rate, true, rate > 100)
+			assert(t0, BackgroundSyncOff, rate, false, false)
+			assert(t0, BackgroundSyncSmart, rate, false, true)
+			assert(t0, BackgroundSyncAlways, rate, false, true)
+		}
+	}
+	p.UpdateRoom(t0, false, false)
+	assert(t0.Add(7*time.Second), BackgroundSyncOff, 300, true, true)
+	assert(t0.Add(7*time.Second), BackgroundSyncOff, 100, true, false)
+	assert(t0.Add(8*time.Second), BackgroundSyncOff, 300, true, false)
+	p.NoteBattleActivity(t0.Add(9 * time.Second))
+	assert(t0.Add(10*time.Second), BackgroundSyncOff, 150, true, true)
+	assert(t0.Add(10*time.Second), BackgroundSyncOff, 150, false, false)
+	assert(t0.Add(30*time.Second), BackgroundSyncOff, 150, true, false)
+	p.UpdateRoom(t0, true, true)
+	p.NoteBattleActivity(t0)
+	p.ResetLoading(t0.Add(time.Second))
+	assert(t0.Add(2*time.Second), BackgroundSyncOff, 200, true, false)
+	assert(t0.Add(2*time.Second), BackgroundSyncSmart, 100, true, false)
+	assert(t0.Add(2*time.Second), BackgroundSyncAlways, 100, false, true)
+}

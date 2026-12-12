@@ -4,6 +4,7 @@ package flashhost
 
 import (
 	"errors"
+	"math"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -19,23 +20,32 @@ import (
 // network, dungeon synchronization) is decoupled from visual rasterization (InvalidateRect +
 // UpdateWindow / RedrawWindow -> WM_PAINT -> CPU vector rasterizer -> BitBlt):
 //   1. Hidden background sessions (SW_HIDE, non-capturable): skip InvalidateRect/UpdateWindow/RedrawWindow
-//      completely -> 0 WM_PAINT, 0 BitBlt, 0 rasterizer wakeups, while AVM2 runs at 100% speed.
-//   2. Normal/slowdown speeds (<= 1.2x): 100% direct synchronous pass-through with 0.0ms latency.
-//   3. Speedup visible sessions (> 1.2x): cap visual rasterization at native ~70-75Hz cadence
-//      (12ms interval, leaving jitter margin for 2.0x-2.1x 150-156Hz ticks so every 2nd tick
-//      paints cleanly without dropping to 50Hz) by accumulating the exact union of skipped dirty
-//      RECTs in user-space, passing all rects of a paintable frame through together, and anchoring
-//      lastPaintNs at frame start (UpdateWindow) so 2x..40x never spirals into 150-1000Hz storms.
+//      completely. Background logic scheduling is controlled independently.
+//   2. Manual acceleration: coalesce dirty regions on a ~60 Hz schedule, never
+//      block an animation tick or manufacture frames when the source is slower.
+//   3. Preserve the original paint policy during login or if the worker cannot
+//      obtain the timer and power settings needed for manual pacing.
 
 const (
 	paintThrottleRateThreshold       = 1.2
-	paintThrottleSpeedupIntervalNs   = int64(12_000_000) // ~70-75 Hz native cadence cap for speedups (>1.2x, prevents 150-1000Hz storms without nerfing native smoothness)
+	paintThrottleSpeedupIntervalNs   = int64(12_000_000) // Minimum interval above the direct-paint threshold.
 	paintThrottleBgCaptureIntervalNs = int64(33_000_000) // ~30 Hz visual refresh cap for background-parked capturable windows
 	paintFlushTimerIntervalMs        = 20                // event-driven trailing-edge flush timer (>12ms so foreground flushes in 1 tick; bg-cap flushes in <=2 ticks)
 )
 
+// One worker process hosts one account. Keep input prioritization independent
+// of paint coalescing: users can still get priority input at 1.5x and 2x.
+var foregroundDirectPaintBits atomic.Uint64
+
+func SetForegroundDirectPaintThrough(rate float64) {
+	foregroundDirectPaintBits.Store(math.Float64bits(rate))
+}
+
 func paintThrottleIntervalForRate(rate float64) int64 {
-	if rate <= paintThrottleRateThreshold {
+	if rate > 1 && manualPaintPacing.Load() {
+		return manualPaintIntervalNs
+	}
+	if rate <= paintThrottleRateThreshold || rate <= math.Float64frombits(foregroundDirectPaintBits.Load()) {
 		return 0
 	}
 	return paintThrottleSpeedupIntervalNs
@@ -137,6 +147,7 @@ func (h *Host) SetPaintHidden(hidden bool) {
 			gPaintState.mu.Unlock()
 		}
 	} else {
+		h.hiddenWait.release(false)
 		gPaintHiddenCnt.Add(-1)
 		if gFastPaintHiddenHost.Load() == h {
 			gFastPaintHiddenHost.Store(nil)
@@ -172,7 +183,7 @@ func isPaintHiddenWindow(hwnd uintptr) bool {
 // SetBackgroundCapturePaintCap caps software GDI paint frequency to ~30Hz on background-parked
 // capturable windows (WS_VISIBLE behind main shell or off-screen), keeping 1.0x (25fps) untouched
 // while ensuring background-captured accounts never exceed ~30Hz rasterization.
-// Foreground windows always clear this flag so <=1.2x retains 0.0ms direct pass-through.
+// Foreground windows always clear this flag and follow their worker's paint policy.
 func (h *Host) SetBackgroundCapturePaintCap(capped bool) {
 	if h == nil {
 		return
@@ -285,7 +296,7 @@ func unionRect(a, b rect) rect {
 	return out
 }
 
-func flushPendingPaintLocked(nowNs int64) (hwnd uintptr, hasRect bool, rc rect, erase uintptr, flushed bool) {
+func flushPendingPaintLocked(nowNs, interval int64) (hwnd uintptr, hasRect bool, rc rect, erase uintptr, flushed bool) {
 	if !gPaintState.hasPending || gPaintState.pendingHWND == 0 {
 		gPaintHasPending.Store(false)
 		return 0, false, rect{}, 0, false
@@ -300,7 +311,7 @@ func flushPendingPaintLocked(nowNs int64) (hwnd uintptr, hasRect bool, rc rect, 
 	gPaintState.pendingFull = false
 	gPaintState.pendingErase = false
 	gPaintState.pendingHWND = 0
-	gPaintState.lastPaintNs = nowNs
+	gPaintState.commit(nowNs, interval)
 	gPaintHasPending.Store(false)
 	return hwnd, hasRect, rc, erase, true
 }
@@ -311,7 +322,7 @@ func FlushPendingPaintOnUI() {
 	if !gPaintHasPending.Load() {
 		return
 	}
-	now := time.Now().UnixNano()
+	now := paintNowNs()
 	rate := currentEffRateAtomic()
 	gPaintState.mu.Lock()
 	if !gPaintState.hasPending {
@@ -319,11 +330,13 @@ func FlushPendingPaintOnUI() {
 		return
 	}
 	itv := paintThrottleIntervalForWindow(gPaintState.pendingHWND, rate)
-	if itv > 0 && now-gPaintState.lastPaintNs < itv {
+	if due := gPaintState.waitUntil(now, itv); due != 0 {
+		hwnd := gPaintState.pendingHWND
 		gPaintState.mu.Unlock()
+		armHostPaintFlushTimer(hwnd, itv, due)
 		return
 	}
-	hwnd, hasRect, rc, erase, flushed := flushPendingPaintLocked(now)
+	hwnd, hasRect, rc, erase, flushed := flushPendingPaintLocked(now, itv)
 	gPaintState.mu.Unlock()
 
 	if !flushed || hwnd == 0 || isPaintHiddenWindow(hwnd) {
@@ -400,7 +413,7 @@ func hookedPaintInvalidateRect(hwnd, lpRect, bErase uintptr) uintptr {
 	enforceShowAllBeforePaintOnUI(hwnd, false)
 	itv := paintThrottleIntervalForWindow(hwnd, currentEffRateAtomic())
 	if itv == 0 || hwnd == 0 {
-		// Flush any previously accumulated rect if speed just dropped back to <=1.2x.
+		// Flush any previously accumulated rect on the return to direct paint.
 		if gPaintHasPending.Load() {
 			gPaintState.mu.Lock()
 			var prevHWND uintptr
@@ -409,7 +422,7 @@ func hookedPaintInvalidateRect(hwnd, lpRect, bErase uintptr) uintptr {
 			var prevErase uintptr
 			var hasPrev bool
 			if gPaintState.hasPending {
-				prevHWND, prevHasRect, prevRC, prevErase, hasPrev = flushPendingPaintLocked(time.Now().UnixNano())
+				prevHWND, prevHasRect, prevRC, prevErase, hasPrev = flushPendingPaintLocked(paintNowNs(), 0)
 			}
 			gPaintState.mu.Unlock()
 			if hasPrev && prevHWND != 0 && !isPaintHiddenWindow(prevHWND) {
@@ -423,7 +436,7 @@ func hookedPaintInvalidateRect(hwnd, lpRect, bErase uintptr) uintptr {
 		return callOrigInvalidateRect(hwnd, lpRect, bErase)
 	}
 
-	now := time.Now().UnixNano()
+	now := paintNowNs()
 	var incoming rect
 	hasIncoming := lpRect != 0
 	if hasIncoming {
@@ -431,7 +444,7 @@ func hookedPaintInvalidateRect(hwnd, lpRect, bErase uintptr) uintptr {
 	}
 
 	gPaintState.mu.Lock()
-	if now-gPaintState.lastPaintNs < itv {
+	if due := gPaintState.waitUntil(now, itv); due != 0 {
 		if !gPaintState.hasPending || gPaintState.pendingHWND != hwnd {
 			gPaintState.hasPending = true
 			gPaintState.pendingHWND = hwnd
@@ -453,7 +466,7 @@ func hookedPaintInvalidateRect(hwnd, lpRect, bErase uintptr) uintptr {
 		if perfOn {
 			gPerfInvalThrottled.Add(1)
 		}
-		armHostPaintFlushTimer(hwnd)
+		armHostPaintFlushTimer(hwnd, itv, due)
 		return 1
 	}
 
@@ -499,9 +512,9 @@ func hookedPaintUpdateWindow(hwnd uintptr) uintptr {
 	}
 	enforceShowAllBeforePaintOnUI(hwnd, true)
 	if itv := paintThrottleIntervalForWindow(hwnd, currentEffRateAtomic()); itv > 0 && hwnd != 0 {
-		now := time.Now().UnixNano()
+		now := paintNowNs()
 		gPaintState.mu.Lock()
-		if now-gPaintState.lastPaintNs < itv {
+		if gPaintState.waitUntil(now, itv) != 0 {
 			gPaintState.mu.Unlock()
 			if perfOn {
 				gPerfUpdateThrottled.Add(1)
@@ -514,9 +527,9 @@ func hookedPaintUpdateWindow(hwnd uintptr) uintptr {
 		var erase uintptr
 		var flushed bool
 		if gPaintState.hasPending {
-			pHWND, hasRect, rc, erase, flushed = flushPendingPaintLocked(now)
+			pHWND, hasRect, rc, erase, flushed = flushPendingPaintLocked(now, itv)
 		} else {
-			gPaintState.lastPaintNs = now
+			gPaintState.commit(now, itv)
 		}
 		gPaintState.mu.Unlock()
 		if flushed && pHWND != 0 && !isPaintHiddenWindow(pHWND) {
@@ -532,10 +545,15 @@ func hookedPaintUpdateWindow(hwnd uintptr) uintptr {
 }
 
 func hookedPaintBeginPaint(hwnd, lpPaint uintptr) uintptr {
+	if incidentCapture.enabled.Load() {
+		recordIncidentPaint(time.Since(incidentClock).Nanoseconds())
+	}
 	if gPerfTelemetryEnabled.Load() {
 		gPerfPaintCount.Add(1)
 		if gPaintActiveDepth.Add(1) == 1 {
-			gPaintStartNs.Store(time.Now().UnixNano())
+			now := time.Now()
+			gPaintStartNs.Store(now.UnixNano())
+			gUICadence.paint(now, hwnd, currentEffRateAtomic())
 		}
 	}
 	if origPaintBeginPaint != 0 {
@@ -558,11 +576,10 @@ func hookedPaintEndPaint(hwnd, lpPaint uintptr) uintptr {
 	}
 	perfOn := gPerfTelemetryEnabled.Load()
 	itv := paintThrottleIntervalForWindow(hwnd, currentEffRateAtomic())
-	if !perfOn && itv <= 0 {
-		return r
-	}
-	now := time.Now().UnixNano()
+	// Always balance an in-flight BeginPaint, even if telemetry was switched
+	// off in the middle of that paint. Unmeasured direct frames need no clock.
 	if perfOn || gPaintActiveDepth.Load() > 0 {
+		now := time.Now().UnixNano()
 		if d := gPaintActiveDepth.Add(-1); d == 0 {
 			if st := gPaintStartNs.Swap(0); st > 0 && perfOn {
 				recordPaintDurationPerf(now - st)
@@ -572,10 +589,10 @@ func hookedPaintEndPaint(hwnd, lpPaint uintptr) uintptr {
 			gPaintStartNs.Store(0)
 		}
 	}
-	// Keep lastPaintNs anchored to UpdateWindow frame-start for fast frames (avoiding interval+paintDur
-	// drift), while still advancing lastPaintNs on async WM_PAINT (no UpdateWindow) or when a single
-	// heavy frame exceeded the interval (automatic backpressure).
-	if itv > 0 {
+	// Capture and the fallback path also account for async paints here.
+	// The manual frame schedule is committed once, at the start of the draw.
+	if itv > 0 && itv != manualPaintIntervalNs {
+		now := paintNowNs()
 		gPaintState.mu.Lock()
 		if now-gPaintState.lastPaintNs >= itv {
 			gPaintState.lastPaintNs = now
@@ -585,7 +602,7 @@ func hookedPaintEndPaint(hwnd, lpPaint uintptr) uintptr {
 	return r
 }
 
-func armHostPaintFlushTimer(flashHWND uintptr) {
+func armHostPaintFlushTimer(flashHWND uintptr, interval, due int64) {
 	if flashHWND == 0 {
 		return
 	}
@@ -603,8 +620,18 @@ func armHostPaintFlushTimer(flashHWND uintptr) {
 	if hostHWND == 0 {
 		return
 	}
+	if interval == manualPaintIntervalNs {
+		h.armPaintWake(due)
+		return
+	}
+	h.armPaintFlushTimer(hostHWND)
+}
+
+func (h *Host) armPaintFlushTimer(hostHWND uintptr) {
 	if h.paintFlushTimerArmed.CompareAndSwap(false, true) {
-		procSetTimer.Call(hostHWND, timerIDPaintFlush, paintFlushTimerIntervalMs, 0)
+		if ok, _, _ := procSetTimer.Call(hostHWND, timerIDPaintFlush, paintFlushTimerIntervalMs, 0); ok == 0 {
+			h.paintFlushTimerArmed.Store(false)
+		}
 	}
 }
 

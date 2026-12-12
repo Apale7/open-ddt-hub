@@ -13,24 +13,19 @@ import (
 	"unsafe"
 )
 
-// Mac-style font rendering enhancement for Flash64_19_0_0_162.ocx (0ms latency, zero SWF modification):
-// Flash 19 requests GBK "宋体" via ANSI GDI32.dll!CreateFontIndirectA with PROOF_QUALITY (2),
-// which hits Windows' legacy 1998 1-bit bitmap simsun.ttc and causes jagged / broken strokes under
-// Classic DDTank's GlowFilter outlines. Intercepting CreateFontIndirectA/W in-process via PE64 IAT
-// and remapping legacy CJK/sans faces to "Microsoft YaHei UI" with ANTIALIASED_QUALITY (4) +
-// OUT_TT_ONLY_PRECIS (7) delivers crisp Retina-like vector text at 0.0ms input latency without
-// ClearType RGB fringing or layout truncation.
-//
-// When disabled (FontEnhance=false in Settings), no GDI IAT patch is installed at all, preserving
-// 100% original Windows SimSun pixel output for third-party color/pixel-matching utilities.
+// Flash 19 uses GDI device fonts for both TextField layout and rasterization.
+// Preserve the requested weight, wrapping and alignment. Changing the
+// actual HFONT keeps advances, baseline and line spacing consistent with the
+// pixels Flash paints, including at non-integer ShowAll scales.
+// With enhancement disabled the host does not install these hooks.
 
 const (
-	lfFaceSize          = 32
-	defaultCharset      = 1
-	outTTOnlyPrecis     = 7
-	antialiasedQuality  = 4
-	pageReadWrite       = 0x04
-	replacementFontName = "Microsoft YaHei UI"
+	lfFaceSize         = 32
+	defaultCharset     = 1
+	outTTOnlyPrecis    = 7
+	antialiasedQuality = 4
+	pageReadWrite      = 0x04
+	compactFace        = "DDT Hub UI"
 )
 
 type logFontA struct {
@@ -75,6 +70,7 @@ var (
 
 	fontEnhanceEnabled atomic.Bool
 	fontInstallOnce    sync.Once
+	fontInstallErr     error
 
 	origCreateFontIndirectA uintptr
 	origCreateFontIndirectW uintptr
@@ -82,19 +78,19 @@ var (
 	cbCreateFontIndirectW   uintptr
 
 	// GBK & UTF-8 / UTF-16 sequences for legacy Chinese bitmap fonts requested by Classic DDTank
-	gbkSongTi     = []byte{0xCB, 0xCE, 0xCC, 0xE5}                                     // GBK 宋体
-	gbkXinSongTi  = []byte{0xD0, 0xC2, 0xCB, 0xCE, 0xCC, 0xE5}                         // GBK 新宋体
-	utf8SongTi    = []byte{0xE5, 0xAE, 0x8B, 0xE4, 0xBD, 0x93}                         // UTF-8 宋体
-	utf8XinSongTi = []byte{0xE6, 0x96, 0xB0, 0xE5, 0xAE, 0x8B, 0xE4, 0xBD, 0x93}       // UTF-8 新宋体
-	wideSongTi    = [2]uint16{0x5B8B, 0x4F53}                                          // UTF-16 宋体
-	wideXinSongTi = [3]uint16{0x65B0, 0x5B8B, 0x4F53}                                  // UTF-16 新宋体
+	gbkSongTi     = []byte{0xCB, 0xCE, 0xCC, 0xE5}                               // GBK 宋体
+	gbkXinSongTi  = []byte{0xD0, 0xC2, 0xCB, 0xCE, 0xCC, 0xE5}                   // GBK 新宋体
+	utf8SongTi    = []byte{0xE5, 0xAE, 0x8B, 0xE4, 0xBD, 0x93}                   // UTF-8 宋体
+	utf8XinSongTi = []byte{0xE6, 0x96, 0xB0, 0xE5, 0xAE, 0x8B, 0xE4, 0xBD, 0x93} // UTF-8 新宋体
+	wideSongTi    = [2]uint16{0x5B8B, 0x4F53}                                    // UTF-16 宋体
+	wideXinSongTi = [3]uint16{0x65B0, 0x5B8B, 0x4F53}                            // UTF-16 新宋体
 )
 
 func init() {
 	fontEnhanceEnabled.Store(true)
 }
 
-// SetFontEnhanceEnabled toggles the in-process Flash 19 Mac-style vector font enhancement.
+// SetFontEnhanceEnabled toggles device font enhancement for the Flash worker.
 func SetFontEnhanceEnabled(enabled bool) {
 	fontEnhanceEnabled.Store(enabled)
 }
@@ -204,6 +200,34 @@ func shouldRemapWideFace(raw []uint16) bool {
 	}
 }
 
+func setWideFace(dst *[lfFaceSize]uint16, ascii string) {
+	clear(dst[:])
+	for i := 0; i < len(ascii) && i < lfFaceSize-1; i++ {
+		dst[i] = uint16(ascii[i])
+	}
+}
+
+// The bundled font has compact numeric advances and line metrics. Never
+// squeeze the entire face: preserve both dimensions requested by Flash.
+func enhanceFontA(lf *logFontA) {
+	lf.Quality = antialiasedQuality
+	lf.OutPrecision = outTTOnlyPrecis
+	if shouldRemapAnsiFace(lf.FaceName[:]) {
+		clear(lf.FaceName[:])
+		copy(lf.FaceName[:lfFaceSize-1], compactFace)
+		lf.CharSet = defaultCharset
+	}
+}
+
+func enhanceFontW(lf *logFontW) {
+	lf.Quality = antialiasedQuality
+	lf.OutPrecision = outTTOnlyPrecis
+	if shouldRemapWideFace(lf.FaceName[:]) {
+		setWideFace(&lf.FaceName, compactFace)
+		lf.CharSet = defaultCharset
+	}
+}
+
 func hookedCreateFontIndirectA(lpLogFont uintptr) uintptr {
 	callOrig := func(ptr uintptr) uintptr {
 		if origCreateFontIndirectA != 0 {
@@ -217,15 +241,7 @@ func hookedCreateFontIndirectA(lpLogFont uintptr) uintptr {
 		return callOrig(lpLogFont)
 	}
 	lf := *(*logFontA)(nativePtr(lpLogFont))
-	lf.Quality = antialiasedQuality
-	lf.OutPrecision = outTTOnlyPrecis
-	if shouldRemapAnsiFace(lf.FaceName[:]) {
-		for i := range lf.FaceName {
-			lf.FaceName[i] = 0
-		}
-		copy(lf.FaceName[:lfFaceSize-1], replacementFontName)
-		lf.CharSet = defaultCharset
-	}
+	enhanceFontA(&lf)
 	return callOrig(uintptr(unsafe.Pointer(&lf)))
 }
 
@@ -242,33 +258,29 @@ func hookedCreateFontIndirectW(lpLogFont uintptr) uintptr {
 		return callOrig(lpLogFont)
 	}
 	lf := *(*logFontW)(nativePtr(lpLogFont))
-	lf.Quality = antialiasedQuality
-	lf.OutPrecision = outTTOnlyPrecis
-	if shouldRemapWideFace(lf.FaceName[:]) {
-		for i := range lf.FaceName {
-			lf.FaceName[i] = 0
-		}
-		for i := 0; i < len(replacementFontName) && i < lfFaceSize-1; i++ {
-			lf.FaceName[i] = uint16(replacementFontName[i])
-		}
-		lf.CharSet = defaultCharset
-	}
+	enhanceFontW(&lf)
 	return callOrig(uintptr(unsafe.Pointer(&lf)))
 }
 
 // InstallFlashFontIATHook patches ONLY the in-process PE64 IAT of Flash64_19_0_0_162.ocx for
 // GDI32.dll!CreateFontIndirectA and CreateFontIndirectW to upgrade legacy bitmap SimSun fonts
-// into smooth vector Microsoft YaHei UI with grayscale anti-aliasing (zero ClearType fringing).
+// into layout-compatible device fonts with grayscale anti-aliasing.
 func InstallFlashFontIATHook(ocxModuleHandle uintptr) (int, error) {
 	if ocxModuleHandle == 0 {
 		return 0, errors.New("nil OCX module handle")
 	}
 
 	fontInstallOnce.Do(func() {
+		if fontInstallErr = loadPrivateFonts(); fontInstallErr != nil {
+			return
+		}
 		cbCreateFontIndirectA = syscall.NewCallback(hookedCreateFontIndirectA)
 		cbCreateFontIndirectW = syscall.NewCallback(hookedCreateFontIndirectW)
 	})
 
+	if fontInstallErr != nil {
+		return 0, fmt.Errorf("using native fonts: %w", fontInstallErr)
+	}
 	count, err := patchModuleIAT(ocxModuleHandle, "gdi32.dll", map[string]struct {
 		hook uintptr
 		orig *uintptr

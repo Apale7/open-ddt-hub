@@ -25,7 +25,7 @@
 |  - RoomTracker 只读解帧器 (频道 / 房号 / 副本战斗 / 回合倒计时)       |
 |  - Flash 19 ActiveX 宿主 (LoadLibraryW + DllGetClassObject)        |
 |    * 严格 5:3 StageReferance ScaleGuard 自愈                       |
-|    * GDI32 IAT Hook: 宋体 -> Microsoft YaHei UI 灰度抗锯齿          |
+|    * GDI32 IAT Hook: 宋体 -> DDT Hub UI 灰度抗锯齿          |
 |    * timeGetTime / QPC IAT Hook: 毫秒级平滑时间轴变速               |
 |    * RectVisible / IsWindowVisible / EcoQoS: 三层后台防降频同步     |
 +-------------------------------------------------------------------+
@@ -44,15 +44,16 @@
 - **两段式自愈机制**：`ScaleGuard` 检测到客户端进入 `NoScale` 时，短暂将 ActiveX `SetObjectRects` 归位至 `1000×600` 保持约 2 帧使游戏 `Event.RESIZE` 完成初始化，随后切换 `ScaleMode = "ShowAll"` 并铺满主壳右区严格内接的 `5:3` 游戏视口，兼顾无黑边、锐利矢量渲染与 `0.0px` 鼠标点击映射精度。
 
 ### 2.3 Mac 风格字体抗锯齿与时间轴变速
-- **GDI32 IAT 字体映射（`font_hook_windows.go`）**：经典服默认以 `PROOF_QUALITY` 请求 GBK `宋体`/`新宋体` 1 位点阵字体。通过仅对 `Flash64_19_0_0_162.ocx` 自身 PE64 导入表中的 `CreateFontIndirectA/W` 执行进程内 IAT Hook，将其重映射为 `Microsoft YaHei UI` + `ANTIALIASED_QUALITY` + `OUT_TT_ONLY_PRECIS`。可在设置中实时开关（重启对应账号进程恢复 100% 原生宋体输出）。
+- **GDI32 IAT 字体映射（`font_hook_windows.go`）**：经典服默认以 `PROOF_QUALITY` 请求 GBK `宋体`/`新宋体` 1 位点阵字体。通过仅对 `Flash64_19_0_0_162.ocx` 自身 PE64 导入表中的 `CreateFontIndirectA/W` 执行进程内 IAT Hook，将其重映射为 `DDT Hub UI` + `ANTIALIASED_QUALITY` + `OUT_TT_ONLY_PRECIS`。常规与粗体从内置字体包释放到数据目录，使用进程私有加载，无需联网或安装系统字体。可在设置中开关（重启对应账号进程恢复 100% 原生宋体输出）。
 - **时间轴变速（`speed_hook_windows.go`）**：拦截 `Flash64_19_0_0_162.ocx` 导入的 `timeGetTime`、`QueryPerformanceCounter` 与 `GetTickCount`，以连续时间累积器（Cumulative Time Accumulator）维持单调不回退的虚拟时钟，避免切倍速瞬间动画闪跳或断流。
 
 ### 2.4 三层后台防降频与智能同步（`bg_sync_windows.go` & `internal/worker/bg_policy.go`）
 - Adobe Flash 19 在窗口隐藏时通过 `IsWindowVisible`、`IsIconic` 与 GDI `RectVisible` 识别不可见状态并主动降频至约 `3.3fps`，导致切后台挂机或副本过图卡死。
 - Open DDT Hub 在 `Flash64_19_0_0_162.ocx` 导入表上按需启用可见性响应，结合 `SetProcessInformation(ProcessPowerThrottling)` 关闭 Windows EcoQoS 节流，支持三种后台模式：
-  - `off`：切入后台立即允许降频省电；进服加载期仍自动保护防卡死。
-  - `smart`（推荐）：依据 `RoomTracker` 实时感知，在进入游戏后 15s 加载期或处于副本/战斗状态期间保持 25fps 全速同步，平时在主城或大厅自动回落省电。
-  - `always`：始终维持后台 25fps 同步。
+  - 关闭（`off`）时，允许后台自然降频。默认开启的“加速时同步房间和战斗”仅在手动加速时临时应用智能同步规则，可单独关闭。
+  - 智能同步（`smart`）依据 `RoomTracker` 感知房间和战斗状态。离开房间后保留短暂宽限，再允许自然降频。
+  - 始终同步（`always`）让后台账号持续按指定倍率推进。
+- 手动加速时优先保障动画和时钟的推进，前台绘制目标上限约为 60 次/秒。标准档仅在手动加速时临时启用计时和调度保障。恢复原速或减速后释放，后台画面保活继续使用独立的绘制策略。
 
 ---
 

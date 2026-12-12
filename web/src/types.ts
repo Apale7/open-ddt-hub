@@ -75,6 +75,7 @@ export interface Preferences extends EditionPreferencesFields {
   flash_ocx_path?: string
   loading_accel_mode?: LoadingAccelMode
   background_sync_mode: BackgroundSyncMode
+  speed_battle_sync?: boolean
   background_capture: boolean
   live_capture_enabled: boolean
   live_capture_resolution?: LiveCaptureResolution
@@ -215,6 +216,7 @@ export interface RuntimeStatus {
 }
 
 export interface SessionView extends EditionSessionViewFields {
+  loading_accel_mode?: LoadingAccelMode
   id: string
   account_id: string
   channel?: string
@@ -624,6 +626,7 @@ export interface WorkerPerfSnapshot {
 }
 
 export interface SessionPerfEntry {
+  loading_accel_mode?: LoadingAccelMode
   index: number
   session_id: string
   channel: string

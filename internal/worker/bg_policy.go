@@ -8,7 +8,7 @@ import (
 )
 
 const (
-	// Default startup/reload full-rate loading guard windows (active in ALL modes including "off").
+	// Full-rate startup/reload windows for workers with login acceleration.
 	bgLoadHardCap      = 45 * time.Second
 	bgLoadSettledGrace = 12 * time.Second
 	bgLoadMaxTotal     = 60 * time.Second
@@ -20,12 +20,13 @@ const (
 
 // bgSyncPolicy decides whether a hidden/background Flash worker should keep full 25fps scheduling
 // (bypassing Flash 19's invisible-window 2..4fps throttle and Windows EcoQoS) according to:
-//   - Built-in loading guard (always on across all modes during boot/reload + 12s main-hall settle)
+//   - Optional loading guard (boot/reload + 12s main-hall settle)
 //   - "off":    only the built-in loading guard
 //   - "smart":  loading guard + InRoom + InBattle (+ 8s post-room/battle settle grace)
 //   - "always": always keep full 25fps while in background
 type bgSyncPolicy struct {
 	mu                 sync.Mutex
+	skipLoadingGuard   bool
 	loadStartedAt      time.Time
 	loadSettled        bool
 	loadGraceUntil     time.Time
@@ -47,6 +48,8 @@ func (p *bgSyncPolicy) ResetLoading(now time.Time) {
 	p.loadStartedAt = now
 	p.loadSettled = false
 	p.loadGraceUntil = time.Time{}
+	p.inRoom, p.inBattle = false, false
+	p.activityGraceUntil = time.Time{}
 }
 
 // MarkLoadSettled signals that core login/profile/TCP handshake completed and starts (or extends)
@@ -93,7 +96,17 @@ func (p *bgSyncPolicy) NoteBattleActivity(now time.Time) {
 	}
 }
 
-// ShouldSync reports whether a background worker should run with anti-throttle 25fps sync at `now`.
+// Use the per-account manual speed, never the transient 16x login clock.
+// Temporarily promote off to smart, without mutating the original preference.
+// Smart/always, capture and the independent loading guard remain authoritative.
+func (p *bgSyncPolicy) shouldSyncWorker(now time.Time, mode int32, userSpeedCenti uint32, speedBattleSync bool) bool {
+	if mode == BackgroundSyncOff && speedBattleSync && userSpeedCenti > 100 {
+		mode = BackgroundSyncSmart
+	}
+	return p.ShouldSync(now, mode)
+}
+
+// ShouldSync reports whether to prevent Flash's invisible-window throttling at `now`.
 func (p *bgSyncPolicy) ShouldSync(now time.Time, mode int32) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -102,7 +115,7 @@ func (p *bgSyncPolicy) ShouldSync(now time.Time, mode int32) bool {
 		return true
 	}
 
-	// Built-in loading guard applies to ALL modes ("off" and "smart").
+	// Standard preserves explicit smart/always controls without the automatic guard.
 	if p.isLoadingGuardActiveLocked(now) {
 		return true
 	}
@@ -128,7 +141,7 @@ func (p *bgSyncPolicy) IsLoadingGuardActive(now time.Time) bool {
 }
 
 func (p *bgSyncPolicy) isLoadingGuardActiveLocked(now time.Time) bool {
-	if p.loadStartedAt.IsZero() {
+	if p.skipLoadingGuard || p.loadStartedAt.IsZero() {
 		return false
 	}
 	if !p.loadSettled {

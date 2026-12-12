@@ -12,6 +12,7 @@ export const EmptyStreamerStub = defineComponent({
 })
 
 export const StreamerPvpPanel = EmptyStreamerStub
+export const StreamerMapPickerPanel = EmptyStreamerStub
 export const StreamerSidebarButton = EmptyStreamerStub
 export const StreamerSettingsSection = EmptyStreamerStub
 export const StreamerPlaymodSettingsTab = EmptyStreamerStub

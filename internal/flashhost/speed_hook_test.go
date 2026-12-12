@@ -258,6 +258,18 @@ func buildSpeedVerifySWF(fps uint8) []byte {
 	return swf.Bytes()
 }
 
+// Match worker.speedTiming.apply during manual speedup. Windows may
+// otherwise ignore the timer resolution request for occluded test windows.
+func useAcceleratedWorkerTiming(t *testing.T) {
+	t.Helper()
+	if SetHighResTimer(true) {
+		t.Cleanup(func() { SetHighResTimer(false) })
+	}
+	if SetProcessPowerThrottlingDisabled(true) {
+		t.Cleanup(func() { SetProcessPowerThrottlingDisabled(false) })
+	}
+}
+
 func TestFlashOCXLiveSpeedControlAndInstantSlowdownWakeup(t *testing.T) {
 	ocxPath := filepath.Join("..", "..", "runtime", "flash", "Flash64_19_0_0_162.ocx")
 	if _, err := os.Stat(ocxPath); err != nil {
@@ -270,8 +282,7 @@ func TestFlashOCXLiveSpeedControlAndInstantSlowdownWakeup(t *testing.T) {
 		t.Fatalf("write swf: %v", err)
 	}
 
-	SetHighResTimer(true)
-	defer SetHighResTimer(false)
+	useAcceleratedWorkerTiming(t)
 
 	statCh := make(chan string, 8)
 	host, err := Start(Config{

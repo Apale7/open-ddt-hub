@@ -21,6 +21,11 @@ const RootComponent = defineAsyncComponent(async () => {
       if (m.STREAMER_ENABLED) return m.StreamerPvpPanel
       break
     }
+    case 'mappicker': {
+      const m = await import('./edition/streamer')
+      if (m.STREAMER_ENABLED) return m.StreamerMapPickerPanel
+      break
+    }
     case 'playmod-choice': {
       const m = await import('./edition/streamer')
       if (m.STREAMER_ENABLED) return m.StreamerPlaymodChoiceWindow

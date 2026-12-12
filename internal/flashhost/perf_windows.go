@@ -12,7 +12,7 @@ import (
 
 // Process-wide opt-in atomic performance counters (default OFF = zero sampling overhead).
 // When enabled via SetPerfTelemetryEnabled(true), Flash IAT hooks and the STA UI message loop
-// record lightweight atomic counters with zero mutexes and zero heap allocations.
+// record lightweight counters and bounded diagnostic histories.
 var (
 	gPerfTelemetryEnabled atomic.Bool
 
@@ -50,9 +50,9 @@ var (
 	gPerfUILastStallMsg   atomic.Uint32 // Win32 MSG.Message ID of the most recent >=50ms stall
 	gPerfUILastStallMs    atomic.Int64  // Duration (ms) of the most recent >=50ms stall
 	gPerfInputPriorityHit atomic.Uint64
-	gPerfTickLastNs       atomic.Int64  // Monotonic UnixNano of previous 0x0401 Flash frame tick
-	gPerfTickGapMaxNs     atomic.Int64  // Peak inter-frame interval between consecutive 0x0401 ticks
-	gPerfTickDropCount    atomic.Uint64 // Count of inter-frame gaps >= 65ms (dropped 25fps frame)
+	gPerfTickLastNs       atomic.Int64  // UnixNano of previous 0x0401 Flash tick
+	gPerfTickGapMaxNs     atomic.Int64  // Peak interval between consecutive 0x0401 ticks
+	gPerfTickDropCount    atomic.Uint64 // Count of tick gaps >= 65ms
 
 	gPerfStallMu   sync.Mutex
 	gPerfStallRing []UIStallEvent
@@ -104,6 +104,8 @@ func DecodeWin32MsgName(msg uint32) string {
 		return "FLASH_TICK"
 	case 0x0465:
 		return "URLMON_HTTP"
+	case wmDDTPaintDue:
+		return "PAINT_DUE"
 	case uint32(WmHostSyncLayout):
 		return "SYNC_LAYOUT"
 	case uint32(WmHostActivateFocus):
@@ -126,6 +128,7 @@ func SetPerfTelemetryEnabled(enabled bool) {
 
 // ResetPerfPeaksAndEvents clears per-window peak gauges and the UI stall ring buffer.
 func ResetPerfPeaksAndEvents() {
+	gUICadence.reset()
 	gPerfPaintMaxNs.Store(0)
 	gPerfUIDispatchMaxNs.Store(0)
 	gPerfUILastStallMsg.Store(0)
@@ -177,11 +180,13 @@ func recordSwtDuePerf(due100ns int64) {
 }
 
 func recordUIDispatchPerf(msg uint32, durNs, paintDurNs int64) {
+	now := time.Now()
+	gUICadence.dispatch(now, msg, time.Duration(durNs))
 	gPerfUIMsgCount.Add(1)
 	switch {
 	case msg == 0x0401:
 		gPerfMsgFlashTick.Add(1)
-		nowNs := time.Now().UnixNano()
+		nowNs := now.UnixNano()
 		if prev := gPerfTickLastNs.Swap(nowNs); prev > 0 {
 			gap := nowNs - prev
 			if gap > 0 && gap < tickFrameGapIgnoreNs {
@@ -217,7 +222,7 @@ func recordUIDispatchPerf(msg uint32, durNs, paintDurNs int64) {
 			paintDurNs = durNs
 		}
 		ev := UIStallEvent{
-			TimestampMs: time.Now().UnixMilli(),
+			TimestampMs: now.UnixMilli(),
 			Msg:         msg,
 			MsgName:     DecodeWin32MsgName(msg),
 			DurMs:       float64(durNs/100_000) / 10.0,

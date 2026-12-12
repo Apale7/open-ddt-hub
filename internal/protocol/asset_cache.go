@@ -118,6 +118,7 @@ type assetLatencyAcc struct {
 // AssetTraceEvent records a single privacy-sanitized asset fetch with upstream stage breakdown.
 type AssetTraceEvent struct {
 	TimestampMs int64   `json:"ts_ms"`
+	StartedMs   int64   `json:"started_ms,omitempty"`
 	Kind        string  `json:"kind"`
 	CacheStatus string  `json:"cache"`
 	StatusCode  int     `json:"status"`
@@ -149,6 +150,7 @@ type AssetCacheTraceReport struct {
 	ByStatus           map[string]AssetLatencyBucket `json:"by_status,omitempty"`
 	SlowRequests       []AssetTraceEvent             `json:"slow_requests,omitempty"`
 	RecentRequests     []AssetTraceEvent             `json:"recent_requests,omitempty"`
+	CharacterRequests  []AssetTraceEvent             `json:"character_requests,omitempty"`
 }
 
 type assetFetchTimings struct {
@@ -161,6 +163,7 @@ type assetFetchTimings struct {
 // SharedAssetCacheOptions configures a SharedAssetCache instance.
 type SharedAssetCacheOptions struct {
 	DiskDir              string
+	DeferDiskInit        bool // leave disk untouched until a cache-using worker requests a URL
 	MaxMemBytes          int64
 	MaxDiskBytes         int64
 	MaxEntryBytes        int64
@@ -284,6 +287,8 @@ type memLRUItem struct {
 // singleflight, keeps hot assets in a bounded RAM LRU, persists atomically to disk, and enforces
 // strict origin allowlists + SSRF guards + zero-credential isolation.
 type SharedAssetCache struct {
+	initOnce             sync.Once
+	initialized          atomic.Bool
 	token                string
 	diskDir              string
 	maxMemBytes          int64
@@ -336,9 +341,8 @@ type SharedAssetCache struct {
 	prefetchCancels  map[uint64]context.CancelFunc
 	prefetchWaveSeq  atomic.Uint64
 
-	bootMu            sync.Mutex
-	bootSessions      map[string]struct{}
-	bootCriticalCount atomic.Int64
+	bootMu       sync.Mutex
+	bootSessions map[string]time.Time
 
 	fgInFlight       atomic.Int64
 	inFlight         atomic.Int64
@@ -349,11 +353,15 @@ type SharedAssetCache struct {
 	diskWriteTotalNs atomic.Uint64
 	diskWriteMaxNs   atomic.Int64
 
-	traceEnabled  atomic.Bool
-	traceMu       sync.Mutex
-	traceBuckets  map[string]*assetLatencyAcc
-	traceSlowRing []AssetTraceEvent
-	traceRecRing  []AssetTraceEvent
+	traceEnabled       atomic.Bool
+	traceMu            sync.Mutex
+	traceBuckets       map[string]*assetLatencyAcc
+	traceSlowRing      []AssetTraceEvent
+	traceRecRing       []AssetTraceEvent
+	traceCharacterRing []AssetTraceEvent
+	traceCharacterNext int
+	incidentTiming     atomic.Bool
+	incidentAssets     assetIncidentHistory
 
 	memHits              atomic.Uint64
 	diskHits             atomic.Uint64
@@ -401,6 +409,13 @@ func (c *SharedAssetCache) ensureDisplayImagesWarmed() {
 	})
 }
 
+// WarmDisplayImages is requested only by the first experimental worker.
+// PackDisplayIcons uses the same sync.Once if the first request arrives early.
+func (c *SharedAssetCache) WarmDisplayImages() {
+	c.initialize()
+	c.ensureDisplayImagesWarmed()
+}
+
 // NewSharedAssetCacheWithOptions constructs a SharedAssetCache with custom limits/transport.
 func NewSharedAssetCacheWithOptions(opts SharedAssetCacheOptions) *SharedAssetCache {
 	maxMem := opts.MaxMemBytes
@@ -417,13 +432,7 @@ func NewSharedAssetCacheWithOptions(opts SharedAssetCacheOptions) *SharedAssetCa
 	}
 
 	diskDir := strings.TrimSpace(opts.DiskDir)
-	if diskDir != "" {
-		_ = os.MkdirAll(diskDir, 0o755)
-	}
-	token := loadOrCreateAssetCapToken(diskDir)
-
 	c := &SharedAssetCache{
-		token:                    token,
 		diskDir:                  diskDir,
 		maxMemBytes:              maxMem,
 		maxDiskBytes:             maxDisk,
@@ -445,7 +454,7 @@ func NewSharedAssetCacheWithOptions(opts SharedAssetCacheOptions) *SharedAssetCa
 		prefetchNeg404:           make(map[string]time.Time),
 		prefetchWaveSeen:         make(map[string]time.Time),
 		prefetchCancels:          make(map[uint64]context.CancelFunc),
-		bootSessions:             make(map[string]struct{}),
+		bootSessions:             make(map[string]time.Time),
 		traceBuckets:             make(map[string]*assetLatencyAcc),
 		nowFn:                    time.Now,
 	}
@@ -453,12 +462,25 @@ func NewSharedAssetCacheWithOptions(opts SharedAssetCacheOptions) *SharedAssetCa
 		c.httpClient = newAssetCacheHTTPClient(opts.AllowLoopbackForTest, c.isOriginAllowed)
 	}
 	c.diskWriteCond = sync.NewCond(&c.diskWriteMu)
-	if diskDir != "" {
-		go c.initDiskIndex()
-	} else {
-		close(c.diskInitDone)
+	if !opts.DeferDiskInit {
+		c.initialize()
 	}
 	return c
+}
+
+func (c *SharedAssetCache) initialize() {
+	c.initOnce.Do(func() {
+		if c.diskDir != "" {
+			_ = os.MkdirAll(c.diskDir, 0o755)
+		}
+		c.token = loadOrCreateAssetCapToken(c.diskDir)
+		if c.diskDir != "" {
+			go c.initDiskIndex()
+		} else {
+			close(c.diskInitDone)
+		}
+		c.initialized.Store(true)
+	})
 }
 
 // loadOrCreateAssetCapToken returns a stable 16-hex-char (64-bit) capability token persisted
@@ -582,6 +604,7 @@ func (c *SharedAssetCache) Token() string {
 	if c == nil {
 		return ""
 	}
+	c.initialize()
 	return c.token
 }
 
@@ -590,6 +613,7 @@ func (c *SharedAssetCache) RegisterOrigin(rawURL string) bool {
 	if c == nil {
 		return false
 	}
+	c.initialize()
 	origin, ok := NormalizeAssetOrigin(rawURL)
 	if !ok {
 		return false
@@ -1136,12 +1160,22 @@ func (c *SharedAssetCache) Fetch(ctx context.Context, kind, upstreamURL, referer
 
 	if traceOn {
 		defer func() {
-			c.recordAssetTrace(kind, u, cacheStatus, statusCode, len(body), time.Since(tStart).Nanoseconds(), tm, curInFlight, err)
+			c.recordAssetTrace(kind, u, cacheStatus, statusCode, len(body), tStart, tm, curInFlight, err)
 		}()
 	}
 
 	pubReferer := sanitizePublicReferer(referer)
 	pathLower := strings.ToLower(u.Path)
+	if kind == AssetKindFlashSite && c.incidentTiming.Load() && isCharacterAssetPath(pathLower) {
+		if tStart.IsZero() {
+			tStart = time.Now()
+		}
+		defer func() {
+			if c.incidentTiming.Load() {
+				c.incidentAssets.add(time.Now(), tStart, cacheStatus, statusCode)
+			}
+		}()
+	}
 	cacheable := false
 	switch kind {
 	case AssetKindConfig:
@@ -2231,7 +2265,7 @@ func (c *SharedAssetCache) drainDiskWrites() {
 
 // FlushDiskWrites blocks until all queued background disk writes have finished persisting.
 func (c *SharedAssetCache) FlushDiskWrites() {
-	if c == nil || c.diskWriteCond == nil {
+	if c == nil || c.diskWriteCond == nil || !c.initialized.Load() {
 		return
 	}
 	if c.diskInitDone != nil {
@@ -2396,6 +2430,7 @@ func (c *SharedAssetCache) Clear() (int, error) {
 	if c == nil {
 		return 0, nil
 	}
+	c.initialize()
 	// 1. Advance generation & detach existing singleflight / SWR state atomically.
 	c.sfMu.Lock()
 	c.cacheEpoch.Add(1)
@@ -2522,7 +2557,7 @@ func (c *SharedAssetCache) Handler(prefix, internalAuthToken string) http.Handle
 			return
 		}
 		gotTok := strings.ToLower(rest[:slash])
-		if subtle.ConstantTimeCompare([]byte(gotTok), []byte(c.token)) != 1 {
+		if !c.initialized.Load() || subtle.ConstantTimeCompare([]byte(gotTok), []byte(c.token)) != 1 {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
@@ -2587,7 +2622,12 @@ func (c *SharedAssetCache) Handler(prefix, internalAuthToken string) http.Handle
 				http.Error(w, "invalid json", http.StatusBadRequest)
 				return
 			}
-			started := c.StartPrefetchWave(req)
+			var started bool
+			if req.LoginXMLOnly {
+				started = c.startPrefetchWave(r.Context(), req, true)
+			} else {
+				started = c.StartPrefetchWave(req)
+			}
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = fmt.Fprintf(w, `{"ok":true,"started":%v}`, started)
 
@@ -2731,6 +2771,8 @@ func (c *SharedAssetCache) ResetTrace() {
 	c.traceBuckets = make(map[string]*assetLatencyAcc)
 	c.traceSlowRing = nil
 	c.traceRecRing = nil
+	c.traceCharacterRing = nil
+	c.traceCharacterNext = 0
 	c.traceMu.Unlock()
 }
 
@@ -2793,6 +2835,11 @@ func (c *SharedAssetCache) TraceReport() AssetCacheTraceReport {
 	if len(c.traceRecRing) > 0 {
 		rep.RecentRequests = append([]AssetTraceEvent(nil), c.traceRecRing...)
 	}
+	if len(c.traceCharacterRing) > 0 {
+		rep.CharacterRequests = make([]AssetTraceEvent, 0, len(c.traceCharacterRing))
+		rep.CharacterRequests = append(rep.CharacterRequests, c.traceCharacterRing[c.traceCharacterNext:]...)
+		rep.CharacterRequests = append(rep.CharacterRequests, c.traceCharacterRing[:c.traceCharacterNext]...)
+	}
 	c.traceMu.Unlock()
 	return rep
 }
@@ -2854,10 +2901,9 @@ func sanitizeAssetTracePath(u *url.URL) string {
 	return out
 }
 
-func (c *SharedAssetCache) recordAssetTrace(kind string, u *url.URL, cacheStatus string, statusCode, bodyLen int, totalNs int64, tm assetFetchTimings, inFlight int64, fetchErr error) {
-	if totalNs < 0 {
-		totalNs = 0
-	}
+func (c *SharedAssetCache) recordAssetTrace(kind string, u *url.URL, cacheStatus string, statusCode, bodyLen int, started time.Time, tm assetFetchTimings, inFlight int64, fetchErr error) {
+	ended := time.Now()
+	totalNs := ended.Sub(started).Nanoseconds()
 	if cacheStatus == "" {
 		if fetchErr != nil {
 			cacheStatus = "ERROR"
@@ -2866,7 +2912,8 @@ func (c *SharedAssetCache) recordAssetTrace(kind string, u *url.URL, cacheStatus
 		}
 	}
 	ev := AssetTraceEvent{
-		TimestampMs: time.Now().UnixMilli(),
+		TimestampMs: ended.UnixMilli(),
+		StartedMs:   started.UnixMilli(),
 		Kind:        kind,
 		CacheStatus: cacheStatus,
 		StatusCode:  statusCode,
@@ -2879,6 +2926,7 @@ func (c *SharedAssetCache) recordAssetTrace(kind string, u *url.URL, cacheStatus
 		InFlight:    inFlight,
 		Path:        sanitizeAssetTracePath(u),
 	}
+	characterAsset := kind == AssetKindFlashSite && isCharacterAssetPath(strings.ToLower(u.Path))
 
 	c.traceMu.Lock()
 	acc := c.traceBuckets[cacheStatus]
@@ -2919,6 +2967,16 @@ func (c *SharedAssetCache) recordAssetTrace(kind string, u *url.URL, cacheStatus
 			c.traceSlowRing[len(c.traceSlowRing)-1] = ev
 		} else {
 			c.traceSlowRing = append(c.traceSlowRing, ev)
+		}
+	}
+	if characterAsset {
+		const maxCharacterRequests = 96
+		ev.Path, _, _ = strings.Cut(ev.Path, "?")
+		if len(c.traceCharacterRing) < maxCharacterRequests {
+			c.traceCharacterRing = append(c.traceCharacterRing, ev)
+		} else {
+			c.traceCharacterRing[c.traceCharacterNext] = ev
+			c.traceCharacterNext = (c.traceCharacterNext + 1) % maxCharacterRequests
 		}
 	}
 	c.traceMu.Unlock()

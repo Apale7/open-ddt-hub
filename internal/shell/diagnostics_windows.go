@@ -16,6 +16,7 @@ import (
 	"unsafe"
 
 	"ddt-hub/internal/diaglog"
+	"ddt-hub/internal/flashhost"
 	"ddt-hub/internal/version"
 
 	"github.com/jchv/go-webview2/webviewloader"
@@ -350,13 +351,13 @@ func (m *Manager) BuildDiagnosticsText() string {
 	if accelMode == "" {
 		accelMode = "fast"
 	}
-	fmt.Fprintf(&b, "窗口: preset=%s (%dx%d, 最大化=%s) | 侧栏: %s | 画质: %s | 加载加速: %s | 后台同步: %s | 后台保活: %s | 直播采集: %s(画布=%s/%dx%d, 管线=gpu_zero_copy, 后端=%s, 兼容BitBlt=%s, 光标=%s, WGC=%s/无黄框=%s%s) | 字体增强: %s\n",
+	fmt.Fprintf(&b, "窗口: preset=%s (%dx%d, 最大化=%s) | 侧栏: %s | 画质: %s | 下次登录档位: %s | 后台同步: %s | 后台保活: %s | 直播采集: %s(画布=%s/%dx%d, 管线=gpu_zero_copy, 后端=%s, 兼容BitBlt=%s, 光标=%s, WGC=%s/无黄框=%s%s) | 字体增强: %s\n",
 		p.WindowPreset, p.WindowWidth, p.WindowHeight, boolCN(p.WindowMaximized), sidebarState, p.FlashQuality, accelMode, p.BackgroundSyncMode, boolCN(p.BackgroundCapture),
 		boolCN(p.LiveCaptureEnabled), boolCN(st.LiveCapture.CanvasReady), st.LiveCapture.CanvasWidth, st.LiveCapture.CanvasHeight, liveBackend, boolCN(st.LiveCapture.CompatMode), boolCN(p.LiveCaptureCursor), boolCN(st.LiveCapture.Supported), boolCN(st.LiveCapture.Borderless), livePerfDesc, boolCN(p.FontEnhance))
 	fmt.Fprintf(&b, "辅助: 变速=%s | 标尺=%s | 辅助线=%s | 高度线=%s | 力度表=%s | 静音=%s/跟随=%s/出手=%s\n",
 		speedDesc, boolCN(p.RulerEnabled), boolCN(p.GuidesEnabled), heightGuideDesc, powerTableDesc,
 		boolCN(p.GlobalMute), boolCN(p.AudioFollow), boolCN(p.TurnAlertEnabled))
-	if m.assetCache != nil {
+	if m.assetCache != nil && cacheInUseOrSelected(st.Sessions, accelMode) {
 		acs := m.assetCache.Stats()
 		pfDesc := ""
 		if acs.PrefetchRequests > 0 {
@@ -381,6 +382,9 @@ func (m *Manager) BuildDiagnosticsText() string {
 			}
 			line := fmt.Sprintf("  #%d [%s/%s] stage=%s tcpKey=%v inRoom=%v inBattle=%v speed=%.2gx%s",
 				i+1, s.Channel, s.ServerKey, s.Stage, s.TCPKeyReady, s.InRoom, s.InBattle, s.EffectiveSpeed, act)
+			if s.LoadingAccelMode != "" {
+				line += " accel=" + s.LoadingAccelMode
+			}
 			if s.Error != "" {
 				line += fmt.Sprintf(" err=%q", sanitizeDiagText(s.Error))
 			}
@@ -560,6 +564,15 @@ func (m *Manager) BuildErrorLogReport() string {
 					float64(ev.Bytes)/1024.0, ev.InFlight, sanitizeDiagText(ev.Path))
 			}
 		}
+		if len(tr.CharacterRequests) > 0 {
+			fmt.Fprintf(&ab, "人物与装备素材请求（共享缓存可见，最近 %d 条，含快速命中）\n", len(tr.CharacterRequests))
+			for _, ev := range tr.CharacterRequests {
+				start := time.UnixMilli(ev.StartedMs).Format("15:04:05.000")
+				end := time.UnixMilli(ev.TimestampMs).Format("15:04:05.000")
+				fmt.Fprintf(&ab, "  %s–%s | %-11s | HTTP %-3d | total=%.2fms ttfb=%.2fms disk=%.2fms | %.1fKB | if=%d | %s\n",
+					start, end, ev.CacheStatus, ev.StatusCode, ev.TotalMs, ev.TTFBMs, ev.DiskMs, float64(ev.Bytes)/1024, ev.InFlight, sanitizeDiagText(ev.Path))
+			}
+		}
 		writeSection("共享资源缓存耗时分布与慢请求明细 (AssetCache Trace)", ab.String())
 	}
 
@@ -601,6 +614,34 @@ func (m *Manager) BuildErrorLogReport() string {
 			}
 		} else {
 			wb.WriteString("  UI卡顿明细 (>=50ms): 暂无记录\n")
+		}
+		if len(sp.UICadence) > 0 {
+			wb.WriteString("  Flash UI 逐秒采样（最近 60 秒内的活动时段，BeginPaint 间隔单位 ms，分桶 <17/<25/<34/<42/<50/<65/<100/≥100，间隔达 1 秒重新计时）\n")
+			for _, sample := range sp.UICadence {
+				fmt.Fprintf(&wb, "    %s | paints=%d gap=%v", time.UnixMilli(sample.StartMs).Format("15:04:05"), sample.Paints, sample.PaintGaps)
+				if sample.PaintGapUs > 0 {
+					fmt.Fprintf(&wb, " max=%.1fms(end=%s)", float64(sample.PaintGapUs)/1000, time.UnixMilli(sample.PaintGapEndMs).Format("15:04:05.000"))
+				}
+				fmt.Fprintf(&wb, " | tick=%d urlmon=%d", sample.Ticks, sample.URLCallbacks)
+				if sample.URLCallbacks > 0 {
+					fmt.Fprintf(&wb, " lastEnd=%s", time.UnixMilli(sample.LastURLEndMs).Format("15:04:05.000"))
+				}
+				fmt.Fprintf(&wb, " | ui≥16ms=%d ui≥33ms=%d", sample.Dispatch16Ms, sample.Dispatch33Ms)
+				if sample.DispatchUs > 0 {
+					fmt.Fprintf(&wb, " max=%.1fms(%s end=%s)", float64(sample.DispatchUs)/1000, flashhost.DecodeWin32MsgName(sample.DispatchMsg), time.UnixMilli(sample.DispatchEndMs).Format("15:04:05.000"))
+				}
+				if sample.Clicks > 0 {
+					fmt.Fprintf(&wb, " | clicks=%d first=%s", sample.Clicks, time.UnixMilli(sample.FirstClickMs).Format("15:04:05.000"))
+				}
+				if sample.Paints > 0 {
+					fmt.Fprintf(&wb, " | spd=%.2gx", sample.Speed)
+				}
+				wb.WriteByte('\n')
+			}
+		}
+		if pack := sp.IconPack; pack != nil {
+			fmt.Fprintf(&wb, "  图标包请求 %s | %s | headers=%.2fms total=%.2fms | %d 张 / %.1fKB\n",
+				time.UnixMilli(pack.StartedMs).Format("15:04:05.000"), sanitizeDiagText(pack.Result), pack.HeadersMs, pack.TotalMs, pack.Icons, float64(pack.Bytes)/1024)
 		}
 		if len(sp.BridgeSlowReqs) > 0 {
 			fmt.Fprintf(&wb, "  本地桥接慢请求 (>=40ms, 最近%d条):\n", len(sp.BridgeSlowReqs))

@@ -135,7 +135,7 @@ func TestWorkerDeepPerfSamplersAndFormatLogLine(t *testing.T) {
 	for _, want := range []string{
 		"adj=1",
 		"pend=1",
-		"tick[fps=24.8 drop=1.2/s gapMax=92.4ms]",
+		"tick[msg=24.8/s gaps>=65ms=1.2/s gapMax=92.4ms]",
 		"tmr[1s=25 per=4 win=2(min=40ms) maxDue=39.8ms abs=2 fail=1]",
 		"io[r=",
 		"gui[g=42 u=19]",
