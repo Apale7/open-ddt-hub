@@ -9,7 +9,7 @@ const (
 	// defaultLoadBoostMultiplier accelerates Classic DDTank's artificial Timer/ENTER_FRAME chunked
 	// XML parsing loops (TemplateAllList/ShopItemList/QuestList) before TCP game login.
 	// Empirical Flash 19 curve: 1x=10.85s, 4x=5.47s, 10x=4.66s, 20x=4.22s -> 16x captures ~94%
-	// of the sleep reduction while staying well below the 40x engine ceiling.
+	// of the sleep reduction. Keep the login boost independent of the manual speed limit.
 	defaultLoadBoostMultiplier  = 16.0
 	defaultLoadBoostMaxDuration = 15 * time.Second
 )

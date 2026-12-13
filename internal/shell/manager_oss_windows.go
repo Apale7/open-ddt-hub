@@ -54,7 +54,7 @@ func (m *Manager) launchDirectSessionPro(
 	accView account.AccountView,
 	resolved account.ResolvedCredentials,
 	prefs account.Preferences,
-	sessID, reportURL string,
+	sessID, reportURL, teamID string,
 	hooks ShellHooks,
 	focus, manualMuted, initialMuted, sessSpeedEnabled bool,
 	sessSpeedTarget, effSpeed float64,

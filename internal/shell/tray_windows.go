@@ -8,11 +8,11 @@ import (
 )
 
 var (
-	modShell32          = syscall.NewLazyDLL("shell32.dll")
-	procShellNotifyIcon = modShell32.NewProc("Shell_NotifyIconW")
-	procCreatePopupMenu = modUser32.NewProc("CreatePopupMenu")
-	procAppendMenuW     = modUser32.NewProc("AppendMenuW")
-	procTrackPopupMenu  = modUser32.NewProc("TrackPopupMenu")
+	modShell32                 = syscall.NewLazyDLL("shell32.dll")
+	procShellNotifyIcon        = modShell32.NewProc("Shell_NotifyIconW")
+	procCreatePopupMenu        = modUser32.NewProc("CreatePopupMenu")
+	procAppendMenuW            = modUser32.NewProc("AppendMenuW")
+	procTrackPopupMenu         = modUser32.NewProc("TrackPopupMenu")
 	procDestroyMenu            = modUser32.NewProc("DestroyMenu")
 	procGetCursorPos           = modUser32.NewProc("GetCursorPos")
 	procRegisterWindowMessageW = modUser32.NewProc("RegisterWindowMessageW")
@@ -105,6 +105,27 @@ func (w *Window) readdTrayIconOnUI() {
 	}
 	w.trayAdded = false
 	w.ensureTrayIconOnUI()
+}
+
+// Once per run. Failure to register the tray icon must not leave the user
+// with an invisible manager and no way back from the Windows taskbar.
+func (w *Window) notifyManagerHiddenOnUI() {
+	if !w.trayAdded {
+		procShowWindow.Call(w.mainHWND, 7) // SW_SHOWMINNOACTIVE
+		return
+	}
+	if w.trayHintShown {
+		return
+	}
+	const nifInfo = 0x10
+	n := notifyIconDataW{HWnd: w.mainHWND, UID: trayIconID, UFlags: nifInfo, DwInfoFlags: 0x11} // NIIF_INFO | NIIF_NOSOUND
+	n.CbSize = uint32(unsafe.Sizeof(n))
+	title, _ := syscall.UTF16FromString("DDT Hub 已隐藏到托盘")
+	tip, _ := syscall.UTF16FromString("游戏窗口仍在运行。点击托盘图标恢复账号管理器，右键可退出程序。")
+	copy(n.SzInfoTitle[:], title)
+	copy(n.SzInfo[:], tip)
+	ok, _, _ := procShellNotifyIcon.Call(nimModify, uintptr(unsafe.Pointer(&n)))
+	w.trayHintShown = ok != 0
 }
 
 func (w *Window) removeTrayIconOnUI() {

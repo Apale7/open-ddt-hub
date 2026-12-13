@@ -18,6 +18,7 @@ export interface UseDragReorderOptions {
   onCommitGroups: (orderedIds: string[]) => Promise<void>
   onCommitAccounts: (groupId: string, orderedIds: string[]) => Promise<void>
   onCommitSessions?: (orderedIds: string[]) => Promise<void>
+  onDropSessionOutside?: (sessionId: string) => Promise<void>
 }
 
 const DRAG_THRESHOLD_PX = 5
@@ -45,6 +46,7 @@ export function useDragReorder(opts: UseDragReorderOptions) {
   const groupDropTarget = ref<GroupDropTarget | null>(null)
   const accPreviewIds = ref<string[] | null>(null)
   const sessionPreviewIds = ref<string[] | null>(null)
+  const sessionOutside = ref(false)
   const ghostLabel = ref('')
   const ghostPos = ref({ x: 0, y: 0 })
 
@@ -61,6 +63,8 @@ export function useDragReorder(opts: UseDragReorderOptions) {
     lastX: number
     lastY: number
     activated: boolean
+    pointerId: number
+    capture: HTMLElement | null
   } | null = null
 
   let suppressClick = false
@@ -98,7 +102,7 @@ export function useDragReorder(opts: UseDragReorderOptions) {
 
   function tickAutoScroll() {
     autoScrollRaf = undefined
-    if (!pending || !pending.activated) return
+    if (!pending || !pending.activated || sessionOutside.value) return
     const container = activeScrollContainer()
     if (!container) return
 
@@ -222,7 +226,7 @@ export function useDragReorder(opts: UseDragReorderOptions) {
   }
 
   function updateSessionPreview(clientX: number, clientY: number) {
-    if (!pending) return
+    if (!pending || sessionOutside.value) return
     updateListPreview(
       opts.sessionContainerRef?.value,
       '[data-session-id]',
@@ -234,17 +238,43 @@ export function useDragReorder(opts: UseDragReorderOptions) {
     )
   }
 
+  function outsideSessionList(x: number, y: number) {
+    const el = opts.sessionContainerRef?.value
+    if (!opts.onDropSessionOutside || !el) return false
+    const bounds = el.getBoundingClientRect()
+    return x < bounds.left || x >= bounds.right || y < bounds.top || y >= bounds.bottom
+  }
+
+  function captureSessionPointer(el: HTMLElement) {
+    if (!pending || !el.setPointerCapture) return
+    try {
+      el.setPointerCapture(pending.pointerId)
+      pending.capture = el
+    } catch {
+      // Some WebViews reject capture after the pointer has already been released.
+      // Window listeners still handle drops inside the sidebar.
+    }
+  }
+
+  function onLostCapture(ev: PointerEvent) {
+    if (pending?.capture === ev.target && pending?.pointerId === ev.pointerId) onPointerCancel()
+  }
+
   function detachListeners() {
     window.removeEventListener('pointermove', onPointerMove)
     window.removeEventListener('pointerup', onPointerUp)
     window.removeEventListener('pointercancel', onPointerCancel)
     window.removeEventListener('blur', onPointerCancel)
-    window.removeEventListener('keydown', onDragKeydown)
+    window.removeEventListener('keydown', onDragKeydown, true)
+    window.removeEventListener('lostpointercapture', onLostCapture, true)
   }
 
   function resetState() {
     stopAutoScroll()
     detachListeners()
+    if (pending?.capture?.hasPointerCapture(pending.pointerId)) {
+      pending.capture.releasePointerCapture(pending.pointerId)
+    }
     pending = null
     dragKind.value = 'none'
     dragGroupId.value = ''
@@ -253,21 +283,26 @@ export function useDragReorder(opts: UseDragReorderOptions) {
     groupDropTarget.value = null
     accPreviewIds.value = null
     sessionPreviewIds.value = null
+    sessionOutside.value = false
     ghostLabel.value = ''
     document.body.style.cursor = ''
   }
 
   function onDragKeydown(ev: KeyboardEvent) {
-    if (ev.key === 'Escape' && pending?.activated) {
+    if (ev.key === 'Escape' && pending) {
       ev.preventDefault()
-      ev.stopPropagation()
+      ev.stopImmediatePropagation()
       markSuppressClick()
       resetState()
     }
   }
 
   function onPointerMove(ev: PointerEvent) {
-    if (!pending) return
+    if (!pending || ev.pointerId !== pending.pointerId) return
+    if (pending.kind === 'session' && !(ev.buttons & 1)) {
+      onPointerCancel()
+      return
+    }
     pending.lastX = ev.clientX
     pending.lastY = ev.clientY
 
@@ -285,12 +320,25 @@ export function useDragReorder(opts: UseDragReorderOptions) {
         accPreviewIds.value = opts.getGroupAccountIds(pending.groupId)
       } else if (pending.kind === 'session' && opts.getSessionIds) {
         sessionPreviewIds.value = opts.getSessionIds()
+        // Capture on the stable list before Vue moves/reorders a row. Keep the
+        // initial capture on the row itself so an ordinary click still activates it.
+        const list = opts.sessionContainerRef?.value
+        if (list) captureSessionPointer(list)
       }
       window.getSelection()?.removeAllRanges()
       document.body.style.cursor = 'grabbing'
     }
 
     ghostPos.value = { x: ev.clientX, y: ev.clientY }
+    if (pending.kind === 'session') {
+      const outside = outsideSessionList(ev.clientX, ev.clientY)
+      if (outside && !sessionOutside.value) {
+        sessionPreviewIds.value = opts.getSessionIds?.() ?? null
+        stopAutoScroll()
+      }
+      sessionOutside.value = outside
+      if (outside) return
+    }
     ensureAutoScroll()
     if (movePreviewRaf === undefined) {
       movePreviewRaf = window.requestAnimationFrame(() => {
@@ -307,17 +355,33 @@ export function useDragReorder(opts: UseDragReorderOptions) {
     }
   }
 
-  async function onPointerUp() {
+  async function onPointerUp(ev: PointerEvent) {
     const cur = pending
+    if (!cur || cur.pointerId !== ev.pointerId) return
+    if (cur.kind === 'session' && (ev.button !== 0 || opts.isSessionDisabled?.() || !opts.sessionContainerRef?.value?.clientHeight)) {
+      onPointerCancel()
+      return
+    }
+    // The release can be delivered before the last animation frame or without
+    // a final pointermove, especially across the native game / WebView boundary.
+    const detach = cur.kind === 'session' && outsideSessionList(ev.clientX, ev.clientY)
+    if (cur.activated && cur.kind === 'session' && !detach) {
+      sessionOutside.value = false
+      updateSessionPreview(ev.clientX, ev.clientY)
+    }
     const dropTarget = groupDropTarget.value
     const preview = accPreviewIds.value ? [...accPreviewIds.value] : null
     const sessPreview = sessionPreviewIds.value ? [...sessionPreviewIds.value] : null
     const wasActivated = Boolean(cur?.activated)
 
     resetState()
-    if (!cur || !wasActivated) return
+    if (!wasActivated) return
 
     markSuppressClick()
+    if (detach) {
+      if (opts.getSessionIds?.().includes(cur.sessionId)) await opts.onDropSessionOutside?.(cur.sessionId)
+      return
+    }
 
     if (cur.kind === 'group' && dropTarget) {
       const current = opts.getGroupIds()
@@ -346,13 +410,15 @@ export function useDragReorder(opts: UseDragReorderOptions) {
 
     if (cur.kind === 'session' && sessPreview && opts.getSessionIds && opts.onCommitSessions) {
       const current = opts.getSessionIds()
-      if (sessPreview.some((id, idx) => id !== current[idx])) {
+      const valid = new Set(current)
+      if (sessPreview.length === valid.size && sessPreview.every(id => valid.has(id)) && sessPreview.some((id, idx) => id !== current[idx])) {
         await opts.onCommitSessions(sessPreview)
       }
     }
   }
 
-  function onPointerCancel() {
+  function onPointerCancel(ev?: Event) {
+    if (ev instanceof PointerEvent && pending?.pointerId !== ev.pointerId) return
     if (pending?.activated) {
       markSuppressClick()
     }
@@ -367,16 +433,16 @@ export function useDragReorder(opts: UseDragReorderOptions) {
     sessionId: string,
     label: string
   ) {
-    if (ev.button !== 0) return
+    if (ev.button !== 0 || !ev.isPrimary) return
     if (kind === 'session') {
       if (opts.isSessionDisabled?.()) return
-      if (!opts.getSessionIds || opts.getSessionIds().length < 2) return
+      if (!opts.getSessionIds || (!opts.onDropSessionOutside && opts.getSessionIds().length < 2)) return
     } else {
       if (opts.isDisabled()) return
       if (kind === 'group' && opts.getGroupIds().length < 2) return
       if (kind === 'account' && opts.getGroupAccountIds(groupId).length < 2) return
     }
-    if (isInteractiveTarget(ev.target)) return
+    if (isInteractiveTarget(ev.target) && !(kind === 'session' && ev.currentTarget instanceof HTMLButtonElement)) return
 
     resetState()
     pending = {
@@ -390,6 +456,8 @@ export function useDragReorder(opts: UseDragReorderOptions) {
       lastX: ev.clientX,
       lastY: ev.clientY,
       activated: false,
+      pointerId: ev.pointerId,
+      capture: null,
     }
     ghostPos.value = { x: ev.clientX, y: ev.clientY }
 
@@ -398,6 +466,10 @@ export function useDragReorder(opts: UseDragReorderOptions) {
     window.addEventListener('pointercancel', onPointerCancel)
     window.addEventListener('blur', onPointerCancel)
     window.addEventListener('keydown', onDragKeydown, true)
+    if (kind === 'session' && ev.currentTarget instanceof HTMLElement) {
+      window.addEventListener('lostpointercapture', onLostCapture, true)
+      captureSessionPointer(ev.currentTarget)
+    }
   }
 
   function onGroupPointerDown(ev: PointerEvent, groupId: string, label: string) {
@@ -425,6 +497,7 @@ export function useDragReorder(opts: UseDragReorderOptions) {
     groupDropTarget,
     accPreviewIds,
     sessionPreviewIds,
+    sessionOutside,
     ghostLabel,
     ghostPos,
     isDragging,

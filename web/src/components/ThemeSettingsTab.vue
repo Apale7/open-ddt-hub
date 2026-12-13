@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import Icon from './Icon.vue'
 import { api } from '../api'
+import { isLaunchpadLayout } from '../theme/engine'
 import { STYLE_TAG_OPTIONS, buildAICustomThemePrompt, type PromptBaseMode } from '../theme/prompt'
 import type { AppState, ThemeInfo } from '../types'
 
@@ -775,7 +776,7 @@ function formatFileSize(bytes?: number): string {
               {{
                 themeState?.wallpaper?.exists
                   ? localScope === 'sidebar'
-                    ? prefs?.home_layout === 'sidebar' || (state?.sessions?.length ?? 0) > 0
+                    ? !isLaunchpadLayout(state)
                       ? '当前侧边栏已生效，调整下方滑块可实时微调模糊度与通透度'
                       : '当前在网格启动台不展示，切到左侧边栏后自动透出'
                     : '调整下方滑块可实时微调背景模糊度、遮罩与面板通透度'

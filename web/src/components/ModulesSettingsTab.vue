@@ -25,7 +25,7 @@ const emit = defineEmits<{
 const isMacOS = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform || navigator.userAgent || '')
 const prefs = computed(() => props.state?.preferences)
 const homeLayout = computed<'launchpad' | 'sidebar'>(() =>
-  prefs.value?.home_layout === 'sidebar' ? 'sidebar' : 'launchpad'
+  prefs.value?.home_layout ?? (isMacOS ? 'launchpad' : 'sidebar')
 )
 
 const allModules = computed<WorkbenchModuleDef[]>(() =>
@@ -95,6 +95,14 @@ async function onSetHomeLayout(mode: 'launchpad' | 'sidebar') {
   }
 }
 
+async function onPowerInherit(enabled: boolean) {
+  try {
+    await api.updatePreferences({ detached_power_inherit: enabled })
+  } catch (e) {
+    emit('notify', (e as Error).message, true)
+  }
+}
+
 async function onResetDefaults() {
   if (isDefaultState.value) return
   try {
@@ -123,11 +131,19 @@ async function onResetDefaults() {
       </div>
     </div>
 
-    <!-- Home Layout Style (0-Session View) -->
+    <!-- Windows keeps the selected layout throughout the session. -->
     <div id="sec-home-layout" class="px-3 py-2 rounded-[var(--ddt-radius-md)] border border-[var(--ddt-border)] bg-[var(--ddt-bg-subtle)] flex items-center justify-between gap-3">
       <div class="min-w-0">
-        <div class="font-medium text-[12px] text-[var(--ddt-text-primary)]">未登录时的主页样式</div>
-        <div class="text-[10.5px] text-[var(--ddt-text-muted)] mt-0.5">
+        <div class="font-medium text-[12px] text-[var(--ddt-text-primary)]">{{ isMacOS ? '未登录时的主页样式' : '工作台模式' }}</div>
+        <div v-if="!isMacOS" class="text-[11px] text-[var(--ddt-text-secondary)] mt-0.5">
+          {{ homeLayout === 'sidebar'
+            ? '在主窗切换账号，可单独弹出。关闭独立窗口会收回账号，保持在线。'
+            : '每个账号独立打开。关闭游戏窗口会退出该账号，游戏运行时关闭管理器只会将其隐藏到托盘。' }}
+          <div v-if="state?.sessions?.length" class="mt-1 text-[var(--ddt-text-muted)]">
+            {{ homeLayout === 'sidebar' ? '切换到网格会弹出所有在线账号。' : '切换到列表会收回所有独立窗口。' }}
+          </div>
+        </div>
+        <div v-else class="text-[10.5px] text-[var(--ddt-text-muted)] mt-0.5">
           {{
             homeLayout === 'sidebar'
               ? '当前：始终保持左侧账号列表，未登录时右侧为空白画布'
@@ -146,7 +162,7 @@ async function onResetDefaults() {
           "
           @click="onSetHomeLayout('launchpad')"
         >
-          网格主页
+          {{ isMacOS ? '网格主页' : '网格 · 独立窗口' }}
         </button>
         <button
           type="button"
@@ -158,10 +174,15 @@ async function onResetDefaults() {
           "
           @click="onSetHomeLayout('sidebar')"
         >
-          经典侧栏
+          {{ isMacOS ? '经典侧栏' : '列表 · 单窗口' }}
         </button>
       </div>
     </div>
+
+    <label v-if="!isMacOS" class="flex items-center gap-2 text-[12px] text-[var(--ddt-text-secondary)] cursor-pointer">
+      <input type="checkbox" :checked="!!prefs?.detached_power_inherit" @change="onPowerInherit(($event.target as HTMLInputElement).checked)" />
+      弹出独立窗口时沿用主窗的力度表开关，之后各窗口单独控制
+    </label>
 
     <!-- Quick Batch Bar -->
     <div id="sec-workbench-modules" class="px-3 py-2 rounded-[var(--ddt-radius-md)] border border-[var(--ddt-border)] bg-[var(--ddt-bg-subtle)] flex items-center justify-between gap-2">

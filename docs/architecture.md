@@ -45,7 +45,7 @@
 
 ### 2.3 Mac 风格字体抗锯齿与时间轴变速
 - **GDI32 IAT 字体映射（`font_hook_windows.go`）**：经典服默认以 `PROOF_QUALITY` 请求 GBK `宋体`/`新宋体` 1 位点阵字体。通过仅对 `Flash64_19_0_0_162.ocx` 自身 PE64 导入表中的 `CreateFontIndirectA/W` 执行进程内 IAT Hook，将其重映射为 `DDT Hub UI` + `ANTIALIASED_QUALITY` + `OUT_TT_ONLY_PRECIS`。常规与粗体从内置字体包释放到数据目录，使用进程私有加载，无需联网或安装系统字体。可在设置中开关（重启对应账号进程恢复 100% 原生宋体输出）。
-- **时间轴变速（`speed_hook_windows.go`）**：拦截 `Flash64_19_0_0_162.ocx` 导入的 `timeGetTime`、`QueryPerformanceCounter` 与 `GetTickCount`，以连续时间累积器（Cumulative Time Accumulator）维持单调不回退的虚拟时钟，避免切倍速瞬间动画闪跳或断流。
+- **时间轴变速（`speed_hook_windows.go`）**：拦截 `Flash64_19_0_0_162.ocx` 导入的 `timeGetTime`、`QueryPerformanceCounter` 与 `GetTickCount`，以连续时间累积器（Cumulative Time Accumulator）维持单调不回退的虚拟时钟（`0.01× ~ 256×`），避免切倍速瞬间动画闪跳或断流。
 
 ### 2.4 三层后台防降频与智能同步（`bg_sync_windows.go` & `internal/worker/bg_policy.go`）
 - Adobe Flash 19 在窗口隐藏时通过 `IsWindowVisible`、`IsIconic` 与 GDI `RectVisible` 识别不可见状态并主动降频至约 `3.3fps`，导致切后台挂机或副本过图卡死。
@@ -77,3 +77,11 @@
 - **主从通信**：主壳不直接读取或解析子进程私有内存；`stdin` 一次性传递 `LaunchPayload`（避免出现在任务管理器命令行参数中），游戏期间仅通过 `stdout` JSON Lines 上报状态及 256 字节无锁共享内存 (`shm_windows.go`) 实时调节视口坐标、焦点与快捷键。
 - **窗口焦点保护与僵尸防护**：每个子进程加入同一个 Windows Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`），主壳意外崩溃或强杀时操作系统自动清理全部后台 Flash 进程。
 - **凭证安全**：`internal/account/dpapi_windows.go` 调用 Windows CryptProtectData/CryptUnprotectData 对保存的密码密文进行本机用户态绑定加密；日志收集与问题排查诊断面板会对所有 URL 参数及 Cookie 凭据执行正则脱敏。
+
+---
+
+## 6. 工作台模式、逻辑分组与独立窗口
+
+- **持久化工作台模式**：Windows 下在「设置 → 界面与模块 → 工作台模式」可持久化切换「列表 · 单窗口」与「网格 · 独立窗口」，切换与弹出/收回均复用既有 Worker 与游戏连接。主舞台停靠账号（`dockedSessionID`）与当前操作焦点（`activeSessionID`）分离，声音跟随、快捷键与直播采集按实际焦点或锁定目标工作。
+- **逻辑分组与运行归属**：`internal/account/teams.go` 持久化跨区服、跨渠道、可复用成员的逻辑分组与窗口布局；`internal/shell/runtime_teams_windows.go` 在内存中维护每个在线会话至多一个运行归属，全组登录和组内批量登录可无感接管其他分组的本地在线成员。
+- **独立窗口与任务栏代理**：`internal/shell/detached*_windows.go` 提供 24 DIP 自绘标题栏、底部原生紧凑力度表与辅助线适配；`internal/shell/window_actions_windows.go` 实现平铺、四角交叠排列及跨显示器/多 DPI 布局保存与恢复；`internal/shell/taskbar*_windows.go` 通过每窗口 AppUserModelID 与 `ITaskbarList3` 提供按运行分组聚合的彩色编号手柄图标、整组前置/最小化与 Windows 原生缩略图预览。

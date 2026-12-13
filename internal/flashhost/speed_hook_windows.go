@@ -24,15 +24,15 @@ import (
 //   2. Native Scheduler: Preserves Flash 19's real CreateWaitableTimerW/A + SetWaitableTimerEx /
 //      SetWaitableTimer + SetTimer paths so audio, MMgc incremental GC, loaders, and 25fps stage
 //      pacing stay 100% stock at 1.0x.
-//   3. High-Speed Responsiveness: Relative waits above 1.0x floor cleanly at 1.0ms (preventing sub-ms
-//      busy-wait spin storms while preserving full 1000fps ceiling), combined with input-priority
+//   3. High-Speed Responsiveness: One-shot relative waits above 1.0x have a 1.0ms floor to limit
+//      busy-waiting without capping the virtual clock, combined with input-priority
 //      yielding when keyboard/mouse messages are pending; slowdown (<1.0x) chunks at 40ms for
 //      instant 0.01x -> 1.0x hot-switch wakeup.
 
 const (
 	MinSpeedMultiplier          = 0.01
 	MaxSpeedMultiplier          = 256.0
-	MaxEffectiveSpeedMultiplier = 40.0
+	MaxEffectiveSpeedMultiplier = MaxSpeedMultiplier
 
 	DefaultSpeedCenti uint32 = 100 // 1.00x
 
@@ -40,8 +40,7 @@ const (
 	// so switching 0.01x -> 1.0x wakes naturally within <=1 normal frame (~20ms avg).
 	maxSlowdownRealWait100ns int64 = -400_000 // 40.0ms in negative 100ns relative units
 
-	// Minimum real wall-clock wait floor for speedups (>1x): 1.0ms (-10,000) prevents sub-ms catch-up
-	// busy-wait storms while delivering exact 1x..40x scaling up to Flash's native 1000fps ceiling.
+	// The floor applies per timer request. Flash can advance multiple frames per wakeup.
 	minFastRealWait100ns int64 = -10_000 // 1.0ms
 )
 
@@ -94,13 +93,9 @@ func SpeedFromCenti(centi uint32) float64 {
 	return NormalizeSpeedMultiplier(float64(centi) / 100.0)
 }
 
-// EffectiveEngineMultiplier maps a UI multiplier [0.01, 256.0] to the physical engine multiplier [0.01, 40.0].
+// EffectiveEngineMultiplier follows the full normalized UI range, including rates above 40x.
 func EffectiveEngineMultiplier(uiMult float64) float64 {
-	norm := NormalizeSpeedMultiplier(uiMult)
-	if norm > MaxEffectiveSpeedMultiplier {
-		return MaxEffectiveSpeedMultiplier
-	}
-	return norm
+	return NormalizeSpeedMultiplier(uiMult)
 }
 
 type speedClockSnapshot struct {
@@ -316,8 +311,7 @@ func rawGetTickCount64() uint64 {
 
 // SetSpeedMultiplier updates the process-wide Flash speed multiplier seamlessly without timeline jumps.
 func SetSpeedMultiplier(uiMult float64) {
-	norm := NormalizeSpeedMultiplier(uiMult)
-	eff := EffectiveEngineMultiplier(norm)
+	eff := EffectiveEngineMultiplier(uiMult)
 
 	gSpeedRateMu.Lock()
 	prevEff := currentEffRateAtomic()
@@ -371,7 +365,7 @@ func SetSpeedMultiplier(uiMult float64) {
 		gSpeedAdjusted.Store(true)
 	}
 
-	gSpeedUIBits.Store(math.Float64bits(norm))
+	gSpeedUIBits.Store(math.Float64bits(eff))
 	gSpeedEffBits.Store(math.Float64bits(eff))
 	gSpeedRateMu.Unlock()
 

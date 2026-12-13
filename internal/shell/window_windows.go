@@ -5,7 +5,6 @@ package shell
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -15,7 +14,7 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/jchv/go-webview2/pkg/edge"
+	"ddt-hub/internal/webview2/edge"
 
 	"ddt-hub/internal/account"
 	"ddt-hub/internal/flashhost"
@@ -135,6 +134,12 @@ const (
 	monitorDefaultPrim = 1
 	monitorDefaultNear = 2
 	gwOwnerShell       = 4
+
+	// Keep shell discovery / explicit taskbar activation, but never accept
+	// automatic foreground handoff when another window is minimized or closed.
+	wsExPassiveAppWindow = wsExAppWindowLC | wsExNoActivateShell
+	wmMouseActivate      = 0x0021
+	maNoActivate         = 3
 
 	idcArrow  = 32512
 	idcSizeWE = 32644
@@ -276,6 +281,14 @@ var (
 // Active multi-account workers present directly as zero-overhead Owned Flash 19 windows over the exact 5:3 stage rect.
 // Dragging the internal sash NEVER mutates the outer window boundaries.
 type Window struct {
+	frames                 map[string]*gameWindow
+	taskbar                *gameTaskbar
+	taskbarFailed          bool
+	restartingFrames       sync.Map // account ID -> *frameRestart, only during worker replacement
+	framesPending          atomic.Bool
+	hasFrames              atomic.Bool
+	trayHintShown          bool
+	frameSyncing           bool
 	mgr          *Manager
 	uiURL        string
 	debugUI      bool
@@ -283,6 +296,8 @@ type Window struct {
 	sideHWND     uintptr
 	sashHWND     uintptr
 	chromium     *edge.Chromium
+	webViewDir   string
+	startup      StartupOptions
 	settingsHWND           uintptr
 	settingsCr             *edge.Chromium
 	closeConfirmHWND       uintptr
@@ -365,7 +380,12 @@ type Window struct {
 	dockH        int
 }
 
-func RunAppWindow(mgr *Manager, uiURL string, debugUI bool) error {
+type StartupOptions struct {
+	Ready func()
+	Safe  bool
+}
+
+func RunAppWindow(mgr *Manager, uiURL string, debugUI bool, startup StartupOptions) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
@@ -385,6 +405,7 @@ func RunAppWindow(mgr *Manager, uiURL string, debugUI bool) error {
 		initTheme = mgr.Theme().State().Native
 	}
 	w := &Window{
+		startup:            startup,
 		mgr:                mgr,
 		uiURL:              uiURL,
 		debugUI:            debugUI,
@@ -421,6 +442,9 @@ func RunAppWindow(mgr *Manager, uiURL string, debugUI bool) error {
 
 	if err := w.createWindowsOnUI(prefs); err != nil {
 		return err
+	}
+	if w.closingMain || w.chromium == nil {
+		return nil
 	}
 	mgr.SetHooks(w)
 
@@ -564,15 +588,15 @@ func (w *Window) createWindowsOnUI(prefs account.Preferences) error {
 	if strings.TrimSpace(os.Getenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")) == "" {
 		_ = os.Setenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "--disable-background-networking --disable-features=msSmartScreenProtection,Translate")
 	}
-	cr := edge.NewChromium()
-	cr.DataPath = filepath.Join(filepath.Dir(w.mgr.Store().Path()), "webview2")
-	cr.SetPermission(edge.CoreWebView2PermissionKindClipboardRead, edge.CoreWebView2PermissionStateAllow)
-	_ = os.MkdirAll(cr.DataPath, 0o755)
-	// Keep cr.AcceleratorKeyCallback nil to avoid upstream go-webview2's 12-vs-24-byte
-	// COREWEBVIEW2_PHYSICAL_KEY_STATUS heap overflow; attach our ABI-safe handler after Embed.
-	cr.AcceleratorKeyCallback = nil
-	if !cr.Embed(sideHWND) {
-		return fmt.Errorf("WebView2 初始化失败，请确认系统已安装 Microsoft Edge WebView2 Runtime")
+	cr, err := w.startMainWebView(sideHWND)
+	if err != nil {
+		if w.closingMain || err == edge.ErrQuit {
+			return nil
+		}
+		if w.startup.Ready == nil {
+			showNativeErrorBox("主界面启动失败，已自动尝试备用环境。账号和配置已保留。\n\n" + err.Error())
+		}
+		return err
 	}
 	w.chromium = cr
 	w.accelReleases = append(w.accelReleases, wv2AddAcceleratorKeyPressed(cr.GetController(), func(vk uint) bool {
@@ -599,6 +623,11 @@ func (w *Window) createWindowsOnUI(prefs account.Preferences) error {
 }
 
 func (w *Window) layoutChildrenOnUI() {
+	// ShowWindow and the nested WebView2 pump can dispatch WM_SIZE before
+	// the main view has selected a working profile. Defer auxiliary views.
+	if w.chromium == nil {
+		return
+	}
 	if w.mainHWND == 0 {
 		return
 	}
@@ -832,10 +861,7 @@ func (w *Window) shouldUseLaunchpad() bool {
 	if w.mgr == nil {
 		return true
 	}
-	if w.mgr.SessionCount() > 0 {
-		return false
-	}
-	return w.mgr.Store().Preferences().HomeLayout != "sidebar"
+	return w.mgr.Store().Preferences().HomeLayout == "launchpad"
 }
 
 func (w *Window) syncSessionLayoutModeOnUI() bool {
@@ -898,14 +924,18 @@ func (w *Window) computeStageLayoutOnUI() StageLayoutInfo {
 }
 
 func (w *Window) syncAnchorOnUI() {
+	// ShowWindow and the nested WebView2 pump can dispatch WM_SIZE before
+	// the main view has selected a working profile. Defer auxiliary views.
+	if w.chromium == nil {
+		return
+	}
 	if w.mainHWND == 0 || w.mgr == nil {
 		return
 	}
 	if w.launchpadMode {
 		w.mgr.SyncLiveCanvasLayout(w.computeStageLayoutOnUI())
 		w.hideOverlayOnUI()
-		w.hidePlaymodOverlayOnUI()
-		w.hidePVPOverlayOnUI()
+		w.syncFocusedOverlaysOnUI(StageLayoutInfo{})
 		w.syncPowerFloatOnUI()
 		w.syncLabyrinthFloatOnUI()
 		w.syncPVPFloatOnUI()
@@ -922,8 +952,7 @@ func (w *Window) syncAnchorOnUI() {
 	lay := w.computeStageLayoutOnUI()
 	w.mgr.SyncStageLayout(lay)
 	w.syncOverlayOnUI(lay)
-	w.syncPlaymodOverlayOnUI(lay)
-	w.syncPVPOverlayOnUI(lay)
+	w.syncFocusedOverlaysOnUI(lay)
 	w.syncPowerDockOnUI()
 	w.syncPowerFloatOnUI()
 	w.syncLabyrinthFloatOnUI()
@@ -1128,6 +1157,22 @@ func (w *Window) runOnUI(fn func()) {
 
 func (w *Window) OnActiveChannelChanged(ch *worker.FrameChannel, activeView *SessionView, focusStage bool) {
 	w.runOnUI(func() {
+		if w.closingMain || w.mgr == nil {
+			return
+		}
+		w.reconcileFramesOnUI()
+		if activeView != nil && activeView.Detached {
+			if f := w.frames[activeView.ID]; f != nil && focusStage {
+				f.frame.show(true)
+				w.syncFrameStage(f)
+			}
+			focusStage = false
+			if main, ok := w.mgr.sessionViewByID(w.mgr.DockedSessionID()); ok {
+				activeView = &main
+			} else {
+				activeView = nil
+			}
+		}
 		title := "DDT Hub"
 		if activeView != nil {
 			lbl := activeView.Remark
@@ -1459,16 +1504,22 @@ func (w *Window) OnVisualPrefsChanged() {
 		if w.mainHWND == 0 || w.mgr == nil {
 			return
 		}
+		w.reconcileFramesOnUI()
 		prefs := w.mgr.EffectivePreferencesForActive()
 		if w.overlayHWND != 0 {
 			configureOverlayWindowAffinity(w.overlayHWND, prefs)
+		}
+		for _, g := range w.frames {
+			if h := g.frame.guideHWND; h != 0 {
+				configureOverlayWindowAffinity(h, prefs)
+			}
 		}
 		nextExtraDIP := computeBottomExtraDIP(prefs)
 		prevExtraDIP := w.lastBottomExtraDIP
 		w.lastRulerEnabled = prefs.RulerEnabled
 		w.lastBottomExtraDIP = nextExtraDIP
 
-		// Switching home_layout while 0 sessions are running toggles immediately between
+		// The workbench mode is independent of session count. Switch between
 		// full-window launchpad and classic sidebar + empty stage layout.
 		if w.syncSessionLayoutModeOnUI() {
 			w.syncChannelBrowserVisibilityOnUI()
@@ -1522,7 +1573,7 @@ func (w *Window) OnPVPHUDUpdated() {
 		if w.mainHWND == 0 || w.closingMain || w.mgr == nil {
 			return
 		}
-		w.syncPVPOverlayOnUI(w.StageScreenLayout())
+		w.syncPVPOverlayOnUI(w.focusedStage(w.StageScreenLayout()))
 	})
 }
 
@@ -1556,6 +1607,7 @@ func (w *Window) applyNativeThemeOnUI(nt theme.NativeTheme) {
 		return
 	}
 	w.nativeTheme = nt
+	w.reconcileFramesOnUI()
 
 	if nb, _, _ := procCreateSolidBrush.Call(parseHexColorBGR(nativeAppBgHex(nt), 0x00F3F3F3)); nb != 0 {
 		if w.brushApp != 0 {
@@ -1722,9 +1774,7 @@ func mainWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 			sx := w.stageX
 			w.layoutMu.RUnlock()
 			if clickX >= sx {
-				if ch := w.mgr.ActiveFrameChannel(); ch != nil {
-					w.transferFocusToWorkerOnUI(ch)
-				}
+				w.focusMainStageOnUI()
 			}
 		}
 
@@ -1746,12 +1796,20 @@ func mainWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 		if (wParam & 0xFFF0) == scKeyMenu {
 			return 0
 		}
-		if (wParam & 0xFFF0) == scMinimize && w != nil && !w.launchpadMode && w.mgr != nil && w.mgr.HasAnyCapturableBackgroundSession() {
-			// Proactively move capturable background/locked/active workers off-screen before DefWindowProc
-			// starts minimizing mainHWND so parked windows behind mainHWND never briefly peek out.
-			lay := w.computeStageLayoutOnUI()
-			lay.HostVisible = false
-			w.mgr.SyncStageLayout(lay)
+		if (wParam & 0xFFF0) == scMinimize && w != nil && w.mgr != nil {
+			if w.mgr.HasAnyCapturableBackgroundSession() {
+				// Park the canvas before the workbench stops covering it.
+				lay := w.computeStageLayoutOnUI()
+				lay.HostVisible = false
+				if w.launchpadMode {
+					w.mgr.SyncLiveCanvasLayout(lay)
+				} else {
+					w.mgr.SyncStageLayout(lay)
+				}
+			}
+			if w.minimizeOverGameOnUI() {
+				return 0
+			}
 		}
 
 	case wmShellRunUI:
@@ -1761,6 +1819,14 @@ func mainWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 		}
 		return 0
 
+	case flashhost.WmShellWorkerActivated:
+		if w != nil && w.mgr != nil && len(w.frames) > 0 {
+			id := w.mgr.DockedSessionID()
+			if fg, _, _ := procGetForegroundWindow.Call(); fg == wParam && fg != 0 && fg == w.mgr.SessionHostHWND(id) {
+				w.mgr.observeWindowFocus(id)
+			}
+		}
+		return 0
 	case flashhost.WmShellSwitchSession:
 		if w != nil && w.mgr != nil {
 			idx := int(wParam)
@@ -1844,7 +1910,12 @@ func mainWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 
 	case wmClose:
 		if w != nil {
-			if !w.forceClosing && w.mgr != nil {
+			if !w.forceClosing && w.mgr != nil && w.chromium != nil {
+				if w.launchpadMode && w.mgr.SessionCount() > 0 {
+					w.minimizeToTrayOnUI()
+					w.notifyManagerHiddenOnUI()
+					return 0
+				}
 				switch account.NormalizeCloseAction(w.mgr.Store().Preferences().CloseAction) {
 				case "tray":
 					w.minimizeToTrayOnUI()
@@ -1868,6 +1939,7 @@ func mainWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 			w.removeTrayIconOnUI()
 			w.closeCloseConfirmOnUI()
 			w.closeAllChannelBrowsersOnUI()
+			w.destroyFramesOnUI()
 			w.closeAllRechargeWindowsOnUI()
 			if w.overlayHWND != 0 {
 				procDestroyWindow.Call(w.overlayHWND)
@@ -1913,6 +1985,11 @@ func mainWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 
 	if w != nil && !w.closingMain && wmTaskbarCreatedMsg != 0 && m == uintptr(wmTaskbarCreatedMsg) {
 		w.readdTrayIconOnUI()
+		w.runOnUI(func() {
+			if !w.closingMain {
+				w.rebuildGameTaskbar()
+			}
+		})
 		return 0
 	}
 

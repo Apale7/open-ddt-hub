@@ -106,7 +106,9 @@ type Preferences struct {
 	WindowMaximized    bool   `json:"window_maximized"`
 	SidebarWidth       int    `json:"sidebar_width"`        // Logical DIP (175..380)
 	SidebarCollapsed   bool   `json:"sidebar_collapsed"`    // True = 54 DIP 2x2 stamp rail
-	HomeLayout         string `json:"home_layout"`          // "launchpad" (default full-window grid when 0 sessions) | "sidebar" (classic sidebar + empty stage)
+	HomeLayout         string `json:"home_layout"`          // "sidebar" (single stage) | "launchpad" (independent windows on Windows)
+	AccountViewMode    string `json:"account_view_mode"`    // "all" (server catalog) | "teams" (saved collections)
+	DetachedPowerInherit bool `json:"detached_power_inherit"`
 	CloseAction        string `json:"close_action"`         // "ask" (default) | "tray" | "exit"
 	ActivePaneHeight   int    `json:"active_pane_height"`
 	SecActiveOpen      bool   `json:"sec_active_open"`
@@ -210,6 +212,10 @@ func NormalizePowerTableMethods(in []string) []string {
 }
 
 func DefaultPreferences() Preferences {
+	home := "sidebar"
+	if goruntime.GOOS == "darwin" {
+		home = "launchpad" // macOS still uses the pre-login grid and a shared stage.
+	}
 	return Preferences{
 		FlashQuality:       "high",
 		LoadingAccelMode:   "fast",
@@ -228,7 +234,8 @@ func DefaultPreferences() Preferences {
 		WindowMaximized:    false,
 		SidebarWidth:       244,
 		SidebarCollapsed:   false,
-		HomeLayout:         "launchpad",
+		HomeLayout:         home,
+		AccountViewMode:    "all",
 		CloseAction:        "ask",
 		ActivePaneHeight:   164,
 		SecActiveOpen:      true,
@@ -289,10 +296,12 @@ func DefaultPreferences() Preferences {
 
 type storeFile struct {
 	Version             int                 `json:"version"`
+	WorkbenchModes      bool                `json:"workbench_modes,omitempty"`
 	DefaultGroupsSeeded bool                `json:"default_groups_seeded,omitempty"`
 	SeededChannels      []string            `json:"seeded_channels,omitempty"`
 	GuidesHotkeyMask    int                 `json:"guides_hotkey_mask,omitempty"` // bit 1 = horizontal distance, bit 2 = vertical height
 	Groups              []Group             `json:"groups"`
+	Teams               []Team              `json:"teams"`
 	Credentials         []ChannelCredential `json:"credentials,omitempty"`
 	Accounts            []AccountRecord     `json:"accounts"`
 	Preferences         Preferences         `json:"preferences"`
@@ -394,6 +403,7 @@ func appendSeededChannel(list []string, ch string) []string {
 type Snapshot struct {
 	CatalogRev  uint64                         `json:"catalog_rev"`
 	Groups      []Group                        `json:"groups"`
+	Teams       []Team                         `json:"teams"`
 	Accounts    []AccountView                  `json:"accounts"`
 	Servers     []protocol.ClassicServerOption `json:"servers"`
 	Channels    []protocol.ChannelOption       `json:"channels"`
@@ -518,7 +528,7 @@ func OpenStore(path string) (*Store, error) {
 
 func (s *Store) Path() string { return s.path }
 
-// CatalogRev returns a monotonically increasing revision bumped only when groups or accounts change.
+// CatalogRev changes when server groups, teams or accounts change.
 func (s *Store) CatalogRev() uint64 {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -535,9 +545,11 @@ func (s *Store) load() error {
 		if errors.Is(err, os.ErrNotExist) {
 			s.data = storeFile{
 				Version:             4,
+				WorkbenchModes:      goruntime.GOOS != "darwin",
 				DefaultGroupsSeeded: true,
 				SeededChannels:      []string{protocol.Channel7RoadClassic, protocol.ChannelQQGameClassic, protocol.Channel4399Classic},
 				Groups:              buildDefaultGroups(),
+				Teams:               []Team{},
 				Credentials:         []ChannelCredential{},
 				Accounts:            []AccountRecord{},
 				Preferences:         DefaultPreferences(),
@@ -565,6 +577,14 @@ func (s *Store) load() error {
 			f.Preferences.FlashQuality = "high"
 		}
 		f.Version = 4
+		needsMigrationSave = true
+	}
+	if !f.WorkbenchModes && goruntime.GOOS != "darwin" {
+		// The old "launchpad" selected the pre-login screen only. Both legacy
+		// modes shared a single game stage once logged in. Keep that behavior
+		// unless the user explicitly selects independent windows after upgrade.
+		f.Preferences.HomeLayout = "sidebar"
+		f.WorkbenchModes = true
 		needsMigrationSave = true
 	}
 	f.Preferences = normalizePreferences(f.Preferences)
@@ -610,6 +630,14 @@ func (s *Store) load() error {
 	}
 	if f.Accounts == nil {
 		f.Accounts = []AccountRecord{}
+	}
+	if f.Teams == nil {
+		f.Teams = []Team{}
+	}
+	if pruneTeamMembers(f.Teams, f.Accounts) {
+		// An older build may have removed accounts while preserving teams as
+		// unknown fields. Repair dangling references before sending a snapshot.
+		needsMigrationSave = true
 	}
 	for _, c := range f.Credentials {
 		if strings.TrimSpace(c.Username) == "" || c.EncryptedPassword == "" {
@@ -776,6 +804,7 @@ func normalizePreferences(p Preferences) Preferences {
 		p.SidebarWidth = def.SidebarWidth
 	}
 	p.HomeLayout = NormalizeHomeLayout(p.HomeLayout)
+	p.AccountViewMode = NormalizeAccountViewMode(p.AccountViewMode)
 	p.CloseAction = NormalizeCloseAction(p.CloseAction)
 	if p.ActivePaneHeight < 60 || p.ActivePaneHeight > 600 {
 		p.ActivePaneHeight = def.ActivePaneHeight
@@ -966,14 +995,19 @@ func clonePreferences(p Preferences) Preferences {
 	return cloneStreamerPreferences(cloneProPreferences(p))
 }
 
-// NormalizeHomeLayout normalizes the 0-session home layout mode ("launchpad" | "sidebar").
+// NormalizeHomeLayout normalizes the persistent workbench mode.
 func NormalizeHomeLayout(mode string) string {
-	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "sidebar":
-		return "sidebar"
-	default:
+	if strings.EqualFold(strings.TrimSpace(mode), "launchpad") {
 		return "launchpad"
 	}
+	return "sidebar"
+}
+
+func NormalizeAccountViewMode(mode string) string {
+	if strings.EqualFold(strings.TrimSpace(mode), "teams") {
+		return "teams"
+	}
+	return "all"
 }
 
 // NormalizeCloseAction normalizes the main window close button behavior ("ask" | "tray" | "exit").
@@ -1159,6 +1193,7 @@ func (s *Store) Snapshot() Snapshot {
 	return Snapshot{
 		CatalogRev:  s.catalogRev,
 		Groups:      groups,
+		Teams:       cloneTeams(s.data.Teams),
 		Accounts:    accs,
 		Servers:     protocol.MergedClassicServers(),
 		Channels:    protocol.SupportedChannels(),
@@ -1456,6 +1491,7 @@ func (s *Store) DeleteGroup(id string) error {
 	}
 	s.data.Accounts = kept
 	if len(removedIDs) > 0 {
+		pruneTeamMembers(s.data.Teams, s.data.Accounts)
 		s.pruneRemovedAccountsProLocked(removedIDs...)
 		s.unknown.pruneAccounts(removedIDs...)
 	}
@@ -2127,6 +2163,7 @@ func (s *Store) DeleteAccount(id string) error {
 	for i, a := range s.data.Accounts {
 		if a.ID == id {
 			s.data.Accounts = append(s.data.Accounts[:i], s.data.Accounts[i+1:]...)
+			pruneTeamMembers(s.data.Teams, s.data.Accounts)
 			s.pruneRemovedAccountsProLocked(id)
 			s.unknown.pruneAccounts(id)
 			s.syncCredentialsSliceLocked()

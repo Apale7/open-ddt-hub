@@ -1071,6 +1071,8 @@ type Host struct {
 	hwndAtomic   atomic.Uintptr
 	parent       uintptr
 	ownerHWND    uintptr
+	previewFrame uintptr
+	previewFrozen bool
 	ocxMu        sync.Mutex
 	hOcx         uintptr
 	uiThreadID   atomic.Uint32
@@ -1574,7 +1576,14 @@ func flashHostWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		r, _, _ := procDefWindowProcW.Call(hwnd, msg, wParam, lParam)
 		if h != nil {
 			if (wParam & 0xFFFF) != 0 {
+				if h.previewFrame != 0 && h.ownerHWND == h.previewFrame && isWindowIconic(h.previewFrame) {
+					procPostMessageW.Call(h.previewFrame, WmShellRestorePreview, hwnd, 0)
+					return r
+				}
 				if !h.hiddenOwned && !h.parkedBackground && !h.offscreen {
+					if h.ownerHWND != 0 {
+						procPostMessageW.Call(h.ownerHWND, WmShellWorkerActivated, h.hwnd, 0)
+					}
 					h.uiActivateAndFocusChildOnUI()
 				}
 			} else {
@@ -1634,6 +1643,17 @@ func flashHostWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		}
 		return 0
 
+	case WmHostPreviewTitle:
+		if h != nil && h.ownerHWND == wParam && wParam != 0 {
+			// GetWindowText reads a foreign top-level caption without sending
+			// a synchronous cross-process message to the shell UI thread.
+			h.previewFrame = wParam
+			var title [512]uint16
+			if n, _, _ := procGetPreviewTitle.Call(wParam, uintptr(unsafe.Pointer(&title[0])), uintptr(len(title))); n != 0 {
+				procSetPreviewTitle.Call(hwnd, uintptr(unsafe.Pointer(&title[0])))
+			}
+		}
+		return 0
 	case WmHostSyncLayout:
 		if h != nil && h.onSyncLayout != nil {
 			h.onSyncLayout()

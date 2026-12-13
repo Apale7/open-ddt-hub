@@ -13,6 +13,7 @@ export function buildSettingsSearchIndex(opts: {
   streamer: boolean
   hasProCapture: boolean
   isMacOS?: boolean
+  hideChatAlerts?: boolean
   streamerEntries?: SettingsSearchEntry[]
   extraEntries?: SettingsSearchEntry[]
 }): SettingsSearchEntry[] {
@@ -100,9 +101,9 @@ export function buildSettingsSearchIndex(opts: {
       id: 'sec-chat-alert',
       tab: 'general',
       tabLabel: '画面与多开',
-      title: '多开聊天与私聊气泡提示',
+      title: opts.isMacOS ? '多开聊天与私聊气泡提示' : '后台账号聊天提醒',
       desc: '后台收到私聊/好友消息时侧栏亮红点并弹出自适应气泡，支持尺寸、透明度、毛玻璃与 AI 皮肤定制',
-      keywords: ['聊天', '私聊', '密语', '好友', '红点', '气泡', '代练', '消息', '透明度', '气泡皮肤', '测试气泡'],
+      keywords: ['多开聊天', '私聊', '密语', '好友', '红点', '气泡', '代练', '消息', '透明度', '气泡皮肤', '测试气泡'],
     },
 
     // --- 实战辅助 (measure) ---
@@ -150,9 +151,9 @@ export function buildSettingsSearchIndex(opts: {
       id: 'sec-home-layout',
       tab: 'modules',
       tabLabel: '界面与模块',
-      title: '未登录账号时的主页样式',
-      desc: '切换全窗口卡片「网格主页」或「经典侧栏列表」布局',
-      keywords: ['主页', '布局', '网格', '启动台', '经典侧栏', '未登录'],
+      title: '工作台模式与主页样式',
+      desc: '切换网格与侧栏列表，设置独立窗口的力度表初始状态',
+      keywords: ['主页', '布局', '网格', '启动台', '经典侧栏', '未登录', '独立窗口', '单窗口', '弹出', '力度表'],
     },
     {
       id: 'sec-workbench-modules',
@@ -256,7 +257,7 @@ export function buildSettingsSearchIndex(opts: {
       })
   }
 
-  return items
+  return opts.hideChatAlerts ? items.filter((it) => it.id !== 'sec-chat-alert') : items
 }
 
 export function filterSettingsSearch(items: SettingsSearchEntry[], query: string): SettingsSearchEntry[] {

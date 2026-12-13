@@ -102,12 +102,15 @@ const searchInputRef = ref<HTMLInputElement | null>(null)
 const mainScrollRef = ref<HTMLElement | null>(null)
 const streamingSubTab = ref<StreamingSubTab>(STREAMER_ENABLED ? 'playmod' : 'capture')
 let highlightTimer: number | undefined
+const showChatAlerts = computed(() => isMacOS || prefs.value?.home_layout === 'sidebar')
+const chatDetailsOpen = ref(false)
 
 const SEARCH_INDEX = computed(() =>
   buildSettingsSearchIndex({
     streamer: STREAMER_ENABLED,
     hasProCapture: !isMacOS && Boolean(edition.MeasureExtra),
     isMacOS,
+    hideChatAlerts: !showChatAlerts.value,
     streamerEntries: isMacOS ? [] : streamerSettingsSearchEntries,
     extraEntries: edition.extraSettingsSearchEntries,
   })
@@ -118,6 +121,7 @@ const searchResults = computed(() => filterSettingsSearch(SEARCH_INDEX.value, se
 async function jumpToSearchEntry(entry: SettingsSearchEntry) {
   searchQuery.value = ''
   activeTab.value = entry.tab
+  if (entry.id === 'sec-chat-alert') chatDetailsOpen.value = true
   if (entry.tab === 'streaming' && entry.subTab) {
     streamingSubTab.value = entry.subTab as StreamingSubTab
   }
@@ -1324,7 +1328,7 @@ async function onExportErrorLog() {
             <div>
               <div class="font-medium text-[var(--ddt-text-primary)]">{{ isMacOS ? '点击左上角关闭按钮时' : '点击右上角关闭按钮时' }}</div>
               <div class="text-[11px] text-[var(--ddt-text-muted)]">
-                {{ isMacOS ? '防止误触关闭游戏，可设为每次询问或隐藏到后台（程序坞/菜单栏恢复）' : '防止误触关闭游戏，可设为每次询问或直接最小化到右下角系统托盘' }}
+                {{ isMacOS ? '防止误触关闭游戏，可设为每次询问或隐藏到后台（程序坞/菜单栏恢复）' : prefs?.home_layout === 'launchpad' ? '网格模式下，有账号运行时关闭管理器只会隐藏到托盘。以下选项在没有账号运行时生效。' : '防止误触关闭游戏，可设为每次询问或直接最小化到右下角系统托盘' }}
               </div>
             </div>
             <div class="grid grid-cols-3 gap-1.5">
@@ -1473,10 +1477,10 @@ async function onExportErrorLog() {
         </section>
 
         <!-- Multi-Account Chat Red-Dot & Floating Bubble Alert -->
-        <section id="sec-chat-alert" class="space-y-3 pt-4 border-t border-[var(--ddt-border)]">
+        <section v-if="showChatAlerts" id="sec-chat-alert" class="space-y-3 pt-4 border-t border-[var(--ddt-border)]">
           <div class="flex items-center justify-between gap-2">
             <div class="font-medium text-[var(--ddt-text-primary)] flex items-center gap-1.5">
-              <span>多开聊天与私聊气泡提示</span>
+              <span>{{ isMacOS ? '多开聊天与私聊气泡提示' : '后台账号聊天提醒' }}</span>
               <span
                 v-if="prefs?.chat_alert_custom_css"
                 class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] text-[10px] font-normal bg-[var(--ddt-accent-soft)] text-[var(--ddt-text-on-active)] border border-[var(--ddt-accent-border)]"
@@ -1485,7 +1489,7 @@ async function onExportErrorLog() {
               </span>
             </div>
             <button
-              v-if="!isMacOS"
+              v-if="!isMacOS && (prefs?.chat_alert_enabled ?? true)"
               type="button"
               class="h-[24px] px-2.5 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-subtle)] hover:bg-[var(--ddt-bg-card)] text-[11px] text-[var(--ddt-text-primary)] shrink-0 cursor-pointer"
               title="在侧栏旁弹出一条模拟私聊气泡，便于实时调参预览"
@@ -1499,7 +1503,7 @@ async function onExportErrorLog() {
             <div>
               <div class="font-medium text-[var(--ddt-text-primary)]">后台账号收到私聊 / 好友消息时显示红点与弹出气泡</div>
               <div class="text-[11px] text-[var(--ddt-text-muted)]">
-                气泡锚定在已登录账号行或折叠矩形框旁，收起后保留红点且悬停可回看（默认开启，可随时关闭）
+                {{ isMacOS ? '气泡锚定在已登录账号行或折叠矩形框旁，收起后保留红点且悬停可回看（默认开启，可随时关闭）' : '仅提醒主窗口中未展示的账号。悬停红点可回看消息，独立窗口不提醒。' }}
               </div>
             </div>
             <input
@@ -1510,11 +1514,17 @@ async function onExportErrorLog() {
             />
           </label>
 
-          <div
-            v-if="!isMacOS"
-            class="space-y-3"
-            :class="(prefs?.chat_alert_enabled ?? true) ? '' : 'opacity-45 pointer-events-none'"
+          <button
+            v-if="!isMacOS && (prefs?.chat_alert_enabled ?? true)"
+            type="button"
+            class="flex items-center gap-1.5 text-[11.5px] text-[var(--ddt-text-secondary)] hover:text-[var(--ddt-text-primary)] cursor-pointer"
+            :aria-expanded="chatDetailsOpen"
+            @click="chatDetailsOpen = !chatDetailsOpen"
           >
+            <Icon :name="chatDetailsOpen ? 'chev-down' : 'chev-right'" :size="12" />
+            气泡外观与行为设置
+          </button>
+          <div v-if="!isMacOS && chatDetailsOpen && (prefs?.chat_alert_enabled ?? true)" class="space-y-3">
             <!-- Direction (A+D adaptive) -->
             <div class="space-y-1.5">
               <div class="text-[11px] text-[var(--ddt-text-secondary)] font-medium">气泡弹出方向</div>

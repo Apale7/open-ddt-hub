@@ -13,7 +13,7 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/jchv/go-webview2/pkg/edge"
+	"ddt-hub/internal/webview2/edge"
 	"golang.org/x/sys/windows"
 
 	"ddt-hub/internal/protocol"

@@ -39,6 +39,17 @@ export interface Group {
   sort_order: number
 }
 
+export interface Team {
+  id: string
+  name: string
+  account_ids: string[]
+  collapsed: boolean
+  layout?: string
+  placements?: { account_id: string; x: number; y: number; w: number; h: number; z: number }[]
+}
+
+export type WindowAction = 'detach' | 'dock' | 'show' | 'minimize' | 'tile' | 'corners' | 'save' | 'restore'
+
 export interface AccountView {
   id: string
   group_id: string
@@ -90,6 +101,8 @@ export interface Preferences extends EditionPreferencesFields {
   sidebar_width: number
   sidebar_collapsed: boolean
   home_layout?: HomeLayout
+  account_view_mode?: 'all' | 'teams'
+  detached_power_inherit?: boolean
   close_action?: CloseAction
   active_pane_height: number
   sec_active_open: boolean
@@ -216,6 +229,8 @@ export interface RuntimeStatus {
 }
 
 export interface SessionView extends EditionSessionViewFields {
+  detached?: boolean
+  team_id?: string
   loading_accel_mode?: LoadingAccelMode
   id: string
   account_id: string
@@ -388,6 +403,7 @@ export interface AppState extends EditionAppStateFields {
   catalog_rev?: number
   catalog_unchanged?: boolean
   groups: Group[]
+  teams?: Team[]
   accounts: AccountView[]
   servers: ClassicServerOption[]
   channels?: ChannelOption[]

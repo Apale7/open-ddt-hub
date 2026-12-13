@@ -11,7 +11,7 @@ import (
 	"testing"
 	"unsafe"
 
-	"github.com/jchv/go-webview2/pkg/edge"
+	"ddt-hub/internal/webview2/edge"
 )
 
 func TestWV2PhysicalKeyStatusABI(t *testing.T) {

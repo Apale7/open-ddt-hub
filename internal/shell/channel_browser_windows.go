@@ -16,7 +16,7 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/jchv/go-webview2/pkg/edge"
+	"ddt-hub/internal/webview2/edge"
 
 	"ddt-hub/internal/protocol"
 )
@@ -1328,6 +1328,9 @@ func (w *Window) openChannelBrowserOnUI(req ChannelBrowserRequest) {
 	// Attach native COM hooks for accelerator keys, popup suppression, committed HTML response inspection, and CookieManager access.
 	ctrl := cr.GetController()
 	bv.releaseHandlers = append(bv.releaseHandlers, wv2AddAcceleratorKeyPressed(ctrl, func(vk uint) bool {
+		if w.frames[bv.sessionID] != nil {
+			return w.detachedAcceleratorOnUI(bv.sessionID, vk)
+		}
 		return w.handleAppAcceleratorKey(vk)
 	}))
 	bv.wv = wv2GetCoreWebView2(ctrl)
@@ -1810,7 +1813,9 @@ func (w *Window) syncChannelBrowserVisibilityOnUI() {
 		w.activeBrowserSessionID = ""
 		return
 	}
-	activeID, activeStage := w.mgr.ActiveSessionSummary()
+	activeID := w.mgr.DockedSessionID()
+	activeView, _ := w.mgr.sessionViewByID(activeID)
+	activeStage := activeView.Stage
 	if w.launchpadMode || activeStage != "browser_login" {
 		activeID = ""
 	}
@@ -1823,6 +1828,13 @@ func (w *Window) syncChannelBrowserVisibilityOnUI() {
 	for sid, bv := range w.browserViews {
 		if bv == nil || bv.destroyed || bv.hostHWND == 0 {
 			continue
+		}
+		if game := w.frames[sid]; game != nil && !game.retired {
+			w.layoutDetachedBrowser(game, bv)
+			continue
+		}
+		if parent, _, _ := procBrowserParent.Call(bv.hostHWND); parent != w.mainHWND {
+			procBrowserSetParent.Call(bv.hostHWND, w.mainHWND)
 		}
 		if sid == activeID {
 			if sw > 0 && sh > 0 {

@@ -129,3 +129,95 @@ func TestChatAlertLifecycleAndCustomCSSValidation(t *testing.T) {
 		t.Fatalf("expected extracted custom CSS persisted")
 	}
 }
+
+func TestChatAlertsFollowHiddenTabsAcrossWindowChanges(t *testing.T) {
+	st, err := account.OpenStore(filepath.Join(t.TempDir(), "store.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &Manager{store: st, chatAlert: newChatAlertState(), activeSessionID: "D", dockedSessionID: "A"}
+	defer m.chatAlert.close()
+	for _, id := range []string{"A", "B", "C", "D", "E"} {
+		m.sessions = append(m.sessions, &managedSession{view: SessionView{
+			ID: id, AccountID: id, Stage: "online", Detached: id == "D" || id == "E",
+		}})
+	}
+	m.syncActiveAndAudioLocked(false, true, false)
+	send := func(id string) {
+		m.HandleWorkerReport(worker.WorkerReport{
+			SessionID: id, AccountID: id, Chat: &protocol.ChatMessage{Channel: protocol.ChatChannelPrivate, Content: id},
+		})
+	}
+	check := func(want map[string]int) {
+		t.Helper()
+		for _, s := range m.sessions {
+			if n := want[s.view.ID]; s.view.UnreadChatCount != n || len(s.unreadChats) != n || len(s.view.UnreadChats) != n {
+				t.Fatalf("%s unread=%d history=%d view=%d, want %d", s.view.ID, s.view.UnreadChatCount, len(s.unreadChats), len(s.view.UnreadChats), n)
+			}
+		}
+		items := m.ChatBubbleState("left").Items
+		if len(items) != len(want) {
+			t.Fatalf("bubbles=%+v, want %v", items, want)
+		}
+		for _, item := range items {
+			if want[item.SessionID] != item.UnreadCount {
+				t.Fatalf("unexpected bubble %+v, want %v", item, want)
+			}
+		}
+	}
+
+	// A remains on the main stage while D has focus. E is an unfocused popup.
+	for _, s := range m.sessions {
+		send(s.view.ID)
+	}
+	check(map[string]int{"B": 1, "C": 1})
+	m.DismissChatBubble("C")
+	m.SetChatHover("C", false)
+	check(map[string]int{"B": 1, "C": 1})
+	move := func(id string, detach bool) {
+		m.changeWindowOwners(map[string]StageLayoutInfo{id: {}}, detach, StageLayoutInfo{}, "")
+	}
+	move("C", true)
+	send("C")
+	check(map[string]int{"B": 1})
+	move("C", false)
+	check(map[string]int{"B": 1})
+	send("C")
+	check(map[string]int{"B": 1, "C": 1})
+	if m.chatAlert.sidebarHover != "" {
+		t.Fatal("hover survived detach and re-dock")
+	}
+	// Detaching A exposes B without changing focus. Its old red dot must go too.
+	move("A", true)
+	if m.DockedSessionID() != "B" || m.activeSessionID != "D" {
+		t.Fatal("expected B to take the main stage while D still has focus")
+	}
+	send("B")
+	check(map[string]int{"C": 1})
+	move("C", true)
+	check(nil)
+	if got := m.TriggerTestChatAlert(""); got.SessionID != "__chat_preview__" {
+		t.Fatalf("test preview targeted a visible game: %+v", got)
+	}
+
+	// The preference changes before the UI thread moves all the remaining tabs.
+	move("C", false)
+	send("C")
+	changeMode := func(layout string) {
+		t.Helper()
+		if _, err := st.UpdatePreferences(func(p *account.Preferences) { p.HomeLayout = layout }); err != nil {
+			t.Fatal(err)
+		}
+		m.changeHomeMode(layout)
+	}
+	changeMode("launchpad")
+	send("C")
+	if m.ChatBubbleState("left").Enabled || m.TriggerTestChatAlert("").IsTest || len(m.chatAlert.open) != 0 {
+		t.Fatal("grid mode retained or created chat alerts")
+	}
+	check(nil)
+	changeMode("sidebar")
+	check(nil)
+	send("C")
+	check(map[string]int{"C": 1})
+}

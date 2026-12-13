@@ -23,6 +23,9 @@ const (
 	// synchronous redraw and uncloaks the incoming foreground worker window (wParam = host HWND), letting
 	// main shell hide outgoing workers seamlessly after DWM commits the newly revealed frame.
 	WmShellWorkerPresented = wmApp + 313
+	WmShellWorkerActivated = wmApp + 314
+	WmShellRestorePreview  = wmApp + 315
+	WmHostPreviewTitle     = wmApp + 108
 	// WmHostSyncLayout wakes the worker UI thread immediately when the main shell moves/resizes or hot-switches quality/speed.
 	WmHostSyncLayout = wmApp + 105
 	// WmHostActivateFocus asks a visible foreground worker to claim OS foreground and UI-activate/focus its Flash child HWND.
@@ -58,6 +61,8 @@ const (
 )
 
 var (
+	procGetPreviewTitle            = modUser32.NewProc("GetWindowTextW")
+	procSetPreviewTitle            = modUser32.NewProc("SetWindowTextW")
 	modDwmapiFH                    = syscall.NewLazyDLL("dwmapi.dll")
 	procDwmSetWindowAttrFH         = modDwmapiFH.NewProc("DwmSetWindowAttribute")
 	procDwmGetWindowAttrFH         = modDwmapiFH.NewProc("DwmGetWindowAttribute")
@@ -785,7 +790,10 @@ func (h *Host) ApplyDirectNativeRect(ownerHWND uintptr, screenX, screenY, width,
 			h.scaleHealCloaked = false
 			h.setCloakedOnUI(false)
 		}
-		if !keepCloakedForHeal && h.ownerHWND != 0 && (!wasVisible || wasHiddenOwned || wasParkedBg) {
+		if h.previewFrozen {
+			h.freezePreview(false)
+		}
+		if !keepCloakedForHeal && h.ownerHWND != 0 && (ownerChanged || !wasVisible || wasHiddenOwned || wasParkedBg) {
 			procPostMessageW.Call(h.ownerHWND, WmShellWorkerPresented, h.hwnd, 0)
 		}
 	})
@@ -814,6 +822,9 @@ func (h *Host) HideOwned() {
 				procAllowSetForegroundWindowFH.Call(asfwAnyFH)
 				procSetForegroundWindowFH.Call(h.ownerHWND)
 			}
+		}
+		if !h.hiddenOwned && h.previewFrame == h.ownerHWND && h.previewFrame != 0 && isWindowIconic(h.previewFrame) {
+			h.freezePreview(true)
 		}
 		h.hiddenOwned = true
 		h.parkedBackground = false
@@ -1209,4 +1220,19 @@ func (h *Host) SetHotkeyBindings(b HotkeyBindings) {
 	h.hotkeyNextTab.Store(b.NextSession)
 	h.hotkeyPowerTable.Store(b.TogglePowerTable)
 	h.hotkeySpeedPresetMask.Store(b.SpeedPresetMask)
+}
+
+// DWMWA_FREEZE_REPRESENTATION lets DWM keep the existing image when a
+// minimized frame parks its Worker. Never paint or wake Flash for a preview.
+func (h *Host) freezePreview(freeze bool) {
+	if procDwmSetWindowAttrFH.Find() != nil {
+		return
+	}
+	const dwmwaFreezeRepresentation = 15
+	var v uint32
+	if freeze {
+		v = 1
+	}
+	hr, _, _ := procDwmSetWindowAttrFH.Call(h.hwnd, dwmwaFreezeRepresentation, uintptr(unsafe.Pointer(&v)), unsafe.Sizeof(v))
+	h.previewFrozen = freeze && int32(hr) >= 0
 }

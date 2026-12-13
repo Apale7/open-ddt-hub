@@ -1,6 +1,10 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import Icon from './components/Icon.vue'
+import TeamSessionActions from './components/TeamSessionActions.vue'
+import TeamEditor from './components/TeamEditor.vue'
+import TeamWindowMenu from './components/TeamWindowMenu.vue'
+import { accountActions } from './utils/accountActions'
 import { StreamerSidebarButton, streamerWorkbenchModules } from './edition/streamer'
 import SpeedControl from './components/SpeedControl.vue'
 import PowerTable from './components/PowerTable.vue'
@@ -18,6 +22,8 @@ import type {
   FlashQuality,
   Group,
   SessionView,
+  Team,
+  WindowAction,
 } from './types'
 import { accountLabel, buildFourCharStamp } from './utils/stamp'
 import { parseBatchAccounts, parseQuickAccount } from './utils/parseAccount'
@@ -60,6 +66,7 @@ function loadLastSquadIds(): string[] {
 const state = ref<AppState | null>(null)
 const catalogGroups = shallowRef<Group[]>([])
 const catalogAccounts = shallowRef<AccountView[]>([])
+const teams = shallowRef<Team[]>([])
 const catalogRev = ref(0)
 
 const showSearch = ref(false)
@@ -67,7 +74,10 @@ const searchQuery = ref('')
 const debouncedSearch = ref('')
 let searchDebounceTimer: number | undefined
 
-const channelFilter = ref<string>('all')
+const catalogViews = [{ id: 'all', label: '全部账号' }, { id: 'teams', label: '分组' }] as const
+const showingTeams = computed(() => prefs.value?.account_view_mode === 'teams')
+const teamEditor = ref<{ editing?: Team; initialIds: string[] } | null>(null)
+const windowMenu = ref<{ accountIds: string[]; team?: Team; x: number; y: number; allWindows?: boolean } | null>(null)
 const launchpadViewMode = ref<'cards' | 'compact'>(
   (() => {
     try {
@@ -101,7 +111,7 @@ let copiedSecTimer: number | undefined
 
 // Safe-guard confirmation modal when launching a large group or large multi-select batch (> SAFE_LAUNCH_GROUP_LIMIT accounts)
 const launchGroupConfirm = ref<{ group: Group; pendingCount: number } | null>(null)
-const launchBatchConfirm = ref<{ accountIds: string[]; pendingCount: number; focusFirst: boolean } | null>(null)
+const launchBatchConfirm = ref<{ accountIds: string[]; pendingCount: number; focusFirst: boolean; teamId?: string } | null>(null)
 
 // Ephemeral in-memory role online status snapshots and pre-login anti-kick confirmation prompt
 const roleStatusMap = ref<Record<string, AccountOnlineStatusResult>>({})
@@ -110,6 +120,7 @@ const guardPassedSessions = ref<
   Record<string, { at: number; checkedAt: string; cached?: boolean; seenSession: boolean }>
 >({})
 const onlineGuardPrompt = ref<{
+  teamId?: string
   account: AccountView
   serverLabel: string
   result: AccountOnlineStatusResult
@@ -140,9 +151,11 @@ const quickParseErr = ref(false)
 // Selected account row in Explorer (single-click highlights only; double-click or ▶ launches)
 // Multi-select supports explicit ☑ toggle mode AND invisible Ctrl/Shift Explorer shortcuts.
 const selectedAccountId = ref('')
+const selectedSectionId = ref('')
 const multiSelectMode = ref(false)
 const selectedAccountIds = ref<string[]>([])
 const selectionAnchorId = ref('')
+const anchorSectionId = ref('')
 const batchLaunching = ref(false)
 const lastSquadIds = ref<string[]>(loadLastSquadIds())
 const explorerRef = ref<HTMLElement | null>(null)
@@ -163,6 +176,7 @@ const ctxMenu = ref<{
   x: number
   y: number
   account: AccountView | null
+  sectionId: string
   isMulti: boolean
   confirmDelete: boolean
 }>({
@@ -170,6 +184,7 @@ const ctxMenu = ref<{
   x: 0,
   y: 0,
   account: null,
+  sectionId: '',
   isMulti: false,
   confirmDelete: false,
 })
@@ -237,6 +252,7 @@ function notify(msg: string, isErr = false) {
 }
 
 function closeContextMenu() {
+  windowMenu.value = null
   if (ctxMenu.value.visible) {
     ctxMenu.value.visible = false
     ctxMenu.value.confirmDelete = false
@@ -249,10 +265,12 @@ function closeContextMenu() {
   }
 }
 
+let startupReported = false
 function applyIncomingState(next: AppState) {
   if (!next.catalog_unchanged) {
     catalogGroups.value = next.groups || []
     catalogAccounts.value = next.accounts || []
+    teams.value = next.teams || []
     catalogRev.value = next.catalog_rev || 0
   }
   if (immediateCollapsed.value !== null && next.preferences?.sidebar_collapsed === immediateCollapsed.value) {
@@ -261,8 +279,17 @@ function applyIncomingState(next: AppState) {
     immediateCollapsedTimer = undefined
   }
   state.value = next.catalog_unchanged
-    ? { ...next, groups: catalogGroups.value, accounts: catalogAccounts.value }
+    ? { ...next, groups: catalogGroups.value, accounts: catalogAccounts.value, teams: teams.value }
     : next
+  if (!startupReported && !next.catalog_unchanged && next.preferences) {
+    // Let Vue commit the account list first. A hidden WebView may not get animation frames.
+    void nextTick(() => {
+      if (startupReported || !document.querySelector('#app')?.firstElementChild) return
+      const host = window as Window & { chrome?: { webview?: { postMessage: (v: string) => void } } }
+      host.chrome?.webview?.postMessage('ddthub:workbench-ready')
+      startupReported = true
+    })
+  }
   if (!draggingH.value && next.preferences?.active_pane_height) {
     localPaneHeight.value = next.preferences.active_pane_height
   }
@@ -357,7 +384,24 @@ function updateRootWidth() {
   closeContextMenu()
 }
 
-async function onFocusSearchShortcut() {
+function focusSidebarSearch(input: HTMLInputElement | null) {
+  input?.focus()
+  input?.select()
+}
+
+// Expanding the account section may arrive via SSE after the click.
+watch(sidebarSearchRef, focusSidebarSearch, { flush: 'post' })
+
+function toggleSidebarSearch() {
+  if (sidebarSearchRef.value) {
+    showSearch.value = false
+    return
+  }
+  void focusAccountSearch()
+}
+
+async function focusAccountSearch() {
+  if (teamEditor.value) return
   if (drawer.value !== 'none') return
   closeContextMenu()
   if (isLaunchpad.value) {
@@ -380,13 +424,18 @@ async function onFocusSearchShortcut() {
       // ignore
     }
   }
-  showSearch.value = true
-  await nextTick()
-  sidebarSearchRef.value?.focus()
-  sidebarSearchRef.value?.select()
+  if (sidebarSearchRef.value) focusSidebarSearch(sidebarSearchRef.value)
+  else showSearch.value = true
 }
 
 function onGlobalKeydown(ev: KeyboardEvent) {
+  if (teamEditor.value || windowMenu.value) {
+    if (ev.key === 'Escape') {
+      teamEditor.value = null
+      closeContextMenu()
+    }
+    return
+  }
   if (ev.ctrlKey && ev.altKey && ev.shiftKey && ev.key.toLowerCase() === 'r') {
     ev.preventDefault()
     void api.resetTheme().then(() => notify('已通过急救快捷键恢复默认浅色主题')).catch(() => {})
@@ -394,7 +443,7 @@ function onGlobalKeydown(ev: KeyboardEvent) {
   }
   if (ev.ctrlKey && !ev.altKey && !ev.shiftKey && ev.key.toLowerCase() === 'f') {
     ev.preventDefault()
-    void onFocusSearchShortcut()
+    void focusAccountSearch()
     return
   }
   if (ev.ctrlKey && !ev.altKey && !ev.shiftKey && ev.key.toLowerCase() === 'a') {
@@ -402,7 +451,7 @@ function onGlobalKeydown(ev: KeyboardEvent) {
     const editable = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT'
     if (!editable && drawer.value === 'none' && multiSelectMode.value && flatVisibleAccounts.value.length > 0) {
       ev.preventDefault()
-      selectedAccountIds.value = flatVisibleAccounts.value.map((a) => a.id)
+      selectedAccountIds.value = [...new Set(flatVisibleAccounts.value.map((a) => a.id))]
       return
     }
   }
@@ -449,7 +498,7 @@ onMounted(async () => {
   window.addEventListener('resize', updateRootWidth)
   window.addEventListener('click', closeContextMenu)
   window.addEventListener('keydown', onGlobalKeydown)
-  window.addEventListener('ddt:focus-search', onFocusSearchShortcut)
+  window.addEventListener('ddt:focus-search', focusAccountSearch)
   await stateStream.start()
 })
 
@@ -460,7 +509,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('resize', updateRootWidth)
   window.removeEventListener('click', closeContextMenu)
   window.removeEventListener('keydown', onGlobalKeydown)
-  window.removeEventListener('ddt:focus-search', onFocusSearchShortcut)
+  window.removeEventListener('ddt:focus-search', focusAccountSearch)
   window.clearInterval(turnClockTimer)
   window.clearInterval(previewCountdownTimer)
   window.clearTimeout(searchDebounceTimer)
@@ -521,6 +570,8 @@ async function onCancelThemePreview() {
 
 const isMacOS = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform || navigator.userAgent || '')
 const prefs = computed(() => state.value?.preferences)
+const secActiveOpen = computed(() => prefs.value?.sec_active_open ?? true)
+const secExplorerOpen = computed(() => prefs.value?.sec_explorer_open ?? true)
 const allWorkbenchModules = computed<WorkbenchModuleDef[]>(() =>
   resolveAllWorkbenchModules(edition.extraWorkbenchModules, streamerWorkbenchModules).filter(
     (m) => !isMacOS || m.id !== 'speed'
@@ -591,22 +642,16 @@ const activeSession = computed(() => sessions.value.find((s) => s.id === activeS
 const liveCapture = computed(() => state.value?.live_capture || null)
 const liveCanvasEnabled = computed(() => Boolean(prefs.value?.live_capture_enabled))
 const turnAlertEnabled = computed(() => prefs.value?.turn_alert_enabled ?? true)
-const chatAlertEnabled = computed(() => prefs.value?.chat_alert_enabled ?? true)
+const chatAlertEnabled = computed(() => !isLaunchpad.value && (prefs.value?.chat_alert_enabled ?? true))
 
 function sessionUnreadChatCount(s: SessionView): number {
-  if (!chatAlertEnabled.value || s.active) return 0
+  if (!chatAlertEnabled.value || s.detached || s.active) return 0
   return Math.max(0, s.unread_chat_count || 0)
 }
 
 const totalUnreadChats = computed(() => {
   if (!chatAlertEnabled.value) return 0
-  let total = 0
-  for (const s of sessions.value) {
-    if (!s.active && s.unread_chat_count && s.unread_chat_count > 0) {
-      total += s.unread_chat_count
-    }
-  }
-  return total
+  return sessions.value.reduce((total, s) => total + sessionUnreadChatCount(s), 0)
 })
 
 let chatAnchorTimer: number | undefined
@@ -634,7 +679,7 @@ function reportChatAnchorsNow() {
 }
 
 function scheduleChatAnchorSync() {
-  if (isMacOS) return
+  if (isMacOS || !chatAlertEnabled.value) return
   if (chatAnchorTimer) window.clearTimeout(chatAnchorTimer)
   chatAnchorTimer = window.setTimeout(() => {
     chatAnchorTimer = undefined
@@ -756,12 +801,6 @@ function defaultServerKeyForChannel(ch?: string): string {
 
 function isBrowserChannel(ch?: string): boolean {
   return channelMeta(ch).auth_mode === 'browser_login'
-}
-
-function channelFilterActiveClass(chId: string): string {
-  if (chId === 'qqgame_classic') return 'bg-[var(--ddt-bg-card)] text-[var(--ddt-badge-qq-text)] font-medium shadow-xs'
-  if (chId === '4399_classic') return 'bg-[var(--ddt-bg-card)] text-[var(--ddt-badge-4399-text)] font-medium shadow-xs'
-  return 'bg-[var(--ddt-bg-card)] text-[var(--ddt-text-primary)] font-medium shadow-xs'
 }
 
 function channelBadgeClass(ch?: string, opts?: { border?: boolean; sidebar?: boolean }): string {
@@ -887,11 +926,6 @@ function groupLaunchpadTagText(g: Group): string {
   return g.name === meta.name ? groupBadgeText(g) : meta.name
 }
 
-const hasMultipleGroupChannels = computed(() => {
-  const set = new Set(groups.value.map((g) => groupChannel(g)))
-  return set.size > 1
-})
-
 const groupChannelMeta = computed(() => channelMeta(groupForm.value.channel))
 const accChannelMeta = computed(() => channelMeta(accForm.value.channel))
 const batchChannelMeta = computed(() => channelMeta(batchForm.value.channel))
@@ -946,7 +980,7 @@ watch(
 )
 
 watch(
-  () => [sessions.value.map((s) => `${s.id}:${s.unread_chat_count || 0}`).join(','), isCollapsed.value, isLaunchpad.value, secActiveOpen.value],
+  () => chatAlertEnabled.value && [sessions.value.map((s) => `${s.id}:${s.unread_chat_count || 0}`).join(','), isCollapsed.value, secActiveOpen.value],
   () => {
     void nextTick(() => scheduleChatAnchorSync())
   },
@@ -973,9 +1007,7 @@ const accountById = computed(() => {
 
 const selectedAccountIdSet = computed(() => new Set(selectedAccountIds.value))
 const isMultiSelecting = computed(() => multiSelectMode.value || selectedAccountIds.value.length > 0)
-const selectedOfflineAccountIds = computed(() =>
-  selectedAccountIds.value.filter((id) => !sessionByAccount.value[id] || sessionByAccount.value[id].stage === 'error')
-)
+const runningCount = computed(() => sessions.value.filter(s => s.stage !== 'error').length)
 const lastSquadAccounts = computed<AccountView[]>(() => {
   const m = accountById.value
   const out: AccountView[] = []
@@ -988,6 +1020,11 @@ const lastSquadAccounts = computed<AccountView[]>(() => {
 const lastSquadSummaryTitle = computed(() =>
   lastSquadAccounts.value.map((a) => accountLabel(a.remark, a.username)).join('、')
 )
+const canRelaunchLastSquad = computed(() => lastSquadAccounts.value.length >= 2 &&
+  lastSquadAccounts.value.some(a => {
+    const session = sessionByAccount.value[a.id]
+    return !session || session.stage === 'error'
+  }))
 
 function saveLastSquadIds(ids: string[]) {
   const seen = new Set<string>()
@@ -1045,11 +1082,132 @@ const accountsByGroupRaw = computed(() => {
   return m
 })
 
+// The catalog projection is shared by the grid and sidebar. Accounts keep their real
+// server group_id, even when the same account appears in multiple team sections.
+const teamById = computed(() => new Map(teams.value.map(t => [t.id, t])))
+const sections = computed<Group[]>(() => showingTeams.value
+  ? teams.value.map((t, sort_order) => ({ id: t.id, name: t.name, collapsed: t.collapsed, server_key: '', sort_order }))
+  : groups.value)
+const sectionMembers = computed(() => {
+  if (!showingTeams.value) return accountsByGroupRaw.value
+  const byId = accountById.value
+  return new Map(teams.value.map(t => [t.id, (t.account_ids || []).flatMap(id => byId.get(id) ?? [])]))
+})
+
+function memberBadge(a: AccountView) {
+  const group = accountGroup(a)
+  return group ? groupBadgeText(group) : channelMeta(a.channel).short_name
+}
+
+async function setCatalogView(mode: 'all' | 'teams') {
+  if ((mode === 'teams') === showingTeams.value) return
+  closeContextMenu()
+  try {
+    await api.updatePreferences({ account_view_mode: mode })
+  } catch (e) {
+    notify((e as Error).message, true)
+  }
+}
+
+function editTeam(id?: string, initialIds: string[] = []) {
+  closeContextMenu()
+  const editing = id ? teamById.value.get(id) : undefined
+  if (id && !editing) return
+  teamEditor.value = { editing, initialIds }
+}
+
+function onTeamSaved(message: string) {
+  teamEditor.value = null
+  clearMultiSelect()
+  notify(message)
+}
+
+async function removeTeamMembers(id: string, ids: string[]) {
+  closeContextMenu()
+  const team = teamById.value.get(id)
+  if (!team) return
+  const remove = new Set(ids)
+  try {
+    await api.updateTeams({ action: 'save', id, name: team.name, account_ids: team.account_ids.filter(a => !remove.has(a)) })
+    clearMultiSelect()
+    notify('已从「' + team.name + '」移出，其他分组不受影响')
+  } catch (e) {
+    notify((e as Error).message, true)
+  }
+}
+
+const sectionAccountIds = computed(() => new Map(
+  Array.from(sectionMembers.value, ([id, members]) => [id, members.map(a => a.id)] as const)
+))
+const sectionActions = computed(() => {
+  const scoped = showingTeams.value && !isMacOS
+  const actions = new Map<string, ReturnType<typeof accountActions>>()
+  for (const [id, ids] of sectionAccountIds.value) {
+    actions.set(id, accountActions(ids, sessionByAccount.value, scoped ? id : undefined))
+  }
+  return actions
+})
+const selectionActions = computed(() => {
+  const section = ctxMenu.value.visible && ctxMenu.value.isMulti ? ctxMenu.value.sectionId : selectedSectionId.value
+  return accountActions(selectedAccountIds.value, sessionByAccount.value, selectedTeamId(selectedAccountIds.value, section))
+})
+const ctxAccountIds = computed(() => ctxMenu.value.isMulti ? sortAccountIdsByVisibleOrder(selectedAccountIds.value)
+  : ctxMenu.value.account ? [ctxMenu.value.account.id] : [])
+const windowLabels: Record<WindowAction, string> = {
+  detach: '弹出', dock: '收回', show: '显示', minimize: '最小化', tile: '平铺', corners: '四角排列', save: '保存布局', restore: '恢复布局',
+}
+function openWindowMenu(ev: MouseEvent, ids: string[], sectionId?: string) {
+  closeContextMenu()
+  const team = showingTeams.value && sectionId ? teamById.value.get(sectionId) : undefined
+  windowMenu.value = { accountIds: [...new Set(ids)], team, x: ev.clientX, y: ev.clientY }
+}
+function openAllWindows(ev: MouseEvent) {
+  closeContextMenu()
+  windowMenu.value = { accountIds: sessions.value.map(s => s.account_id), allWindows: true, x: ev.clientX, y: ev.clientY }
+}
+function sectionIds(id: string) {
+  return sectionAccountIds.value.get(id) ?? []
+}
+function runningTeamLabel(accountId: string, sectionId: string): string {
+  if (isMacOS || !showingTeams.value) return ''
+  const session = sessionByAccount.value[accountId]
+  if (!session || session.stage === 'error' || session.team_id === sectionId) return ''
+  const name = session.team_id ? teamById.value.get(session.team_id)?.name : undefined
+  return name ? `运行于「${name}」` : '当前未分组'
+}
+function selectedTeamId(ids: string[], sectionId: string): string | undefined {
+  if (isMacOS || !showingTeams.value) return undefined
+  const team = teamById.value.get(sectionId)
+  if (!team) return undefined
+  const members = new Set(team.account_ids || [])
+  return ids.length && ids.every(id => members.has(id)) ? team.id : undefined
+}
+function openSelectedWindows(ev: MouseEvent, ids: string[], sectionId: string) {
+  openWindowMenu(ev, ids, selectedTeamId(ids, sectionId))
+}
+async function windowAction(action: WindowAction, ids: string[], teamId?: string, atCursor = false) {
+  closeContextMenu()
+  const online = [...new Set(ids)].filter(id => {
+    const session = sessionByAccount.value[id]
+    return session && session.stage !== 'error' && (!teamId || session.team_id === teamId)
+  })
+  if (!online.length) return notify('没有可操作的在线账号')
+  try {
+    const { count, skipped = 0 } = await api.manageWindows(action, online, teamId, atCursor)
+    if (skipped && (action === 'save' || action === 'restore')) {
+      const reason = action === 'restore' ? '没有已保存的位置' : '无法读取正常窗口位置'
+      notify(`${windowLabels[action]} ${count} 个，跳过 ${skipped} 个（${reason}）`, !count)
+    } else if (!count) notify('没有符合条件的游戏窗口')
+    else if (action !== 'show') notify(windowLabels[action] + ' · ' + count + ' 个窗口')
+  } catch (e) {
+    notify((e as Error).message, true)
+  }
+}
+
 // Single O(N) filtered catalog supporting both account fields AND group name search
 const filteredCatalog = computed(() => {
-  const cf = channelFilter.value
   const q = debouncedSearch.value.trim().toLowerCase()
-  const rawMap = accountsByGroupRaw.value
+  const rawMap = sectionMembers.value
   const dragKind = drag.dragKind.value
   const dragGrp = drag.dragGroupId.value
   const previewIds = drag.accPreviewIds.value
@@ -1058,8 +1216,8 @@ const filteredCatalog = computed(() => {
   const byGroup = new Map<string, AccountView[]>()
   let totalMatched = 0
 
-  for (const g of groups.value) {
-    if (cf !== 'all' && groupChannel(g) !== cf) continue
+  const matchedIds = showingTeams.value ? new Set<string>() : null
+  for (const g of sections.value) {
     const rawList = rawMap.get(g.id) || EMPTY_ACCOUNTS
 
     let list: AccountView[]
@@ -1087,7 +1245,8 @@ const filteredCatalog = computed(() => {
           (a) =>
             a.username.toLowerCase().includes(q) ||
             a.remark.toLowerCase().includes(q) ||
-            Boolean(a.role_nick && a.role_nick.toLowerCase().includes(q))
+            Boolean(a.role_nick && a.role_nick.toLowerCase().includes(q)) ||
+            (showingTeams.value && memberBadge(a).toLowerCase().includes(q))
         )
       }
       if (groupNameHit || list.length > 0) {
@@ -1096,17 +1255,27 @@ const filteredCatalog = computed(() => {
         totalMatched += list.length
       }
     }
+    if (matchedIds) for (const a of list) matchedIds.add(a.id)
   }
-  return { visibleGroups: visGroups, byGroup, totalMatched }
+  return { visibleGroups: visGroups, byGroup, totalMatched: matchedIds?.size ?? totalMatched }
 })
 
 function accountsInGroup(groupId: string): AccountView[] {
   return filteredCatalog.value.byGroup.get(groupId) || EMPTY_ACCOUNTS
 }
 
-const anyGroupExpanded = computed(() => groups.value.some((g) => !g.collapsed))
+const anyGroupExpanded = computed(() => sections.value.some((g) => !g.collapsed))
+const canCollapseAll = computed(() => sections.value.length > 1 && !searchQuery.value.trim())
 
 async function commitGroupOrder(orderedIDs: string[]) {
+  if (showingTeams.value) {
+    try {
+      await api.updateTeams({ action: 'reorder', ids: orderedIDs })
+    } catch (e) {
+      notify((e as Error).message, true)
+    }
+    return
+  }
   if (state.value) {
     const byId = new Map(catalogGroups.value.map((g) => [g.id, g]))
     const next: Group[] = []
@@ -1128,6 +1297,16 @@ async function commitGroupOrder(orderedIDs: string[]) {
 }
 
 async function commitAccountOrder(groupId: string, orderedIDs: string[]) {
+  if (showingTeams.value) {
+    const t = teamById.value.get(groupId)
+    if (!t) return
+    try {
+      await api.updateTeams({ action: 'save', id: t.id, name: t.name, account_ids: orderedIDs })
+    } catch (e) {
+      notify((e as Error).message, true)
+    }
+    return
+  }
   if (state.value) {
     const groupAccById = new Map(
       (accountsByGroupRaw.value.get(groupId) || EMPTY_ACCOUNTS).map((a) => [a.id, a])
@@ -1215,16 +1394,29 @@ async function onResetSessionOrder() {
 const drag = useDragReorder({
   containerRef: explorerRef,
   sessionContainerRef: sessionsRef,
-  getGroupIds: () => groups.value.map((g) => g.id),
-  getGroupAccountIds: (groupId: string) =>
-    (accountsByGroupRaw.value.get(groupId) || EMPTY_ACCOUNTS).map((a) => a.id),
+  getGroupIds: () => sections.value.map((g) => g.id),
+  getGroupAccountIds: sectionIds,
   getSessionIds: () => sessions.value.map((s) => s.id),
-  isDisabled: () => Boolean(searchQuery.value.trim()) || channelFilter.value !== 'all' || drawer.value !== 'none',
+  isDisabled: () => Boolean(searchQuery.value.trim()) || drawer.value !== 'none',
   isSessionDisabled: () => drawer.value !== 'none',
   onCommitGroups: commitGroupOrder,
   onCommitAccounts: commitAccountOrder,
   onCommitSessions: commitSessionOrder,
+  onDropSessionOutside: isMacOS ? undefined : async (id) => {
+    const s = sessions.value.find(s => s.id === id)
+    if (s) await windowAction(s.detached ? 'show' : 'detach', [s.account_id], undefined, true)
+  },
 })
+
+const draggedSession = computed(() => sessions.value.find(s => s.id === drag.dragSessionId.value))
+const sessionDropHint = computed(() => {
+  if (!drag.sessionOutside.value) return isMacOS ? '拖动排序' : '拖出列表以' + (draggedSession.value?.detached ? '显示窗口' : '弹出')
+  return draggedSession.value?.detached ? '松开显示窗口' : '松开弹出窗口'
+})
+function tabDragHint(s: SessionView) {
+  const reorder = sessions.value.length > 1 ? '拖拽调整顺序 · ' : ''
+  return reorder + (isMacOS ? '' : s.detached ? '拖出显示窗口 · ' : '拖出弹出窗口 · ')
+}
 
 const batchParsed = computed(() => parseBatchAccounts(batchForm.value.raw_text, batchChannelMeta.value.password_optional))
 
@@ -1260,6 +1452,12 @@ function accountCardSub(a: AccountView): string {
 }
 
 function accountCardDefaultHint(a: AccountView): string {
+  const running = sessionByAccount.value[a.id]
+  if (running) {
+    if (running.stage === 'error') return '登录失败'
+    if (running.stage === 'browser_login') return browserStageLabel(running.channel)
+    return running.stage === 'online' ? '在线' : '登录中'
+  }
   const ch = accountChannel(a)
   if (ch === '4399_classic') {
     return a.has_password ? '账密预填 · 直达进服' : '二维码 / 短信登录'
@@ -1326,15 +1524,16 @@ const visibleGroups = computed(() => filteredCatalog.value.visibleGroups)
 const totalMatchedAccounts = computed(() => filteredCatalog.value.totalMatched)
 
 // Flattened list of currently expanded & visible accounts for ArrowUp/ArrowDown/Enter keyboard navigation
-const flatVisibleAccounts = computed<AccountView[]>(() => {
-  const list: AccountView[] = []
+const flatVisibleAccounts = computed(() => {
+  // Navigation is per occurrence, selection and bulk actions are per account.
+  const list: { id: string; sectionId: string }[] = []
   const searching = Boolean(debouncedSearch.value.trim())
   const byGrp = filteredCatalog.value.byGroup
   for (const g of visibleGroups.value) {
     if (!g.collapsed || searching) {
       const accs = byGrp.get(g.id)
       if (accs && accs.length > 0) {
-        for (const a of accs) list.push(a)
+        for (const a of accs) list.push({ id: a.id, sectionId: g.id })
       }
     }
   }
@@ -1382,15 +1581,15 @@ const launchpadVirtual = computed(() => {
         const rowH = 34
         for (let i = 0; i < list.length; i++) {
           const a = list[i]
-          accTopMap.set(a.id, { top: y, height: rowH })
-          rows.push({ kind: 'compact-row', key: `lc:${a.id}`, group: g, account: a, top: y, height: rowH })
+          accTopMap.set(g.id + ':' + a.id, { top: y, height: rowH })
+          rows.push({ kind: 'compact-row', key: `lc:${g.id}:${a.id}`, group: g, account: a, top: y, height: rowH })
           y += rowH
         }
       } else {
         const rowH = 96
         for (let i = 0; i < list.length; i += cols) {
           const slice = list.slice(i, i + cols)
-          for (const a of slice) accTopMap.set(a.id, { top: y, height: rowH })
+          for (const a of slice) accTopMap.set(g.id + ':' + a.id, { top: y, height: rowH })
           rows.push({ kind: 'card-row', key: `lr:${g.id}:${slice[0].id}`, group: g, items: slice, top: y, height: rowH })
           y += rowH
         }
@@ -1451,8 +1650,8 @@ const sidebarVirtual = computed(() => {
     y += SIDEBAR_ROW_H
     if (!g.collapsed || searching) {
       for (const a of list) {
-        accTopMap.set(a.id, { top: y, height: SIDEBAR_ROW_H })
-        rows.push({ kind: 'account', key: `sa:${a.id}`, group: g, account: a, top: y, height: SIDEBAR_ROW_H })
+        accTopMap.set(g.id + ':' + a.id, { top: y, height: SIDEBAR_ROW_H })
+        rows.push({ kind: 'account', key: `sa:${g.id}:${a.id}`, group: g, account: a, top: y, height: SIDEBAR_ROW_H })
         y += SIDEBAR_ROW_H
       }
     }
@@ -1474,7 +1673,21 @@ const sidebarVisibleSlice = computed(() => {
   }
 })
 
-watch([debouncedSearch, channelFilter, launchpadViewMode], () => {
+const scrollByView = { all: 0, teams: 0 }
+watch(showingTeams, async (toTeams, wasTeams) => {
+  scrollByView[wasTeams ? 'teams' : 'all'] = searchQuery.value ? 0 : (explorerRef.value?.scrollTop || 0)
+  closeContextMenu()
+  clearMultiSelect()
+  selectedAccountId.value = ''
+  selectedSectionId.value = ''
+  selectionAnchorId.value = ''
+  anchorSectionId.value = ''
+  searchQuery.value = ''
+  await nextTick()
+  if (explorerRef.value) explorerRef.value.scrollTop = scrollByView[toTeams ? 'teams' : 'all']
+})
+
+watch([debouncedSearch, launchpadViewMode], () => {
   explorerScrollTop.value = 0
   if (explorerRef.value) explorerRef.value.scrollTop = 0
 })
@@ -1482,7 +1695,7 @@ watch([debouncedSearch, channelFilter, launchpadViewMode], () => {
 async function jumpToGroup(g: Group) {
   if (g.collapsed && !debouncedSearch.value.trim()) {
     try {
-      await api.updateGroup(g.id, { collapsed: false })
+      await onToggleGroupCollapse(g)
     } catch {
       // continue scrolling even if toggle fails
     }
@@ -1494,8 +1707,6 @@ async function jumpToGroup(g: Group) {
   }
 }
 
-const secActiveOpen = computed(() => prefs.value?.sec_active_open ?? true)
-const secExplorerOpen = computed(() => prefs.value?.sec_explorer_open ?? true)
 const bothPanesOpen = computed(() => secActiveOpen.value && secExplorerOpen.value)
 
 async function toggleSection(key: 'sec_active_open' | 'sec_explorer_open') {
@@ -1579,6 +1790,10 @@ function releaseSidebarFocus() {
   }
 }
 
+function isSelectedRow(id: string, sectionId: string) {
+  return selectedAccountId.value === id && (!showingTeams.value || selectedSectionId.value === sectionId)
+}
+
 function isAccountChecked(accId: string): boolean {
   return selectedAccountIdSet.value.has(accId)
 }
@@ -1597,7 +1812,7 @@ function toggleMultiSelectMode() {
   }
 }
 
-function toggleAccountChecked(accId: string) {
+function toggleAccountChecked(accId: string, sectionId: string) {
   if (drag.shouldSuppressClick()) return
   const exists = selectedAccountIdSet.value.has(accId)
   if (exists) {
@@ -1609,7 +1824,9 @@ function toggleAccountChecked(accId: string) {
     }
   }
   selectedAccountId.value = accId
+  selectedSectionId.value = sectionId
   selectionAnchorId.value = accId
+  anchorSectionId.value = sectionId
 }
 
 function onAccountPointerDown(ev: PointerEvent, groupId: string, accId: string, label: string) {
@@ -1617,19 +1834,20 @@ function onAccountPointerDown(ev: PointerEvent, groupId: string, accId: string, 
   drag.onAccountPointerDown(ev, groupId, accId, label)
 }
 
-function onAccountClick(ev: MouseEvent, acc: AccountView) {
+function onAccountClick(ev: MouseEvent, acc: AccountView, sectionId: string) {
   if (drag.shouldSuppressClick()) return
   const accId = acc.id
-  const orderedIds = flatVisibleAccounts.value.map((a) => a.id)
+  const rows = flatVisibleAccounts.value
+  selectedSectionId.value = sectionId
 
   if (ev.shiftKey) {
     const anchor = selectionAnchorId.value || selectedAccountId.value || accId
-    const aIdx = orderedIds.indexOf(anchor)
-    const bIdx = orderedIds.indexOf(accId)
+    const aIdx = rows.findIndex(a => a.id === anchor && a.sectionId === anchorSectionId.value)
+    const bIdx = rows.findIndex(a => a.id === accId && a.sectionId === sectionId)
     if (aIdx >= 0 && bIdx >= 0) {
       const lo = Math.min(aIdx, bIdx)
       const hi = Math.max(aIdx, bIdx)
-      const range = orderedIds.slice(lo, hi + 1)
+      const range = rows.slice(lo, hi + 1).map(a => a.id)
       const base = ev.ctrlKey || ev.metaKey || multiSelectMode.value ? selectedAccountIds.value : []
       const merged = [...base]
       const seen = new Set(merged)
@@ -1646,13 +1864,14 @@ function onAccountClick(ev: MouseEvent, acc: AccountView) {
     }
   }
 
+  anchorSectionId.value = sectionId
   if (ev.ctrlKey || ev.metaKey) {
     let base = [...selectedAccountIds.value]
     if (
       base.length === 0 &&
       selectedAccountId.value &&
       selectedAccountId.value !== accId &&
-      orderedIds.includes(selectedAccountId.value)
+      rows.some(a => a.id === selectedAccountId.value)
     ) {
       base = [selectedAccountId.value]
     }
@@ -1672,7 +1891,7 @@ function onAccountClick(ev: MouseEvent, acc: AccountView) {
   }
 
   if (multiSelectMode.value) {
-    toggleAccountChecked(accId)
+    toggleAccountChecked(accId, sectionId)
     return
   }
 
@@ -1681,10 +1900,12 @@ function onAccountClick(ev: MouseEvent, acc: AccountView) {
   }
   selectedAccountId.value = accId
   selectionAnchorId.value = accId
+  const online = sessionByAccount.value[accId]
+  if (isLaunchpad.value && online && online.stage !== 'error' && ev.detail === 1) void onActivateSession(online.id)
 }
 
 function onAccountDblClick(acc: AccountView) {
-  if (multiSelectMode.value) return
+  if (multiSelectMode.value || (isLaunchpad.value && sessionByAccount.value[acc.id] && sessionByAccount.value[acc.id].stage !== 'error')) return
   onLaunchAccount(acc.id, true)
 }
 
@@ -1695,7 +1916,7 @@ function onAccountMiddleDown(ev: MouseEvent) {
   }
 }
 
-function onAccountAuxClick(ev: MouseEvent, acc: AccountView) {
+function onAccountAuxClick(ev: MouseEvent, acc: AccountView, sectionId: string) {
   if (ev.button !== 1) return
   ev.preventDefault()
   ev.stopPropagation()
@@ -1704,17 +1925,19 @@ function onAccountAuxClick(ev: MouseEvent, acc: AccountView) {
     notify(`「${accountLabel(acc.remark, acc.username)}」已在运行中`)
     return
   }
-  void onLaunchAccount(acc.id, false)
+  void onLaunchAccount(acc.id, false, sectionId)
 }
 
 function selectGroupAccounts(groupId: string) {
   closeContextMenu()
-  const list = filteredCatalog.value.byGroup.get(groupId) || accountsByGroupRaw.value.get(groupId) || EMPTY_ACCOUNTS
+  const list = filteredCatalog.value.byGroup.get(groupId) || sectionMembers.value.get(groupId) || EMPTY_ACCOUNTS
   if (list.length === 0) return
   selectedAccountIds.value = list.map((a) => a.id)
   multiSelectMode.value = true
   selectedAccountId.value = list[0].id
+  selectedSectionId.value = groupId
   selectionAnchorId.value = list[0].id
+  anchorSectionId.value = groupId
   notify(`已选中本组 ${list.length} 个账号`)
 }
 
@@ -1731,7 +1954,7 @@ function onEnterMultiSelectFromCtx() {
 
 function sortAccountIdsByVisibleOrder(ids: string[]): string[] {
   const rank = new Map<string, number>()
-  flatVisibleAccounts.value.forEach((a, i) => rank.set(a.id, i))
+  flatVisibleAccounts.value.forEach((a, i) => { if (!rank.has(a.id)) rank.set(a.id, i) })
   return [...new Set(ids)].sort((a, b) => {
     const ra = rank.get(a)
     const rb = rank.get(b)
@@ -1742,10 +1965,10 @@ function sortAccountIdsByVisibleOrder(ids: string[]): string[] {
   })
 }
 
-async function executeBatchLaunch(accountIds: string[], focusFirst = true) {
+async function executeBatchLaunch(accountIds: string[], focusFirst = true, teamId?: string) {
   launchBatchConfirm.value = null
   closeContextMenu()
-  const ordered = sortAccountIdsByVisibleOrder(accountIds)
+  const ordered = [...new Set(accountIds)]
   if (ordered.length === 0 || batchLaunching.value) return
   batchLaunching.value = true
   if (focusFirst) {
@@ -1755,14 +1978,17 @@ async function executeBatchLaunch(accountIds: string[], focusFirst = true) {
     if (ordered.length >= 2) {
       saveLastSquadIds(ordered)
     }
-    const res = await api.launchAccountsBatch(ordered, focusFirst)
+    const res = await api.launchAccountsBatch(ordered, focusFirst, teamId)
     clearMultiSelect()
     const guardedCount = res.skipped_guarded || 0
-    if (res.started > 0) {
-      const skipPart = res.skipped > 0 ? `，跳过 ${res.skipped} 个已在线` : ''
+    if (res.started > 0 || (res.transferred || 0) > 0) {
+      const unchangedOnline = Math.max(0, res.skipped - (res.transferred || 0))
+      const skipPart = unchangedOnline > 0 ? `，${unchangedOnline} 个账号已在线` : ''
       const guardPart = guardedCount > 0 ? `，跳过 ${guardedCount} 个防顶号账号` : ''
       const failPart = res.failed > 0 ? `，${res.failed} 个启动失败` : ''
-      notify(`${focusFirst ? '已批量启动' : '已在后台静默启动'} ${res.started} 个账号${skipPart}${guardPart}${failPart}`, res.failed > 0)
+      const transferPart = res.transferred ? `已接管 ${res.transferred} 个在线账号` : ''
+      const started = res.started ? `${focusFirst ? '已批量启动' : '已在后台静默启动'} ${res.started} 个账号` : ''
+      notify([started, transferPart].filter(Boolean).join('，') + skipPart + guardPart + failPart, res.failed > 0)
     } else if (guardedCount > 0 && res.skipped > 0) {
       notify(`所选账号中 ${res.skipped} 个已在线、${guardedCount} 个已开启防顶号（请单独登录检测）`)
     } else if (guardedCount > 0) {
@@ -1777,8 +2003,8 @@ async function executeBatchLaunch(accountIds: string[], focusFirst = true) {
   }
 }
 
-function onLaunchBatch(accountIds: string[], focusFirst = true) {
-  const ordered = sortAccountIdsByVisibleOrder(accountIds)
+function onLaunchBatch(accountIds: string[], focusFirst = true, keepOrder = false, teamId?: string) {
+  const ordered = keepOrder ? [...new Set(accountIds)] : sortAccountIdsByVisibleOrder(accountIds)
   if (ordered.length === 0) return
   const runningMap = sessionByAccount.value
   const accMap = new Map(accounts.value.map((a) => [a.id, a]))
@@ -1790,15 +2016,26 @@ function onLaunchBatch(accountIds: string[], focusFirst = true) {
   }).length
   if (pendingCount > SAFE_LAUNCH_GROUP_LIMIT) {
     closeContextMenu()
-    launchBatchConfirm.value = { accountIds: ordered, pendingCount, focusFirst }
+    launchBatchConfirm.value = { accountIds: ordered, pendingCount, focusFirst, teamId }
     return
   }
-  void executeBatchLaunch(ordered, focusFirst)
+  void executeBatchLaunch(ordered, focusFirst, teamId)
+}
+
+function executeLimitedBatchLaunch(confirm: NonNullable<typeof launchBatchConfirm.value>) {
+  const running = sessionByAccount.value
+  const selectedOnline = confirm.teamId ? confirm.accountIds.filter(id => running[id] && running[id].stage !== 'error') : []
+  const firstPending = confirm.accountIds.filter(id => {
+    const account = accountById.value.get(id)
+    return (!running[id] || running[id].stage === 'error') && (!account || !isAccountOnlineGuarded(account))
+  }).slice(0, SAFE_LAUNCH_GROUP_LIMIT)
+  void executeBatchLaunch([...selectedOnline, ...firstPending], confirm.focusFirst, confirm.teamId)
 }
 
 function onLaunchSelectedBatch(focusFirst = true) {
   if (selectedAccountIds.value.length === 0) return
-  onLaunchBatch(selectedAccountIds.value, focusFirst)
+  const sectionId = ctxMenu.value.visible ? ctxMenu.value.sectionId : selectedSectionId.value
+  onLaunchBatch(selectedAccountIds.value, focusFirst, false, selectedTeamId(selectedAccountIds.value, sectionId))
 }
 
 function onRelaunchLastSquad() {
@@ -2032,12 +2269,12 @@ watch(
   }
 )
 
-async function doLaunchAccountDirect(accId: string, focus = true, okToast = '') {
+async function doLaunchAccountDirect(accId: string, focus: boolean, teamId?: string, okToast = '') {
   if (focus) {
     releaseSidebarFocus()
   }
   try {
-    await api.launchAccount(accId, focus)
+    await api.launchAccount(accId, focus, teamId)
     if (okToast) {
       notify(okToast)
     } else if (!focus) {
@@ -2053,10 +2290,11 @@ function onConfirmOnlineGuardLaunch() {
   const p = onlineGuardPrompt.value
   onlineGuardPrompt.value = null
   if (!p) return
-  void doLaunchAccountDirect(p.account.id, p.focus)
+  void doLaunchAccountDirect(p.account.id, p.focus, p.teamId)
 }
 
-async function onLaunchAccount(accId: string, focus = true) {
+async function onLaunchAccount(accId: string, focus = true, sectionId = selectedSectionId.value) {
+  const teamId = selectedTeamId([accId], sectionId)
   if (drag.shouldSuppressClick()) return
   closeContextMenu()
   selectedAccountId.value = accId
@@ -2064,7 +2302,7 @@ async function onLaunchAccount(accId: string, focus = true) {
   // Already running locally -> switch focus immediately with zero remote checks.
   const runningSess = sessionByAccount.value[accId]
   if (runningSess && runningSess.stage !== 'error') {
-    await doLaunchAccountDirect(accId, focus)
+    if (focus) await onActivateSession(runningSess.id)
     return
   }
 
@@ -2077,7 +2315,7 @@ async function onLaunchAccount(accId: string, focus = true) {
         if (explicitMarked) {
           notify('该账号尚未采集角色昵称，本次登录成功后将自动关联并启用防顶号')
         }
-        await doLaunchAccountDirect(accId, focus)
+        await doLaunchAccountDirect(accId, focus, teamId)
         return
       }
       if (roleStatusCheckingIds.value[accId]) return
@@ -2101,15 +2339,16 @@ async function onLaunchAccount(accId: string, focus = true) {
           const msg = focus
             ? `防顶号通过：角色当前离线${cacheTag}，正在安全登录`
             : `防顶号通过：角色当前离线${cacheTag}，已在后台静默登录`
-          await doLaunchAccountDirect(accId, focus, msg)
+          await doLaunchAccountDirect(accId, focus, teamId, msg)
           return
         }
         if (res.status === 'local_running') {
-          await doLaunchAccountDirect(accId, focus)
+          await doLaunchAccountDirect(accId, focus, teamId)
           return
         }
         if (res.status === 'online') {
           onlineGuardPrompt.value = {
+            teamId,
             account: acc,
             serverLabel: grp ? groupFullLabel(grp) : '经典服',
             result: res,
@@ -2120,6 +2359,7 @@ async function onLaunchAccount(accId: string, focus = true) {
         }
         if (explicitMarked) {
           onlineGuardPrompt.value = {
+            teamId,
             account: acc,
             serverLabel: grp ? groupFullLabel(grp) : '经典服',
             result: res,
@@ -2129,12 +2369,13 @@ async function onLaunchAccount(accId: string, focus = true) {
           return
         }
         notify(`在线检测未完成（${res.message || '网络异常'}），已直接启动登录`, true)
-        await doLaunchAccountDirect(accId, focus)
+        await doLaunchAccountDirect(accId, focus, teamId)
         return
       } catch (e) {
         const msg = (e as Error).message || '在线状态查询失败'
         if (explicitMarked) {
           onlineGuardPrompt.value = {
+            teamId,
             account: acc,
             serverLabel: grp ? groupFullLabel(grp) : '经典服',
             result: { status: 'error', online: false, message: msg },
@@ -2144,7 +2385,7 @@ async function onLaunchAccount(accId: string, focus = true) {
           return
         }
         notify(`在线检测失败（${msg}），已直接启动登录`, true)
-        await doLaunchAccountDirect(accId, focus)
+        await doLaunchAccountDirect(accId, focus, teamId)
         return
       } finally {
         setRoleStatusChecking(accId, false)
@@ -2152,7 +2393,7 @@ async function onLaunchAccount(accId: string, focus = true) {
     }
   }
 
-  await doLaunchAccountDirect(accId, focus)
+  await doLaunchAccountDirect(accId, focus, teamId)
 }
 
 async function executeLaunchGroup(groupId: string, limit?: number) {
@@ -2173,6 +2414,13 @@ async function executeLaunchGroup(groupId: string, limit?: number) {
 }
 
 async function onLaunchGroup(groupId: string) {
+  if (showingTeams.value) {
+    const members = sectionIds(groupId)
+    const pending = isMacOS ? members.filter(id => !sessionByAccount.value[id] || sessionByAccount.value[id].stage === 'error') : members
+    if (pending.length) onLaunchBatch(pending, true, true, isMacOS ? undefined : groupId)
+    else notify('本组没有待登录的账号')
+    return
+  }
   const g = groupById.value.get(groupId)
   const allAccs = accountsByGroupRaw.value.get(groupId) || EMPTY_ACCOUNTS
   const runningMap = sessionByAccount.value
@@ -2191,7 +2439,7 @@ async function onActivateSession(sid: string) {
   releaseSidebarFocus()
   try {
     await api.activateSession(sid)
-    scheduleSessionSyncVerify(() => activeSessionId.value !== sid)
+    scheduleSessionSyncVerify(() => activeSessionId.value !== sid && !sessions.value.some(s => s.id === sid && s.detached))
   } catch (e) {
     if (isSessionNotFoundError(e)) {
       void stateStream.syncNow({ forceReconnect: true })
@@ -2414,6 +2662,7 @@ async function onStopLiveCanvas() {
 }
 
 function openSessionContextMenu(ev: MouseEvent, s: SessionView) {
+  closeContextMenu()
   ctxMenu.value.visible = false
   footerCtxMenu.value.visible = false
   const menuW = 160
@@ -2421,7 +2670,7 @@ function openSessionContextMenu(ev: MouseEvent, s: SessionView) {
   const menuH =
     (state.value?.session_order_customized ? 160 : 128) +
     (s.has_secondary_password ? 30 : 0) +
-    (hasLiveAction ? 30 : 0)
+    (hasLiveAction ? 30 : 0) + 80
   const x = Math.max(4, Math.min(window.innerWidth - menuW - 4, ev.clientX))
   const y = Math.max(4, Math.min(window.innerHeight - menuH - 4, ev.clientY))
   sessCtxMenu.value = {
@@ -2433,18 +2682,20 @@ function openSessionContextMenu(ev: MouseEvent, s: SessionView) {
 }
 
 async function onToggleGroupCollapse(g: Group) {
-  if (drag.shouldSuppressClick()) return
+  if (drag.shouldSuppressClick() || debouncedSearch.value.trim()) return
   try {
-    await api.updateGroup(g.id, { collapsed: !g.collapsed })
-  } catch {
-    // ignore
+    if (showingTeams.value) await api.updateTeams({ action: 'collapse', id: g.id, collapsed: !g.collapsed })
+    else await api.updateGroup(g.id, { collapsed: !g.collapsed })
+  } catch (e) {
+    notify((e as Error).message, true)
   }
 }
 
 async function onCollapseAllGroups() {
   const anyOpen = anyGroupExpanded.value
   try {
-    await api.collapseAllGroups(anyOpen)
+    if (showingTeams.value) await api.updateTeams({ action: 'collapse_all', collapsed: anyOpen })
+    else await api.collapseAllGroups(anyOpen)
   } catch (e) {
     notify((e as Error).message, true)
   }
@@ -2469,6 +2720,7 @@ function scrollAccountIntoView(accId: string) {
 }
 
 function onExplorerKeydown(ev: KeyboardEvent) {
+  if (ev.target instanceof Element && ev.target.closest('button, input, select')) return
   const list = flatVisibleAccounts.value
   if (list.length === 0) return
 
@@ -2477,7 +2729,7 @@ function onExplorerKeydown(ev: KeyboardEvent) {
 
   if (isNextKey || isPrevKey) {
     ev.preventDefault()
-    const idx = list.findIndex((a) => a.id === selectedAccountId.value)
+    const idx = list.findIndex((a) => a.id === selectedAccountId.value && a.sectionId === selectedSectionId.value)
     let nextIdx = 0
     if (isNextKey) {
       nextIdx = idx < 0 ? 0 : Math.min(list.length - 1, idx + 1)
@@ -2485,7 +2737,8 @@ function onExplorerKeydown(ev: KeyboardEvent) {
       nextIdx = idx <= 0 ? 0 : idx - 1
     }
     selectedAccountId.value = list[nextIdx].id
-    scrollAccountIntoView(selectedAccountId.value)
+    selectedSectionId.value = list[nextIdx].sectionId
+    scrollAccountIntoView(selectedSectionId.value + ':' + selectedAccountId.value)
   } else if (ev.key === 'Enter') {
     ev.preventDefault()
     if (selectedAccountIds.value.length >= 2) {
@@ -2530,17 +2783,20 @@ async function onToggleWorkbenchModule(mod: WorkbenchModuleDef) {
   }
 }
 
-function openAccountContextMenu(ev: MouseEvent, acc: AccountView) {
+function openAccountContextMenu(ev: MouseEvent, acc: AccountView, sectionId: string) {
+  closeContextMenu()
   sessCtxMenu.value.visible = false
   footerCtxMenu.value.visible = false
   const inMulti = selectedAccountIdSet.value.has(acc.id) && selectedAccountIds.value.length >= 2
   if (!inMulti) {
     selectedAccountId.value = acc.id
+    selectedSectionId.value = sectionId
     selectionAnchorId.value = acc.id
+    anchorSectionId.value = sectionId
   }
-  const menuW = inMulti ? 186 : 180
+  const menuW = Math.min(window.innerWidth - 8, inMulti ? 186 : 180)
   const roleExtraH = !inMulti && isAccountOnlineCheckSupported(acc) ? 74 : 0
-  const menuH = inMulti ? 168 : 162 + (acc.has_secondary_password ? 30 : 0) + roleExtraH
+  const menuH = inMulti ? 262 : 304 + (acc.has_secondary_password ? 30 : 0) + roleExtraH
   const x = Math.max(4, Math.min(window.innerWidth - menuW - 4, ev.clientX))
   const y = Math.max(4, Math.min(window.innerHeight - menuH - 4, ev.clientY))
   ctxMenu.value = {
@@ -2548,6 +2804,7 @@ function openAccountContextMenu(ev: MouseEvent, acc: AccountView) {
     x,
     y,
     account: acc,
+    sectionId,
     isMulti: inMulti,
     confirmDelete: false,
   }
@@ -2645,7 +2902,7 @@ function onEditAccountGroupChange() {
 
 async function openCreateGroup(defaultChannel = '') {
   await ensureExpandedForDrawer()
-  const ch = normalizeChannel(defaultChannel || (channelFilter.value !== 'all' ? channelFilter.value : '7road_classic'))
+  const ch = normalizeChannel(defaultChannel || '7road_classic')
   const meta = channelMeta(ch)
   groupForm.value = {
     id: '',
@@ -2678,7 +2935,7 @@ async function openCreateAccount(defaultGroupId = '', defaultServerKey = '', def
   quickParseHint.value = ''
   quickParseErr.value = false
 
-  let ch = normalizeChannel(defaultChannel || (channelFilter.value !== 'all' ? channelFilter.value : '7road_classic'))
+  let ch = normalizeChannel(defaultChannel || '7road_classic')
   let targetGroupId = defaultGroupId
   if (targetGroupId) {
     const grp = groups.value.find((g) => g.id === targetGroupId)
@@ -2717,7 +2974,7 @@ async function openBatchImport(
 ) {
   closeContextMenu()
   await ensureExpandedForDrawer()
-  let ch = normalizeChannel(defaultChannel || (channelFilter.value !== 'all' ? channelFilter.value : '7road_classic'))
+  let ch = normalizeChannel(defaultChannel || '7road_classic')
   let targetGroupId = defaultGroupId
   if (targetGroupId) {
     const grp = groupById.value.get(targetGroupId)
@@ -3042,7 +3299,7 @@ function stageDotClass(s: SessionView): string {
     <div data-ddt-layer="wallpaper" class="ddt-wallpaper-layer" />
     <div data-ddt-layer="wallpaper-scrim" class="ddt-wallpaper-scrim" />
 
-    <!-- ==================== FULL-WINDOW GRID LAUNCHPAD (0 RUNNING SESSIONS) ==================== -->
+    <!-- ==================== FULL-WINDOW GRID LAUNCHPAD ==================== -->
     <template v-if="isLaunchpad">
       <!-- Top Workbench Toolbar -->
       <div
@@ -3055,7 +3312,7 @@ function stageDotClass(s: SessionView): string {
             <Icon name="grid" :size="15" class="text-[var(--ddt-accent)]" />
             <span class="text-[13px] font-semibold tracking-tight text-[var(--ddt-text-primary)]">{{ edition.appName }}</span>
             <span class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] bg-[var(--ddt-bg-subtle)] border border-[var(--ddt-border)] text-[var(--ddt-text-secondary)] font-mono text-[11px]">
-              {{ accounts.length }} 账号
+              {{ sessions.length ? sessions.length + ' / ' : '' }}{{ accounts.length }} 账号
             </span>
           </div>
 
@@ -3085,42 +3342,22 @@ function stageDotClass(s: SessionView): string {
 
           <span
             v-if="debouncedSearch.trim()"
-            class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] bg-[var(--ddt-accent-soft)] text-[var(--ddt-text-on-active)] font-mono text-[11px] shrink-0"
+            class="hidden xl:block px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] bg-[var(--ddt-accent-soft)] text-[var(--ddt-text-on-active)] font-mono text-[11px] shrink-0"
           >
             命中 {{ totalMatchedAccounts }}
           </span>
 
           <div
-            v-if="channels.length > 1"
             class="flex items-center bg-[var(--ddt-bg-subtle)] border border-[var(--ddt-border)] p-0.5 rounded-[var(--ddt-radius-sm)] shrink-0"
-            title="按游戏渠道筛选分组"
           >
-            <button
-              type="button"
-              class="h-[24px] px-2 rounded-[var(--ddt-radius-sm)] text-[11px] cursor-pointer transition"
-              :class="
-                channelFilter === 'all'
-                  ? 'bg-[var(--ddt-bg-card)] text-[var(--ddt-text-primary)] font-medium shadow-xs'
-                  : 'text-[var(--ddt-text-secondary)] hover:text-[var(--ddt-text-primary)]'
-              "
-              @click="channelFilter = 'all'"
-            >
-              全部
-            </button>
-            <button
-              v-for="ch in channels"
-              :key="ch.id"
-              type="button"
-              class="h-[24px] px-2 rounded-[var(--ddt-radius-sm)] text-[11px] cursor-pointer transition"
-              :class="
-                channelFilter === ch.id
-                  ? channelFilterActiveClass(ch.id)
-                  : 'text-[var(--ddt-text-secondary)] hover:text-[var(--ddt-text-primary)]'
-              "
-              @click="channelFilter = ch.id"
-            >
-              {{ ch.short_name }}
-            </button>
+            <button v-for="view in catalogViews" :key="view.id" type="button"
+              class="h-[24px] px-3 rounded-[var(--ddt-radius-sm)] text-[11px] cursor-pointer transition"
+              :aria-pressed="showingTeams === (view.id === 'teams')"
+              :class="showingTeams === (view.id === 'teams')
+                ? 'bg-[var(--ddt-bg-card)] text-[var(--ddt-text-primary)] font-medium shadow-xs'
+                : 'text-[var(--ddt-text-secondary)] hover:text-[var(--ddt-text-primary)]'"
+              @click="setCatalogView(view.id)"
+            >{{ view.label }}</button>
           </div>
         </div>
 
@@ -3130,13 +3367,14 @@ function stageDotClass(s: SessionView): string {
             type="button"
             data-ddt-guard="keep"
             class="h-[28px] px-3 bg-[var(--ddt-accent)] hover:bg-[var(--ddt-accent-hover)] text-[var(--ddt-text-on-accent)] font-medium rounded-[var(--ddt-radius-sm)] flex items-center gap-1.5 cursor-pointer transition"
-            @click="openCreateAccount()"
+            @click="showingTeams ? editTeam() : openCreateAccount()"
           >
             <Icon name="plus" :size="13" />
-            <span>添加账号</span>
+            <span>{{ showingTeams ? '新建分组' : '添加账号' }}</span>
           </button>
 
           <button
+            v-if="!showingTeams"
             type="button"
             class="h-[28px] px-2.5 bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] border border-[var(--ddt-border-strong)] text-[var(--ddt-text-primary)] rounded-[var(--ddt-radius-sm)] flex items-center gap-1 cursor-pointer transition"
             title="导入账号（支持文本批量粘贴、糖果浏览器配置、同渠道复用）"
@@ -3147,13 +3385,14 @@ function stageDotClass(s: SessionView): string {
           </button>
 
           <button
+            v-if="!showingTeams"
             type="button"
             class="h-[28px] px-2.5 bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] border border-[var(--ddt-border-strong)] text-[var(--ddt-text-primary)] rounded-[var(--ddt-radius-sm)] flex items-center gap-1 cursor-pointer transition"
-            title="新建自定义分组"
+            title="新建区服分组"
             @click="openCreateGroup()"
           >
             <Icon name="folder-plus" :size="13" class="text-[var(--ddt-text-secondary)]" />
-            <span>新建分组</span>
+            <span>新建区服组</span>
           </button>
 
           <div class="h-4 border-l border-[var(--ddt-border-strong)] mx-1" />
@@ -3350,7 +3589,7 @@ function stageDotClass(s: SessionView): string {
 
       <!-- Secondary Navigation & Density Bar (Quick Group Jump + Collapse All + Cards/Compact Toggle) -->
       <div
-        v-if="groups.length > 0"
+        v-if="sections.length > 0 || sessions.length > 0"
         class="relative z-10 px-4 py-1.5 bg-[var(--ddt-bg-panel)] border-b border-[var(--ddt-border)] flex items-center justify-between gap-2 shrink-0"
       >
         <div
@@ -3367,7 +3606,7 @@ function stageDotClass(s: SessionView): string {
                 ? 'border-[var(--ddt-accent-border)] bg-[var(--ddt-bg-card)] text-[var(--ddt-text-primary)] hover:border-[var(--ddt-accent)]'
                 : 'border-[var(--ddt-border)] bg-[var(--ddt-bg-subtle)] text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card)] hover:text-[var(--ddt-text-primary)]'
             "
-            :title="`快速定位并展开「${g.name}」(${groupBadgeText(g)})`"
+            :title="`快速定位并展开「${g.name}」`"
             @click="jumpToGroup(g)"
           >
             <span class="max-w-[120px] truncate">{{ g.name }}</span>
@@ -3380,7 +3619,15 @@ function stageDotClass(s: SessionView): string {
 
         <div class="flex items-center gap-1.5 shrink-0">
           <button
-            v-if="lastSquadAccounts.length >= 2"
+            v-if="!isMacOS && runningCount" type="button"
+            class="h-[24px] px-2 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-accent-border)] bg-[var(--ddt-accent-soft)] hover:bg-[var(--ddt-bg-card-hover)] text-[var(--ddt-text-on-active)] text-[11px] flex items-center gap-1 cursor-pointer"
+            title="管理全部在线窗口，不受搜索和分组筛选影响"
+            @click.stop="openAllWindows($event)"
+          >
+            <Icon name="monitor" :size="12" /> 全部窗口 ({{ runningCount }})
+          </button>
+          <button
+            v-if="canRelaunchLastSquad"
             type="button"
             class="h-[24px] px-2 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-accent-border)] bg-[var(--ddt-accent-soft)] hover:bg-[var(--ddt-accent)] text-[var(--ddt-text-on-active)] hover:text-[var(--ddt-text-on-accent)] text-[11px] font-medium flex items-center gap-1 cursor-pointer transition"
             :title="`一键重开上次多开的 ${lastSquadAccounts.length} 个账号：${lastSquadSummaryTitle}`"
@@ -3409,6 +3656,7 @@ function stageDotClass(s: SessionView): string {
           <button
             type="button"
             class="h-[24px] px-2 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] text-[11px] text-[var(--ddt-text-secondary)] hover:text-[var(--ddt-text-primary)] flex items-center gap-1 cursor-pointer transition"
+            v-if="canCollapseAll"
             :title="anyGroupExpanded ? '一键折叠全部分组' : '一键展开全部分组'"
             @click="onCollapseAllGroups"
           >
@@ -3461,9 +3709,14 @@ function stageDotClass(s: SessionView): string {
         @scroll="onExplorerScroll"
       >
         <div class="max-w-[1440px] mx-auto">
-          <!-- Case A: User deleted ALL groups -->
+          <div v-if="state && showingTeams && !teams.length" class="mt-12 mx-auto max-w-[420px] text-center space-y-3">
+            <Icon name="layers" :size="28" class="mx-auto text-[var(--ddt-accent)]" />
+            <div class="text-sm font-medium">暂无分组</div>
+            <div class="text-xs text-[var(--ddt-text-secondary)]">从已有账号中选择成员，支持跨区服组队，同一账号可加入多个分组。</div>
+            <button type="button" class="px-3 py-1.5 bg-[var(--ddt-accent)] text-[var(--ddt-text-on-accent)] rounded-[var(--ddt-radius-sm)] cursor-pointer" @click="editTeam()">新建分组</button>
+          </div>
           <div
-            v-if="state && groups.length === 0"
+            v-else-if="state && !showingTeams && groups.length === 0"
             data-ddt-part="account-card"
             class="mt-8 mx-auto max-w-[500px] p-6 bg-[var(--ddt-bg-card)] border border-[var(--ddt-border)] rounded-[var(--ddt-radius-md)] text-center space-y-3"
           >
@@ -3498,36 +3751,9 @@ function stageDotClass(s: SessionView): string {
             </div>
           </div>
 
-          <!-- Case B: Search or Channel Filter returned 0 matches -->
-          <div
-            v-else-if="visibleGroups.length === 0"
-            data-ddt-part="account-card"
-            class="mt-8 mx-auto max-w-[440px] p-5 bg-[var(--ddt-bg-card)] border border-[var(--ddt-border)] rounded-[var(--ddt-radius-md)] text-center space-y-2.5"
-          >
-            <div class="text-[var(--ddt-text-secondary)]">
-              {{
-                searchQuery.trim()
-                  ? `未找到匹配「${searchQuery.trim()}」的分组或账号`
-                  : `尚未创建「${channelMeta(channelFilter).name}」账号分组`
-              }}
-            </div>
-            <div class="flex items-center justify-center gap-2">
-              <button
-                v-if="!searchQuery.trim() && channelFilter !== 'all'"
-                type="button"
-                class="px-3 py-1 bg-[var(--ddt-accent)] hover:bg-[var(--ddt-accent-hover)] text-[var(--ddt-text-on-accent)] rounded-[var(--ddt-radius-sm)] text-[12px] cursor-pointer"
-                @click="openCreateAccount('', '', channelFilter)"
-              >
-                添加{{ channelMeta(channelFilter).short_name }}账号
-              </button>
-              <button
-                type="button"
-                class="px-2.5 py-1 text-[var(--ddt-accent)] hover:underline cursor-pointer"
-                @click="searchQuery = ''; channelFilter = 'all'"
-              >
-                {{ searchQuery.trim() ? '清空筛选条件' : '查看全部渠道' }}
-              </button>
-            </div>
+          <div v-else-if="visibleGroups.length === 0" class="mt-8 text-center space-y-2">
+            <div class="text-[var(--ddt-text-secondary)]">未找到匹配「{{ searchQuery.trim() }}」的分组或账号</div>
+            <button type="button" class="text-[var(--ddt-accent)] cursor-pointer" @click="searchQuery = ''">清空搜索</button>
           </div>
 
           <!-- Case C: Virtualized Server Group Sections & Account Cards / Compact Rows -->
@@ -3557,12 +3783,12 @@ function stageDotClass(s: SessionView): string {
 
                 <div
                   class="flex items-center gap-1.5 min-w-0 py-0.5"
-                  :class="!searchQuery.trim() && channelFilter === 'all' && groups.length > 1 ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'"
-                  :title="!searchQuery.trim() && channelFilter === 'all' && groups.length > 1 ? '点击折叠/展开 · 拖拽可调整分组顺序' : '点击折叠/展开'"
+                  :class="!searchQuery.trim() && sections.length > 1 ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'"
+                  :title="!searchQuery.trim() && sections.length > 1 ? '点击折叠/展开 · 拖拽可调整分组顺序' : '点击折叠/展开'"
                   @click="onToggleGroupCollapse(row.group)"
                 >
                   <Icon
-                    v-if="!searchQuery.trim() && channelFilter === 'all' && groups.length > 1"
+                    v-if="!searchQuery.trim() && sections.length > 1"
                     name="grip"
                     :size="12"
                     class="text-[var(--ddt-text-muted)] opacity-60 group-hover:opacity-100 shrink-0"
@@ -3572,37 +3798,48 @@ function stageDotClass(s: SessionView): string {
                     :size="14"
                     class="text-[var(--ddt-text-secondary)]"
                   />
+                  <span v-if="showingTeams && !isMacOS" title="对应 Windows 任务栏图标上的编号" class="shrink-0 text-[11px] font-semibold tabular-nums text-[var(--ddt-accent)]">#{{ row.group.sort_order + 1 }}</span>
                   <span class="text-[13px] font-semibold text-[var(--ddt-text-primary)] truncate">{{ row.group.name }}</span>
                   <span
-                    v-if="groupChannel(row.group) !== '7road_classic'"
+                    v-if="!showingTeams && groupChannel(row.group) !== '7road_classic'"
                     class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] text-[11px] shrink-0"
                     :class="channelBadgeClass(groupChannel(row.group), { border: true })"
                   >
                     {{ groupLaunchpadTagText(row.group) }}
                   </span>
                   <span
-                    v-else-if="row.group.name !== groupFullLabel(row.group)"
+                    v-else-if="!showingTeams && row.group.name !== groupFullLabel(row.group)"
                     class="px-1.5 py-0.5 bg-[var(--ddt-badge-7road-bg)] text-[var(--ddt-badge-7road-text)] rounded-[var(--ddt-radius-sm)] text-[11px] shrink-0"
                   >
                     {{ groupBadgeText(row.group) }}
                   </span>
                   <span class="text-[11px] font-mono text-[var(--ddt-text-muted)] shrink-0">
-                    {{ row.count }}
+                    {{ showingTeams && !debouncedSearch ? (sectionActions.get(row.group.id)?.running || 0) + '/' : '' }}{{ row.count }}
                   </span>
                 </div>
 
                 <div class="flex items-center gap-1 shrink-0" @click.stop>
                   <button
-                    v-if="row.count > 0"
+                    v-if="sectionActions.get(row.group.id)?.launch"
                     type="button"
                     class="px-2 py-0.5 rounded-[var(--ddt-radius-sm)] text-[11px] text-[var(--ddt-text-primary)] hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-1 cursor-pointer transition"
-                    title="一键启动本组账号"
+                    :title="sectionActions.get(row.group.id)?.title"
                     @click="onLaunchGroup(row.group.id)"
                   >
                     <Icon name="play" :size="10" class="text-[var(--ddt-accent)]" />
-                    <span>全组登录</span>
+                    <span>{{ sectionActions.get(row.group.id)?.launch === 'transfer' ? '接管账号' : '全组登录' }}</span>
+                  </button>
+                  <button v-if="!isMacOS && sectionActions.get(row.group.id)?.running" type="button"
+                    class="p-1 rounded-[var(--ddt-radius-sm)] text-[var(--ddt-text-secondary)] hover:text-[var(--ddt-accent)] hover:bg-[var(--ddt-bg-card-hover)] cursor-pointer flex items-center gap-1 text-[11px]" title="管理本组游戏窗口"
+                    @click.stop="openWindowMenu($event, sectionIds(row.group.id), row.group.id)">
+                    <Icon name="grid" :size="12" /> 窗口管理
+                  </button>
+                  <button v-if="showingTeams" type="button" class="p-1 rounded-[var(--ddt-radius-sm)] text-[var(--ddt-text-secondary)] hover:text-[var(--ddt-accent)] hover:bg-[var(--ddt-bg-card-hover)] cursor-pointer flex items-center gap-1 text-[11px]"
+                    title="添加已有账号、重命名或解散分组" @click="editTeam(row.group.id)">
+                    <Icon name="edit" :size="12" /> 编辑成员
                   </button>
                   <button
+                    v-if="!showingTeams"
                     type="button"
                     class="px-2 py-0.5 rounded-[var(--ddt-radius-sm)] text-[11px] text-[var(--ddt-text-primary)] hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-1 cursor-pointer transition"
                     title="添加账号到此分组"
@@ -3612,6 +3849,7 @@ function stageDotClass(s: SessionView): string {
                     <span>添加</span>
                   </button>
                   <button
+                    v-if="!showingTeams"
                     type="button"
                     class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] text-[11px] text-[var(--ddt-text-secondary)] hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-1 cursor-pointer transition"
                     title="导入账号到此分组（支持文本批量 / 糖果配置 / 同渠道复用）"
@@ -3621,6 +3859,7 @@ function stageDotClass(s: SessionView): string {
                     <span>导入</span>
                   </button>
                   <button
+                    v-if="!showingTeams"
                     type="button"
                     class="p-1 rounded-[var(--ddt-radius-sm)] text-[var(--ddt-text-secondary)] hover:text-[var(--ddt-text-primary)] hover:bg-[var(--ddt-bg-card-hover)] cursor-pointer transition"
                     title="重命名或修改分组渠道/区服"
@@ -3629,6 +3868,7 @@ function stageDotClass(s: SessionView): string {
                     <Icon name="edit" :size="12" />
                   </button>
                   <button
+                    v-if="!showingTeams"
                     type="button"
                     class="px-1 py-0.5 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-danger-bg)] hover:text-[var(--ddt-danger-text)] cursor-pointer transition"
                     :class="confirmDeleteKey === `group:${row.group.id}` ? 'text-[var(--ddt-danger-text)] font-medium bg-[var(--ddt-danger-bg)]' : 'text-[var(--ddt-text-muted)]'"
@@ -3657,26 +3897,26 @@ function stageDotClass(s: SessionView): string {
                   :data-acc-id="a.id"
                   :data-drag-acc-group="row.group.id"
                   data-ddt-part="account-card"
-                  :data-ddt-state="isAccountChecked(a.id) || selectedAccountId === a.id ? 'selected' : undefined"
+                  :data-ddt-state="isAccountChecked(a.id) || isSelectedRow(a.id, row.group.id) ? 'selected' : undefined"
                   class="group/card relative h-[86px] px-3 py-2.5 border rounded-[var(--ddt-radius-md)] flex flex-col justify-between gap-1.5 cursor-pointer transition"
                   :class="
-                    drag.dragKind.value === 'account' && drag.dragAccountId.value === a.id
+                    drag.dragKind.value === 'account' && drag.dragGroupId.value === row.group.id && drag.dragAccountId.value === a.id
                       ? 'border-dashed border-[var(--ddt-accent)] bg-[var(--ddt-accent-soft)] opacity-65'
-                      : isAccountChecked(a.id) || (!isMultiSelecting && selectedAccountId === a.id)
+                      : isAccountChecked(a.id) || (!isMultiSelecting && isSelectedRow(a.id, row.group.id))
                         ? 'bg-[var(--ddt-bg-active-soft)] border-[var(--ddt-accent)] shadow-[var(--ddt-shadow-card)]'
                         : 'bg-[var(--ddt-bg-card)] border-[var(--ddt-border)] hover:border-[var(--ddt-accent-border)] hover:shadow-[var(--ddt-shadow-card)]'
                   "
                   :title="
                     multiSelectMode
                       ? '单击勾选 / 取消勾选（右键或点底部批量登录）'
-                      : '单击选中 · 双击或按回车登录 · 拖拽调整组内顺序 · Ctrl/Shift 多选（右键更多操作）'
+                      : '单击选中或显示游戏 · 双击登录 · 中键后台登录 · Ctrl/Shift 多选（右键更多操作）'
                   "
                   @pointerdown="onAccountPointerDown($event, row.group.id, a.id, accountCardTitle(a))"
-                  @click="onAccountClick($event, a)"
+                  @click="onAccountClick($event, a, row.group.id)"
                   @dblclick="onAccountDblClick(a)"
                   @mousedown="onAccountMiddleDown"
-                  @auxclick="onAccountAuxClick($event, a)"
-                  @contextmenu.prevent="openAccountContextMenu($event, a)"
+                  @auxclick="onAccountAuxClick($event, a, row.group.id)"
+                  @contextmenu.prevent="openAccountContextMenu($event, a, row.group.id)"
                 >
                   <div class="flex items-start justify-between gap-2 min-w-0">
                     <div class="flex items-start gap-2 min-w-0 flex-1">
@@ -3692,7 +3932,7 @@ function stageDotClass(s: SessionView): string {
                         "
                         :title="isAccountChecked(a.id) ? '取消勾选' : '勾选加入批量登录'"
                         @pointerdown.stop
-                        @click.stop="toggleAccountChecked(a.id)"
+                        @click.stop="toggleAccountChecked(a.id, row.group.id)"
                         @dblclick.stop
                       >
                         <Icon v-if="isAccountChecked(a.id)" name="check" :size="10" />
@@ -3733,80 +3973,92 @@ function stageDotClass(s: SessionView): string {
                       </span>
                       <span
                         class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] text-[10px] font-medium shrink-0"
-                        :class="channelBadgeClass(groupChannel(row.group), { border: true })"
+                        :class="channelBadgeClass(accountChannel(a), { border: true })"
                       >
-                        {{ groupBadgeText(row.group) }}
+                        {{ memberBadge(a) }}
                       </span>
                     </div>
                   </div>
 
                   <div class="flex items-center justify-between gap-1.5 pt-1 border-t border-[var(--ddt-border-subtle)]">
                     <div class="flex items-center gap-1.5 text-[11px] text-[var(--ddt-text-muted)] min-w-0 truncate">
-                      <span v-if="a.role_grade" class="px-1 bg-[var(--ddt-bg-subtle)] text-[var(--ddt-text-secondary)] rounded-[var(--ddt-radius-sm)] font-mono">
+                      <span v-if="sessionByAccount[a.id]" class="flex items-center gap-1 min-w-0">
+                        <span class="w-1.5 h-1.5 rounded-full shrink-0" :class="stageDotClass(sessionByAccount[a.id])" />
+                        <span class="truncate" :title="runningTeamLabel(a.id, row.group.id)">{{ runningTeamLabel(a.id, row.group.id) || accountCardDefaultHint(a) }}</span>
+                      </span>
+                      <span v-else-if="a.role_grade" class="px-1 bg-[var(--ddt-bg-subtle)] text-[var(--ddt-text-secondary)] rounded-[var(--ddt-radius-sm)] font-mono">
                         Lv.{{ a.role_grade }}
                       </span>
-                      <span v-if="a.role_fight_power" class="truncate">
+                      <span v-if="!sessionByAccount[a.id] && a.role_fight_power" class="truncate">
                         战力 {{ formatFightPower(a.role_fight_power) }}
                       </span>
-                      <span v-else-if="formatLastLogin(a.last_login_at)" class="truncate">
+                      <span v-else-if="!sessionByAccount[a.id] && formatLastLogin(a.last_login_at)" class="truncate">
                         {{ formatLastLogin(a.last_login_at) }}
                       </span>
-                      <span v-else-if="!a.role_grade" class="text-[var(--ddt-text-muted)] truncate">
+                      <span v-else-if="!sessionByAccount[a.id] && !a.role_grade" class="text-[var(--ddt-text-muted)] truncate">
                         {{ accountCardDefaultHint(a) }}
                       </span>
                     </div>
 
                     <div class="flex items-center gap-0.5 shrink-0" @click.stop @dblclick.stop>
-                      <button
-                        type="button"
-                        class="p-1 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card-hover)] text-[var(--ddt-text-secondary)] cursor-pointer transition"
-                        :class="selectedAccountId === a.id ? 'opacity-90' : 'opacity-0 group-hover/card:opacity-100'"
-                        title="编辑账号"
-                        @click="openEditAccount(a)"
-                      >
-                        <Icon name="edit" :size="12" />
-                      </button>
-                      <button
-                        type="button"
-                        class="px-1 py-0.5 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-danger-bg)] hover:text-[var(--ddt-danger-text)] cursor-pointer transition"
-                        :class="
-                          confirmDeleteKey === `account:${a.id}`
-                            ? 'text-[var(--ddt-danger-text)] font-medium opacity-100 bg-[var(--ddt-danger-bg)]'
-                            : selectedAccountId === a.id
-                              ? 'opacity-90 text-[var(--ddt-text-secondary)]'
-                              : 'opacity-0 group-hover/card:opacity-100 text-[var(--ddt-text-secondary)]'
-                        "
-                        title="删除账号"
-                        @click="requestDelete('account', a.id)"
-                      >
-                        <span v-if="confirmDeleteKey === `account:${a.id}`" class="text-[11px]">确认</span>
-                        <Icon v-else name="trash" :size="12" />
-                      </button>
-                      <button
-                        v-if="a.has_secondary_password"
-                        type="button"
-                        class="p-1 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card-hover)] cursor-pointer transition"
-                        :class="
-                          copiedSecKey === `acc:${a.id}`
-                            ? 'text-[var(--ddt-success-text)] opacity-100'
-                            : 'text-[var(--ddt-text-secondary)] opacity-80 hover:opacity-100 hover:text-[var(--ddt-accent)]'
-                        "
-                        title="一键复制二级密码"
-                        @click="onCopyAccountSecondaryPassword(a)"
-                      >
-                        <Icon :name="copiedSecKey === `acc:${a.id}` ? 'check' : 'key'" :size="12" />
-                      </button>
-                      <button
-                        type="button"
-                        data-ddt-guard="keep-inline"
-                        :disabled="Boolean(roleStatusCheckingIds[a.id])"
-                        class="ml-0.5 px-2 py-0.5 rounded-[var(--ddt-radius-sm)] text-[11px] font-medium bg-[var(--ddt-accent-soft)] text-[var(--ddt-text-on-active)] border border-[var(--ddt-accent-border)] hover:bg-[var(--ddt-accent)] hover:text-[var(--ddt-text-on-accent)] hover:border-[var(--ddt-accent)] disabled:opacity-60 flex items-center gap-1 cursor-pointer transition"
-                        :title="roleStatusCheckingIds[a.id] ? '正在检测角色在线状态…' : '一键登录此账号'"
-                        @click="onLaunchAccount(a.id, true)"
-                      >
-                        <Icon name="play" :size="10" />
-                        <span>{{ roleStatusCheckingIds[a.id] ? '检测中' : '登录' }}</span>
-                      </button>
+                      <TeamSessionActions v-if="sessionByAccount[a.id]" :session="sessionByAccount[a.id]"
+                        :turn="isTurnAlert(sessionByAccount[a.id]) ? sessionTurnRemaining(sessionByAccount[a.id]) : 0"
+                        @activate="onActivateSession(sessionByAccount[a.id].id)" @retry="onLaunchAccount(a.id, true, row.group.id)"
+                        @mute="onToggleMute(sessionByAccount[a.id])" @close="onCloseSession(sessionByAccount[a.id].id)"
+                        @menu="openSessionContextMenu($event, sessionByAccount[a.id])" />
+                      <template v-else>
+                        <button
+                          type="button"
+                          class="p-1 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card-hover)] text-[var(--ddt-text-secondary)] cursor-pointer transition"
+                          :class="isSelectedRow(a.id, row.group.id) ? 'opacity-90' : 'opacity-0 group-hover/card:opacity-100'"
+                          title="编辑账号"
+                          @click="openEditAccount(a)"
+                        >
+                          <Icon name="edit" :size="12" />
+                        </button>
+                        <button
+                          v-if="!showingTeams"
+                          type="button"
+                          class="px-1 py-0.5 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-danger-bg)] hover:text-[var(--ddt-danger-text)] cursor-pointer transition"
+                          :class="
+                            confirmDeleteKey === `account:${a.id}`
+                              ? 'text-[var(--ddt-danger-text)] font-medium opacity-100 bg-[var(--ddt-danger-bg)]'
+                              : isSelectedRow(a.id, row.group.id)
+                                ? 'opacity-90 text-[var(--ddt-text-secondary)]'
+                                : 'opacity-0 group-hover/card:opacity-100 text-[var(--ddt-text-secondary)]'
+                          "
+                          title="删除账号"
+                          @click="requestDelete('account', a.id)"
+                        >
+                          <span v-if="confirmDeleteKey === `account:${a.id}`" class="text-[11px]">确认</span>
+                          <Icon v-else name="trash" :size="12" />
+                        </button>
+                        <button
+                          v-if="a.has_secondary_password"
+                          type="button"
+                          class="p-1 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card-hover)] cursor-pointer transition"
+                          :class="
+                            copiedSecKey === `acc:${a.id}`
+                              ? 'text-[var(--ddt-success-text)] opacity-100'
+                              : 'text-[var(--ddt-text-secondary)] opacity-80 hover:opacity-100 hover:text-[var(--ddt-accent)]'
+                          "
+                          title="一键复制二级密码"
+                          @click="onCopyAccountSecondaryPassword(a)"
+                        >
+                          <Icon :name="copiedSecKey === `acc:${a.id}` ? 'check' : 'key'" :size="12" />
+                        </button>
+                        <button
+                          type="button"
+                          data-ddt-guard="keep-inline"
+                          :disabled="Boolean(roleStatusCheckingIds[a.id])"
+                          class="ml-0.5 px-2 py-0.5 rounded-[var(--ddt-radius-sm)] text-[11px] font-medium bg-[var(--ddt-accent-soft)] text-[var(--ddt-text-on-active)] border border-[var(--ddt-accent-border)] hover:bg-[var(--ddt-accent)] hover:text-[var(--ddt-text-on-accent)] hover:border-[var(--ddt-accent)] disabled:opacity-60 flex items-center gap-1 cursor-pointer transition"
+                          :title="roleStatusCheckingIds[a.id] ? '正在检测角色在线状态…' : '一键登录此账号'"
+                          @click="onLaunchAccount(a.id, true, row.group.id)"
+                        >
+                          <Icon name="play" :size="10" />
+                          <span>{{ roleStatusCheckingIds[a.id] ? '检测中' : '登录' }}</span>
+                        </button>
+                      </template>
                     </div>
                   </div>
                 </div>
@@ -3818,12 +4070,12 @@ function stageDotClass(s: SessionView): string {
                 :data-acc-id="row.account.id"
                 :data-drag-acc-group="row.group.id"
                 data-ddt-part="account-card"
-                :data-ddt-state="isAccountChecked(row.account.id) || selectedAccountId === row.account.id ? 'selected' : undefined"
+                :data-ddt-state="isAccountChecked(row.account.id) || isSelectedRow(row.account.id, row.group.id) ? 'selected' : undefined"
                 class="group/card absolute left-0 right-0 px-3 border-b border-[var(--ddt-border-subtle)] flex items-center justify-between gap-3 cursor-pointer transition"
                 :class="
-                  drag.dragKind.value === 'account' && drag.dragAccountId.value === row.account.id
+                  drag.dragKind.value === 'account' && drag.dragGroupId.value === row.group.id && drag.dragAccountId.value === row.account.id
                     ? 'border border-dashed border-[var(--ddt-accent)] bg-[var(--ddt-accent-soft)] opacity-65'
-                    : isAccountChecked(row.account.id) || (!isMultiSelecting && selectedAccountId === row.account.id)
+                    : isAccountChecked(row.account.id) || (!isMultiSelecting && isSelectedRow(row.account.id, row.group.id))
                       ? 'bg-[var(--ddt-bg-active-soft)] text-[var(--ddt-text-on-active)]'
                       : 'bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)]'
                 "
@@ -3831,14 +4083,14 @@ function stageDotClass(s: SessionView): string {
                 :title="
                   multiSelectMode
                     ? '单击勾选 / 取消勾选（右键或点底部批量登录）'
-                    : '单击选中 · 双击或按回车登录 · 拖拽调整组内顺序 · Ctrl/Shift 多选（右键更多操作）'
+                    : '单击选中或显示游戏 · 双击登录 · 中键后台登录 · Ctrl/Shift 多选（右键更多操作）'
                 "
                 @pointerdown="onAccountPointerDown($event, row.group.id, row.account.id, accountCardTitle(row.account))"
-                @click="onAccountClick($event, row.account)"
+                @click="onAccountClick($event, row.account, row.group.id)"
                 @dblclick="onAccountDblClick(row.account)"
                 @mousedown="onAccountMiddleDown"
-                @auxclick="onAccountAuxClick($event, row.account)"
-                @contextmenu.prevent="openAccountContextMenu($event, row.account)"
+                @auxclick="onAccountAuxClick($event, row.account, row.group.id)"
+                @contextmenu.prevent="openAccountContextMenu($event, row.account, row.group.id)"
               >
                 <div class="flex items-center gap-2 min-w-0 flex-1">
                   <button
@@ -3853,7 +4105,7 @@ function stageDotClass(s: SessionView): string {
                     "
                     :title="isAccountChecked(row.account.id) ? '取消勾选' : '勾选加入批量登录'"
                     @pointerdown.stop
-                    @click.stop="toggleAccountChecked(row.account.id)"
+                    @click.stop="toggleAccountChecked(row.account.id, row.group.id)"
                     @dblclick.stop
                   >
                     <Icon v-if="isAccountChecked(row.account.id)" name="check" :size="9" />
@@ -3885,6 +4137,8 @@ function stageDotClass(s: SessionView): string {
                     />
                     <span>{{ accountRecentRoleStatus(row.account.id)?.online ? '在线' : '离线' }}</span>
                   </span>
+                  <span v-if="showingTeams" class="shrink-0 text-[11px] px-1 rounded-[var(--ddt-radius-sm)]" :class="channelBadgeClass(accountChannel(row.account))">{{ memberBadge(row.account) }}</span>
+                  <span v-if="runningTeamLabel(row.account.id, row.group.id)" class="text-[10px] text-[var(--ddt-text-muted)] truncate max-w-[18%]" :title="runningTeamLabel(row.account.id, row.group.id)">{{ runningTeamLabel(row.account.id, row.group.id) }}</span>
                   <span class="text-[11px] font-mono text-[var(--ddt-text-muted)] truncate max-w-[26%]">
                     {{ accountCardSub(row.account) }}
                   </span>
@@ -3900,56 +4154,64 @@ function stageDotClass(s: SessionView): string {
                 </div>
 
                 <div class="flex items-center gap-1 shrink-0" @click.stop @dblclick.stop>
-                  <button
-                    type="button"
-                    class="p-1 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-subtle)] text-[var(--ddt-text-secondary)] cursor-pointer transition"
-                    :class="selectedAccountId === row.account.id ? 'opacity-90' : 'opacity-0 group-hover/card:opacity-100'"
-                    title="编辑账号"
-                    @click="openEditAccount(row.account)"
-                  >
-                    <Icon name="edit" :size="12" />
-                  </button>
-                  <button
-                    type="button"
-                    class="px-1 py-0.5 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-danger-bg)] hover:text-[var(--ddt-danger-text)] cursor-pointer transition"
-                    :class="
-                      confirmDeleteKey === `account:${row.account.id}`
-                        ? 'text-[var(--ddt-danger-text)] font-medium opacity-100 bg-[var(--ddt-danger-bg)]'
-                        : selectedAccountId === row.account.id
-                          ? 'opacity-90 text-[var(--ddt-text-secondary)]'
-                          : 'opacity-0 group-hover/card:opacity-100 text-[var(--ddt-text-secondary)]'
-                    "
-                    title="删除账号"
-                    @click="requestDelete('account', row.account.id)"
-                  >
-                    <span v-if="confirmDeleteKey === `account:${row.account.id}`" class="text-[11px]">确认</span>
-                    <Icon v-else name="trash" :size="12" />
-                  </button>
-                  <button
-                    v-if="row.account.has_secondary_password"
-                    type="button"
-                    class="p-1 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-subtle)] cursor-pointer transition"
-                    :class="
-                      copiedSecKey === `acc:${row.account.id}`
-                        ? 'text-[var(--ddt-success-text)] opacity-100'
-                        : 'text-[var(--ddt-text-secondary)] opacity-80 hover:opacity-100 hover:text-[var(--ddt-accent)]'
-                    "
-                    title="一键复制二级密码"
-                    @click="onCopyAccountSecondaryPassword(row.account)"
-                  >
-                    <Icon :name="copiedSecKey === `acc:${row.account.id}` ? 'check' : 'key'" :size="12" />
-                  </button>
-                  <button
-                    type="button"
-                    data-ddt-guard="keep-inline"
-                    :disabled="Boolean(roleStatusCheckingIds[row.account.id])"
-                    class="ml-0.5 px-2 py-0.5 rounded-[var(--ddt-radius-sm)] text-[11px] font-medium bg-[var(--ddt-accent-soft)] text-[var(--ddt-text-on-active)] border border-[var(--ddt-accent-border)] hover:bg-[var(--ddt-accent)] hover:text-[var(--ddt-text-on-accent)] hover:border-[var(--ddt-accent)] disabled:opacity-60 flex items-center gap-1 cursor-pointer transition"
-                    :title="roleStatusCheckingIds[row.account.id] ? '正在检测角色在线状态…' : '一键登录此账号'"
-                    @click="onLaunchAccount(row.account.id, true)"
-                  >
-                    <Icon name="play" :size="10" />
-                    <span>{{ roleStatusCheckingIds[row.account.id] ? '检测中' : '登录' }}</span>
-                  </button>
+                  <TeamSessionActions v-if="sessionByAccount[row.account.id]" :session="sessionByAccount[row.account.id]"
+                    :turn="isTurnAlert(sessionByAccount[row.account.id]) ? sessionTurnRemaining(sessionByAccount[row.account.id]) : 0"
+                    @activate="onActivateSession(sessionByAccount[row.account.id].id)" @retry="onLaunchAccount(row.account.id, true, row.group.id)"
+                    @mute="onToggleMute(sessionByAccount[row.account.id])" @close="onCloseSession(sessionByAccount[row.account.id].id)"
+                    @menu="openSessionContextMenu($event, sessionByAccount[row.account.id])" />
+                  <template v-else>
+                    <button
+                      type="button"
+                      class="p-1 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-subtle)] text-[var(--ddt-text-secondary)] cursor-pointer transition"
+                      :class="isSelectedRow(row.account.id, row.group.id) ? 'opacity-90' : 'opacity-0 group-hover/card:opacity-100'"
+                      title="编辑账号"
+                      @click="openEditAccount(row.account)"
+                    >
+                      <Icon name="edit" :size="12" />
+                    </button>
+                    <button
+                      v-if="!showingTeams"
+                      type="button"
+                      class="px-1 py-0.5 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-danger-bg)] hover:text-[var(--ddt-danger-text)] cursor-pointer transition"
+                      :class="
+                        confirmDeleteKey === `account:${row.account.id}`
+                          ? 'text-[var(--ddt-danger-text)] font-medium opacity-100 bg-[var(--ddt-danger-bg)]'
+                          : isSelectedRow(row.account.id, row.group.id)
+                            ? 'opacity-90 text-[var(--ddt-text-secondary)]'
+                            : 'opacity-0 group-hover/card:opacity-100 text-[var(--ddt-text-secondary)]'
+                      "
+                      title="删除账号"
+                      @click="requestDelete('account', row.account.id)"
+                    >
+                      <span v-if="confirmDeleteKey === `account:${row.account.id}`" class="text-[11px]">确认</span>
+                      <Icon v-else name="trash" :size="12" />
+                    </button>
+                    <button
+                      v-if="row.account.has_secondary_password"
+                      type="button"
+                      class="p-1 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-subtle)] cursor-pointer transition"
+                      :class="
+                        copiedSecKey === `acc:${row.account.id}`
+                          ? 'text-[var(--ddt-success-text)] opacity-100'
+                          : 'text-[var(--ddt-text-secondary)] opacity-80 hover:opacity-100 hover:text-[var(--ddt-accent)]'
+                      "
+                      title="一键复制二级密码"
+                      @click="onCopyAccountSecondaryPassword(row.account)"
+                    >
+                      <Icon :name="copiedSecKey === `acc:${row.account.id}` ? 'check' : 'key'" :size="12" />
+                    </button>
+                    <button
+                      type="button"
+                      data-ddt-guard="keep-inline"
+                      :disabled="Boolean(roleStatusCheckingIds[row.account.id])"
+                      class="ml-0.5 px-2 py-0.5 rounded-[var(--ddt-radius-sm)] text-[11px] font-medium bg-[var(--ddt-accent-soft)] text-[var(--ddt-text-on-active)] border border-[var(--ddt-accent-border)] hover:bg-[var(--ddt-accent)] hover:text-[var(--ddt-text-on-accent)] hover:border-[var(--ddt-accent)] disabled:opacity-60 flex items-center gap-1 cursor-pointer transition"
+                      :title="roleStatusCheckingIds[row.account.id] ? '正在检测角色在线状态…' : '一键登录此账号'"
+                      @click="onLaunchAccount(row.account.id, true, row.group.id)"
+                    >
+                      <Icon name="play" :size="10" />
+                      <span>{{ roleStatusCheckingIds[row.account.id] ? '检测中' : '登录' }}</span>
+                    </button>
+                  </template>
                 </div>
               </div>
 
@@ -3963,12 +4225,13 @@ function stageDotClass(s: SessionView): string {
                   type="button"
                   class="h-full px-4 rounded-[var(--ddt-radius-md)] border border-dashed border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-subtle)] hover:bg-[var(--ddt-bg-card)] hover:border-[var(--ddt-accent)] text-[var(--ddt-text-secondary)] hover:text-[var(--ddt-accent)] flex items-center justify-center gap-1.5 cursor-pointer transition"
                   :class="launchpadViewMode === 'cards' ? 'w-[240px]' : 'w-auto'"
-                  @click="openCreateAccount(row.group.id, row.group.server_key, groupChannel(row.group))"
+                  @click="showingTeams ? editTeam(row.group.id) : openCreateAccount(row.group.id, row.group.server_key, groupChannel(row.group))"
                 >
                   <Icon name="plus" :size="14" />
                   <span class="font-medium">添加到 {{ row.group.name }}</span>
                 </button>
                 <button
+                  v-if="!showingTeams"
                   type="button"
                   class="h-full px-3.5 rounded-[var(--ddt-radius-md)] border border-dashed border-[var(--ddt-border)] bg-[var(--ddt-bg-subtle)] hover:bg-[var(--ddt-bg-card)] hover:border-[var(--ddt-accent)] text-[var(--ddt-text-secondary)] hover:text-[var(--ddt-accent)] flex items-center justify-center gap-1.5 cursor-pointer transition text-[12px]"
                   @click="openBatchImport(row.group.id, row.group.server_key, groupChannel(row.group), 'channel')"
@@ -3994,21 +4257,29 @@ function stageDotClass(s: SessionView): string {
           </span>
           <span class="text-[11px] text-[var(--ddt-text-muted)] truncate">
             {{
-              selectedAccountIds.length > 0
-                ? '点击右侧按钮或右键任意已选卡片即可批量启动（支持 Ctrl 跳选 / Shift 连选 / Esc 取消）'
-                : '直接单击账号卡片勾选，支持 Ctrl 跳选 / Shift 连选'
+              selectedAccountIds.length > 0 ? 'Ctrl 跳选 · Shift 连选 · Esc 取消' : '单击账号卡片勾选'
             }}
           </span>
         </div>
         <div class="flex items-center gap-1.5 shrink-0">
+          <button v-if="selectedAccountIds.length" type="button" class="p-1 rounded-[var(--ddt-radius-sm)] text-[var(--ddt-text-secondary)] hover:text-[var(--ddt-accent)] hover:bg-[var(--ddt-bg-card-hover)] cursor-pointer flex items-center gap-1 text-[11px]" title="添加到分组"
+            @click="editTeam(undefined, sortAccountIdsByVisibleOrder(selectedAccountIds))">
+            <Icon name="folder-plus" :size="13" /> 添加到分组
+          </button>
+          <button v-if="!isMacOS && selectionActions.running" type="button" class="p-1 rounded-[var(--ddt-radius-sm)] text-[var(--ddt-text-secondary)] hover:text-[var(--ddt-accent)] hover:bg-[var(--ddt-bg-card-hover)] cursor-pointer flex items-center gap-1 text-[11px]"
+            title="管理已选游戏窗口" @click.stop="openSelectedWindows($event, sortAccountIdsByVisibleOrder(selectedAccountIds), selectedSectionId)">
+            <Icon name="grid" :size="12" /> 窗口管理
+          </button>
           <button
             type="button"
             class="h-[28px] px-3 rounded-[var(--ddt-radius-sm)] bg-[var(--ddt-accent)] hover:bg-[var(--ddt-accent-hover)] text-[var(--ddt-text-on-accent)] font-medium text-[12px] flex items-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:pointer-events-none transition"
-            :disabled="selectedAccountIds.length === 0 || batchLaunching"
+            v-if="selectionActions.launch"
+            :title="selectionActions.title"
+            :disabled="batchLaunching"
             @click="onLaunchSelectedBatch(true)"
           >
             <Icon name="play" :size="11" />
-            <span>批量登录{{ selectedAccountIds.length > 0 ? ` (${selectedAccountIds.length})` : '' }}</span>
+            <span>{{ selectionActions.launch === 'transfer' ? '接管账号' : '批量登录' }}</span>
           </button>
           <button
             type="button"
@@ -4037,7 +4308,9 @@ function stageDotClass(s: SessionView): string {
       >
         <div
           data-ddt-guard="scroll"
+          ref="sessionsRef"
           class="flex flex-col items-center gap-1.5 w-full flex-1 min-h-0 overflow-y-auto thin-scroll"
+          :class="drag.sessionOutside.value ? 'ring-1 ring-inset ring-[var(--ddt-accent)]' : ''"
           @scroll="scheduleChatAnchorSync"
         >
           <button
@@ -4055,12 +4328,15 @@ function stageDotClass(s: SessionView): string {
             v-for="(s, idx) in displayedSessions"
             :key="s.id"
             :data-rail-session-id="s.id"
+            :data-session-id="s.id"
             :data-ddt-part="isTurnAlert(s) ? 'turn-alert' : 'rail-session'"
             :data-ddt-state="isTurnAlert(s) ? 'turn-alert' : s.active ? 'active' : s.stage === 'error' ? 'error' : undefined"
-            :title="`${accountLabel(s.remark, s.username)} · ${s.server_name} (Ctrl+${idx + 1} · 中键退出)${s.stage === 'browser_login' ? ` · ${browserStageLabel(s.channel)}` : ''}${s.speed_enabled && s.effective_speed !== 1 ? ` · 变速 ${formatSpeedChip(s.effective_speed)}` : ''}${isLiveLockedSession(s.id) ? ' · 已锁定直播画面' : ''}${isTurnAlert(s) ? ` · 轮到出手 (${sessionTurnRemaining(s)}s)` : ''}${sessionUnreadChatCount(s) > 0 ? ` · ${sessionUnreadChatCount(s)} 条未读消息` : ''}`"
+            :title="`${accountLabel(s.remark, s.username)} · ${s.server_name} (Ctrl+${idx + 1} · ${tabDragHint(s)}中键退出)${s.stage === 'browser_login' ? ` · ${browserStageLabel(s.channel)}` : ''}${s.speed_enabled && s.effective_speed !== 1 ? ` · 变速 ${formatSpeedChip(s.effective_speed)}` : ''}${isLiveLockedSession(s.id) ? ' · 已锁定直播画面' : ''}${isTurnAlert(s) ? ` · 轮到出手 (${sessionTurnRemaining(s)}s)` : ''}${sessionUnreadChatCount(s) > 0 ? ` · ${sessionUnreadChatCount(s)} 条未读消息` : ''}`"
             class="relative w-[40px] h-[38px] rounded-[var(--ddt-radius-sm)] flex flex-col items-center justify-center transition shrink-0 cursor-pointer"
             :class="[
-              isTurnAlert(s)
+              drag.dragSessionId.value === s.id
+                ? 'bg-[var(--ddt-accent-soft)] border border-dashed border-[var(--ddt-accent)] cursor-grabbing'
+                : isTurnAlert(s)
                 ? 'border-[1.5px] text-[var(--ddt-turn-text)] font-semibold turn-alert'
                 : s.active
                   ? 'bg-[var(--ddt-bg-card)] border-[1.5px] border-[var(--ddt-accent)] text-[var(--ddt-text-on-active)] font-semibold shadow-sm'
@@ -4068,11 +4344,13 @@ function stageDotClass(s: SessionView): string {
             ]"
             @mouseenter="onChatRowEnter(s)"
             @mouseleave="onChatRowLeave(s)"
+            @pointerdown="drag.onSessionPointerDown($event, s.id, accountLabel(s.remark, s.username))"
             @click="onActivateSession(s.id)"
             @mousedown="onSessionMiddleDown"
             @auxclick="onSessionAuxClick($event, s.id)"
             @contextmenu.prevent="openSessionContextMenu($event, s)"
           >
+            <Icon v-if="s.detached" name="external" :size="9" class="absolute top-0.5 right-0.5 text-[var(--ddt-accent)]" />
             <span v-if="s.active" class="absolute -left-[6px] inset-y-1.5 w-[3px] bg-[var(--ddt-accent)]" />
             <template v-if="buildFourCharStamp(s.remark, s.username).mode === 'short'">
               <span class="text-[12px] leading-none tracking-tight">{{
@@ -4383,6 +4661,7 @@ function stageDotClass(s: SessionView): string {
             : { flex: '1 1 0%', minHeight: 0 }
         "
         class="relative z-10 overflow-y-auto thin-scroll py-0.5 border-b border-[var(--ddt-border)] shrink-0"
+        :class="drag.sessionOutside.value ? 'ring-1 ring-inset ring-[var(--ddt-accent)] bg-[var(--ddt-accent-soft)]' : ''"
         @scroll="scheduleChatAnchorSync"
       >
         <div
@@ -4391,7 +4670,7 @@ function stageDotClass(s: SessionView): string {
         >
           <span class="ddt-sidebar-muted text-[var(--ddt-text-muted)]">暂无运行中账号</span>
           <button
-            v-if="lastSquadAccounts.length >= 2 && localPaneHeight >= 86"
+            v-if="canRelaunchLastSquad && localPaneHeight >= 86"
             type="button"
             class="max-w-full px-2.5 py-1 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-accent-border)] bg-[var(--ddt-accent-soft)] hover:bg-[var(--ddt-accent)] text-[var(--ddt-text-on-active)] hover:text-[var(--ddt-text-on-accent)] text-[11px] font-medium flex items-center gap-1 cursor-pointer transition"
             :title="`一键重开上次多开的 ${lastSquadAccounts.length} 个账号：${lastSquadSummaryTitle}`"
@@ -4420,9 +4699,9 @@ function stageDotClass(s: SessionView): string {
                   : s.active
                     ? 'bg-[var(--ddt-bg-active)] text-[var(--ddt-text-on-active)]'
                     : 'hover:bg-[var(--ddt-bg-card-hover)]',
-              displayedSessions.length > 1 ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer',
+              !isMacOS || displayedSessions.length > 1 ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer',
             ]"
-            :title="`${accountLabel(s.remark, s.username)} · ${s.server_name} (Ctrl+${idx + 1} · ${displayedSessions.length > 1 ? '拖拽调整顺序 · ' : ''}中键直接退出)${s.stage === 'browser_login' ? ` · ${browserStageLabel(s.channel)}` : ''}${isTurnAlert(s) ? ` · 轮到出手 (${sessionTurnRemaining(s)}s)` : ''}${sessionUnreadChatCount(s) > 0 ? ` · ${sessionUnreadChatCount(s)} 条未读消息（悬停预览）` : ''}`"
+            :title="`${accountLabel(s.remark, s.username)} · ${s.server_name} (Ctrl+${idx + 1} · ${tabDragHint(s)}中键直接退出)${s.stage === 'browser_login' ? ` · ${browserStageLabel(s.channel)}` : ''}${isTurnAlert(s) ? ` · 轮到出手 (${sessionTurnRemaining(s)}s)` : ''}${sessionUnreadChatCount(s) > 0 ? ` · ${sessionUnreadChatCount(s)} 条未读消息（悬停预览）` : ''}`"
             @mouseenter="onChatRowEnter(s)"
             @mouseleave="onChatRowLeave(s)"
             @pointerdown="drag.onSessionPointerDown($event, s.id, accountLabel(s.remark, s.username))"
@@ -4434,7 +4713,7 @@ function stageDotClass(s: SessionView): string {
             <span v-if="s.active" class="absolute left-0 inset-y-0 w-[3px] bg-[var(--ddt-accent)]" />
             <div class="flex items-center gap-1.5 min-w-0 flex-1">
               <Icon
-                v-if="displayedSessions.length > 1"
+                v-if="!isMacOS || displayedSessions.length > 1"
                 name="grip"
                 :size="10"
                 class="text-[var(--ddt-text-muted)] opacity-0 group-hover:opacity-100 shrink-0 -ml-1.5"
@@ -4443,6 +4722,7 @@ function stageDotClass(s: SessionView): string {
               <span class="truncate" :class="s.active ? 'font-medium' : ''">{{
                 accountLabel(s.remark, s.username)
               }}</span>
+              <Icon v-if="s.detached" name="external" :size="11" title="已弹出独立窗口" class="text-[var(--ddt-accent)]" />
               <Icon
                 v-if="guardPassedSessions[s.account_id]"
                 name="shield"
@@ -4631,19 +4911,20 @@ function stageDotClass(s: SessionView): string {
             class="p-1 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card-hover)] cursor-pointer"
             :class="showSearch ? 'text-[var(--ddt-accent)]' : 'text-[var(--ddt-text-secondary)]'"
             title="搜索"
-            @click="showSearch = !showSearch"
+            @click="toggleSidebarSearch"
           >
             <Icon name="search" :size="13" />
           </button>
           <button
             data-ddt-guard="keep"
             class="p-1 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card-hover)] text-[var(--ddt-text-secondary)] cursor-pointer"
-            title="添加账号"
-            @click="openCreateAccount()"
+            :title="showingTeams ? '新建分组' : '添加账号'"
+            @click="showingTeams ? editTeam() : openCreateAccount()"
           >
             <Icon name="plus" :size="13" />
           </button>
           <button
+            v-if="!showingTeams"
             class="p-1 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card-hover)] text-[var(--ddt-text-secondary)] cursor-pointer"
             title="导入账号（文本批量 / 糖果配置 / 同渠道复用）"
             @click="openBatchImport()"
@@ -4651,14 +4932,16 @@ function stageDotClass(s: SessionView): string {
             <Icon name="import" :size="13" />
           </button>
           <button
+            v-if="!showingTeams"
             class="p-1 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card-hover)] text-[var(--ddt-text-secondary)] cursor-pointer"
-            title="新建分组"
+            title="新建区服分组"
             @click="openCreateGroup()"
           >
             <Icon name="folder-plus" :size="13" />
           </button>
           <button
             class="p-1 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card-hover)] text-[var(--ddt-text-secondary)] cursor-pointer"
+            v-if="canCollapseAll"
             title="折叠 / 展开全部分组"
             @click="onCollapseAllGroups"
           >
@@ -4678,31 +4961,17 @@ function stageDotClass(s: SessionView): string {
       </div>
 
       <div
-        v-if="secExplorerOpen && hasMultipleGroupChannels"
+        v-if="secExplorerOpen"
         class="relative z-10 px-1.5 py-1 border-b border-[var(--ddt-border)] bg-[var(--ddt-bg-panel)] flex items-center gap-1 shrink-0"
       >
-        <button
-          type="button"
+        <button v-for="view in catalogViews" :key="view.id" type="button"
           class="flex-1 py-0.5 rounded-[var(--ddt-radius-sm)] text-[11px] cursor-pointer transition"
-          :class="channelFilter === 'all' ? 'bg-[var(--ddt-bg-card)] text-[var(--ddt-text-primary)] font-medium shadow-xs' : 'text-[var(--ddt-text-secondary)] hover:text-[var(--ddt-text-primary)]'"
-          @click="channelFilter = 'all'"
-        >
-          全部
-        </button>
-        <button
-          v-for="ch in channels"
-          :key="ch.id"
-          type="button"
-          class="flex-1 py-0.5 rounded-[var(--ddt-radius-sm)] text-[11px] cursor-pointer transition"
-          :class="
-            channelFilter === ch.id
-              ? channelFilterActiveClass(ch.id)
-              : 'text-[var(--ddt-text-secondary)] hover:text-[var(--ddt-text-primary)]'
-          "
-          @click="channelFilter = ch.id"
-        >
-          {{ ch.short_name }}
-        </button>
+          :aria-pressed="showingTeams === (view.id === 'teams')"
+          :class="showingTeams === (view.id === 'teams')
+            ? 'bg-[var(--ddt-bg-card)] text-[var(--ddt-text-primary)] font-medium shadow-xs'
+            : 'text-[var(--ddt-text-secondary)] hover:text-[var(--ddt-text-primary)]'"
+          @click="setCatalogView(view.id)"
+        >{{ view.label }}</button>
       </div>
 
       <div
@@ -4732,13 +5001,13 @@ function stageDotClass(s: SessionView): string {
         @scroll="onExplorerScroll"
       >
         <div v-if="visibleGroups.length === 0" class="ddt-sidebar-muted px-3 py-4 text-[var(--ddt-text-muted)] flex items-center justify-between gap-2">
-          <span>{{ searchQuery.trim() ? '无匹配分组或账号' : channelFilter !== 'all' ? `暂无${channelMeta(channelFilter).short_name}分组` : '暂无分组' }}</span>
+          <span>{{ searchQuery.trim() ? '无匹配分组或账号' : '暂无分组' }}</span>
           <button
             v-if="!searchQuery.trim()"
             class="text-[var(--ddt-accent)] hover:underline cursor-pointer shrink-0"
-            @click="openCreateAccount('', '', channelFilter !== 'all' ? channelFilter : '')"
+            @click="showingTeams ? editTeam() : openCreateAccount()"
           >
-            添加账号
+            <span>{{ showingTeams ? '新建分组' : '添加账号' }}</span>
           </button>
         </div>
 
@@ -4753,9 +5022,9 @@ function stageDotClass(s: SessionView): string {
                 class="group relative h-[26px] px-1.5 flex items-center justify-between gap-1 hover:bg-[var(--ddt-bg-card-hover)] transition-opacity"
                 :class="[
                   drag.dragKind.value === 'group' && drag.dragGroupId.value === row.group.id ? 'opacity-50' : '',
-                  !searchQuery.trim() && channelFilter === 'all' && groups.length > 1 ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer',
+                  !searchQuery.trim() && sections.length > 1 ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer',
                 ]"
-                :title="!searchQuery.trim() && channelFilter === 'all' && groups.length > 1 ? '点击折叠/展开 · 拖拽调整分组顺序' : ''"
+                :title="!searchQuery.trim() && sections.length > 1 ? '点击折叠/展开 · 拖拽调整分组顺序' : ''"
                 @pointerdown="drag.onGroupPointerDown($event, row.group.id, row.group.name)"
                 @click="onToggleGroupCollapse(row.group)"
               >
@@ -4767,29 +5036,37 @@ function stageDotClass(s: SessionView): string {
 
                 <div class="flex items-center gap-1 min-w-0 flex-1">
                   <Icon
-                    v-if="!searchQuery.trim() && channelFilter === 'all' && groups.length > 1"
+                    v-if="!searchQuery.trim() && sections.length > 1"
                     name="grip"
                     :size="11"
                     class="text-[var(--ddt-text-muted)] opacity-0 group-hover:opacity-100 shrink-0 -ml-0.5"
                   />
                   <Icon :name="row.group.collapsed && !debouncedSearch.trim() ? 'chev-right' : 'chev-down'" :size="13" class="text-[var(--ddt-text-secondary)]" />
+                  <span v-if="showingTeams && !isMacOS" title="对应 Windows 任务栏图标上的编号" class="shrink-0 text-[10px] font-semibold tabular-nums text-[var(--ddt-accent)]">#{{ row.group.sort_order + 1 }}</span>
                   <span class="font-medium truncate">{{ row.group.name }}</span>
                   <span
+                    v-if="!showingTeams"
                     class="px-1 rounded-[var(--ddt-radius-sm)] shrink-0"
                     :class="channelBadgeClass(groupChannel(row.group), { sidebar: true })"
                   >{{ groupSidebarBadgeText(row.group) }}</span>
-                  <span class="ddt-sidebar-muted font-mono text-[10px] text-[var(--ddt-text-muted)] shrink-0">{{ row.count }}</span>
+                  <span class="ddt-sidebar-muted font-mono text-[10px] text-[var(--ddt-text-muted)] shrink-0">{{ showingTeams && !debouncedSearch ? (sectionActions.get(row.group.id)?.running || 0) + '/' : '' }}{{ row.count }}</span>
                 </div>
 
-                <div class="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 shrink-0" @click.stop>
+                <div class="flex items-center gap-0.5 shrink-0" :class="showingTeams ? '' : 'opacity-0 group-hover:opacity-100'" @click.stop>
                   <button
                     class="p-0.5 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card)] text-[var(--ddt-text-primary)] cursor-pointer"
-                    title="批量登录本组"
+                    v-if="sectionActions.get(row.group.id)?.launch"
+                    :title="sectionActions.get(row.group.id)?.title"
                     @click="onLaunchGroup(row.group.id)"
                   >
                     <Icon name="play" :size="11" />
                   </button>
+                  <button v-if="!isMacOS && sectionActions.get(row.group.id)?.running" type="button" title="窗口管理" class="p-0.5 text-[var(--ddt-text-secondary)] cursor-pointer"
+                    @click.stop="openWindowMenu($event, sectionIds(row.group.id), row.group.id)">
+                    <Icon name="grid" :size="12" />
+                  </button>
                   <button
+                    v-if="!showingTeams"
                     class="p-0.5 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card)] text-[var(--ddt-text-primary)] cursor-pointer"
                     title="添加账号"
                     @click="openCreateAccount(row.group.id, row.group.server_key, groupChannel(row.group))"
@@ -4798,12 +5075,13 @@ function stageDotClass(s: SessionView): string {
                   </button>
                   <button
                     class="p-0.5 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card)] text-[var(--ddt-text-primary)] cursor-pointer"
-                    title="编辑分组"
-                    @click="openEditGroup(row.group)"
+                    :title="showingTeams ? '添加已有账号、重命名或解散分组' : '编辑区服分组'"
+                    @click="showingTeams ? editTeam(row.group.id) : openEditGroup(row.group)"
                   >
                     <Icon name="edit" :size="12" />
                   </button>
                   <button
+                    v-if="!showingTeams"
                     class="px-1 py-0.5 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-danger-bg)] hover:text-[var(--ddt-danger-text)] cursor-pointer"
                     :class="confirmDeleteKey === `group:${row.group.id}` ? 'text-[var(--ddt-danger-text)] font-medium opacity-100' : 'text-[var(--ddt-text-secondary)]'"
                     title="删除分组"
@@ -4822,7 +5100,7 @@ function stageDotClass(s: SessionView): string {
                 :data-drag-acc-group="row.group.id"
                 data-ddt-part="account-row"
                 :data-ddt-state="
-                  isAccountChecked(row.account.id) || selectedAccountId === row.account.id
+                  isAccountChecked(row.account.id) || isSelectedRow(row.account.id, row.group.id)
                     ? 'selected'
                     : sessionByAccount[row.account.id]?.active
                       ? 'active'
@@ -4830,9 +5108,9 @@ function stageDotClass(s: SessionView): string {
                 "
                 class="group relative ml-[12px] border-l border-[var(--ddt-border)] h-[26px] pl-2 pr-1.5 flex items-center justify-between gap-1 cursor-pointer"
                 :class="
-                  drag.dragKind.value === 'account' && drag.dragAccountId.value === row.account.id
+                  drag.dragKind.value === 'account' && drag.dragGroupId.value === row.group.id && drag.dragAccountId.value === row.account.id
                     ? 'bg-[var(--ddt-accent-soft)] border border-dashed border-[var(--ddt-accent)] opacity-65'
-                    : isAccountChecked(row.account.id) || (!isMultiSelecting && selectedAccountId === row.account.id)
+                    : isAccountChecked(row.account.id) || (!isMultiSelecting && isSelectedRow(row.account.id, row.group.id))
                       ? 'bg-[var(--ddt-bg-active)] text-[var(--ddt-text-on-active)]'
                       : sessionByAccount[row.account.id]?.active
                         ? 'bg-[var(--ddt-bg-active-soft)] text-[var(--ddt-text-on-active)]'
@@ -4841,17 +5119,17 @@ function stageDotClass(s: SessionView): string {
                 :title="
                   multiSelectMode
                     ? '单击勾选 / 取消勾选（右键或点底部批量登录）'
-                    : '双击或点 ▶ 登录 · 中键后台静默登录 · 拖拽调整顺序 · Ctrl/Shift 多选（右键更多操作）'
+                    : '双击或点 ▶ 登录 · 中键后台登录 · 拖拽调整顺序 · Ctrl/Shift 多选（右键更多操作）'
                 "
                 @pointerdown="onAccountPointerDown($event, row.group.id, row.account.id, accountLabel(row.account.remark, row.account.username))"
-                @click="onAccountClick($event, row.account)"
+                @click="onAccountClick($event, row.account, row.group.id)"
                 @dblclick="onAccountDblClick(row.account)"
                 @mousedown="onAccountMiddleDown"
-                @auxclick="onAccountAuxClick($event, row.account)"
-                @contextmenu.prevent="openAccountContextMenu($event, row.account)"
+                @auxclick="onAccountAuxClick($event, row.account, row.group.id)"
+                @contextmenu.prevent="openAccountContextMenu($event, row.account, row.group.id)"
               >
                 <span
-                  v-if="isAccountChecked(row.account.id) || (!isMultiSelecting && selectedAccountId === row.account.id)"
+                  v-if="isAccountChecked(row.account.id) || (!isMultiSelecting && isSelectedRow(row.account.id, row.group.id))"
                   class="absolute left-0 inset-y-0.5 w-[2px] bg-[var(--ddt-accent)]"
                 />
 
@@ -4866,14 +5144,14 @@ function stageDotClass(s: SessionView): string {
                         : 'bg-[var(--ddt-bg-card)] border-[var(--ddt-border-strong)] hover:border-[var(--ddt-accent)]'
                     "
                     @pointerdown.stop
-                    @click.stop="toggleAccountChecked(row.account.id)"
+                    @click.stop="toggleAccountChecked(row.account.id, row.group.id)"
                     @dblclick.stop
                   >
                     <Icon v-if="isAccountChecked(row.account.id)" name="check" :size="9" />
                   </button>
                   <span
                     class="truncate"
-                    :class="isAccountChecked(row.account.id) || selectedAccountId === row.account.id ? 'font-medium' : ''"
+                    :class="isAccountChecked(row.account.id) || isSelectedRow(row.account.id, row.group.id) ? 'font-medium' : ''"
                   >{{
                     accountLabel(row.account.remark, row.account.username)
                   }}</span>
@@ -4891,8 +5169,10 @@ function stageDotClass(s: SessionView): string {
                     :class="accountRecentRoleStatus(row.account.id)?.online ? 'bg-[var(--ddt-danger-text)]' : 'bg-emerald-500'"
                     :title="formatRoleStatusTooltip(accountRecentRoleStatus(row.account.id)!)"
                   />
+                  <span v-if="showingTeams" class="px-1 rounded-[var(--ddt-radius-sm)] text-[10px] shrink-0" :class="channelBadgeClass(accountChannel(row.account))">{{ memberBadge(row.account) }}</span>
+                  <span v-if="runningTeamLabel(row.account.id, row.group.id)" class="text-[10px] text-[var(--ddt-text-muted)] shrink-0" :title="runningTeamLabel(row.account.id, row.group.id)">异组</span>
                   <span
-                    v-if="showSubDetail && row.account.remark"
+                    v-if="!showingTeams && showSubDetail && row.account.remark"
                     class="ddt-sidebar-muted font-mono text-[var(--ddt-text-muted)] truncate opacity-80"
                   >{{ row.account.username }}</span>
                 </div>
@@ -4919,14 +5199,16 @@ function stageDotClass(s: SessionView): string {
                     class="w-4 h-4 flex items-center justify-center rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card-hover)] cursor-pointer"
                     :title="
                       sessionByAccount[row.account.id].stage === 'browser_login'
-                        ? `${browserStageLabel(sessionByAccount[row.account.id].channel)}（左键切换至此号 · 中键退出此号）`
-                        : '已在线（左键切换至此号 · 中键退出此号）'
+                        ? `${browserStageLabel(sessionByAccount[row.account.id].channel)}（左键切换至此号）`
+                        : '已在线（左键切换至此号）'
                     "
                     @click="onActivateSession(sessionByAccount[row.account.id].id)"
-                    @mousedown="onSessionMiddleDown"
-                    @auxclick="onSessionAuxClick($event, sessionByAccount[row.account.id].id)"
+                    @mousedown="onAccountMiddleDown"
+                    @auxclick="onAccountAuxClick($event, row.account, row.group.id)"
                   >
+                    <Icon v-if="sessionByAccount[row.account.id].detached" name="external" :size="11" class="text-[var(--ddt-accent)]" />
                     <span
+                      v-else
                       class="w-1.5 h-1.5 rounded-full"
                       :class="stageDotClass(sessionByAccount[row.account.id])"
                     />
@@ -4939,12 +5221,12 @@ function stageDotClass(s: SessionView): string {
                     :class="
                       roleStatusCheckingIds[row.account.id]
                         ? 'text-amber-500 animate-pulse opacity-100'
-                        : selectedAccountId === row.account.id
+                        : isSelectedRow(row.account.id, row.group.id)
                           ? 'text-[var(--ddt-accent)] opacity-100'
                           : 'text-[var(--ddt-accent)] opacity-70 group-hover:opacity-100'
                     "
                     :title="roleStatusCheckingIds[row.account.id] ? '正在检测角色在线状态…' : '单击一键登录'"
-                    @click="onLaunchAccount(row.account.id, true)"
+                    @click="onLaunchAccount(row.account.id, true, row.group.id)"
                   >
                     <Icon name="play" :size="11" />
                   </button>
@@ -4952,19 +5234,20 @@ function stageDotClass(s: SessionView): string {
                   <button
                     type="button"
                     class="p-0.5 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card-hover)] text-[var(--ddt-text-secondary)] cursor-pointer"
-                    :class="selectedAccountId === row.account.id ? 'opacity-90' : 'opacity-0 group-hover:opacity-100'"
+                    :class="isSelectedRow(row.account.id, row.group.id) ? 'opacity-90' : 'opacity-0 group-hover:opacity-100'"
                     title="编辑账号"
                     @click="openEditAccount(row.account)"
                   >
                     <Icon name="edit" :size="12" />
                   </button>
                   <button
+                    v-if="!showingTeams"
                     type="button"
                     class="px-0.5 py-0.5 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-danger-bg)] hover:text-[var(--ddt-danger-text)] cursor-pointer"
                     :class="
                       confirmDeleteKey === `account:${row.account.id}`
                         ? 'text-[var(--ddt-danger-text)] font-medium opacity-100'
-                        : selectedAccountId === row.account.id
+                        : isSelectedRow(row.account.id, row.group.id)
                           ? 'opacity-90 text-[var(--ddt-text-secondary)]'
                           : 'opacity-0 group-hover:opacity-100 text-[var(--ddt-text-secondary)]'
                     "
@@ -4989,22 +5272,31 @@ function stageDotClass(s: SessionView): string {
         <div class="min-w-0 truncate">
           <span class="font-medium text-[var(--ddt-text-primary)]">已选 {{ selectedAccountIds.length }}</span>
           <span
-            v-if="selectedOfflineAccountIds.length < selectedAccountIds.length"
+            v-if="selectionActions.offline && selectionActions.offline < selectedAccountIds.length"
             class="ml-1 text-[10.5px] text-[var(--ddt-text-muted)]"
           >
-            (可启 {{ selectedOfflineAccountIds.length }})
+            (可启 {{ selectionActions.offline }})
           </span>
         </div>
         <div class="flex items-center gap-1 shrink-0">
+          <button type="button" class="p-1 rounded-[var(--ddt-radius-sm)] text-[var(--ddt-text-secondary)] hover:text-[var(--ddt-accent)] hover:bg-[var(--ddt-bg-card-hover)] cursor-pointer flex items-center gap-1 text-[11px]" title="添加到分组" :disabled="!selectedAccountIds.length"
+            @click="editTeam(undefined, sortAccountIdsByVisibleOrder(selectedAccountIds))">
+            <Icon name="folder-plus" :size="13" />
+          </button>
+          <button v-if="!isMacOS && selectionActions.running" type="button" class="p-1 rounded-[var(--ddt-radius-sm)] text-[var(--ddt-text-secondary)] hover:text-[var(--ddt-accent)] hover:bg-[var(--ddt-bg-card-hover)] cursor-pointer flex items-center gap-1 text-[11px]"
+            title="管理已选游戏窗口" @click.stop="openSelectedWindows($event, sortAccountIdsByVisibleOrder(selectedAccountIds), selectedSectionId)">
+            <Icon name="grid" :size="12" />
+          </button>
           <button
             type="button"
             class="px-2 py-0.5 rounded-[var(--ddt-radius-sm)] bg-[var(--ddt-accent)] hover:bg-[var(--ddt-accent-hover)] text-[var(--ddt-text-on-accent)] font-medium text-[11px] flex items-center gap-1 cursor-pointer disabled:opacity-45 disabled:pointer-events-none transition"
             :disabled="batchLaunching"
-            title="批量登录所选账号（右键已选行还可后台静默启动）"
+            v-if="selectionActions.launch"
+            :title="selectionActions.title"
             @click="onLaunchSelectedBatch(true)"
           >
             <Icon name="play" :size="10" />
-            <span>批量登录</span>
+            <span>{{ selectionActions.launch === 'transfer' ? '接管账号' : '批量登录' }}</span>
           </button>
           <button
             type="button"
@@ -5242,10 +5534,19 @@ function stageDotClass(s: SessionView): string {
     <div
       v-if="sessCtxMenu.visible && sessCtxMenu.session"
       data-ddt-part="context-menu"
-      class="fixed z-50 w-[160px] py-1 bg-[var(--ddt-bg-menu)] border border-[var(--ddt-border-strong)] text-[var(--ddt-text-primary)] rounded-[var(--ddt-radius-md)] shadow-[var(--ddt-shadow-menu)] text-[12px]"
+      class="fixed z-50 max-w-[calc(100%-8px)] max-h-[calc(100%-8px)] overflow-y-auto thin-scroll w-[160px] py-1 bg-[var(--ddt-bg-menu)] border border-[var(--ddt-border-strong)] text-[var(--ddt-text-primary)] rounded-[var(--ddt-radius-md)] shadow-[var(--ddt-shadow-menu)] text-[12px]"
       :style="{ left: `${sessCtxMenu.x}px`, top: `${sessCtxMenu.y}px` }"
       @click.stop
     >
+      <button v-if="!isMacOS && !isLaunchpad" type="button" class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-2 cursor-pointer"
+        @click="windowAction(sessCtxMenu.session.detached ? 'dock' : 'detach', [sessCtxMenu.session.account_id])">
+        <Icon :name="sessCtxMenu.session.detached ? 'sidebar' : 'external'" :size="12" class="text-[var(--ddt-accent)]" />
+        {{ sessCtxMenu.session.detached ? '收回主工作台' : '弹出独立窗口' }}
+      </button>
+      <button v-if="!isMacOS && sessCtxMenu.session.detached" type="button" class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-2 cursor-pointer"
+        @click="windowAction('minimize', [sessCtxMenu.session.account_id])">
+        <Icon name="dock-bottom" :size="12" /> 最小化窗口
+      </button>
       <button
         v-if="!isMacOS && sessCtxMenu.session.stage !== 'browser_login' && (state?.live_capture?.supported ?? true)"
         type="button"
@@ -5337,49 +5638,65 @@ function stageDotClass(s: SessionView): string {
     <div
       v-if="ctxMenu.visible && ctxMenu.account"
       data-ddt-part="context-menu"
-      class="fixed z-50 py-1 bg-[var(--ddt-bg-menu)] border border-[var(--ddt-border-strong)] text-[var(--ddt-text-primary)] rounded-[var(--ddt-radius-md)] shadow-[var(--ddt-shadow-menu)] text-[12px]"
+      class="fixed z-50 max-w-[calc(100%-8px)] max-h-[calc(100%-8px)] overflow-y-auto thin-scroll py-1 bg-[var(--ddt-bg-menu)] border border-[var(--ddt-border-strong)] text-[var(--ddt-text-primary)] rounded-[var(--ddt-radius-md)] shadow-[var(--ddt-shadow-menu)] text-[12px]"
       :style="{ left: `${ctxMenu.x}px`, top: `${ctxMenu.y}px`, width: `${ctxMenu.isMulti ? 186 : 180}px` }"
       @click.stop
     >
+      <button v-if="!isMacOS && ctxMenu.isMulti && selectionActions.running" type="button" class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-2 cursor-pointer" @click="openSelectedWindows($event, ctxAccountIds, ctxMenu.sectionId)">
+        <Icon name="grid" :size="12" class="text-[var(--ddt-accent)]" /> 窗口管理…
+      </button>
+      <button v-if="!ctxMenu.isMulti && sessionByAccount[ctxMenu.account.id]" type="button" class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-2 cursor-pointer"
+        @click="openSessionContextMenu($event, sessionByAccount[ctxMenu.account.id])">
+        <Icon name="monitor" :size="12" /> {{ isMacOS ? '静音、刷新或退出…' : '窗口与账号操作…' }}
+      </button>
+      <button type="button" class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-2 cursor-pointer" @click="editTeam(undefined, ctxAccountIds)">
+        <Icon name="folder-plus" :size="12" /> 添加到分组…
+      </button>
+      <button v-if="showingTeams" type="button" class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-2 cursor-pointer" @click="removeTeamMembers(ctxMenu.sectionId, ctxAccountIds)">
+        <Icon name="undo" :size="12" /> 从当前分组移出
+      </button>
+      <div class="my-1 border-t border-[var(--ddt-border)]" />
       <template v-if="ctxMenu.isMulti">
         <div class="px-2.5 py-1 text-[10.5px] text-[var(--ddt-text-muted)] border-b border-[var(--ddt-border)] mb-1">
           已选 {{ selectedAccountIds.length }} 个账号
-          <span v-if="selectedOfflineAccountIds.length < selectedAccountIds.length">
-            （未在线 {{ selectedOfflineAccountIds.length }}）
+          <span v-if="selectionActions.offline && selectionActions.offline < selectedAccountIds.length">
+            （未在线 {{ selectionActions.offline }}）
           </span>
         </div>
 
         <button
           type="button"
           class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-active-soft)] hover:text-[var(--ddt-text-on-active)] flex items-center gap-2 cursor-pointer font-medium"
+          v-if="selectionActions.launch"
+          :title="selectionActions.title"
           @click="onLaunchSelectedBatch(true)"
         >
           <Icon name="play" :size="11" class="text-[var(--ddt-accent)]" />
           <span>
             {{
-              selectedOfflineAccountIds.length > 0
-                ? `批量登录已选 (${selectedOfflineAccountIds.length})`
-                : '切换到首个已选账号'
+              selectionActions.offline > 0
+                ? `批量登录已选 (${selectionActions.offline})`
+                : `接管账号 (${selectionActions.transferable})`
             }}
           </span>
         </button>
 
         <button
           type="button"
-          :disabled="selectedOfflineAccountIds.length === 0"
+          v-if="selectionActions.offline"
           class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-active-soft)] hover:text-[var(--ddt-text-on-active)] disabled:opacity-45 disabled:pointer-events-none flex items-center gap-2 cursor-pointer"
           @click="onLaunchSelectedBatch(false)"
         >
           <Icon name="sidebar" :size="12" class="text-[var(--ddt-text-secondary)]" />
-          <span>后台静默批量登录 ({{ selectedOfflineAccountIds.length }})</span>
+          <span>后台静默批量登录 ({{ selectionActions.offline }})</span>
         </button>
 
-        <div class="my-1 border-t border-[var(--ddt-border)]" />
+        <div v-if="selectionActions.launch" class="my-1 border-t border-[var(--ddt-border)]" />
 
         <button
           type="button"
           class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-2 cursor-pointer"
-          @click="selectGroupAccounts(ctxMenu.account.group_id)"
+          @click="selectGroupAccounts(ctxMenu.sectionId)"
         >
           <Icon name="check-square" :size="12" class="text-[var(--ddt-text-secondary)]" />
           <span>选中本组全部账号</span>
@@ -5399,18 +5716,17 @@ function stageDotClass(s: SessionView): string {
         <button
           type="button"
           class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-active-soft)] hover:text-[var(--ddt-text-on-active)] flex items-center gap-2 cursor-pointer"
-          @click="onLaunchAccount(ctxMenu.account.id, true)"
+          @click="onLaunchAccount(ctxMenu.account.id, true, ctxMenu.sectionId)"
         >
           <Icon name="play" :size="11" class="text-[var(--ddt-accent)]" />
-          <span>{{ sessionByAccount[ctxMenu.account.id] ? '切换到此账号' : '登录账号' }}</span>
+          <span>{{ sessionByAccount[ctxMenu.account.id]?.stage === 'error' ? '重试登录' : sessionByAccount[ctxMenu.account.id] ? '切换到此账号' : '登录账号' }}</span>
         </button>
 
         <button
-          v-if="!isBrowserChannel(accountChannel(ctxMenu.account))"
+          v-if="!isBrowserChannel(accountChannel(ctxMenu.account)) && (!sessionByAccount[ctxMenu.account.id] || sessionByAccount[ctxMenu.account.id].stage === 'error')"
           type="button"
-          :disabled="Boolean(sessionByAccount[ctxMenu.account.id] && sessionByAccount[ctxMenu.account.id].stage !== 'error')"
           class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-active-soft)] hover:text-[var(--ddt-text-on-active)] disabled:opacity-45 disabled:pointer-events-none flex items-center justify-between gap-2 cursor-pointer"
-          @click="onLaunchAccount(ctxMenu.account.id, false)"
+          @click="onLaunchAccount(ctxMenu.account.id, false, ctxMenu.sectionId)"
         >
           <span class="flex items-center gap-2">
             <Icon name="sidebar" :size="12" class="text-[var(--ddt-text-secondary)]" />
@@ -5420,7 +5736,7 @@ function stageDotClass(s: SessionView): string {
         </button>
 
         <button
-          v-else
+          v-else-if="isBrowserChannel(accountChannel(ctxMenu.account))"
           type="button"
           class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-2 cursor-pointer"
           @click="onClearAccountProfile(ctxMenu.account.id)"
@@ -5472,6 +5788,7 @@ function stageDotClass(s: SessionView): string {
         </button>
 
         <button
+          v-if="!showingTeams"
           type="button"
           class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-danger-bg)] text-[var(--ddt-danger-text)] flex items-center gap-2 cursor-pointer"
           @click="onCtxDeleteAccount"
@@ -5481,6 +5798,11 @@ function stageDotClass(s: SessionView): string {
         </button>
       </template>
     </div>
+
+    <TeamEditor v-if="teamEditor" v-bind="teamEditor" :teams="teams" :groups="groups" :accounts="accounts"
+      :server-label="groupBadgeText" @close="teamEditor = null" @saved="onTeamSaved" />
+    <TeamWindowMenu v-if="windowMenu" v-bind="windowMenu" :sessions="sessionByAccount" :grid="isLaunchpad"
+      :muted="prefs?.global_mute" @toggle-mute="toggleGlobalMute" @close="closeContextMenu" @action="windowAction" />
 
     <component
       :is="edition.AccountGuardModal"
@@ -5582,21 +5904,14 @@ function stageDotClass(s: SessionView): string {
               v-if="launchBatchConfirm.pendingCount <= 16"
               type="button"
               class="px-3 py-1 bg-[var(--ddt-bg-card)] border border-[var(--ddt-border-strong)] text-[var(--ddt-text-primary)] rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card-hover)] cursor-pointer"
-              @click="executeBatchLaunch(launchBatchConfirm.accountIds, launchBatchConfirm.focusFirst)"
+              @click="executeBatchLaunch(launchBatchConfirm.accountIds, launchBatchConfirm.focusFirst, launchBatchConfirm.teamId)"
             >
               全部启动 ({{ launchBatchConfirm.pendingCount }})
             </button>
             <button
               type="button"
               class="px-3.5 py-1 bg-[var(--ddt-accent)] hover:bg-[var(--ddt-accent-hover)] text-[var(--ddt-text-on-accent)] font-medium rounded-[var(--ddt-radius-sm)] cursor-pointer"
-              @click="
-                executeBatchLaunch(
-                  launchBatchConfirm.accountIds
-                    .filter((id) => !sessionByAccount[id] || sessionByAccount[id].stage === 'error')
-                    .slice(0, SAFE_LAUNCH_GROUP_LIMIT),
-                  launchBatchConfirm.focusFirst
-                )
-              "
+              @click="executeLimitedBatchLaunch(launchBatchConfirm)"
             >
               仅启动前 {{ SAFE_LAUNCH_GROUP_LIMIT }} 个
             </button>
@@ -6165,7 +6480,20 @@ function stageDotClass(s: SessionView): string {
 
     <!-- Floating Drag Preview Badge -->
     <div
-      v-if="drag.isDragging.value && drag.ghostLabel.value"
+      v-if="drag.dragKind.value === 'session'"
+      class="fixed z-50 px-1.5 py-1 rounded-[var(--ddt-radius-sm)] shadow-md text-[11px] font-medium flex items-center gap-1 pointer-events-none"
+      :class="drag.sessionOutside.value ? 'bg-[var(--ddt-accent)] text-[var(--ddt-text-on-accent)]' : 'border border-[var(--ddt-accent)] bg-[var(--ddt-bg-menu)] text-[var(--ddt-text-on-active)]'"
+      :style="{ right: '4px', left: isCollapsed ? '4px' : undefined, top: `clamp(4px, ${drag.ghostPos.value.y + 12}px, calc(100% - 32px))`, maxWidth: 'calc(100% - 8px)' }"
+    >
+      <template v-if="isCollapsed">{{ drag.sessionOutside.value ? (draggedSession?.detached ? '显示' : '弹出') : '排序' }}</template>
+      <template v-else>
+        <Icon :name="drag.sessionOutside.value ? 'external' : 'grip'" :size="12" />
+        <span class="truncate">{{ drag.ghostLabel.value }}</span>
+        <span class="shrink-0">{{ sessionDropHint }}</span>
+      </template>
+    </div>
+    <div
+      v-else-if="drag.isDragging.value && drag.ghostLabel.value"
       class="fixed z-50 px-2.5 py-1 bg-[var(--ddt-bg-menu)] border border-[var(--ddt-accent)] rounded-[var(--ddt-radius-md)] shadow-md text-[12px] font-medium text-[var(--ddt-text-on-active)] flex items-center gap-1.5 pointer-events-none max-w-[220px]"
       :style="{ left: `${drag.ghostPos.value.x + 12}px`, top: `${drag.ghostPos.value.y + 12}px` }"
     >

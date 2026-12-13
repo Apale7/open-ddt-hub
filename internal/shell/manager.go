@@ -39,38 +39,40 @@ var ErrSessionNotFound = errors.New("会话不存在")
 
 // SessionView is the UI-facing snapshot of one running multi-account worker or channel browser-login instance.
 type SessionView struct {
-	LoadingAccelMode string `json:"loading_accel_mode,omitempty"` // fixed for the lifetime of the worker
-	ID              string  `json:"id"`
-	AccountID       string  `json:"account_id"`
-	Channel         string  `json:"channel"`
-	Username             string  `json:"username"`
-	Remark               string  `json:"remark"`
-	HasSecondaryPassword bool    `json:"has_secondary_password,omitempty"`
-	ServerKey            string  `json:"server_key"`
-	ServerName      string  `json:"server_name"`
-	ServerShort     string  `json:"server_short"`
-	Stage           string  `json:"stage"` // "browser_login" | "logging_in" | "resolving" | "loading" | "online" | "error"
-	Error           string  `json:"error,omitempty"`
-	ErrorCode       string  `json:"error_code,omitempty"`
-	Muted           bool    `json:"muted"`
-	Active          bool    `json:"active"`
-	RoleNick        string  `json:"role_nick,omitempty"`
-	RoleGrade       int     `json:"role_grade,omitempty"`
-	RoleFightPower  int64   `json:"role_fight_power,omitempty"`
-	TCPKeyReady     bool    `json:"tcp_key_ready"`
-	ChannelNo       int     `json:"channel_no,omitempty"`
-	ChannelName     string  `json:"channel_name,omitempty"`
-	InRoom          bool    `json:"in_room"`
-	InBattle        bool    `json:"in_battle"`
-	RoomNo          int     `json:"room_no,omitempty"`
-	DungeonName     string  `json:"dungeon_name,omitempty"`
-	Difficulty      string  `json:"difficulty,omitempty"`
-	RoomStarted     bool    `json:"room_started,omitempty"`
+	TeamID               string `json:"team_id,omitempty"`
+	Detached             bool   `json:"detached"`
+	LoadingAccelMode     string `json:"loading_accel_mode,omitempty"` // fixed for the lifetime of the worker
+	ID                   string `json:"id"`
+	AccountID            string `json:"account_id"`
+	Channel              string `json:"channel"`
+	Username             string `json:"username"`
+	Remark               string `json:"remark"`
+	HasSecondaryPassword bool   `json:"has_secondary_password,omitempty"`
+	ServerKey            string `json:"server_key"`
+	ServerName           string `json:"server_name"`
+	ServerShort          string `json:"server_short"`
+	Stage                string `json:"stage"` // "browser_login" | "logging_in" | "resolving" | "loading" | "online" | "error"
+	Error                string `json:"error,omitempty"`
+	ErrorCode            string `json:"error_code,omitempty"`
+	Muted                bool   `json:"muted"`
+	Active               bool   `json:"active"`
+	RoleNick             string `json:"role_nick,omitempty"`
+	RoleGrade            int    `json:"role_grade,omitempty"`
+	RoleFightPower       int64  `json:"role_fight_power,omitempty"`
+	TCPKeyReady          bool   `json:"tcp_key_ready"`
+	ChannelNo            int    `json:"channel_no,omitempty"`
+	ChannelName          string `json:"channel_name,omitempty"`
+	InRoom               bool   `json:"in_room"`
+	InBattle             bool   `json:"in_battle"`
+	RoomNo               int    `json:"room_no,omitempty"`
+	DungeonName          string `json:"dungeon_name,omitempty"`
+	Difficulty           string `json:"difficulty,omitempty"`
+	RoomStarted          bool   `json:"room_started,omitempty"`
 	ProSessionView
 	StreamerSessionView
-	Attention       string  `json:"attention,omitempty"`        // "" | "my_turn"
-	TurnCountdown   int     `json:"turn_countdown,omitempty"`   // initial seconds for current turn
-	TurnDeadlineMs  int64   `json:"turn_deadline_ms,omitempty"` // unix ms when current turn expires
+	Attention       string                   `json:"attention,omitempty"`        // "" | "my_turn"
+	TurnCountdown   int                      `json:"turn_countdown,omitempty"`   // initial seconds for current turn
+	TurnDeadlineMs  int64                    `json:"turn_deadline_ms,omitempty"` // unix ms when current turn expires
 	SpeedEnabled    bool                     `json:"speed_enabled"`
 	SpeedMultiplier float64                  `json:"speed_multiplier"`
 	EffectiveSpeed  float64                  `json:"effective_speed"`
@@ -80,18 +82,19 @@ type SessionView struct {
 }
 
 type managedSession struct {
-	view         SessionView
-	roleID       string
-	manualMuted  bool // preserved per-session mute preference when GlobalMute overrides audio
+	detachedLayout   StageLayoutInfo
+	view             SessionView
+	roleID           string
+	manualMuted      bool // preserved per-session mute preference when GlobalMute overrides audio
 	speedEnabled     bool
 	speedTarget      float64
 	movieHost        string
 	movieProxyPrefix string
 	room             protocol.RoomState
-	unreadChats  []protocol.ChatMessage
-	perf         *worker.WorkerPerfSnapshot
-	shm          *worker.FrameChannel
-	cmd          *exec.Cmd
+	unreadChats      []protocol.ChatMessage
+	perf             *worker.WorkerPerfSnapshot
+	shm              *worker.FrameChannel
+	cmd              *exec.Cmd
 	proSessionFields
 	streamerSessionFields
 	playmodSessionFields
@@ -99,6 +102,7 @@ type managedSession struct {
 
 // AppState is the single unified state payload pushed over SSE and returned by GET /api/state.
 type AppState struct {
+	Teams                  []account.Team                 `json:"teams"`
 	AppVersion             string                         `json:"app_version,omitempty"`
 	StateRev               uint64                         `json:"state_rev,omitempty"`
 	CatalogRev             uint64                         `json:"catalog_rev"`
@@ -267,26 +271,29 @@ func (m *Manager) BeginShutdown() {
 
 // Manager coordinates the account store, multi-process Flash workers, and live SSE state fan-out.
 type Manager struct {
-	store     *account.Store
-	job       *worker.ProcessJob
-	authToken string
-	exePath   string
-	turnSound *turnSoundPlayer
-	themeMgr  *theme.Manager
-	chatAlert *chatAlertState
+	teamLaunchMu sync.Mutex
+	desktop      atomic.Pointer[Window]
+	store        *account.Store
+	job          *worker.ProcessJob
+	authToken    string
+	exePath      string
+	turnSound    *turnSoundPlayer
+	themeMgr     *theme.Manager
+	chatAlert    *chatAlertState
 	proManagerFields
 	playmodManagerFields
 
-	mu                  sync.RWMutex
-	reportURL           string
-	assetCache          *protocol.SharedAssetCache
-	assetCacheBaseURL   string
-	rtStatus            appruntime.Status
-	sessions            []*managedSession
-	sessionsManualOrder bool
-	manualAccountOrder  []string
+	mu                         sync.RWMutex
+	reportURL                  string
+	assetCache                 *protocol.SharedAssetCache
+	assetCacheBaseURL          string
+	rtStatus                   appruntime.Status
+	sessions                   []*managedSession
+	sessionsManualOrder        bool
+	manualAccountOrder         []string
 	launchingAccounts          map[string]chan struct{}
-	activeSessionID            string
+	activeSessionID            string // focused account (including independent windows)
+	dockedSessionID            string // account occupying the main stage
 	recentlyClosedAccounts     []string
 	liveCaptureLockedSessionID string
 	liveCaptureCompatOverride  *bool
@@ -370,6 +377,8 @@ func NewManager(store *account.Store) (*Manager, error) {
 func (m *Manager) SetHooks(h ShellHooks) {
 	m.mu.Lock()
 	m.hooks = h
+	w, _ := h.(*Window)
+	m.desktop.Store(w)
 	m.mu.Unlock()
 }
 
@@ -584,7 +593,7 @@ type BackdropSessionInfo struct {
 
 func (m *Manager) ActiveBackdropInfo() BackdropSessionInfo {
 	m.mu.RLock()
-	activeID := m.activeSessionID
+	activeID := m.dockedIDLocked()
 	if activeID != "" {
 		for _, ms := range m.sessions {
 			if ms.view.ID == activeID {
@@ -645,6 +654,7 @@ func (m *Manager) State() AppState {
 		StateRev:               rev,
 		CatalogRev:             snap.CatalogRev,
 		Groups:                 snap.Groups,
+		Teams:                  snap.Teams,
 		Accounts:               snap.Accounts,
 		Servers:                snap.Servers,
 		Channels:               snap.Channels,
@@ -826,6 +836,7 @@ func (m *Manager) Subscribe() (<-chan *StateBroadcast, func()) {
 
 func (m *Manager) BroadcastState() {
 	m.shellPerf.IncSSEBroadcast()
+	m.queueDetachedRefresh()
 	m.broadcastMu.Lock()
 	m.subMu.RLock()
 	hasSubs := len(m.subscribers) > 0
@@ -869,18 +880,41 @@ func (m *Manager) BroadcastState() {
 
 // LaunchAccount starts a new isolated worker process or browser-login view for accountID, or activates it if already running.
 func (m *Manager) LaunchAccount(accountID string, focus bool) (*SessionView, error) {
-	return m.launchAccount(accountID, focus, nil)
+	return m.launchAccount(accountID, focus, nil, "", nil)
 }
 
 // A mode change requires a new worker. Carry only user controls across this
 // boundary, never a previous worker's effective boost or gameplay state.
 type reloadControls struct {
+	detached     bool
 	manualMuted  bool
 	speedEnabled bool
 	speedTarget  float64
+	teamID       string
 }
 
-func (m *Manager) launchAccount(accountID string, focus bool, previous *reloadControls) (*SessionView, error) {
+type launchOutcome struct {
+	existing    bool
+	transferred bool
+}
+
+func (m *Manager) launchAccount(accountID string, focus bool, previous *reloadControls, teamID string, outcome *launchOutcome) (*SessionView, error) {
+	if previous != nil && previous.teamID != "" {
+		// Keep restart ownership synchronized with team membership edits.
+		m.teamLaunchMu.Lock()
+		defer m.teamLaunchMu.Unlock()
+		for _, team := range m.store.Teams() {
+			if team.ID == previous.teamID {
+				for _, id := range team.AccountIDs {
+					if id == accountID {
+						teamID = previous.teamID
+						break
+					}
+				}
+				break
+			}
+		}
+	}
 	if err := m.checkLaunchAllowedPro(); err != nil {
 		return nil, err
 	}
@@ -890,8 +924,21 @@ func (m *Manager) launchAccount(accountID string, focus bool, previous *reloadCo
 		for _, ms := range m.sessions {
 			if ms.view.AccountID == accountID && ms.view.Stage != "error" {
 				sid := ms.view.ID
+				// A delayed single login (including an online check) or a
+				// restart must not reclaim a session a newer group has started.
+				changed := outcome != nil && teamID != "" && ms.view.TeamID != teamID
+				if outcome != nil {
+					outcome.existing = true
+					outcome.transferred = changed
+				}
+				if changed {
+					ms.view.TeamID = teamID
+				}
 				v := ms.view
 				m.mu.Unlock()
+				if changed {
+					m.BroadcastState()
+				}
 				if focus {
 					_ = m.ActivateSession(sid)
 				}
@@ -947,6 +994,9 @@ func (m *Manager) launchAccount(accountID string, focus bool, previous *reloadCo
 	sessSpeedTarget := account.NormalizeSpeedValue(prefs.SpeedMultiplier)
 	sessSpeedEnabled := prefs.SpeedEnabled && prefs.SpeedScope != "active"
 	if previous != nil {
+		if previous.detached {
+			prefs.HomeLayout = "launchpad"
+		}
 		if !prefs.AudioFollow {
 			manualMuted = previous.manualMuted
 		}
@@ -965,24 +1015,26 @@ func (m *Manager) launchAccount(accountID string, focus bool, previous *reloadCo
 	if resolved.Channel.AuthMode == protocol.AuthModeBrowserLogin {
 		ms := &managedSession{
 			view: SessionView{
-				ID:              sessID,
-				AccountID:       accView.ID,
-				Channel:         resolved.Channel.ID,
+				TeamID:               teamID,
+				ID:                   sessID,
+				Detached:             prefs.HomeLayout == "launchpad",
+				AccountID:            accView.ID,
+				Channel:              resolved.Channel.ID,
 				Username:             accView.Username,
 				Remark:               accView.Remark,
 				HasSecondaryPassword: accView.HasSecondaryPassword,
 				ServerKey:            resolved.ServerKey,
-				ServerName:      resolved.ServerName,
-				ServerShort:     resolved.ServerShort,
-				Stage:           "browser_login",
-				Muted:           initialMuted,
-				Active:          focus,
-				RoleNick:        accView.RoleNick,
-				RoleGrade:       accView.RoleGrade,
-				RoleFightPower:  accView.RoleFightPower,
-				SpeedEnabled:    sessSpeedEnabled,
-				SpeedMultiplier: sessSpeedTarget,
-				EffectiveSpeed:  effSpeed,
+				ServerName:           resolved.ServerName,
+				ServerShort:          resolved.ServerShort,
+				Stage:                "browser_login",
+				Muted:                initialMuted,
+				Active:               focus,
+				RoleNick:             accView.RoleNick,
+				RoleGrade:            accView.RoleGrade,
+				RoleFightPower:       accView.RoleFightPower,
+				SpeedEnabled:         sessSpeedEnabled,
+				SpeedMultiplier:      sessSpeedTarget,
+				EffectiveSpeed:       effSpeed,
 			},
 			manualMuted:  manualMuted,
 			speedEnabled: sessSpeedEnabled,
@@ -1033,6 +1085,7 @@ func (m *Manager) launchAccount(accountID string, focus bool, previous *reloadCo
 		prefs,
 		sessID,
 		reportURL,
+		teamID,
 		hooks,
 		focus,
 		manualMuted,
@@ -1071,7 +1124,7 @@ func (m *Manager) startWorkerSubprocess(
 		return nil, nil, nil, fmt.Errorf("创建共享内存失败: %w", err)
 	}
 
-	fc.SetActive(active)
+	fc.SetActive(active && prefs.HomeLayout != "launchpad")
 	fc.SetFlashQuality(worker.FlashQualityCode(prefs.FlashQuality))
 	fc.SetBackgroundSyncMode(worker.BackgroundSyncCode(prefs.BackgroundSyncMode))
 	fc.SetSpeedBattleSync(prefs.SpeedBattleSync)
@@ -1093,6 +1146,12 @@ func (m *Manager) startWorkerSubprocess(
 	var ownerHWND uintptr
 	if hooks != nil {
 		lay := hooks.StageScreenLayout()
+		if dst, detached := m.hostStageFor(sessID); detached {
+			lay = dst
+		} else if prefs.HomeLayout == "launchpad" {
+			// During direct login the frame only exists after successful spawn.
+			lay.HostVisible = false
+		}
 		ownerHWND = lay.MainHWND
 		fc.SetStageLayout(lay.MainHWND, lay.HostVisible, lay.StageX, lay.StageY, lay.StageW, lay.StageH)
 	}
@@ -1193,16 +1252,16 @@ func (m *Manager) CompleteBrowserLogin(sessionID string, launch *protocol.GameLa
 	}
 
 	payload := worker.LaunchPayload{
-		SessionID:         sessionID,
-		AccountID:         accID,
-		Channel:           chID,
-		Username:          user,
-		ServerKey:         srvKey,
-		ServerName:        srvName,
-		PreResolvedLaunch: launch,
-		CookieMap:         cookieMap,
-		Referer:           referer,
-		OCXPath:           rt.OCXPath,
+		SessionID:          sessionID,
+		AccountID:          accID,
+		Channel:            chID,
+		Username:           user,
+		ServerKey:          srvKey,
+		ServerName:         srvName,
+		PreResolvedLaunch:  launch,
+		CookieMap:          cookieMap,
+		Referer:            referer,
+		OCXPath:            rt.OCXPath,
 		InitialMuted:       muted,
 		FlashQuality:       prefs.FlashQuality,
 		LoadingAccelMode:   account.NormalizeLoadingAccelMode(prefs.LoadingAccelMode),
@@ -1225,6 +1284,9 @@ func (m *Manager) CompleteBrowserLogin(sessionID string, launch *protocol.GameLa
 		if ms.view.ID == sessionID {
 			stillPresent = true
 			ms.shm = fc
+			if ms.view.Detached {
+				setWorkerLayout(fc, ms.detachedLayout)
+			}
 			ms.cmd = cmd
 			stillActive = (sessionID == m.activeSessionID)
 			break
@@ -1346,6 +1408,7 @@ type BatchLaunchResult struct {
 	Started        int `json:"started"`
 	Skipped        int `json:"skipped"`
 	SkippedGuarded int `json:"skipped_guarded,omitempty"`
+	Transferred    int `json:"transferred"`
 	Failed         int `json:"failed"`
 }
 
@@ -1359,6 +1422,14 @@ type GroupLaunchResult struct {
 // already running (non-error). When focusFirst is true, the first launched account (or the first
 // already-running account if all selected accounts are online) is focused.
 func (m *Manager) LaunchAccountsBatch(accountIDs []string, focusFirst bool) (BatchLaunchResult, error) {
+	return m.LaunchAccountsBatchForTeam(accountIDs, focusFirst, "")
+}
+
+func (m *Manager) LaunchAccountsBatchForTeam(accountIDs []string, focusFirst bool, teamID string) (BatchLaunchResult, error) {
+	if teamID != "" {
+		m.teamLaunchMu.Lock()
+		defer m.teamLaunchMu.Unlock()
+	}
 	if err := m.checkLaunchAllowedPro(); err != nil {
 		return BatchLaunchResult{}, err
 	}
@@ -1368,6 +1439,28 @@ func (m *Manager) LaunchAccountsBatch(accountIDs []string, focusFirst bool) (Bat
 		known[a.ID] = true
 	}
 
+	var member map[string]bool
+	if teamID != "" {
+		member = make(map[string]bool)
+		found := false
+		for _, team := range snap.Teams {
+			if team.ID == teamID {
+				found = true
+				for _, id := range team.AccountIDs {
+					member[id] = true
+				}
+				break
+			}
+		}
+		if !found {
+			return BatchLaunchResult{}, errors.New("分组不存在")
+		}
+		for _, id := range accountIDs {
+			if !member[strings.TrimSpace(id)] {
+				return BatchLaunchResult{}, errors.New("账号不属于指定分组")
+			}
+		}
+	}
 	seen := make(map[string]bool, len(accountIDs))
 	valid := make([]string, 0, len(accountIDs))
 	for _, raw := range accountIDs {
@@ -1382,14 +1475,26 @@ func (m *Manager) LaunchAccountsBatch(accountIDs []string, focusFirst bool) (Bat
 		return BatchLaunchResult{}, errors.New("请先选择至少一个有效账号")
 	}
 
-	m.mu.RLock()
+	m.mu.Lock()
 	running := make(map[string]bool, len(m.sessions))
+	selected := make(map[string]bool, len(valid))
+	for _, id := range valid {
+		selected[id] = true
+	}
+	transferred := 0
 	for _, ms := range m.sessions {
 		if ms.view.Stage != "error" {
 			running[ms.view.AccountID] = true
+			if teamID != "" && selected[ms.view.AccountID] && ms.view.TeamID != teamID {
+				ms.view.TeamID = teamID
+				transferred++
+			}
 		}
 	}
-	m.mu.RUnlock()
+	m.mu.Unlock()
+	if transferred > 0 {
+		m.BroadcastState()
+	}
 
 	var pending []string
 	var online []string
@@ -1406,6 +1511,7 @@ func (m *Manager) LaunchAccountsBatch(accountIDs []string, focusFirst bool) (Bat
 
 	res := BatchLaunchResult{
 		Skipped:        len(online),
+		Transferred:    transferred,
 		SkippedGuarded: skippedGuarded,
 	}
 	if len(pending) == 0 {
@@ -1418,16 +1524,22 @@ func (m *Manager) LaunchAccountsBatch(accountIDs []string, focusFirst bool) (Bat
 	var firstErr error
 	for i, accID := range pending {
 		focus := focusFirst && i == 0
-		if _, err := m.LaunchAccount(accID, focus); err != nil {
+		var outcome launchOutcome
+		if _, err := m.launchAccount(accID, focus, nil, teamID, &outcome); err != nil {
 			res.Failed++
 			if firstErr == nil {
 				firstErr = err
+			}
+		} else if outcome.existing {
+			res.Skipped++
+			if outcome.transferred {
+				res.Transferred++
 			}
 		} else {
 			res.Started++
 		}
 	}
-	if res.Started == 0 && firstErr != nil {
+	if res.Started == 0 && res.Transferred == 0 && firstErr != nil {
 		return res, firstErr
 	}
 	return res, nil
@@ -1755,6 +1867,7 @@ func (m *Manager) ActivateRelativeSession(delta int) {
 func (m *Manager) syncActiveAndAudioLocked(globalMute bool, audioFollow bool, bumpFocus bool) {
 	// Update all shared-memory flags first, then wake & focus the NEW active worker BEFORE hiding
 	// inactive workers so OS foreground and DWM frames transfer seamlessly without exposing the backdrop.
+	m.selectDockedLocked()
 	var activeCh *worker.FrameChannel
 	var inactiveChs []*worker.FrameChannel
 	for _, ms := range m.sessions {
@@ -1763,13 +1876,18 @@ func (m *Manager) syncActiveAndAudioLocked(globalMute bool, audioFollow bool, bu
 			break
 		}
 	}
-	seamlessHandoff := bumpFocus && activeCh != nil && activeCh.FlashHostHWND() != 0
+	seamlessHandoff := m.activeSessionID == m.dockedSessionID && bumpFocus && activeCh != nil && activeCh.FlashHostHWND() != 0
 
 	for _, ms := range m.sessions {
 		isAct := ms.view.ID == m.activeSessionID
 		ms.view.Active = isAct
+		// A detach, close or mode change can reveal a tab without activating it.
+		visible := !ms.view.isBackgroundTab(m.dockedSessionID)
+		if visible && ms.view.UnreadChatCount > 0 {
+			m.clearSessionChatsLocked(ms)
+		}
 		if ms.shm != nil {
-			if isAct {
+			if visible {
 				ms.shm.SetHoldVisible(false)
 				ms.shm.SetActive(true)
 			} else {
@@ -1822,7 +1940,7 @@ func (m *Manager) WakeInactiveWorkers() {
 	m.mu.RLock()
 	var inactiveChs []*worker.FrameChannel
 	for _, ms := range m.sessions {
-		if ms.view.ID != m.activeSessionID && ms.shm != nil {
+		if !ms.view.Detached && ms.view.ID != m.dockedSessionID && ms.shm != nil {
 			ms.shm.SetHoldVisible(false)
 			inactiveChs = append(inactiveChs, ms.shm)
 		}
@@ -1886,10 +2004,10 @@ func (m *Manager) SyncStageLayout(info StageLayoutInfo) {
 	prefs := m.store.Preferences()
 	m.mu.Lock()
 	m.lastStageLayout = info
-	activeID := m.activeSessionID
+	activeID := m.dockedIDLocked()
 	lockedID := m.liveCaptureLockedSessionID
 	for _, ms := range m.sessions {
-		if ms.shm != nil {
+		if ms.shm != nil && !ms.view.Detached {
 			if !info.HostVisible {
 				ms.shm.SetHoldVisible(false)
 			}
@@ -2081,12 +2199,12 @@ func (m *Manager) reloadSession(sessionID string, forceRestart bool) error {
 	}
 	focus := forceRestart || view.ID == m.activeSessionID
 	wasLocked := m.liveCaptureLockedSessionID == view.ID
-	controls := reloadControls{manualMuted: target.manualMuted, speedEnabled: target.speedEnabled, speedTarget: target.speedTarget}
+	controls := reloadControls{detached: view.Detached, manualMuted: target.manualMuted, speedEnabled: target.speedEnabled, speedTarget: target.speedTarget, teamID: view.TeamID}
 	m.mu.Unlock()
 	if err := m.closeSessionInternal(view.ID, false); err != nil {
 		return err
 	}
-	sv, err := m.launchAccount(view.AccountID, focus, &controls)
+	sv, err := m.launchAccount(view.AccountID, focus, &controls, "", nil)
 	if err == nil && wasLocked && sv != nil && sv.ID != "" {
 		_ = m.SetLiveCaptureLock(sv.ID)
 	}
@@ -2113,6 +2231,9 @@ func (m *Manager) closeSessionInternal(sessionID string, recordClosed bool) erro
 		return ErrSessionNotFound
 	}
 	closing := m.sessions[idx]
+	if w := m.desktop.Load(); w != nil && !recordClosed && closing.view.Detached {
+		w.restartingFrames.Store(closing.view.AccountID, &frameRestart{oldID: closing.view.ID})
+	}
 	hooks := m.hooks
 	m.sessions = append(m.sessions[:idx], m.sessions[idx+1:]...)
 	if m.assetCache != nil {
@@ -2139,6 +2260,7 @@ func (m *Manager) closeSessionInternal(sessionID string, recordClosed bool) erro
 		m.liveCaptureLockedSessionID = ""
 		m.syncWorkersBackgroundCaptureLocked(prefs)
 	}
+	wasActive := m.activeSessionID == sessionID
 	hasOtherSessions := len(m.sessions) > 0
 	if !hasOtherSessions {
 		m.activeSessionID = ""
@@ -2150,8 +2272,17 @@ func (m *Manager) closeSessionInternal(sessionID string, recordClosed bool) erro
 			nextIdx = len(m.sessions) - 1
 		}
 		m.activeSessionID = m.sessions[nextIdx].view.ID
+		if !closing.view.Detached {
+			if next := m.nearestDockedLocked(nextIdx); next != "" {
+				m.activeSessionID = next
+			}
+		}
 		m.syncActiveAndAudioLocked(prefs.GlobalMute, prefs.AudioFollow, true)
 		m.syncWorkersBackgroundCaptureLocked(prefs)
+	}
+	if closing.view.ID == m.dockedSessionID && !wasActive {
+		m.dockedSessionID = m.nearestDockedLocked(idx)
+		m.syncActiveAndAudioLocked(prefs.GlobalMute, prefs.AudioFollow, false)
 	}
 	m.mu.Unlock()
 
@@ -2161,7 +2292,7 @@ func (m *Manager) closeSessionInternal(sessionID string, recordClosed bool) erro
 
 	// Detach foreground renderer from closing shared memory BEFORE unmapping it!
 	m.syncEditionSessionContext()
-	m.notifyActiveHooks(hasOtherSessions)
+	m.notifyActiveHooks(wasActive && hasOtherSessions && !closing.view.Detached)
 	m.pushLiveCanvasMetadata()
 	m.nudgeLiveCapture()
 	go terminateSession(closing)
@@ -2177,6 +2308,7 @@ func (m *Manager) ClearAccountLoginCache(accountID string, relaunch bool) error 
 		return errors.New("缺少账号 ID")
 	}
 
+	var previous *reloadControls
 	m.mu.RLock()
 	hooks := m.hooks
 	var matchingSessions []struct {
@@ -2185,6 +2317,9 @@ func (m *Manager) ClearAccountLoginCache(accountID string, relaunch bool) error 
 	}
 	for _, ms := range m.sessions {
 		if ms.view.AccountID == accountID {
+			if relaunch {
+				previous = &reloadControls{detached: ms.view.Detached, manualMuted: ms.manualMuted, speedEnabled: ms.speedEnabled, speedTarget: ms.speedTarget, teamID: ms.view.TeamID}
+			}
 			matchingSessions = append(matchingSessions, struct {
 				id    string
 				stage string
@@ -2198,7 +2333,7 @@ func (m *Manager) ClearAccountLoginCache(accountID string, relaunch bool) error 
 			hooks.CloseChannelBrowserSync(s.id, true)
 		}
 		if relaunch || s.stage == "browser_login" {
-			_ = m.CloseSession(s.id)
+			_ = m.closeSessionInternal(s.id, !relaunch)
 		}
 	}
 
@@ -2217,7 +2352,7 @@ func (m *Manager) ClearAccountLoginCache(accountID string, relaunch bool) error 
 		return fmt.Errorf("清理渠道登录缓存失败（请稍后重试）: %w", lastErr)
 	}
 	if relaunch {
-		_, err := m.LaunchAccount(accountID, true)
+		_, err := m.launchAccount(accountID, true, previous, "", nil)
 		return err
 	}
 	return nil
@@ -2268,16 +2403,16 @@ func normalizeLabyrinthSiteFromFlashSite(flashSite string) string {
 
 // SessionPerfEntry associates a running session's sanitized metadata with its latest live perf snapshot.
 type SessionPerfEntry struct {
-	LoadingAccelMode string `json:"loading_accel_mode,omitempty"`
-	Index      int                        `json:"index"`
-	SessionID  string                     `json:"session_id"`
-	Channel    string                     `json:"channel"`
-	ServerKey  string                     `json:"server_key"`
-	Stage      string                     `json:"stage"`
-	Active     bool                       `json:"active"`
-	InRoom     bool                       `json:"in_room"`
-	InBattle   bool                       `json:"in_battle"`
-	Perf       *worker.WorkerPerfSnapshot `json:"perf,omitempty"`
+	LoadingAccelMode string                     `json:"loading_accel_mode,omitempty"`
+	Index            int                        `json:"index"`
+	SessionID        string                     `json:"session_id"`
+	Channel          string                     `json:"channel"`
+	ServerKey        string                     `json:"server_key"`
+	Stage            string                     `json:"stage"`
+	Active           bool                       `json:"active"`
+	InRoom           bool                       `json:"in_room"`
+	InBattle         bool                       `json:"in_battle"`
+	Perf             *worker.WorkerPerfSnapshot `json:"perf,omitempty"`
 }
 
 // LiveCanvasPerfView exposes --live-canvas GPU presentation cadence & latency in /api/perf.
@@ -2292,17 +2427,17 @@ type LiveCanvasPerfView struct {
 
 // PerfOverview aggregates live performance telemetry across all running worker processes.
 type PerfOverview struct {
-	Enabled           bool                `json:"enabled"`
-	TimestampMs       int64               `json:"timestamp_ms"`
-	LogicalCPUs       int                 `json:"logical_cpus"`
-	TotalRAMMB        uint64              `json:"total_ram_mb,omitempty"`
-	AvailRAMMB        uint64              `json:"avail_ram_mb,omitempty"`
-	TotalWorkerCPUPct float64             `json:"total_worker_cpu_pct"`
-	TotalWorkerWSMB   float64             `json:"total_worker_ws_mb"`
-	TotalWorkerPrivMB float64             `json:"total_worker_private_mb"`
-	SpeedEnabled      bool                `json:"speed_enabled"`
-	SpeedMultiplier   float64             `json:"speed_multiplier"`
-	SpeedScope        string                    `json:"speed_scope"`
+	Enabled           bool                            `json:"enabled"`
+	TimestampMs       int64                           `json:"timestamp_ms"`
+	LogicalCPUs       int                             `json:"logical_cpus"`
+	TotalRAMMB        uint64                          `json:"total_ram_mb,omitempty"`
+	AvailRAMMB        uint64                          `json:"avail_ram_mb,omitempty"`
+	TotalWorkerCPUPct float64                         `json:"total_worker_cpu_pct"`
+	TotalWorkerWSMB   float64                         `json:"total_worker_ws_mb"`
+	TotalWorkerPrivMB float64                         `json:"total_worker_private_mb"`
+	SpeedEnabled      bool                            `json:"speed_enabled"`
+	SpeedMultiplier   float64                         `json:"speed_multiplier"`
+	SpeedScope        string                          `json:"speed_scope"`
 	LiveCanvas        *LiveCanvasPerfView             `json:"live_canvas,omitempty"`
 	Shell             *ShellRuntimePerf               `json:"shell,omitempty"`
 	AssetCache        *protocol.AssetCacheStats       `json:"asset_cache,omitempty"`
@@ -2365,14 +2500,14 @@ func (m *Manager) PerfSnapshot() PerfOverview {
 		}
 		entry := SessionPerfEntry{
 			LoadingAccelMode: ms.view.LoadingAccelMode,
-			Index:     i + 1,
-			SessionID: ms.view.ID,
-			Channel:   ms.view.Channel,
-			ServerKey: ms.view.ServerKey,
-			Stage:     ms.view.Stage,
-			Active:    ms.view.ID == activeID,
-			InRoom:    ms.view.InRoom,
-			InBattle:  ms.view.InBattle,
+			Index:            i + 1,
+			SessionID:        ms.view.ID,
+			Channel:          ms.view.Channel,
+			ServerKey:        ms.view.ServerKey,
+			Stage:            ms.view.Stage,
+			Active:           ms.view.ID == activeID,
+			InRoom:           ms.view.InRoom,
+			InBattle:         ms.view.InBattle,
 		}
 		if ms.perf != nil {
 			cp := *ms.perf
@@ -2459,7 +2594,6 @@ func (m *Manager) HandleWorkerReport(rep worker.WorkerReport) {
 	bgMovieProxyPrefix := ""
 	chatAlertTriggered := false
 	var funnelEvent any
-	chatPrefs := m.store.Preferences()
 	m.mu.Lock()
 	var found *managedSession
 	for _, ms := range m.sessions {
@@ -2598,9 +2732,7 @@ func (m *Manager) HandleWorkerReport(rep worker.WorkerReport) {
 			bgMovieProxyPrefix = found.movieProxyPrefix
 		}
 		if rep.Chat != nil {
-			if m.ingestChatMessageLocked(found, *rep.Chat, isAct, chatPrefs) {
-				chatAlertTriggered = true
-			}
+			chatAlertTriggered = m.ingestChatMessageLocked(found, *rep.Chat)
 		}
 		if extChanged && !stageOrBattleChanged && !pvpChanged && !chatAlertTriggered && rep.Stage == "" && rep.Room == nil && rep.Labyrinth == nil && rep.Chat == nil {
 			m.mu.Unlock()
@@ -2919,6 +3051,9 @@ func (m *Manager) buildLiveCanvasSnapshot(prefs account.Preferences) (
 	}
 	m.mu.RLock()
 	lay = m.lastStageLayout
+	// The canvas parks behind the workbench. Only its cursor transform
+	// follows the captured account, which may live on another monitor.
+	stage := lay
 	lockedID := m.liveCaptureLockedSessionID
 	activeID := m.activeSessionID
 	targetID := lockedID
@@ -2928,6 +3063,9 @@ func (m *Manager) buildLiveCanvasSnapshot(prefs account.Preferences) (
 	var targetLabel string
 	for _, ms := range m.sessions {
 		if ms.view.ID == targetID {
+			if ms.view.Detached {
+				stage = ms.detachedLayout
+			}
 			targetLabel = ms.view.Remark
 			if targetLabel == "" {
 				targetLabel = ms.view.Username
@@ -2937,6 +3075,13 @@ func (m *Manager) buildLiveCanvasSnapshot(prefs account.Preferences) (
 	}
 	m.mu.RUnlock()
 
+	lay.StageX, lay.StageY = stage.StageX, stage.StageY
+	lay.StageW, lay.StageH = stage.StageW, stage.StageH
+	if !stage.HostVisible {
+		// An empty stage disables cursor tracking without changing the
+		// capture target or requiring an extra shared-memory flag.
+		lay.StageW, lay.StageH = 0, 0
+	}
 	hasTarget = targetID != ""
 	isLocked = lockedID != ""
 	targetIsActive := targetID != "" && targetID == activeID
@@ -3370,7 +3515,7 @@ func (m *Manager) ActiveFrameChannel() *worker.FrameChannel {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	for _, ms := range m.sessions {
-		if ms.view.ID == m.activeSessionID {
+		if ms.view.ID == m.activeSessionID && !ms.view.Detached {
 			return ms.shm
 		}
 	}

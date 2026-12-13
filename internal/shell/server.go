@@ -52,6 +52,8 @@ func StartServer(mgr *Manager, uiFS fs.FS) (*Server, error) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/state", s.handleState)
 	mux.HandleFunc("/api/events", s.handleSSE)
+	mux.HandleFunc("/api/teams", s.handleTeams)
+	mux.HandleFunc("/api/windows", s.handleWindows)
 	mux.HandleFunc("/api/groups", s.handleGroups)
 	mux.HandleFunc("/api/groups/reorder", s.handleReorderGroups)
 	mux.HandleFunc("/api/groups/collapse-all", s.handleCollapseAllGroups)
@@ -355,7 +357,13 @@ func (s *Server) handleGroupByID(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, grp)
 
 	case http.MethodDelete:
-		if err := s.mgr.Store().DeleteGroup(id); err != nil {
+		s.mgr.teamLaunchMu.Lock()
+		err := s.mgr.Store().DeleteGroup(id)
+		if err == nil {
+			s.mgr.pruneRuntimeTeamAssignments()
+		}
+		s.mgr.teamLaunchMu.Unlock()
+		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -649,7 +657,13 @@ func (s *Server) handleAccountByID(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, acc)
 
 	case http.MethodDelete:
-		if err := s.mgr.Store().DeleteAccount(id); err != nil {
+		s.mgr.teamLaunchMu.Lock()
+		err := s.mgr.Store().DeleteAccount(id)
+		if err == nil {
+			s.mgr.pruneRuntimeTeamAssignments()
+		}
+		s.mgr.teamLaunchMu.Unlock()
+		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -669,6 +683,7 @@ func (s *Server) handleLaunchAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		AccountID string `json:"account_id"`
+		TeamID    string `json:"team_id"`
 		Focus     *bool  `json:"focus"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -679,7 +694,7 @@ func (s *Server) handleLaunchAccount(w http.ResponseWriter, r *http.Request) {
 	if req.Focus != nil {
 		focus = *req.Focus
 	}
-	sv, err := s.mgr.LaunchAccount(req.AccountID, focus)
+	sv, err := s.mgr.launchFromSection(req.AccountID, focus, req.TeamID)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -694,6 +709,7 @@ func (s *Server) handleLaunchBatch(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		AccountIDs []string `json:"account_ids"`
+		TeamID     string   `json:"team_id"`
 		FocusFirst *bool    `json:"focus_first"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -704,7 +720,7 @@ func (s *Server) handleLaunchBatch(w http.ResponseWriter, r *http.Request) {
 	if req.FocusFirst != nil {
 		focusFirst = *req.FocusFirst
 	}
-	res, err := s.mgr.LaunchAccountsBatch(req.AccountIDs, focusFirst)
+	res, err := s.mgr.LaunchAccountsBatchForTeam(req.AccountIDs, focusFirst, req.TeamID)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -930,74 +946,76 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		FlashQuality       *string `json:"flash_quality"`
-		FlashOCXPath       *string `json:"flash_ocx_path"`
-		LoadingAccelMode   *string `json:"loading_accel_mode"`
-		BackgroundSyncMode *string `json:"background_sync_mode"`
-		SpeedBattleSync    *bool   `json:"speed_battle_sync"`
-		BackgroundCapture  *bool   `json:"background_capture"`
-		LiveCaptureEnabled    *bool   `json:"live_capture_enabled"`
-		LiveCaptureResolution *string `json:"live_capture_resolution"`
-		LiveCaptureCursor     *bool   `json:"live_capture_cursor"`
-		LiveCaptureBackdrop   *bool   `json:"live_capture_backdrop"`
-		LiveCaptureCompat     *bool   `json:"live_capture_compat"`
-		FontEnhance        *bool   `json:"font_enhance"`
-		SidebarWidth       *int    `json:"sidebar_width"`
-		SidebarCollapsed   *bool   `json:"sidebar_collapsed"`
-		HomeLayout         *string `json:"home_layout"`
-		CloseAction        *string `json:"close_action"`
-		ActivePaneHeight   *int    `json:"active_pane_height"`
-		SecActiveOpen      *bool   `json:"sec_active_open"`
-		SecExplorerOpen    *bool   `json:"sec_explorer_open"`
-		GlobalMute         *bool   `json:"global_mute"`
-		AudioFollow        *bool   `json:"audio_follow"`
-		TurnAlertEnabled   *bool   `json:"turn_alert_enabled"`
-		TurnAlertSound     *bool   `json:"turn_alert_sound"`
-		ChatAlertEnabled      *bool   `json:"chat_alert_enabled"`
-		ChatAlertDirection    *string `json:"chat_alert_direction"`
-		ChatAlertStyle        *string `json:"chat_alert_style"`
-		ChatAlertWidth        *int    `json:"chat_alert_width"`
-		ChatAlertOpacity      *int    `json:"chat_alert_opacity"`
-		ChatAlertBlur         *int    `json:"chat_alert_blur"`
-		ChatAlertContrast     *int    `json:"chat_alert_contrast"`
-		ChatAlertDurationSec  *int    `json:"chat_alert_duration_sec"`
-		ChatAlertClickMode    *string `json:"chat_alert_click_mode"`
-		ChatAlertIncludeRoom  *bool   `json:"chat_alert_include_room"`
-		ChatAlertIncludeGuild *bool   `json:"chat_alert_include_guild"`
-		ChatAlertCustomCSS    *string `json:"chat_alert_custom_css"`
-		RulerEnabled          *bool   `json:"ruler_enabled"`
-		GuidesEnabled         *bool   `json:"guides_enabled"`
-		GuidesShowLabels      *bool   `json:"guides_show_labels"`
-		GuidesColor           *string `json:"guides_color"`
-		GuidesOpacity         *int    `json:"guides_opacity"`
-		HotkeyToggleGuides    *string `json:"hotkey_toggle_guides"`
-		HeightGuidesEnabled    *bool     `json:"height_guides_enabled"`
-		HeightGuidesDivisions  *int      `json:"height_guides_divisions"`
-		PowerTableEnabled      *bool     `json:"power_table_enabled"`
-		PowerTableMode         *string   `json:"power_table_mode"`
-		PowerTableMethods      *[]string `json:"power_table_methods"`
-		PowerTableShowNotes    *bool     `json:"power_table_show_notes"`
-		PowerTableFloatTopmost *bool     `json:"power_table_float_topmost"`
-		PowerTableFloatLayout  *string   `json:"power_table_float_layout"`
-		HotkeyTogglePowerTable *string   `json:"hotkey_toggle_power_table"`
-		LabyrinthEnabled       *bool     `json:"labyrinth_enabled"`
-		LabyrinthFloatTopmost  *bool     `json:"labyrinth_float_topmost"`
-		LabyrinthAutoOpen      *bool     `json:"labyrinth_auto_open"`
-		SpeedEnabled         *bool      `json:"speed_enabled"`
-		SpeedMultiplier      *float64   `json:"speed_multiplier"`
-		SpeedScope           *string    `json:"speed_scope"`
-		SpeedPresets         *[]float64 `json:"speed_presets"`
-		SpeedPresetHotkeys   *bool      `json:"speed_preset_hotkeys"`
-		SecSpeedOpen         *bool      `json:"sec_speed_open"`
-		PerfTelemetryEnabled *bool      `json:"perf_telemetry_enabled"`
-		HotkeyToggleSpeed  *string    `json:"hotkey_toggle_speed"`
-		HotkeyPrevSession  *string    `json:"hotkey_prev_session"`
-		HotkeyNextSession  *string    `json:"hotkey_next_session"`
-		ThemeWallpaperScope *string `json:"theme_wallpaper_scope"`
-		ThemeWallpaperBlur  *int    `json:"theme_wallpaper_blur"`
-		ThemeWallpaperDim   *int             `json:"theme_wallpaper_dim"`
-		ThemeSurfaceOpacity *int             `json:"theme_surface_opacity"`
-		SidebarModules      *map[string]bool `json:"sidebar_modules"`
+		FlashQuality           *string          `json:"flash_quality"`
+		FlashOCXPath           *string          `json:"flash_ocx_path"`
+		LoadingAccelMode       *string          `json:"loading_accel_mode"`
+		BackgroundSyncMode     *string          `json:"background_sync_mode"`
+		SpeedBattleSync        *bool            `json:"speed_battle_sync"`
+		BackgroundCapture      *bool            `json:"background_capture"`
+		LiveCaptureEnabled     *bool            `json:"live_capture_enabled"`
+		LiveCaptureResolution  *string          `json:"live_capture_resolution"`
+		LiveCaptureCursor      *bool            `json:"live_capture_cursor"`
+		LiveCaptureBackdrop    *bool            `json:"live_capture_backdrop"`
+		LiveCaptureCompat      *bool            `json:"live_capture_compat"`
+		FontEnhance            *bool            `json:"font_enhance"`
+		SidebarWidth           *int             `json:"sidebar_width"`
+		SidebarCollapsed       *bool            `json:"sidebar_collapsed"`
+		AccountViewMode        *string          `json:"account_view_mode"`
+		DetachedPowerInherit   *bool            `json:"detached_power_inherit"`
+		HomeLayout             *string          `json:"home_layout"`
+		CloseAction            *string          `json:"close_action"`
+		ActivePaneHeight       *int             `json:"active_pane_height"`
+		SecActiveOpen          *bool            `json:"sec_active_open"`
+		SecExplorerOpen        *bool            `json:"sec_explorer_open"`
+		GlobalMute             *bool            `json:"global_mute"`
+		AudioFollow            *bool            `json:"audio_follow"`
+		TurnAlertEnabled       *bool            `json:"turn_alert_enabled"`
+		TurnAlertSound         *bool            `json:"turn_alert_sound"`
+		ChatAlertEnabled       *bool            `json:"chat_alert_enabled"`
+		ChatAlertDirection     *string          `json:"chat_alert_direction"`
+		ChatAlertStyle         *string          `json:"chat_alert_style"`
+		ChatAlertWidth         *int             `json:"chat_alert_width"`
+		ChatAlertOpacity       *int             `json:"chat_alert_opacity"`
+		ChatAlertBlur          *int             `json:"chat_alert_blur"`
+		ChatAlertContrast      *int             `json:"chat_alert_contrast"`
+		ChatAlertDurationSec   *int             `json:"chat_alert_duration_sec"`
+		ChatAlertClickMode     *string          `json:"chat_alert_click_mode"`
+		ChatAlertIncludeRoom   *bool            `json:"chat_alert_include_room"`
+		ChatAlertIncludeGuild  *bool            `json:"chat_alert_include_guild"`
+		ChatAlertCustomCSS     *string          `json:"chat_alert_custom_css"`
+		RulerEnabled           *bool            `json:"ruler_enabled"`
+		GuidesEnabled          *bool            `json:"guides_enabled"`
+		GuidesShowLabels       *bool            `json:"guides_show_labels"`
+		GuidesColor            *string          `json:"guides_color"`
+		GuidesOpacity          *int             `json:"guides_opacity"`
+		HotkeyToggleGuides     *string          `json:"hotkey_toggle_guides"`
+		HeightGuidesEnabled    *bool            `json:"height_guides_enabled"`
+		HeightGuidesDivisions  *int             `json:"height_guides_divisions"`
+		PowerTableEnabled      *bool            `json:"power_table_enabled"`
+		PowerTableMode         *string          `json:"power_table_mode"`
+		PowerTableMethods      *[]string        `json:"power_table_methods"`
+		PowerTableShowNotes    *bool            `json:"power_table_show_notes"`
+		PowerTableFloatTopmost *bool            `json:"power_table_float_topmost"`
+		PowerTableFloatLayout  *string          `json:"power_table_float_layout"`
+		HotkeyTogglePowerTable *string          `json:"hotkey_toggle_power_table"`
+		LabyrinthEnabled       *bool            `json:"labyrinth_enabled"`
+		LabyrinthFloatTopmost  *bool            `json:"labyrinth_float_topmost"`
+		LabyrinthAutoOpen      *bool            `json:"labyrinth_auto_open"`
+		SpeedEnabled           *bool            `json:"speed_enabled"`
+		SpeedMultiplier        *float64         `json:"speed_multiplier"`
+		SpeedScope             *string          `json:"speed_scope"`
+		SpeedPresets           *[]float64       `json:"speed_presets"`
+		SpeedPresetHotkeys     *bool            `json:"speed_preset_hotkeys"`
+		SecSpeedOpen           *bool            `json:"sec_speed_open"`
+		PerfTelemetryEnabled   *bool            `json:"perf_telemetry_enabled"`
+		HotkeyToggleSpeed      *string          `json:"hotkey_toggle_speed"`
+		HotkeyPrevSession      *string          `json:"hotkey_prev_session"`
+		HotkeyNextSession      *string          `json:"hotkey_next_session"`
+		ThemeWallpaperScope    *string          `json:"theme_wallpaper_scope"`
+		ThemeWallpaperBlur     *int             `json:"theme_wallpaper_blur"`
+		ThemeWallpaperDim      *int             `json:"theme_wallpaper_dim"`
+		ThemeSurfaceOpacity    *int             `json:"theme_surface_opacity"`
+		SidebarModules         *map[string]bool `json:"sidebar_modules"`
 		proPreferencesPatch
 		streamerPreferencesPatch
 	}
@@ -1013,6 +1031,10 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, "高差辅助线分割模式仅支持 3、4、5、6 等分")
 			return
 		}
+	}
+	if req.AccountViewMode != nil && *req.AccountViewMode != "all" && *req.AccountViewMode != "teams" {
+		writeErr(w, http.StatusBadRequest, "无效的账号视角")
+		return
 	}
 	if req.HomeLayout != nil {
 		switch strings.ToLower(strings.TrimSpace(*req.HomeLayout)) {
@@ -1218,7 +1240,7 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 		isStreamerVisualPatch(req.streamerPreferencesPatch)
 	hotkeysChanged := req.HotkeyToggleGuides != nil || req.HotkeyToggleSpeed != nil || req.HotkeyPrevSession != nil || req.HotkeyNextSession != nil || req.HotkeyTogglePowerTable != nil ||
 		req.SpeedPresets != nil || req.SpeedPresetHotkeys != nil
-	miscChanged := req.FlashOCXPath != nil || req.CloseAction != nil || req.ActivePaneHeight != nil || req.SecActiveOpen != nil || req.SecExplorerOpen != nil ||
+	miscChanged := req.AccountViewMode != nil || req.DetachedPowerInherit != nil || req.FlashOCXPath != nil || req.CloseAction != nil || req.ActivePaneHeight != nil || req.SecActiveOpen != nil || req.SecExplorerOpen != nil ||
 		req.TurnAlertEnabled != nil || req.TurnAlertSound != nil ||
 		chatAlertChanged ||
 		req.SpeedPresets != nil || req.SpeedPresetHotkeys != nil || req.SecSpeedOpen != nil ||
@@ -1239,6 +1261,12 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 			}
 			if req.ActivePaneHeight != nil {
 				p.ActivePaneHeight = *req.ActivePaneHeight
+			}
+			if req.AccountViewMode != nil {
+				p.AccountViewMode = *req.AccountViewMode
+			}
+			if req.DetachedPowerInherit != nil {
+				p.DetachedPowerInherit = *req.DetachedPowerInherit
 			}
 			if req.HomeLayout != nil {
 				p.HomeLayout = account.NormalizeHomeLayout(*req.HomeLayout)
@@ -1392,6 +1420,9 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 		}
 		if hotkeysChanged {
 			s.mgr.SyncWorkerHotkeys()
+		}
+		if req.HomeLayout != nil && account.NormalizeHomeLayout(*req.HomeLayout) != cur.HomeLayout {
+			s.mgr.changeHomeMode(account.NormalizeHomeLayout(*req.HomeLayout))
 		}
 		if visualChanged {
 			s.mgr.NotifyVisualPrefsChanged()

@@ -18,6 +18,18 @@ import (
 	"ddt-hub/web"
 )
 
+type startupGuard interface {
+	Ready()
+	NormalClose() bool
+	Safe() bool
+}
+
+func reportUnguardedFailure(guard startupGuard, reason string) {
+	if report := startupFailureHandler(); guard == nil && report != nil {
+		report(reason)
+	}
+}
+
 func main() {
 	isWorker := flag.Bool("worker", false, "Run as an isolated single-account Flash worker subprocess")
 	isLiveCanvas := flag.Bool("live-canvas", false, "Run as an isolated fixed-resolution live-capture canvas subprocess")
@@ -102,21 +114,24 @@ func main() {
 		}
 	}()
 
-	if err := shell.EnsureWebView2Runtime(); err != nil {
+	if err := shell.EnsureWebView2Runtime(startupFailureHandler()); err != nil {
 		log.Printf("[ddthub] EnsureWebView2Runtime failed: %v", err)
 		releaseMutex()
 		os.Exit(1)
 	}
 	shell.InstallDiagLogCapture()
 
+	guard := beginStartup(proFlags, activeDataDir, *storePath, *devUIURL)
 	store, err := account.OpenStore(*storePath)
 	if err != nil {
+		reportUnguardedFailure(guard, "无法打开账号配置。请保留数据目录，检查磁盘空间或目录权限。")
 		releaseMutex()
 		log.Fatalf("[ddthub] failed to open account store: %v", err)
 	}
 
 	mgr, err := shell.NewManager(store)
 	if err != nil {
+		reportUnguardedFailure(guard, "主程序初始化失败，请尝试可用的完整版本。")
 		releaseMutex()
 		log.Fatalf("[ddthub] failed to initialize shell manager: %v", err)
 	}
@@ -130,6 +145,7 @@ func main() {
 	uiFS, err := web.DistFS()
 	if err != nil {
 		mgr.Close()
+		reportUnguardedFailure(guard, "无法加载主界面，请重新下载完整程序。")
 		releaseMutex()
 		log.Fatalf("[ddthub] failed to load embedded web UI: %v", err)
 	}
@@ -137,6 +153,7 @@ func main() {
 	srv, err := shell.StartServer(mgr, uiFS)
 	if err != nil {
 		mgr.Close()
+		reportUnguardedFailure(guard, "无法启动本地服务，请尝试可用的完整版本。")
 		releaseMutex()
 		log.Fatalf("[ddthub] failed to start local API server: %v", err)
 	}
@@ -147,12 +164,23 @@ func main() {
 	}
 	log.Printf("[ddthub] Local UI/API server ready at %s", srv.URL())
 
-	winErr := shell.RunAppWindow(mgr, targetURL, *debugUI)
+	options := shell.StartupOptions{}
+	if guard != nil {
+		options.Ready = guard.Ready
+		options.Safe = guard.Safe()
+	}
+	winErr := shell.RunAppWindow(mgr, targetURL, *debugUI, options)
+	allowUpdate := winErr == nil
+	if allowUpdate && guard != nil {
+		allowUpdate = guard.NormalClose()
+	}
 
 	// Explicitly tear down HTTP server & worker processes BEFORE spawning exit-time silent update
 	_ = srv.Close()
 	mgr.Close()
-	finishProOnExit(mgr, *storePath)
+	if allowUpdate {
+		finishProOnExit(mgr, *storePath)
+	}
 	releaseMutex()
 
 	if winErr != nil {

@@ -812,7 +812,7 @@ func RunLiveCanvas(shmName string, parentPID int, cliCompat bool) int {
 		cw, chPx = 1000, 600
 	}
 	style := uintptr(wsCaptionLC | wsSysMenuLC | wsClipChildren | wsClipSiblings)
-	exStyle := uintptr(wsExAppWindowLC)
+	exStyle := uintptr(wsExPassiveAppWindow)
 	dpi := getDPI(uintptr(atomic.LoadUint64(&ch.hdr.MainHWND)))
 	rc := rect{Right: int32(cw), Bottom: int32(chPx)}
 	adjustRectForDPI(&rc, style, exStyle, dpi)
@@ -943,10 +943,8 @@ func (a *liveCanvasApp) syncTimerCadenceOnUI() {
 		return
 	}
 	hdr := a.ch.hdr
-	needFastCursor := !a.gpuUnavailable.Load() &&
-		atomic.LoadInt32(&hdr.CursorEnabled) != 0 &&
-		atomic.LoadInt32(&hdr.MainVisible) != 0 &&
-		atomic.LoadInt32(&hdr.HasTarget) != 0
+	_, track := hdr.cursorStage()
+	needFastCursor := !a.gpuUnavailable.Load() && track
 	wantMS := uint32(liveCanvasIdleTimerMS)
 	if needFastCursor {
 		if !a.lastCurMoveAt.IsZero() && time.Since(a.lastCurMoveAt) < liveCanvasCursorRestGrace {
@@ -1070,20 +1068,26 @@ func isLiveCanvasBehindMain(canvasHW, mainHW uintptr) bool {
 	return false
 }
 
+// MainVisible controls canvas placement only. A detached stage can remain
+// visible and interactive while the workbench is minimized or in the tray.
+func (hdr *liveCanvasHeader) cursorStage() (rect, bool) {
+	if atomic.LoadInt32(&hdr.CursorEnabled) == 0 || atomic.LoadInt32(&hdr.HasTarget) == 0 {
+		return rect{}, false
+	}
+	r := rect{
+		Left: atomic.LoadInt32(&hdr.StageLeft), Top: atomic.LoadInt32(&hdr.StageTop),
+		Right: atomic.LoadInt32(&hdr.StageRight), Bottom: atomic.LoadInt32(&hdr.StageBottom),
+	}
+	return r, r.Right-r.Left > 8 && r.Bottom-r.Top > 8
+}
+
 func (a *liveCanvasApp) sampleCursorState() gpuCursorState {
-	hdr := a.ch.hdr
-	if atomic.LoadInt32(&hdr.CursorEnabled) == 0 || atomic.LoadInt32(&hdr.MainVisible) == 0 || atomic.LoadInt32(&hdr.HasTarget) == 0 {
+	stage, track := a.ch.hdr.cursorStage()
+	if !track {
 		return gpuCursorState{Scale: 1.0}
 	}
-	sl := int(atomic.LoadInt32(&hdr.StageLeft))
-	st := int(atomic.LoadInt32(&hdr.StageTop))
-	sr := int(atomic.LoadInt32(&hdr.StageRight))
-	sb := int(atomic.LoadInt32(&hdr.StageBottom))
-	sw := sr - sl
-	sh := sb - st
-	if sw <= 8 || sh <= 8 {
-		return gpuCursorState{Scale: 1.0}
-	}
+	sl, st, sr, sb := int(stage.Left), int(stage.Top), int(stage.Right), int(stage.Bottom)
+	sw, sh := sr-sl, sb-st
 
 	var pt point
 	var hCursor uintptr
@@ -1264,6 +1268,8 @@ func (a *liveCanvasApp) paintFallbackGDI(hdc uintptr) {
 func liveCanvasWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 	a := gLiveCanvasApp
 	switch m {
+	case wmMouseActivate:
+		return maNoActivate
 	case wmEraseBkgnd:
 		return 1
 

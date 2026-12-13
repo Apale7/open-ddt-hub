@@ -12,7 +12,7 @@ import (
 	"syscall"
 	"unsafe"
 
-	"github.com/jchv/go-webview2/pkg/edge"
+	"ddt-hub/internal/webview2/edge"
 )
 
 var (
@@ -200,7 +200,7 @@ func (w *Window) openSettingsOnUI(tab string) {
 	procSetForegroundWin.Call(hwnd)
 
 	cr := edge.NewChromium()
-	cr.DataPath = filepath.Join(filepath.Dir(w.mgr.Store().Path()), "webview2")
+	cr.DataPath = w.shellWebViewDir()
 	cr.SetPermission(edge.CoreWebView2PermissionKindClipboardRead, edge.CoreWebView2PermissionStateAllow)
 	_ = os.MkdirAll(cr.DataPath, 0o755)
 	// Do not intercept app hotkeys in Settings window so interactive hotkey recording (e.g. Alt+S / Alt+G)
@@ -317,19 +317,35 @@ func (w *Window) restoreMainBeforeHidingOwnedOnUI(ownedHWND, fg uintptr) bool {
 	return true
 }
 
+// Explicitly returning to the main stage may change the audio/hotkey
+// destination. Background WM_PAINT or delayed focus retries must not do so.
+func (w *Window) focusMainStageOnUI() bool {
+	if w.mgr == nil || w.launchpadMode || w.closingMain {
+		return false
+	}
+	id := w.mgr.DockedSessionID()
+	if id == "" {
+		return false
+	}
+	w.mgr.observeWindowFocus(id)
+	if bv := w.browserViews[id]; bv != nil && !bv.destroyed && bv.cr != nil {
+		bv.cr.Focus()
+		return true
+	}
+	if ch := w.mgr.ActiveFrameChannel(); ch != nil && w.mgr.DockedSessionID() == id {
+		w.transferFocusToWorkerOnUI(ch)
+		return true
+	}
+	return false
+}
+
 func (w *Window) finishReclaimMainFocusAfterOwnedHideOnUI() {
 	if w == nil || w.mainHWND == 0 || w.closingMain {
 		return
 	}
 	w.syncAnchorOnUI()
-	if w.mgr != nil && !w.launchpadMode {
-		if ch := w.mgr.ActiveFrameChannel(); ch != nil {
-			_, activeStage := w.mgr.ActiveSessionSummary()
-			if activeStage != "browser_login" {
-				w.transferFocusToWorkerOnUI(ch)
-				return
-			}
-		}
+	if w.focusMainStageOnUI() {
+		return
 	}
 	if w.chromium != nil {
 		w.chromium.Focus()
@@ -535,14 +551,14 @@ func showOpenFileDialogOnUI(owner uintptr, title string, filters []string) (stri
 	fileBuf := make([]uint16, 1024)
 
 	ofn := openFileNameW{
-		LStructSize: uint32(unsafe.Sizeof(openFileNameW{})),
-		HwndOwner:   owner,
-		LpstrFilter: &filterUTF16[0],
+		LStructSize:  uint32(unsafe.Sizeof(openFileNameW{})),
+		HwndOwner:    owner,
+		LpstrFilter:  &filterUTF16[0],
 		NFilterIndex: 1,
-		LpstrFile:   &fileBuf[0],
-		NMaxFile:    uint32(len(fileBuf)),
-		LpstrTitle:  titlePtr,
-		Flags:       ofnFileMustExist | ofnPathMustExist | ofnNoChangeDir,
+		LpstrFile:    &fileBuf[0],
+		NMaxFile:     uint32(len(fileBuf)),
+		LpstrTitle:   titlePtr,
+		Flags:        ofnFileMustExist | ofnPathMustExist | ofnNoChangeDir,
 	}
 	r, _, _ := procGetOpenFileNameW.Call(uintptr(unsafe.Pointer(&ofn)))
 	if r == 0 {

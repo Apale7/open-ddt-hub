@@ -18,6 +18,7 @@ import type {
   ThemeInfo,
   ThemeState,
   WallpaperInfo,
+  WindowAction,
 } from './types'
 import { editionApi } from './edition/api'
 
@@ -35,6 +36,20 @@ async function req<T = unknown>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   getState: () => req<AppState>('/api/state'),
+
+  updateTeams: (payload:
+    | { action: 'save'; id?: string; name: string; account_ids: string[] }
+    | { action: 'delete'; id: string }
+    | { action: 'collapse'; id: string; collapsed: boolean }
+    | { action: 'collapse_all'; collapsed: boolean }
+    | { action: 'reorder'; ids: string[] }
+  ) => req('/api/teams', { method: 'POST', body: JSON.stringify(payload) }),
+
+  manageWindows: (action: WindowAction, account_ids: string[], team_id?: string, atCursor = false) =>
+    req<{ ok: boolean; count: number; skipped?: number }>('/api/windows', {
+      method: 'POST',
+      body: JSON.stringify({ action, account_ids, team_id, at_cursor: atCursor || undefined }),
+    }),
 
   createGroup: (name: string, server_key: string, channel = '7road_classic') =>
     req('/api/groups', { method: 'POST', body: JSON.stringify({ name, channel, server_key }) }),
@@ -129,13 +144,13 @@ export const api = {
       body: JSON.stringify({ group_id, ids }),
     }),
 
-  launchAccount: (account_id: string, focus = true) =>
-    req('/api/sessions/launch', { method: 'POST', body: JSON.stringify({ account_id, focus }) }),
+  launchAccount: (account_id: string, focus = true, team_id?: string) =>
+    req('/api/sessions/launch', { method: 'POST', body: JSON.stringify({ account_id, focus, team_id }) }),
 
-  launchAccountsBatch: (account_ids: string[], focus_first = true) =>
-    req<{ started: number; skipped: number; skipped_guarded?: number; failed: number }>('/api/sessions/launch-batch', {
+  launchAccountsBatch: (account_ids: string[], focus_first = true, team_id?: string) =>
+    req<{ started: number; skipped: number; skipped_guarded?: number; transferred?: number; failed: number }>('/api/sessions/launch-batch', {
       method: 'POST',
-      body: JSON.stringify({ account_ids, focus_first }),
+      body: JSON.stringify({ account_ids, focus_first, team_id }),
     }),
 
   launchGroup: (group_id: string, limit?: number) =>

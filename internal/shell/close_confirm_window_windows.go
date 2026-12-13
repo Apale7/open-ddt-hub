@@ -5,13 +5,12 @@ package shell
 import (
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
 	"unsafe"
 
-	"github.com/jchv/go-webview2/pkg/edge"
+	"ddt-hub/internal/webview2/edge"
 )
 
 var (
@@ -136,7 +135,7 @@ func (w *Window) openCloseConfirmOnUI() {
 	procSetForegroundWin.Call(hwnd)
 
 	cr := edge.NewChromium()
-	cr.DataPath = filepath.Join(filepath.Dir(w.mgr.Store().Path()), "webview2")
+	cr.DataPath = w.shellWebViewDir()
 	_ = os.MkdirAll(cr.DataPath, 0o755)
 	cr.AcceleratorKeyCallback = nil
 	if !cr.Embed(hwnd) {

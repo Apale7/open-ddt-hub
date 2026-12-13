@@ -34,9 +34,12 @@ func TestSpeedMultiplierNormalizationAndCentiEncoding(t *testing.T) {
 		{2.0, 2.0, 2.0, 200},
 		{15.84, 15.8, 15.8, 1580},
 		{40.0, 40.0, 40.0, 4000},
-		{100.0, 100.0, 40.0, 10000}, // > 40 silently caps engine at 40.0x
-		{256.0, 256.0, 40.0, 25600},
-		{999.9, 256.0, 40.0, 25600},
+		{40.1, 40.1, 40.1, 4010},
+		{64.0, 64.0, 64.0, 6400},
+		{100.0, 100.0, 100.0, 10000},
+		{128.0, 128.0, 128.0, 12800},
+		{256.0, 256.0, 256.0, 25600},
+		{999.9, 256.0, 256.0, 25600},
 	}
 
 	for _, tc := range cases {
@@ -288,6 +291,8 @@ func TestFlashOCXLiveSpeedControlAndInstantSlowdownWakeup(t *testing.T) {
 	host, err := Start(Config{
 		OCXPath:         ocxPath,
 		Title:           "Speed Hook Live Test",
+		StartHidden:     true,
+		InitialBgSync:   true,
 		Movie:           swfPath,
 		WMode:           "Direct",
 		Scale:           "ShowAll",
@@ -337,9 +342,17 @@ func TestFlashOCXLiveSpeedControlAndInstantSlowdownWakeup(t *testing.T) {
 		host.SetSpeedMultiplier(rate)
 		time.Sleep(60 * time.Millisecond)
 		f0, t0 := readStat()
+		start := time.Now()
 		time.Sleep(400 * time.Millisecond)
 		f1, t1 := readStat()
-		return float64(f1-f0) / 0.4, t1 - t0
+		elapsed := time.Since(start).Seconds()
+		clockRate := float64(t1-t0) / (elapsed * 1000)
+		t.Logf("requested %.2fx, Flash clock %.2fx", rate, clockRate)
+		// Slow playback may only dispatch the click once per long frame.
+		if rate >= 1 && math.Abs(clockRate-rate) > rate*0.1 {
+			t.Fatalf("Flash clock %.2fx, want %.2fx ±10%%", clockRate, rate)
+		}
+		return float64(f1-f0) / elapsed, t1 - t0
 	}
 
 	time.Sleep(150 * time.Millisecond)
@@ -381,8 +394,9 @@ func TestFlashOCXLiveSpeedControlAndInstantSlowdownWakeup(t *testing.T) {
 	if fps40 < 220 || fps256 < 220 {
 		t.Fatalf("expected uncapped >=220fps at 40x/256x, got %.1f / %.1f", fps40, fps256)
 	}
-	if dt256 > 22000 || dt256 < 12000 {
-		t.Fatalf("expected 256.0x virtual timer to match 40x ceiling (~16000ms), got %dms", dt256)
+	fpsRestored, _ := measureRate(1.0)
+	if fpsRestored < 18 || fpsRestored > 33 {
+		t.Fatalf("expected ~25fps after restoring 256x to 1x, got %.1f", fpsRestored)
 	}
 }
 
@@ -409,6 +423,17 @@ func TestScaleWaitableTimerArgsFloorsAndOptInTelemetry(t *testing.T) {
 	}
 	if sd, _, _, _ := scaleWaitableTimerArgs(uintptr(unsafe.Pointer(&due1ms)), 0, 0); sd != minFastRealWait100ns {
 		t.Fatalf("40x short catch-up due1ms must obey 1ms floor, got %d", sd)
+	}
+	SetSpeedMultiplier(256)
+	if ui, eff := CurrentSpeedMultiplier(); ui != 256 || eff != 256 {
+		t.Fatalf("256x speed was capped: ui=%g effective=%g", ui, eff)
+	}
+	due1s := int64(-10_000_000)
+	if sd, _, _, _ := scaleWaitableTimerArgs(uintptr(unsafe.Pointer(&due1s)), 0, 0); sd != due1s/256 {
+		t.Fatalf("256x one-shot due1s scaled to %d, want %d", sd, due1s/256)
+	}
+	if sd, _, _, _ := scaleWaitableTimerArgs(uintptr(unsafe.Pointer(&due40ms)), 0, 0); sd != minFastRealWait100ns {
+		t.Fatalf("256x one-shot due40ms must obey 1ms floor, got %d", sd)
 	}
 
 	// Verify opt-in telemetry counters stay frozen when disabled and increment when enabled.

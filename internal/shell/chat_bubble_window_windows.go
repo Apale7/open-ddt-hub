@@ -6,13 +6,12 @@ import (
 	"encoding/json"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
 	"unsafe"
 
-	"github.com/jchv/go-webview2/pkg/edge"
+	"ddt-hub/internal/webview2/edge"
 )
 
 var (
@@ -283,11 +282,7 @@ func (w *Window) resolveChatBubblePlacementOnUI(snap ChatBubbleSnapshot) (side s
 			x = int(workRC.Left)
 		}
 	} else {
-		if w.launchpadMode {
-			x = int(mainRC.Left) + scaleDIP(24, dpi)
-		} else {
-			x = int(sideRC.Right) + scaleDIP(sashDIPWidth, dpi) - caretOffsetPx
-		}
+		x = int(sideRC.Right) + scaleDIP(sashDIPWidth, dpi) - caretOffsetPx
 		if x+popW > int(workRC.Right) {
 			x = int(workRC.Right) - popW
 		}
@@ -297,9 +292,6 @@ func (w *Window) resolveChatBubblePlacementOnUI(snap ChatBubbleSnapshot) (side s
 	}
 
 	anchorTopDIP := snap.Items[0].AnchorTopDIP
-	if w.launchpadMode {
-		anchorTopDIP = 46
-	}
 	y = int(sideRC.Top) + scaleDIP(anchorTopDIP-chatBubblePadYDIP-3, dpi)
 	minY := int(mainRC.Top) + scaleDIP(24, dpi)
 	if y < minY {
@@ -320,12 +312,12 @@ func (w *Window) syncChatBubbleWindowOnUI() {
 		return
 	}
 
-	probeSnap := w.mgr.ChatBubbleState(w.lastChatBubbleSide)
-	if !probeSnap.Enabled || len(probeSnap.Items) == 0 {
-		w.hideChatBubbleOnUI()
+	if w.launchpadMode {
+		w.destroyChatBubbleOnUI()
 		return
 	}
-	if w.launchpadMode && !probeSnap.Items[0].IsTest {
+	probeSnap := w.mgr.ChatBubbleState(w.lastChatBubbleSide)
+	if !probeSnap.Enabled || len(probeSnap.Items) == 0 {
 		w.hideChatBubbleOnUI()
 		return
 	}
@@ -343,6 +335,11 @@ func (w *Window) syncChatBubbleWindowOnUI() {
 	}
 
 	wantPassthrough := snap.ClickMode == "passthrough"
+	// Keep alerts with the sidebar's stage even when a detached game has focus.
+	owner := w.mgr.SessionHostHWND(w.mgr.DockedSessionID())
+	if owner == 0 {
+		owner = w.mainHWND
+	}
 
 	// Lazy-create transparent WebView2 popup window on first visible bubble.
 	if w.chatBubbleHWND == 0 {
@@ -353,10 +350,6 @@ func (w *Window) syncChatBubbleWindowOnUI() {
 		exStyle := uintptr(wsExToolWindowShell | wsExNoActivateShell)
 		if wantPassthrough {
 			exStyle |= wsExTransparent
-		}
-		owner := w.mgr.ActiveFlashHostHWND()
-		if owner == 0 || w.launchpadMode {
-			owner = w.mainHWND
 		}
 		hwnd, _, _ := procCreateWindowExW.Call(
 			exStyle,
@@ -381,7 +374,7 @@ func (w *Window) syncChatBubbleWindowOnUI() {
 		procShowWindow.Call(hwnd, swShowNoActivate)
 
 		cr := edge.NewChromium()
-		cr.DataPath = filepath.Join(filepath.Dir(w.mgr.Store().Path()), "webview2")
+		cr.DataPath = w.shellWebViewDir()
 		_ = os.MkdirAll(cr.DataPath, 0o755)
 		okEmbed := cr.Embed(hwnd)
 		w.chatBubbleCreating = false
@@ -426,15 +419,9 @@ func (w *Window) syncChatBubbleWindowOnUI() {
 		w.chatBubblePassthrough = wantPassthrough
 	}
 
-	// Chain Owner to active Flash window (or mainHWND) so clicking Flash NEVER buries the bubble,
-	// while Alt+Tab to external apps naturally covers DDT Hub + Flash + bubbles together.
-	wantOwner := w.mgr.ActiveFlashHostHWND()
-	if wantOwner == 0 || w.launchpadMode {
-		wantOwner = w.mainHWND
-	}
 	curOwner, _, _ := procGetWindowLongPtrShell.Call(w.chatBubbleHWND, gwlpHwndParentShell)
-	if curOwner != wantOwner {
-		procSetWindowLongPtrShell.Call(w.chatBubbleHWND, gwlpHwndParentShell, wantOwner)
+	if curOwner != owner {
+		procSetWindowLongPtrShell.Call(w.chatBubbleHWND, gwlpHwndParentShell, owner)
 	}
 
 	insertAfter := uintptr(0) // HWND_TOP in owned band

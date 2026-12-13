@@ -109,8 +109,17 @@ func (c *chatAlertState) close() {
 	c.mu.Unlock()
 }
 
+func chatAlertsEnabled(prefs account.Preferences) bool {
+	return prefs.ChatAlertEnabled && prefs.HomeLayout != "launchpad"
+}
+
+// Focus can belong to a detached game while the main stage still shows another.
+func (v *SessionView) isBackgroundTab(dockedID string) bool {
+	return !v.Detached && v.ID != dockedID
+}
+
 func shouldAlertChatChannel(ch string, prefs account.Preferences) bool {
-	if !prefs.ChatAlertEnabled {
+	if !chatAlertsEnabled(prefs) {
 		return false
 	}
 	switch strings.ToLower(strings.TrimSpace(ch)) {
@@ -146,8 +155,12 @@ func sessionDisplayLabel(v SessionView) string {
 
 // ingestChatMessageLocked stores an incoming chat message on ms (when background & allowed by prefs)
 // and returns true if unread state / bubble state changed.
-func (m *Manager) ingestChatMessageLocked(ms *managedSession, msg protocol.ChatMessage, isAct bool, prefs account.Preferences) bool {
-	if ms == nil || isAct || !shouldAlertChatChannel(msg.Channel, prefs) {
+func (m *Manager) ingestChatMessageLocked(ms *managedSession, msg protocol.ChatMessage) bool {
+	if ms == nil || !ms.view.isBackgroundTab(m.dockedIDLocked()) {
+		return false
+	}
+	prefs := m.store.Preferences()
+	if !shouldAlertChatChannel(msg.Channel, prefs) {
 		return false
 	}
 	// Prepend newest message first, cap history at maxUnreadChatsPerSession.
@@ -497,30 +510,24 @@ var sampleChatTestMessages = []struct {
 // TriggerTestChatAlert emits a realistic preview chat bubble so the user can live-test styles, size,
 // opacity, blur, and A+D adaptive direction even with 0 or 1 logged-in accounts.
 func (m *Manager) TriggerTestChatAlert(sessionID string) ChatBubbleItem {
+	m.mu.Lock()
 	prefs := m.store.Preferences()
+	if !chatAlertsEnabled(prefs) {
+		m.mu.Unlock()
+		return ChatBubbleItem{}
+	}
 	sessionID = strings.TrimSpace(sessionID)
 
-	m.mu.Lock()
 	var target *managedSession
-	if sessionID != "" {
-		for _, ms := range m.sessions {
-			if ms.view.ID == sessionID {
-				target = ms
-				break
-			}
+	dockedID := m.dockedIDLocked()
+	for _, ms := range m.sessions {
+		if !ms.view.isBackgroundTab(dockedID) {
+			continue
 		}
-	}
-	if target == nil {
-		// Prefer a background session so clicking the test bubble also demonstrates 0ms session switching!
-		for _, ms := range m.sessions {
-			if ms.view.ID != m.activeSessionID {
-				target = ms
-				break
-			}
+		if sessionID == "" || ms.view.ID == sessionID {
+			target = ms
+			break
 		}
-	}
-	if target == nil && len(m.sessions) > 0 {
-		target = m.sessions[0]
 	}
 
 	c := m.chatAlert
@@ -554,8 +561,6 @@ func (m *Manager) TriggerTestChatAlert(sessionID string) ChatBubbleItem {
 		srv := target.view.ServerShort
 		cnt := target.view.UnreadChatCount
 		msgs := append([]protocol.ChatMessage(nil), target.unreadChats...)
-		m.mu.Unlock()
-
 		m.openChatBubbleEntry(sid, prefs.ChatAlertDurationSec, true, lbl, srv, nil)
 		out = ChatBubbleItem{
 			SessionID:    sid,
@@ -567,7 +572,6 @@ func (m *Manager) TriggerTestChatAlert(sessionID string) ChatBubbleItem {
 			OpenedAtMs:   nowMs,
 		}
 	} else {
-		m.mu.Unlock()
 		testSID := "__chat_preview__"
 		testMsgs := []protocol.ChatMessage{msg}
 		m.openChatBubbleEntry(testSID, prefs.ChatAlertDurationSec, true, "测试账号·托管示例", "经4", testMsgs)
@@ -582,6 +586,7 @@ func (m *Manager) TriggerTestChatAlert(sessionID string) ChatBubbleItem {
 		}
 	}
 
+	m.mu.Unlock()
 	m.notifyChatBubbleHooks()
 	m.BroadcastState()
 	return out
@@ -599,7 +604,7 @@ func (m *Manager) ChatBubbleState(resolvedSide string) ChatBubbleSnapshot {
 	}
 
 	snap := ChatBubbleSnapshot{
-		Enabled:     prefs.ChatAlertEnabled,
+		Enabled:     chatAlertsEnabled(prefs),
 		Direction:   resolvedSide,
 		Style:       prefs.ChatAlertStyle,
 		WidthDIP:    prefs.ChatAlertWidth,
@@ -614,7 +619,7 @@ func (m *Manager) ChatBubbleState(resolvedSide string) ChatBubbleSnapshot {
 	}
 
 	c := m.chatAlert
-	if c == nil || !prefs.ChatAlertEnabled {
+	if c == nil || !snap.Enabled {
 		return snap
 	}
 
@@ -622,8 +627,12 @@ func (m *Manager) ChatBubbleState(resolvedSide string) ChatBubbleSnapshot {
 	m.mu.RLock()
 	sessByID := make(map[string]SessionView, len(m.sessions))
 	sessIdxByID := make(map[string]int, len(m.sessions))
+	dockedID := m.dockedIDLocked()
 	for i, ms := range m.sessions {
 		v := ms.view
+		if !v.isBackgroundTab(dockedID) {
+			continue
+		}
 		if len(ms.unreadChats) > 0 {
 			v.UnreadChats = append([]protocol.ChatMessage(nil), ms.unreadChats...)
 		}

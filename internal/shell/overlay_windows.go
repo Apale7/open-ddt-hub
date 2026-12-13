@@ -9,6 +9,7 @@ import (
 	"syscall"
 	"unsafe"
 
+	"ddt-hub/internal/account"
 	"ddt-hub/internal/theme"
 )
 
@@ -406,8 +407,20 @@ func overlayWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 
 func (w *Window) ensureOverlayWindowOnUI() uintptr {
 	if w.overlayHWND != 0 {
-		return w.overlayHWND
+		if ok, _, _ := procDetachedIsWindow.Call(w.overlayHWND); ok != 0 {
+			return w.overlayHWND
+		}
+		w.overlayVisible = false
+		w.lastOverlayKey = overlayRenderKey{}
 	}
+	w.overlayHWND = createGuidesWindow(w.mainHWND)
+	if w.overlayHWND != 0 && w.mgr != nil {
+		configureOverlayWindowAffinity(w.overlayHWND, w.mgr.Store().Preferences())
+	}
+	return w.overlayHWND
+}
+
+func createGuidesWindow(owner uintptr) uintptr {
 	ensureOverlayClassRegistered()
 	hInst, _, _ := procGetModuleHandleW.Call(0)
 	clsName, _ := syscall.UTF16PtrFromString("DDTHubGuidesOverlay")
@@ -419,18 +432,11 @@ func (w *Window) ensureOverlayWindowOnUI() uintptr {
 		uintptr(unsafe.Pointer(titlePtr)),
 		wsPopupShell,
 		0, 0, 10, 10,
-		w.mainHWND,
+		owner,
 		0,
 		hInst,
 		0,
 	)
-	if hwnd == 0 {
-		return 0
-	}
-	w.overlayHWND = hwnd
-	if w.mgr != nil {
-		configureOverlayWindowAffinity(hwnd, w.mgr.Store().Preferences())
-	}
 	return hwnd
 }
 
@@ -460,18 +466,12 @@ func (w *Window) syncOverlayOnUI(lay StageLayoutInfo) {
 		return
 	}
 
-	// Only show dashed guides when the active game session is online AND actively inside a battle match
-	// (where the angle & power bar exists), keeping main hall, room lobby, loading, and settlement clean.
-	st := w.mgr.State()
-	activeInBattle := false
-	for i := range st.Sessions {
-		if st.Sessions[i].ID == st.ActiveSessionID && st.Sessions[i].Stage == "online" && st.Sessions[i].InBattle {
-			activeInBattle = true
-			break
-		}
-	}
-	flashHWND := w.mgr.ActiveFlashHostHWND()
-	if !activeInBattle || flashHWND == 0 {
+	// A detached game may own keyboard focus while another fight stays on
+	// the main stage. Only the game actually shown here determines its guides.
+	dockedID := w.mgr.DockedSessionID()
+	v, ok := w.mgr.sessionViewByID(dockedID)
+	flashHWND := w.mgr.SessionHostHWND(dockedID)
+	if !ok || v.Detached || v.Stage != "online" || !v.InBattle || flashHWND == 0 {
 		w.hideOverlayOnUI()
 		return
 	}
@@ -481,57 +481,7 @@ func (w *Window) syncOverlayOnUI(lay StageLayoutInfo) {
 		return
 	}
 
-	// Chain Owner to the active Flash window so clicking inside the game NEVER pushes Flash above the guides,
-	// while Alt+Tab to external apps naturally covers mainHWND + Flash + guides together!
-	curOwner, _, _ := procGetWindowLongPtrShell.Call(hwnd, gwlpHwndParentShell)
-	if curOwner != flashHWND {
-		procSetWindowLongPtrShell.Call(hwnd, gwlpHwndParentShell, flashHWND)
-	}
-
-	heightDivs := prefs.HeightGuidesDivisions
-	if heightDivs < 3 || heightDivs > 6 {
-		heightDivs = 3
-	}
-	dpi := getDPI(w.mainHWND)
-	key := overlayRenderKey{
-		w:               lay.StageW,
-		h:               lay.StageH,
-		dpi:             dpi,
-		guidesEnabled:   prefs.GuidesEnabled,
-		heightEnabled:   prefs.HeightGuidesEnabled,
-		heightDivisions: heightDivs,
-		colorHex:        prefs.GuidesColor,
-		opacity:         prefs.GuidesOpacity,
-		showLabels:      prefs.GuidesShowLabels,
-	}
-
-	if key != w.lastOverlayKey {
-		opts := GuidesRenderOptions{
-			GuidesEnabled:       prefs.GuidesEnabled,
-			HeightGuidesEnabled: prefs.HeightGuidesEnabled,
-			HeightDivisions:     heightDivs,
-			ColorHex:            prefs.GuidesColor,
-			OpacityPct:          prefs.GuidesOpacity,
-			ShowLabels:          prefs.GuidesShowLabels,
-		}
-		if renderGuidesLayeredWindow(hwnd, lay.StageX, lay.StageY, int(lay.StageW), int(lay.StageH), dpi, opts) {
-			w.lastOverlayKey = key
-			w.lastOverlayX = lay.StageX
-			w.lastOverlayY = lay.StageY
-		}
-	} else if lay.StageX != w.lastOverlayX || lay.StageY != w.lastOverlayY {
-		procSetWindowPos.Call(
-			hwnd,
-			0,
-			uintptr(lay.StageX),
-			uintptr(lay.StageY),
-			0, 0,
-			swpNoSizeShell|swpNoZOrder|swpNoActivate,
-		)
-		w.lastOverlayX = lay.StageX
-		w.lastOverlayY = lay.StageY
-	}
-
+	moveGuidesSurface(hwnd, flashHWND, lay, prefs, &w.lastOverlayKey, &w.lastOverlayX, &w.lastOverlayY)
 	if !w.overlayVisible {
 		insertAfter := uintptr(0) // HWND_TOP when settings window is closed
 		if w.isSettingsVisibleOnUI() {
@@ -551,6 +501,57 @@ func (w *Window) syncOverlayOnUI(lay StageLayoutInfo) {
 	w.keepSettingsAboveStageOnUI()
 	w.keepRechargeWindowsAboveStageOnUI()
 	w.keepPowerFloatAboveStageOnUI()
+}
+
+func moveGuidesSurface(hwnd, flashHWND uintptr, lay StageLayoutInfo, prefs account.Preferences, keyPrev *overlayRenderKey, x, y *int32) {
+	// Chain Owner to the active Flash window so clicking inside the game NEVER pushes Flash above the guides,
+	// while Alt+Tab to external apps naturally covers mainHWND + Flash + guides together!
+	curOwner, _, _ := procGetWindowLongPtrShell.Call(hwnd, gwlpHwndParentShell)
+	if curOwner != flashHWND {
+		procSetWindowLongPtrShell.Call(hwnd, gwlpHwndParentShell, flashHWND)
+	}
+
+	heightDivs := prefs.HeightGuidesDivisions
+	if heightDivs < 3 || heightDivs > 6 {
+		heightDivs = 3
+	}
+	dpi := getDPI(lay.MainHWND)
+	key := overlayRenderKey{
+		w:               lay.StageW,
+		h:               lay.StageH,
+		dpi:             dpi,
+		guidesEnabled:   prefs.GuidesEnabled,
+		heightEnabled:   prefs.HeightGuidesEnabled,
+		heightDivisions: heightDivs,
+		colorHex:        prefs.GuidesColor,
+		opacity:         prefs.GuidesOpacity,
+		showLabels:      prefs.GuidesShowLabels,
+	}
+
+	if key != *keyPrev {
+		opts := GuidesRenderOptions{
+			GuidesEnabled:       prefs.GuidesEnabled,
+			HeightGuidesEnabled: prefs.HeightGuidesEnabled,
+			HeightDivisions:     heightDivs,
+			ColorHex:            prefs.GuidesColor,
+			OpacityPct:          prefs.GuidesOpacity,
+			ShowLabels:          prefs.GuidesShowLabels,
+		}
+		if renderGuidesLayeredWindow(hwnd, lay.StageX, lay.StageY, int(lay.StageW), int(lay.StageH), dpi, opts) {
+			*keyPrev = key
+			*x, *y = lay.StageX, lay.StageY
+		}
+	} else if lay.StageX != *x || lay.StageY != *y {
+		procSetWindowPos.Call(
+			hwnd,
+			0,
+			uintptr(lay.StageX),
+			uintptr(lay.StageY),
+			0, 0,
+			swpNoSizeShell|swpNoZOrder|swpNoActivate,
+		)
+		*x, *y = lay.StageX, lay.StageY
+	}
 }
 
 func parseHexRGB(hexStr string) (r, g, b uint8) {

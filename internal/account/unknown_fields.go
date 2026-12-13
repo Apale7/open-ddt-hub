@@ -12,11 +12,12 @@ type unknownStoreFields struct {
 	root     map[string]json.RawMessage
 	prefs    map[string]json.RawMessage
 	groups   map[string]map[string]json.RawMessage
+	teams    map[string]map[string]json.RawMessage
 	accounts map[string]map[string]json.RawMessage
 }
 
 func (u *unknownStoreFields) isEmpty() bool {
-	return len(u.root) == 0 && len(u.prefs) == 0 && len(u.groups) == 0 && len(u.accounts) == 0
+	return len(u.root) == 0 && len(u.prefs) == 0 && len(u.groups) == 0 && len(u.teams) == 0 && len(u.accounts) == 0
 }
 
 func (u *unknownStoreFields) pruneGroup(groupID string) {
@@ -46,6 +47,7 @@ var (
 	knownRootKeys     map[string]struct{}
 	knownPrefKeys     map[string]struct{}
 	knownGroupKeys    map[string]struct{}
+	knownTeamKeys    map[string]struct{}
 	knownAccountKeys  map[string]struct{}
 )
 
@@ -54,6 +56,7 @@ func initKnownKeys() {
 		knownRootKeys = collectStructJSONKeys(reflect.TypeOf(storeFile{}))
 		knownPrefKeys = collectStructJSONKeys(reflect.TypeOf(Preferences{}))
 		knownGroupKeys = collectStructJSONKeys(reflect.TypeOf(Group{}))
+		knownTeamKeys = collectStructJSONKeys(reflect.TypeOf(Team{}))
 		knownAccountKeys = collectStructJSONKeys(reflect.TypeOf(AccountRecord{}))
 	})
 }
@@ -171,6 +174,9 @@ func captureUnknownStoreFields(raw []byte) unknownStoreFields {
 	if rawGroups, ok := root["groups"]; ok {
 		unk.groups = extractUnknownSliceByID(rawGroups, knownGroupKeys)
 	}
+	if rawTeams, ok := root["teams"]; ok {
+		unk.teams = extractUnknownSliceByID(rawTeams, knownTeamKeys)
+	}
 	if rawAccounts, ok := root["accounts"]; ok {
 		unk.accounts = extractUnknownSliceByID(rawAccounts, knownAccountKeys)
 	}
@@ -277,6 +283,13 @@ func marshalStoreFileWithUnknown(data storeFile, unk unknownStoreFields, compact
 			}
 			root["accounts"] = mergedAccounts
 		}
+	}
+	if len(unk.teams) > 0 {
+		merged, err := mergeUnknownIntoSliceByID(root["teams"], unk.teams, knownTeamKeys)
+		if err != nil {
+			return nil, err
+		}
+		root["teams"] = merged
 	}
 	if compact {
 		return json.Marshal(root)

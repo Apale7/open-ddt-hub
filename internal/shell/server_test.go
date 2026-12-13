@@ -2922,8 +2922,8 @@ func TestHomeLayoutPreferencesAPIAndWindowDecision(t *testing.T) {
 	defer srv.Close()
 
 	w := &Window{mgr: mgr}
-	if !w.shouldUseLaunchpad() {
-		t.Fatalf("expected default 0-session shouldUseLaunchpad=true")
+	if w.shouldUseLaunchpad() {
+		t.Fatalf("default workbench should keep single-window login")
 	}
 
 	// Switch to classic sidebar layout when 0 sessions are running.
@@ -2960,8 +2960,9 @@ func TestHomeLayoutPreferencesAPIAndWindowDecision(t *testing.T) {
 		t.Fatalf("POST /api/preferences launchpad failed: err=%v resp=%v", err, resp2)
 	}
 	_ = resp2.Body.Close()
+	mgr.sessions = append(mgr.sessions, &managedSession{view: SessionView{ID: "detached", Detached: true}})
 	if !w.shouldUseLaunchpad() {
-		t.Fatalf("expected 0-session shouldUseLaunchpad=true after switching back to launchpad")
+		t.Fatalf("expected grid to remain visible with active sessions")
 	}
 }
 

@@ -17,7 +17,9 @@ let lastRuntimeTweaksKey = ''
 
 export function isLaunchpadLayout(state: AppState | null): boolean {
   if (!state) return false
-  return (state.sessions?.length ?? 0) === 0 && (state.preferences?.home_layout || 'launchpad') !== 'sidebar'
+  const mac = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform || navigator.userAgent || '')
+  if (mac) return !state.sessions?.length && state.preferences?.home_layout !== 'sidebar'
+  return state.preferences?.home_layout === 'launchpad'
 }
 
 export function shouldApplyWallpaper(state: AppState | null, allowWallpaper: boolean): boolean {

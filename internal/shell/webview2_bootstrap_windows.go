@@ -51,7 +51,10 @@ func loadEmbeddedAppIcons(dpi uint32) (bigIcon, smallIcon uintptr) {
 // EnsureWebView2Runtime verifies that Microsoft Edge WebView2 Evergreen Runtime is installed.
 // If absent (e.g. stripped Win10 system), it prompts the user via a native Win32 dialog and
 // automatically downloads + installs the official 1.8 MB Microsoft bootstrapper.
-func EnsureWebView2Runtime() error {
+func EnsureWebView2Runtime(showError func(string)) error {
+	if showError == nil {
+		showError = showNativeErrorBox
+	}
 	if ver, err := webviewloader.GetInstalledVersion(); err == nil && ver != "" {
 		return nil
 	}
@@ -71,31 +74,31 @@ func EnsureWebView2Runtime() error {
 	hc := &http.Client{Timeout: 2 * time.Minute}
 	resp, err := hc.Get(webview2Bootstrap)
 	if err != nil {
-		showNativeErrorBox("下载 WebView2 官方引导程序失败：" + err.Error())
+		showError("下载 WebView2 官方引导程序失败：" + err.Error())
 		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		err := fmt.Errorf("下载引导程序返回 HTTP %d", resp.StatusCode)
-		showNativeErrorBox(err.Error())
+		showError(err.Error())
 		return err
 	}
 
 	out, err := os.OpenFile(installerPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
 	if err != nil {
-		showNativeErrorBox("保存引导程序失败：" + err.Error())
+		showError("保存引导程序失败：" + err.Error())
 		return err
 	}
 	_, copyErr := io.Copy(out, resp.Body)
 	_ = out.Close()
 	if copyErr != nil {
-		showNativeErrorBox("读取引导程序失败：" + copyErr.Error())
+		showError("读取引导程序失败：" + copyErr.Error())
 		return copyErr
 	}
 
 	// Run standard official installer (shows compact official progress UI & handles elevation cleanly)
 	if err := exec.Command(installerPath, "/install").Run(); err != nil {
-		showNativeErrorBox("安装 WebView2 未完成：" + err.Error())
+		showError("安装 WebView2 未完成：" + err.Error())
 		return err
 	}
 
@@ -103,7 +106,7 @@ func EnsureWebView2Runtime() error {
 		return nil
 	}
 	err = fmt.Errorf("未检测到安装完成后的 WebView2 运行库")
-	showNativeErrorBox(err.Error())
+	showError(err.Error())
 	return err
 }
 

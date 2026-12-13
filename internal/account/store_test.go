@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -895,26 +896,30 @@ func TestStoreHomeLayoutPersistenceAndNormalization(t *testing.T) {
 		t.Fatalf("OpenStore: %v", err)
 	}
 
-	if got := st.Preferences().HomeLayout; got != "launchpad" {
-		t.Fatalf("expected default HomeLayout=launchpad, got %q", got)
+	want := "sidebar"
+	if runtime.GOOS == "darwin" {
+		want = "launchpad"
+	}
+	if got := st.Preferences().HomeLayout; got != want {
+		t.Fatalf("expected default HomeLayout=%s, got %q", want, got)
 	}
 
 	updated, err := st.UpdatePreferences(func(p *Preferences) {
-		p.HomeLayout = " SIDEBAR "
+		p.HomeLayout = " LAUNCHPAD "
 	})
 	if err != nil {
-		t.Fatalf("UpdatePreferences sidebar: %v", err)
+		t.Fatalf("UpdatePreferences launchpad: %v", err)
 	}
-	if updated.HomeLayout != "sidebar" {
-		t.Fatalf("expected normalized HomeLayout=sidebar, got %q", updated.HomeLayout)
+	if updated.HomeLayout != "launchpad" {
+		t.Fatalf("expected normalized HomeLayout=launchpad, got %q", updated.HomeLayout)
 	}
 
 	st2, err := OpenStore(storePath)
 	if err != nil {
 		t.Fatalf("reopen store: %v", err)
 	}
-	if got := st2.Preferences().HomeLayout; got != "sidebar" {
-		t.Fatalf("expected persisted HomeLayout=sidebar, got %q", got)
+	if got := st2.Preferences().HomeLayout; got != "launchpad" {
+		t.Fatalf("expected persisted HomeLayout=launchpad, got %q", got)
 	}
 
 	fallback, err := st2.UpdatePreferences(func(p *Preferences) {
@@ -923,8 +928,8 @@ func TestStoreHomeLayoutPersistenceAndNormalization(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UpdatePreferences fallback: %v", err)
 	}
-	if fallback.HomeLayout != "launchpad" {
-		t.Fatalf("expected invalid HomeLayout to normalize to launchpad, got %q", fallback.HomeLayout)
+	if fallback.HomeLayout != "sidebar" {
+		t.Fatalf("expected invalid HomeLayout to normalize to sidebar, got %q", fallback.HomeLayout)
 	}
 }
 
