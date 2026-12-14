@@ -346,7 +346,7 @@ func TestRealMainWindowExternalWMSizeSchedulesNoMarginSnap(t *testing.T) {
 		offY := int32(-20000)
 		hwnd, _, lastErr := procCreateWindowExW.Call(
 			0, uintptr(unsafe.Pointer(clsPtr)), uintptr(unsafe.Pointer(titlePtr)), style,
-			uintptr(offX), uintptr(offY), 1400, 800,
+			uintptr(offX), uintptr(offY), 640, 420,
 			0, 0, hInst, 0,
 		)
 		if hwnd == 0 {
@@ -366,8 +366,16 @@ func TestRealMainWindowExternalWMSizeSchedulesNoMarginSnap(t *testing.T) {
 			gWindows.Delete(hwnd)
 		}()
 
-		// Resize externally to an arbitrary non-5:3 outer size (bypassing WM_SIZING / WM_EXITSIZEMOVE).
-		procSetWindowPos.Call(hwnd, 0, 0, 0, 1450, 860, swpNoMove|swpNoZOrder|swpNoActivate)
+		// Keep both sizes within a small virtual desktop. Windows may clamp
+		// two oversized requests to identical bounds and omit WM_SIZE.
+		var before, after rect
+		procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&before)))
+		ok, _, resizeErr := procSetWindowPos.Call(hwnd, 0, 0, 0, 773, 521, swpNoMove|swpNoZOrder|swpNoActivate)
+		procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&after)))
+		if ok == 0 || before == after {
+			errCh <- fmt.Errorf("external resize failed: before=%+v after=%+v err=%v", before, after, resizeErr)
+			return
+		}
 
 		if !w.pendingNoMarginSnap.Load() {
 			errCh <- fmt.Errorf("expected external WM_SIZE to schedule coalesced no-margin snap callback")
