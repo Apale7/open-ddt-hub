@@ -4,6 +4,7 @@ package shell
 
 import (
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -13,6 +14,7 @@ import (
 	"ddt-hub/internal/account"
 	"ddt-hub/internal/flashhost"
 	"ddt-hub/internal/theme"
+	"ddt-hub/internal/worker"
 )
 
 const (
@@ -40,21 +42,40 @@ type detachedFrame struct {
 	hover, pressed string
 	pinned         bool
 	placing        bool // the caller will publish the final layout after cross-monitor placement
-	dockDIP        int
-	presets        []float64
-	guideHWND      uintptr
-	guideKey       overlayRenderKey
-	guideX, guideY int32
+	inSizeMove     bool
+	hasLaidOut     bool
+	lastClientW    int
+	lastClientH    int
+	dockDIP             int
+	rulerOn             bool
+	noMargin            bool
+	wasZoomed           bool
+	snappingNoMargin    bool
+	pendingNoMarginSnap bool
+	lastStageK          int
+	presets             []float64
+	guides         guideOverlay
+	taskbarBound   bool
+	taskbarGroupID string
+	taskbarNumber  int
+	taskbarIconDPI uint32
+	taskbarIcons   [2]uintptr
+	preview        detachedPreviewState
+	stageProxy     stageProxyController
 }
 
 // Avoid invalidating the title strip on unrelated account, chat and battle ticks.
 type detachedTitle struct {
-	name, server, speed, message                    string
-	muted, accelerated, guides, power, grid, active bool
-	palette                                         theme.NativeTheme
+	name, server, speed, message                                              string
+	muted, accelerated, guides, ruler, power, noMargin, grid, active, browser bool
+	palette                                                                   theme.NativeTheme
 }
 
 func newDetachedFrame(owner *Window, sessionID string) (*detachedFrame, error) {
+	return newDetachedFrameWithRuler(owner, sessionID, false)
+}
+
+func newDetachedFrameWithRuler(owner *Window, sessionID string, rulerOn bool) (*detachedFrame, error) {
 	dpi := getDPI(owner.mainHWND)
 	inst, _, _ := procGetModuleHandleW.Call(0)
 	class, _ := syscall.UTF16PtrFromString(detachedClassName)
@@ -73,41 +94,72 @@ func newDetachedFrame(owner *Window, sessionID string) (*detachedFrame, error) {
 	if detachedClassErr != nil {
 		return nil, detachedClassErr
 	}
-	w, h := detachedDefaultSize(owner.mainHWND, dpi, 1000, 0)
+	w, h := detachedDefaultSizeWithRuler(owner.mainHWND, dpi, 1000, 0, rulerOn)
 	title, _ := syscall.UTF16PtrFromString("DDT Hub")
-	var ex uintptr
-	if owner.taskbar != nil {
-		ex = wsExToolWindowShell
-	}
-	hwnd, _, err := procCreateWindowExW.Call(ex, uintptr(unsafe.Pointer(class)), uintptr(unsafe.Pointer(title)),
+	hwnd, _, err := procCreateWindowExW.Call(0, uintptr(unsafe.Pointer(class)), uintptr(unsafe.Pointer(title)),
 		wsOverlappedWindow|wsClipChildren|wsClipSiblings, cwUseDefault, cwUseDefault, uintptr(w), uintptr(h), 0, 0, inst, 0)
 	if hwnd == 0 {
 		return nil, fmt.Errorf("创建独立窗口失败: %w", err)
 	}
-	f := &detachedFrame{owner: owner, sessionID: sessionID, hwnd: hwnd}
+	f := &detachedFrame{owner: owner, sessionID: sessionID, hwnd: hwnd, rulerOn: rulerOn, taskbarNumber: -1}
 	detachedFramesByHWND.Store(hwnd, f)
 	return f, nil
 }
 
+func (f *detachedFrame) applyTaskbarGroup(groupID string, number int, force bool) {
+	if f.hwnd == 0 {
+		return
+	}
+	if force || !f.taskbarBound || f.taskbarGroupID != groupID {
+		if setTaskbarIdentity(f.hwnd, groupID, false) {
+			f.taskbarBound = true
+			f.taskbarGroupID = groupID
+		}
+	}
+	dpi := getDPI(f.hwnd)
+	if force || f.taskbarNumber != number || f.taskbarIconDPI != dpi || (f.taskbarIcons[0] == 0 && f.taskbarIcons[1] == 0) {
+		for slot, dip := range []int{16, 32} {
+			if icon := newTaskbarGameIcon(number, scaleDIP(dip, dpi)); icon != 0 {
+				procSendMessageW.Call(f.hwnd, 0x80, uintptr(slot), icon) // WM_SETICON
+				if old := f.taskbarIcons[slot]; old != 0 {
+					taskbarDestroyIcon.Call(old)
+				}
+				f.taskbarIcons[slot] = icon
+			}
+		}
+		f.taskbarNumber = number
+		f.taskbarIconDPI = dpi
+	}
+}
+
 func detachedDefaultSize(hwnd uintptr, dpi uint32, targetWidth, dockDIP int) (int, int) {
+	return detachedDefaultSizeWithRuler(hwnd, dpi, targetWidth, dockDIP, false)
+}
+
+func detachedDefaultSizeWithRuler(hwnd uintptr, dpi uint32, targetWidth, dockDIP int, rulerOn bool) (int, int) {
 	mi, _ := detachedMonitorInfo(hwnd)
-	return detachedPresetSize(mi.RcWork, dpi, targetWidth, dockDIP)
+	return detachedPresetSizeWithRuler(mi.RcWork, dpi, targetWidth, dockDIP, rulerOn)
 }
 
 func detachedPresetSize(work rect, dpi uint32, targetWidth, dockDIP int) (int, int) {
+	return detachedPresetSizeWithRuler(work, dpi, targetWidth, dockDIP, false)
+}
+
+func detachedPresetSizeWithRuler(work rect, dpi uint32, targetWidth, dockDIP int, rulerOn bool) (int, int) {
 	edge, bar := scaleDIP(detachedEdgeDIP, dpi), scaleDIP(detachedCaptionDIP, dpi)
 	dock := scaleDIP(max(0, dockDIP), dpi)
+	ruler := detachedRulerPx(dpi, rulerOn)
 	w, h := scaleDIP(targetWidth, dpi), scaleDIP(targetWidth*3/5, dpi)
 	if work.Right > work.Left && work.Bottom > work.Top {
 		available := int(work.Bottom - work.Top)
 		dock = min(dock, available/3)
 		w = min(w, int(work.Right-work.Left)-edge*2)
-		h = min(h, available-bar-edge-dock)
+		h = min(h, available-bar-edge-ruler-dock)
 	}
 	w, h = fitExact5x3(w, h)
-	base := h + bar + edge
+	base := h + bar + edge + ruler
 	// The dock consumes at most a third of the final height, i.e. half
-	// the height of the game plus its frame.
+	// the height of the game plus its frame and optional ruler.
 	return w + edge*2, base + min(dock, base/2)
 }
 
@@ -135,8 +187,8 @@ func (f *detachedFrame) update(v SessionView, p account.Preferences) {
 		speed = 1
 	}
 	t := detachedTitle{name: name, server: server, speed: strconv.FormatFloat(speed, 'f', -1, 64) + "×",
-		muted: v.Muted, accelerated: speed != 1, guides: p.GuidesEnabled || p.HeightGuidesEnabled, power: p.PowerTableEnabled,
-		grid: p.HomeLayout == "launchpad", active: v.Active, palette: f.owner.nativeTheme}
+		muted: v.Muted, accelerated: speed != 1, guides: p.GuidesEnabled || p.HeightGuidesEnabled, ruler: p.RulerEnabled, power: p.PowerTableEnabled,
+		noMargin: p.LockStageAspect, grid: p.HomeLayout == "launchpad", active: v.Active, browser: v.Stage == "browser_login", palette: f.owner.nativeTheme}
 	switch v.Stage {
 	case "error":
 		t.message = "登录失败，可从更多菜单刷新"
@@ -157,13 +209,11 @@ func (f *detachedFrame) update(v SessionView, p account.Preferences) {
 	if t.name != prev.name || t.server != prev.server {
 		text, _ := syscall.UTF16PtrFromString(strings.TrimSpace(name+"  "+server) + " — DDT Hub")
 		procSetWindowTextW.Call(f.hwnd, uintptr(unsafe.Pointer(text)))
-		if g := f.owner.frames[f.sessionID]; g != nil && g.previewHost != 0 {
-			procPostMessageW.Call(g.previewHost, flashhost.WmHostPreviewTitle, f.hwnd, 0)
-		}
 	}
-	if prev.palette != t.palette || prev.message != t.message || prev.active != t.active {
+	if prev.palette != t.palette || prev.message != t.message || prev.active != t.active || prev.ruler != t.ruler || prev.browser != t.browser {
 		applyWindowDarkTitlebar(f.hwnd, t.palette.DarkTitlebar)
 		procInvalidateRect.Call(f.hwnd, 0, 0)
+		f.invalidateIconicPreview()
 	} else {
 		f.redrawTitle()
 	}
@@ -186,7 +236,13 @@ func (f *detachedFrame) show(activate bool) {
 		}
 	}
 	if activate {
+		if !f.pinned {
+			procSetWindowPos.Call(f.hwnd, 0, 0, 0, 0, 0, swpNoMove|swpNoSizeShell|swpNoActivate)
+		}
 		procSetForegroundWindow.Call(f.hwnd)
+		if fg, _, _ := procGetForegroundWindow.Call(); fg != 0 && fg != f.hwnd && f.owner != nil && f.owner.mgr != nil && f.owner.mgr.HasWorkerHostHWND(fg) {
+			procPostMessageW.Call(fg, flashhost.WmHostYieldForeground, uintptr(os.Getpid()), f.hwnd)
+		}
 	}
 }
 
@@ -203,61 +259,150 @@ func (f *detachedFrame) destroy() {
 	if f.hwnd == 0 {
 		return
 	}
-	f.destroyGuides()
+	f.clearIconicPreview()
+	f.guides.destroy()
 	hwnd := f.hwnd
+	f.stageProxy.release(hwnd)
 	f.hwnd = 0
+	if f.taskbarBound {
+		setTaskbarIdentity(hwnd, "", true)
+		f.taskbarBound = false
+	}
 	detachedFramesByHWND.Delete(hwnd)
 	procDestroyWindow.Call(hwnd)
-}
-
-func (f *detachedFrame) destroyGuides() {
-	if f.guideHWND != 0 {
-		procDestroyWindow.Call(f.guideHWND)
-		f.guideHWND = 0
-		f.guideKey = overlayRenderKey{}
-	}
-}
-
-func (f *detachedFrame) syncGuides(v SessionView, p account.Preferences, host uintptr) {
-	if f.guideHWND != 0 {
-		// A worker reload may already have destroyed its owned overlay.
-		if ok, _, _ := procDetachedIsWindow.Call(f.guideHWND); ok == 0 {
-			f.guideHWND = 0
-			f.guideKey = overlayRenderKey{}
+	for i, icon := range f.taskbarIcons {
+		if icon != 0 {
+			taskbarDestroyIcon.Call(icon)
+			f.taskbarIcons[i] = 0
 		}
 	}
+}
+
+func (f *detachedFrame) syncGuides(v SessionView, p account.Preferences, host uintptr, lay StageLayoutInfo) {
 	if f.hwnd == 0 || host == 0 || v.Stage != "online" || !v.InBattle || (!p.GuidesEnabled && !p.HeightGuidesEnabled) {
-		f.destroyGuides()
+		f.guides.destroy()
 		return
 	}
-	lay := f.stage()
 	if !lay.HostVisible {
-		if f.guideHWND != 0 {
-			procShowWindow.Call(f.guideHWND, swHide)
-		}
+		f.guides.hide()
 		return
 	}
-	if f.guideHWND == 0 {
-		f.guideHWND = createGuidesWindow(host)
-		if f.guideHWND == 0 {
-			return
-		}
-		configureOverlayWindowAffinity(f.guideHWND, p)
+	f.guides.sync(host, lay, &p, nil)
+}
+
+func detachedRulerPx(dpi uint32, rulerOn bool) int {
+	if !rulerOn {
+		return 0
 	}
-	moveGuidesSurface(f.guideHWND, host, lay, p, &f.guideKey, &f.guideX, &f.guideY)
-	if vis, _, _ := procIsWindowVisible.Call(f.guideHWND); vis == 0 && f.guideKey.w > 0 {
-		procSetWindowPos.Call(f.guideHWND, 0, 0, 0, 0, 0, swpNoMove|swpNoSizeShell|swpNoZOrder|swpShowWindowShell|swpNoActivate)
+	return max(18, scaleDIP(rulerDIPHeight, dpi))
+}
+
+func (f *detachedFrame) showRuler() bool {
+	return f.rulerOn && !f.title.browser
+}
+
+func detachedStageAndRulerRect(w, h int, dpi uint32, dockDIP int, rulerOn bool) (gameRC rect, rulerRC rect, hasRuler bool) {
+	edge, bar := scaleDIP(detachedEdgeDIP, dpi), scaleDIP(detachedCaptionDIP, dpi)
+	dock := detachedDockRect(w, h, dpi, dockDIP)
+	availW := w - 2*edge
+	availH := h - bar - edge - int(dock.Bottom-dock.Top)
+	g, r, ok := ComputeStageAndRulerInWorkspace(availW, availH, dpi, rulerOn)
+	if g.Right > g.Left && g.Bottom > g.Top {
+		g.Left += int32(edge)
+		g.Right += int32(edge)
+		g.Top += int32(bar)
+		g.Bottom += int32(bar)
 	}
+	if ok {
+		r.Left += int32(edge)
+		r.Right += int32(edge)
+		r.Top += int32(bar)
+		r.Bottom += int32(bar)
+	}
+	return g, r, ok
 }
 
 func detachedGameRect(w, h int, dpi uint32) rect {
-	edge, bar := scaleDIP(detachedEdgeDIP, dpi), scaleDIP(detachedCaptionDIP, dpi)
-	g, _, _ := ComputeStageAndRulerInWorkspace(w-2*edge, h-bar-edge, dpi, false)
-	g.Left += int32(edge)
-	g.Right += int32(edge)
-	g.Top += int32(bar)
-	g.Bottom += int32(bar)
+	g, _, _ := detachedStageAndRulerRect(w, h, dpi, 0, false)
 	return g
+}
+
+func detachedRectAfterRulerToggle(cur, work rect, dpi uint32, dockDIP int, wasRuler, nowRuler bool) rect {
+	if wasRuler == nowRuler {
+		return cur
+	}
+	curW := int(cur.Right - cur.Left)
+	curH := int(cur.Bottom - cur.Top)
+	if curW <= 0 || curH <= 0 {
+		return cur
+	}
+	rH := detachedRulerPx(dpi, true)
+	minH := scaleDIP(detachedMinHeightDIP, dpi)
+	oldDock := detachedDockRect(curW, curH, dpi, dockDIP)
+	oldDockH := int(oldDock.Bottom - oldDock.Top)
+
+	var newH int
+	if nowRuler {
+		newH = curH + rH
+		if dockDIP > 0 {
+			if nextDock := detachedDockRect(curW, newH, dpi, dockDIP); int(nextDock.Bottom-nextDock.Top) > oldDockH {
+				newH += int(nextDock.Bottom-nextDock.Top) - oldDockH
+			}
+		}
+	} else {
+		newH = curH - rH
+		if dockDIP > 0 {
+			if nextDock := detachedDockRect(curW, max(minH, newH), dpi, dockDIP); int(nextDock.Bottom-nextDock.Top) < oldDockH {
+				newH -= oldDockH - int(nextDock.Bottom-nextDock.Top)
+			}
+		}
+	}
+	if newH < minH {
+		newH = minH
+	}
+	newTop := int(cur.Top)
+	if work.Right > work.Left && work.Bottom > work.Top {
+		workH := int(work.Bottom - work.Top)
+		if newH > workH {
+			newH = workH
+		}
+		if newTop+newH > int(work.Bottom) {
+			newTop = max(int(work.Top), int(work.Bottom)-newH)
+		}
+		if newTop < int(work.Top) {
+			newTop = int(work.Top)
+		}
+	}
+	return rect{
+		Left:   cur.Left,
+		Top:    int32(newTop),
+		Right:  cur.Right,
+		Bottom: int32(newTop + newH),
+	}
+}
+
+func (f *detachedFrame) adjustHeightForRuler(wasRuler, nowRuler bool) {
+	if f.hwnd == 0 || wasRuler == nowRuler {
+		return
+	}
+	if iconic, _, _ := procIsIconic.Call(f.hwnd); iconic != 0 {
+		return
+	}
+	if zoomed, _, _ := procIsZoomed.Call(f.hwnd); zoomed != 0 {
+		return
+	}
+	var cur rect
+	if ok, _, _ := procGetWindowRect.Call(f.hwnd, uintptr(unsafe.Pointer(&cur))); ok == 0 {
+		return
+	}
+	mi, _ := detachedMonitorInfo(f.hwnd)
+	next := detachedRectAfterRulerToggle(cur, mi.RcWork, getDPI(f.hwnd), f.dockDIP, wasRuler, nowRuler)
+	if next == cur {
+		return
+	}
+	f.placing = true
+	procSetWindowPos.Call(f.hwnd, 0, uintptr(next.Left), uintptr(next.Top), uintptr(next.Right-next.Left), uintptr(next.Bottom-next.Top), swpNoZOrder|swpNoActivate)
+	f.placing = false
 }
 
 func detachedDockRect(w, h int, dpi uint32, dockDIP int) rect {
@@ -278,6 +423,19 @@ func (f *detachedFrame) dockRect() rect {
 	return detachedDockRect(int(rc.Right), int(rc.Bottom), getDPI(f.hwnd), f.dockDIP)
 }
 
+func (f *detachedFrame) rulerRect() rect {
+	if f.hwnd == 0 || !f.showRuler() {
+		return rect{}
+	}
+	var rc rect
+	procGetClientRect.Call(f.hwnd, uintptr(unsafe.Pointer(&rc)))
+	_, r, ok := detachedStageAndRulerRect(int(rc.Right), int(rc.Bottom), getDPI(f.hwnd), f.dockDIP, true)
+	if !ok {
+		return rect{}
+	}
+	return r
+}
+
 func (f *detachedFrame) stage() StageLayoutInfo {
 	lay := StageLayoutInfo{MainHWND: f.hwnd}
 	var rc rect
@@ -292,12 +450,14 @@ func (f *detachedFrame) stage() StageLayoutInfo {
 	visible, _, _ := procIsWindowVisible.Call(f.hwnd)
 	procGetClientRect.Call(f.hwnd, uintptr(unsafe.Pointer(&rc)))
 	dpi := getDPI(f.hwnd)
-	dock := detachedDockRect(int(rc.Right), int(rc.Bottom), dpi, f.dockDIP)
-	g := detachedGameRect(int(rc.Right), int(rc.Bottom-(dock.Bottom-dock.Top)), dpi)
+	g, _, _ := detachedStageAndRulerRect(int(rc.Right), int(rc.Bottom), dpi, f.dockDIP, f.showRuler())
 	pt := point{X: g.Left, Y: g.Top}
 	procClientToScreen.Call(f.hwnd, uintptr(unsafe.Pointer(&pt)))
 	lay.StageX, lay.StageY = pt.X, pt.Y
 	lay.StageW, lay.StageH = g.Right-g.Left, g.Bottom-g.Top
+	if !f.title.browser && lay.StageW > 0 {
+		f.lastStageK = int(lay.StageW) / 5
+	}
 	lay.HostVisible = visible != 0 && lay.StageW > 0 && lay.StageH > 0
 	return lay
 }
@@ -311,7 +471,7 @@ type detachedButton struct {
 }
 
 func (f *detachedFrame) buttons(width int, dpi uint32, zoomed bool) []detachedButton {
-	out := make([]detachedButton, 0, 11)
+	out := make([]detachedButton, 0, 12)
 	n := unscaleDIP(width, dpi)
 	x := width - scaleDIP(detachedEdgeDIP, dpi)
 	add := func(action, label string, w int, symbol, on bool) {
@@ -338,8 +498,12 @@ func (f *detachedFrame) buttons(width int, dpi uint32, zoomed bool) []detachedBu
 	if n >= 435 {
 		add("pin", "\uE718", 26, true, f.pinned)
 	}
+	if n >= 620 {
+		add("nomargin", "无白边", 46, false, f.title.noMargin)
+	}
 	if n >= 500 {
 		add("power", "力度表", 46, false, f.title.power)
+		add("ruler", "标尺", 40, false, f.title.ruler)
 		add("guides", "辅助线", 46, false, f.title.guides)
 	}
 	add("speed", f.title.speed, 53, false, f.title.accelerated)
@@ -400,6 +564,57 @@ func detachedFill(dc, color uintptr, x, y, w, h int) {
 	procDeleteObject.Call(brush)
 }
 
+func (f *detachedFrame) proxyChannel() *worker.FrameChannel {
+	if f == nil || f.hwnd == 0 || f.owner == nil || f.owner.closingMain || f.owner.mgr == nil || f.title.browser {
+		return nil
+	}
+	return f.owner.mgr.SessionFrameChannel(f.sessionID)
+}
+
+func (f *detachedFrame) paintBodyImmediate() {
+	if f == nil || f.hwnd == 0 {
+		return
+	}
+	var r rect
+	procGetClientRect.Call(f.hwnd, uintptr(unsafe.Pointer(&r)))
+	bar := int32(scaleDIP(detachedCaptionDIP, getDPI(f.hwnd)))
+	if r.Right > 0 && r.Bottom > bar {
+		bodyRC := rect{Left: 0, Top: bar, Right: r.Right, Bottom: r.Bottom}
+		procInvalidateRect.Call(f.hwnd, uintptr(unsafe.Pointer(&bodyRC)), 0)
+		procUpdateWindow.Call(f.hwnd)
+	}
+}
+
+func (f *detachedFrame) invalidateGameRectOnly() {
+	if f == nil || f.hwnd == 0 {
+		return
+	}
+	var r rect
+	procGetClientRect.Call(f.hwnd, uintptr(unsafe.Pointer(&r)))
+	dpi := getDPI(f.hwnd)
+	gameRC, _, _ := detachedStageAndRulerRect(int(r.Right), int(r.Bottom), dpi, f.dockDIP, f.showRuler())
+	if gameRC.Right > gameRC.Left && gameRC.Bottom > gameRC.Top {
+		procInvalidateRect.Call(f.hwnd, uintptr(unsafe.Pointer(&gameRC)), 0)
+	}
+}
+
+func (f *detachedFrame) beginStageProxy() {
+	if f == nil || f.hwnd == 0 || f.owner == nil || f.owner.mgr == nil {
+		return
+	}
+	ch := f.proxyChannel()
+	if ch == nil {
+		return
+	}
+	lay := f.stage()
+	if !lay.HostVisible || lay.StageW <= 0 || lay.StageH <= 0 {
+		return
+	}
+	liveCap, bgCap := f.owner.mgr.Store().CaptureFlags()
+	allowCloak := !liveCap && !bgCap
+	f.stageProxy.begin(f.hwnd, f.sessionID, ch, lay.StageW, lay.StageH, allowCloak, f.paintBodyImmediate)
+}
+
 func (f *detachedFrame) paint() {
 	var ps paintStruct
 	dc, _, _ := procBeginPaint.Call(f.hwnd, uintptr(unsafe.Pointer(&ps)))
@@ -407,6 +622,39 @@ func (f *detachedFrame) paint() {
 	var r rect
 	procGetClientRect.Call(f.hwnd, uintptr(unsafe.Pointer(&r)))
 	w, h := int(r.Right), int(r.Bottom)
+	if dc == 0 || w <= 0 || h <= 0 {
+		return
+	}
+	bar := scaleDIP(detachedCaptionDIP, getDPI(f.hwnd))
+	wantBody := ps.RcPaint.Bottom > int32(bar)
+	wantCaption := ps.RcPaint.Top < int32(bar)
+	// Double-buffer the entire client body below the caption during interactive resize/paint
+	// so background, live stage proxy, 0-10 ruler, and bottom power dock commit in 1 tear-free BitBlt.
+	if wantBody && h > bar {
+		bodyH := h - bar
+		if mem, _, _ := procCreateCompatibleDC.Call(dc); mem != 0 {
+			if bmp, _, _ := procCreateCompatibleBitmap.Call(dc, uintptr(w), uintptr(bodyH)); bmp != 0 {
+				old, _, _ := procSelectObject.Call(mem, bmp)
+				negBar := int32(-bar)
+				procSetViewportOrgExPrx.Call(mem, 0, uintptr(negBar), 0)
+				f.paintSurface(mem, w, h, true, false)
+				procSetViewportOrgExPrx.Call(mem, 0, 0, 0)
+				procBitBlt.Call(dc, 0, uintptr(bar), uintptr(w), uintptr(bodyH), mem, 0, 0, srcCopy)
+				procSelectObject.Call(mem, old)
+				procDeleteObject.Call(bmp)
+				procDeleteDC.Call(mem)
+				wantBody = false
+			} else {
+				procDeleteDC.Call(mem)
+			}
+		}
+	}
+	if wantBody || wantCaption {
+		f.paintSurface(dc, w, h, wantBody, wantCaption)
+	}
+}
+
+func (f *detachedFrame) paintSurface(dc uintptr, w, h int, paintBody, paintCaption bool) {
 	if dc == 0 || w <= 0 || h <= 0 {
 		return
 	}
@@ -420,26 +668,34 @@ func (f *detachedFrame) paint() {
 	if t.active {
 		edge = accent
 	}
-	font := detachedFont("Microsoft YaHei UI", 12, dpi)
-	defer procDeleteObject.Call(font)
-	if ps.RcPaint.Bottom > int32(bar) {
+	if paintBody {
 		detachedFill(dc, parseHexColorBGR(t.palette.StageBgColor, bg), 0, bar, w, h-bar)
 		detachedFill(dc, edge, 0, bar, 1, h-bar)
 		detachedFill(dc, edge, w-1, bar, 1, h-bar)
 		detachedFill(dc, edge, 0, h-1, w, 1)
-		if t.message != "" {
+		dock := detachedDockRect(w, h, dpi, f.dockDIP)
+		gameRC, rulerRC, hasRuler := detachedStageAndRulerRect(w, h, dpi, f.dockDIP, f.showRuler())
+		proxyPainted := !t.browser && f.stageProxy.paintTo(dc, gameRC)
+		if t.message != "" && !proxyPainted {
+			font := detachedFont("Microsoft YaHei UI", 12, dpi)
+			defer procDeleteObject.Call(font)
 			pad := int32(scaleDIP(16, dpi))
-			bottom := r.Bottom
-			if dock := detachedDockRect(w, h, dpi, f.dockDIP); dock.Top > 0 {
+			bottom := int32(h)
+			if hasRuler && rulerRC.Top > 0 {
+				bottom = rulerRC.Top
+			} else if dock.Top > 0 {
 				bottom = dock.Top
 			}
-			detachedText(dc, font, fg, rect{pad, (bottom+int32(bar))/2 - pad, r.Right - pad, bottom - pad}, t.message, dtCenter|dtWordBreak|dtEndEllipsis)
+			detachedText(dc, font, fg, rect{pad, (bottom+int32(bar))/2 - pad, int32(w) - pad, bottom - pad}, t.message, dtCenter|dtWordBreak|dtEndEllipsis)
+		}
+		if hasRuler {
+			f.paintRulerAt(dc, rulerRC, dpi)
 		}
 		if f.dockDIP > 0 {
-			f.paintPowerDock(dc)
+			f.paintPowerDockAt(dc, dock)
 		}
 	}
-	if ps.RcPaint.Top >= int32(bar) {
+	if !paintCaption || bar <= 0 {
 		return
 	}
 	// Buffer only the caption, never a game-sized surface on hover or resize.
@@ -455,6 +711,47 @@ func (f *detachedFrame) paint() {
 	defer procDeleteObject.Call(bmp)
 	old, _, _ := procSelectObject.Call(mem, bmp)
 	defer procSelectObject.Call(mem, old)
+	f.paintCaptionStrip(mem, w, bar, dpi)
+	procBitBlt.Call(dc, 0, 0, uintptr(w), uintptr(bar), mem, 0, 0, srcCopy)
+}
+
+func (f *detachedFrame) paintRulerAt(dc uintptr, r rect, dpi uint32) {
+	rw, rh := int(r.Right-r.Left), int(r.Bottom-r.Top)
+	if dc == 0 || rw < 50 || rh < 12 {
+		return
+	}
+	mem, _, _ := procCreateCompatibleDC.Call(dc)
+	if mem == 0 {
+		procSetBkMode.Call(dc, transparentBk)
+		paintBottomRulerGDI(dc, r, dpi, f.title.palette)
+		return
+	}
+	defer procDeleteDC.Call(mem)
+	bmp, _, _ := procCreateCompatibleBitmap.Call(dc, uintptr(rw), uintptr(rh))
+	if bmp == 0 {
+		procSetBkMode.Call(dc, transparentBk)
+		paintBottomRulerGDI(dc, r, dpi, f.title.palette)
+		return
+	}
+	defer procDeleteObject.Call(bmp)
+	old, _, _ := procSelectObject.Call(mem, bmp)
+	defer procSelectObject.Call(mem, old)
+	procSetBkMode.Call(mem, transparentBk)
+	paintBottomRulerGDI(mem, rect{Left: 0, Top: 0, Right: int32(rw), Bottom: int32(rh)}, dpi, f.title.palette)
+	procBitBlt.Call(dc, uintptr(r.Left), uintptr(r.Top), uintptr(rw), uintptr(rh), mem, 0, 0, srcCopy)
+}
+
+func (f *detachedFrame) paintCaptionStrip(mem uintptr, w, bar int, dpi uint32) {
+	t := f.title
+	bg := parseHexColorBGR(t.palette.RulerBgColor, 0xFAFAFA)
+	fg := parseHexColorBGR(t.palette.RulerTextColor, 0x252525)
+	accent := parseHexColorBGR(t.palette.SashHotColor, 0xB86600)
+	edge := parseHexColorBGR(t.palette.SashColor, 0xDCDCDC)
+	if t.active {
+		edge = accent
+	}
+	font := detachedFont("Microsoft YaHei UI", 12, dpi)
+	defer procDeleteObject.Call(font)
 	symbol := detachedFont("Segoe MDL2 Assets", 11, dpi)
 	defer procDeleteObject.Call(symbol)
 	detachedFill(mem, bg, 0, 0, w, bar)
@@ -500,6 +797,16 @@ func (f *detachedFrame) paint() {
 		if f.pinned {
 			server = "取消置顶"
 		}
+	case "ruler":
+		server = "开启屏距标尺"
+		if t.ruler {
+			server = "关闭屏距标尺"
+		}
+	case "nomargin":
+		server = "开启窗口无白边"
+		if t.noMargin {
+			server = "关闭窗口无白边"
+		}
 	}
 	if server != "" {
 		span := min((limit-left)/2, scaleDIP(105, dpi))
@@ -518,7 +825,6 @@ func (f *detachedFrame) paint() {
 	}
 	detachedText(mem, font, fg, rect{int32(left), 0, int32(limit), int32(bar)}, t.name, line)
 	detachedFill(mem, edge, 0, bar-1, w, 1)
-	procBitBlt.Call(dc, 0, 0, uintptr(w), uintptr(bar), mem, 0, 0, srcCopy)
 }
 
 func (f *detachedFrame) setPinned(pinned bool) {
@@ -557,6 +863,7 @@ func (f *detachedFrame) action(id string) {
 	case "more":
 		f.menu(false)
 	case "minimize":
+		f.captureMinimizeSnapshot()
 		procShowWindow.Call(f.hwnd, 6) // SW_MINIMIZE
 	case "maximize":
 		if zoomed, _, _ := procIsZoomed.Call(f.hwnd); zoomed != 0 {
@@ -573,7 +880,7 @@ func (f *detachedFrame) action(id string) {
 		if z, _, _ := procIsZoomed.Call(f.hwnd); z != 0 {
 			procShowWindow.Call(f.hwnd, swRestore)
 		}
-		w, h := detachedDefaultSize(f.hwnd, getDPI(f.hwnd), width, f.dockDIP)
+		w, h := detachedDefaultSizeWithRuler(f.hwnd, getDPI(f.hwnd), width, f.dockDIP, f.showRuler())
 		var r rect
 		procGetWindowRect.Call(f.hwnd, uintptr(unsafe.Pointer(&r)))
 		x, y := int(r.Left), int(r.Top)
@@ -605,6 +912,9 @@ func (f *detachedFrame) restoreGameFocus() {
 	}
 	if owner, _, _ := procGetWindowShell.Call(host, gwOwnerShell); owner != f.hwnd {
 		return
+	}
+	if pid := f.owner.mgr.SessionWorkerPID(f.sessionID); pid != 0 {
+		allowForegroundForPID(pid)
 	}
 	procSetForegroundWindow.Call(host)
 	procPostMessageW.Call(host, flashhost.WmHostActivateFocus, 0, 0)
@@ -639,7 +949,9 @@ func (f *detachedFrame) menu(speedOnly bool) {
 		add("mute", "静音", f.title.muted)
 		add("speeds", "变速倍率…", f.title.accelerated)
 		add("guides", "辅助线（全局）", f.title.guides)
+		add("ruler", "屏距标尺（本窗口）", f.title.ruler)
 		add("power", "力度表（本窗口）", f.title.power)
+		add("nomargin", "无白边（本窗口）", f.title.noMargin)
 		add("pin", "窗口置顶", f.pinned)
 		sep()
 		for _, w := range []int{800, 1000, 1250, 1500} {
@@ -771,11 +1083,18 @@ func detachedFrameWndProc(hwnd, msg, wp, lp uintptr) uintptr {
 		if lp != 0 {
 			mmi := (*minMaxInfo)(*(*unsafe.Pointer)(unsafe.Pointer(&lp)))
 			dpi := getDPI(hwnd)
-			mmi.PtMinTrackSize = point{int32(scaleDIP(detachedMinWidthDIP, dpi)), int32(scaleDIP(detachedMinHeightDIP, dpi))}
-			if mi, ok := detachedMonitorInfo(hwnd); ok {
+			var work rect
+			mi, ok := detachedMonitorInfo(hwnd)
+			if ok {
+				work = mi.RcWork
 				mmi.PtMaxPosition = point{mi.RcWork.Left - mi.RcMonitor.Left, mi.RcWork.Top - mi.RcMonitor.Top}
 				mmi.PtMaxSize = point{mi.RcWork.Right - mi.RcWork.Left, mi.RcWork.Bottom - mi.RcWork.Top}
 			}
+			var f *detachedFrame
+			if raw, has := detachedFramesByHWND.Load(hwnd); has {
+				f = raw.(*detachedFrame)
+			}
+			mmi.PtMinTrackSize = f.minTrackSize(dpi, work)
 			return 0
 		}
 	case wmEraseBkgnd:
@@ -827,6 +1146,9 @@ func detachedFrameWndProc(hwnd, msg, wp, lp uintptr) uintptr {
 				}
 				return 0
 			}
+			if y >= scaleDIP(detachedCaptionDIP, getDPI(hwnd)) {
+				f.restoreGameFocus()
+			}
 		case wmCaptureChanged:
 			if f.pressed != "" {
 				f.pressed = ""
@@ -848,6 +1170,10 @@ func detachedFrameWndProc(hwnd, msg, wp, lp uintptr) uintptr {
 				f.menu(false)
 				return 0
 			}
+		case wmSysCommand:
+			if wp&0xfff0 == detachedSCMinimize {
+				f.captureMinimizeSnapshot()
+			}
 		case wmDpiChanged:
 			if f.placing {
 				return 0
@@ -856,17 +1182,122 @@ func detachedFrameWndProc(hwnd, msg, wp, lp uintptr) uintptr {
 				r := (*rect)(*(*unsafe.Pointer)(unsafe.Pointer(&lp)))
 				procSetWindowPos.Call(hwnd, 0, uintptr(r.Left), uintptr(r.Top), uintptr(r.Right-r.Left), uintptr(r.Bottom-r.Top), swpNoActivate|swpNoZOrder)
 			}
+			if f.showNoMargin() {
+				f.snapToNoMargin(0)
+			}
+			if f.taskbarBound || f.taskbarNumber >= 0 {
+				f.applyTaskbarGroup(f.taskbarGroupID, max(0, f.taskbarNumber), false)
+			}
+			f.invalidateIconicPreview()
 			f.action("layout")
 			return 0
-		case wmMove, wmSize:
+		case wmSizing:
+			if f.handleSizing(wp, lp) {
+				return 1
+			}
+		case wmEnterSizeMove:
+			f.inSizeMove = true
+			f.beginStageProxy()
+			return 0
+		case wmMove:
+			var rc rect
+			procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&rc)))
+			if !f.hasLaidOut || (int(rc.Right-rc.Left) == f.lastClientW && int(rc.Bottom-rc.Top) == f.lastClientH) {
+				f.action("layout")
+			}
+		case wmSize:
+			var rc rect
+			procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&rc)))
+			f.hasLaidOut = true
+			f.lastClientW = int(rc.Right - rc.Left)
+			f.lastClientH = int(rc.Bottom - rc.Top)
+			if f.inSizeMove {
+				f.stageProxy.onResizeStep(f.proxyChannel())
+			}
+			if wp == detachedSizeMinimized {
+				if f.stageProxy.isActive() {
+					f.stageProxy.completeHandoff(hwnd)
+				}
+				if f.preview.cachedGame == nil {
+					f.captureMinimizeSnapshot()
+				}
+				f.stopPreviewTimer()
+			} else {
+				zoomed := wp == 2 // SIZE_MAXIMIZED
+				restoredFromMax := f.wasZoomed && !zoomed
+				f.wasZoomed = zoomed
+				f.previewClientSize()
+				if !f.inSizeMove {
+					f.invalidateIconicPreview()
+				}
+				if !zoomed && f.showNoMargin() && !f.snappingNoMargin && !f.inSizeMove && !f.placing {
+					if (restoredFromMax || f.needsNoMarginSnap()) && !f.pendingNoMarginSnap {
+						f.pendingNoMarginSnap = true
+						scheduled := false
+						if f.owner != nil && f.owner.mainHWND != 0 {
+							scheduled = f.owner.tryRunOnUI(func() {
+								f.pendingNoMarginSnap = false
+								if f.hwnd != 0 && f.showNoMargin() {
+									if f.snapToNoMargin(0) {
+										f.action("layout")
+									}
+								}
+							})
+						}
+						if !scheduled {
+							f.pendingNoMarginSnap = false
+							f.snapToNoMargin(0)
+						}
+					}
+				}
+			}
 			f.action("layout")
-		case wmExitSizeMove, flashhost.WmShellWorkerPresented:
+			if f.stageProxy.isActive() || f.inSizeMove {
+				procInvalidateRect.Call(hwnd, 0, 0)
+				procUpdateWindow.Call(hwnd)
+			}
+		case wmExitSizeMove:
+			f.inSizeMove = false
+			f.stageProxy.prepareHandoff()
+			if f.showNoMargin() {
+				f.snapToNoMargin(0)
+			}
+			f.previewClientSize()
+			f.invalidateIconicPreview()
+			f.guides.checkBounds()
+			f.action("layout")
+			f.stageProxy.flushHandoffWake()
+			if f.owner != nil && f.owner.mgr != nil {
+				f.owner.mgr.pushLiveCanvasMetadata()
+			}
+			f.restoreGameFocus()
+		case flashhost.WmShellWorkerPresented:
+			if f.stageProxy.isActive() && !f.inSizeMove && !isWindowCloakedForWGC(wp) {
+				f.stageProxy.completeHandoff(hwnd)
+			}
 			f.action("layout")
 			f.restoreGameFocus()
-		case flashhost.WmShellRestorePreview:
-			if g := f.owner.frames[f.sessionID]; g != nil && g.previewHost == wp && wp != 0 && !f.owner.closingMain {
-				f.show(true)
+			f.onWorkerPresentedPreview()
+		case flashhost.WmShellProxyFrameReady:
+			if f.stageProxy.isActive() {
+				f.stageProxy.onWorkerFrameReady(f.paintBodyImmediate)
 			}
+			return 0
+		case wmTimerLC:
+			if wp == detachedPreviewTimerID {
+				f.handlePreviewTimer()
+				return 0
+			}
+			if wp == stageProxyTimerID {
+				lay := f.stage()
+				f.stageProxy.onTimerTick(hwnd, f.inSizeMove, lay.StageW, lay.StageH, f.invalidateGameRectOnly)
+				return 0
+			}
+		case wmDwmSendIconicThumbnail:
+			f.handleDwmSendIconicThumbnail(lp)
+			return 0
+		case wmDwmSendIconicLivePreviewBitmap:
+			f.handleDwmSendIconicLivePreview()
 			return 0
 		case wmActivate:
 			if wp&0xffff != 0 && wp>>16 == 0 {
@@ -886,6 +1317,8 @@ func detachedFrameWndProc(hwnd, msg, wp, lp uintptr) uintptr {
 			}
 			return 0
 		case wmDestroy:
+			f.stopPreviewTimer()
+			f.stageProxy.release(hwnd)
 			detachedFramesByHWND.Delete(hwnd)
 			f.hwnd = 0
 		}

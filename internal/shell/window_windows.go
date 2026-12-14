@@ -191,13 +191,17 @@ const (
 	wmShellRunUI  = wmApp + 301
 	wmShellRender = wmApp + 302
 
-	sashDIPWidth       = 5
-	collapsedRailDIP   = 54
-	minSidebarDIP      = 175
-	maxSidebarDIP      = 380
-	snapCollapseDIP    = 112
-	minOuterClientWDIP = 1059 // 54px rail + 5px sash + 1000px game stage
-	minOuterClientHDIP = 600
+	sashDIPWidth           = 5
+	collapsedRailDIP       = 54
+	minSidebarDIP          = 175
+	maxSidebarDIP          = 380
+	snapCollapseDIP        = 112
+	minMainGameStageWDIP   = 320 // Exact 5:3 (64*5): matches detached window's ~315x189 compact scale while keeping ruler/controls usable
+	minMainGameStageHDIP   = 192 // Exact 5:3 (64*3)
+	minLaunchpadClientWDIP = 360 // Keeps top menus + caption drag handle + single-column account cards usable
+	minLaunchpadBodyHDIP   = 320 // Keeps wrapped toolbar + scrollable account list usable
+	minOuterClientWDIP     = collapsedRailDIP + sashDIPWidth + minMainGameStageWDIP // 54px rail + 5px sash + 320px game stage
+	minOuterClientHDIP     = minMainGameStageHDIP                                   // 192px game stage body height
 )
 
 type rect struct {
@@ -272,8 +276,7 @@ var (
 	gWindows        sync.Map // hwnd -> *Window
 	gSideContainers sync.Map // sideHWND -> *Window
 	gSashes         sync.Map // hwnd -> *Window
-	gRunID   atomic.Uintptr
-	gRunFns  sync.Map // id -> func()
+	gRunID          atomic.Uintptr
 )
 
 // Window is the native Win32 top-level host window embedding:
@@ -282,8 +285,7 @@ var (
 // Dragging the internal sash NEVER mutates the outer window boundaries.
 type Window struct {
 	frames                 map[string]*gameWindow
-	taskbar                *gameTaskbar
-	taskbarFailed          bool
+	taskbarState           detachedTaskbarState
 	restartingFrames       sync.Map // account ID -> *frameRestart, only during worker replacement
 	framesPending          atomic.Bool
 	hasFrames              atomic.Bool
@@ -327,57 +329,85 @@ type Window struct {
 	activeBrowserSessionID string
 	rechargeWindows        map[string]*rechargeWindow
 	closingMain            bool
+	closed                 atomic.Bool
+	speedDisclaimerOpen    atomic.Bool
+	runMu                  sync.Mutex
+	pendingFns             sync.Map // uintptr -> func()
+	doneCh                 chan struct{}
+	doneOnce               sync.Once
+	pendingNoMarginSnap    atomic.Bool
 
-	sidebarDIP         int
-	lastExpandedDIP    int
-	collapsed          bool
-	launchpadMode      bool
-	lastRulerEnabled   bool
-	lastBottomExtraDIP int
+	sidebarDIP          int
+	lastExpandedDIP     int
+	collapsed           bool
+	launchpadMode       bool
+	lastRulerEnabled    bool
+	lastBottomExtraDIP  int
+	lastBottomExtraPx   int
+	lastStageK          int
+	lastLockStageAspect bool
+	wasZoomed           bool
+	snappingNoMargin    bool
+	smallIcon           uintptr
+	mainActive          bool
+	mainPinned          bool
+	titleHover          string
+	titlePressed        string
+	popupMenuOpen       bool
 
 	// Layered click-through 9-guides overlay state (UI thread only)
-	overlayHWND    uintptr
-	overlayVisible bool
-	lastOverlayKey overlayRenderKey
-	lastOverlayX         int32
-	lastOverlayY         int32
+	guides guideOverlay
 	streamerWindowFields
 	playmodWindowFields
 
-	// Outer border resize throttling state (UI thread only)
-	inSizeMove        bool
-	lastSizeSync      time.Time
-	focusGen          uint64
-	holdReleaseGen    uint64
-	transferringFocus bool
+	// Outer border resize & eager stage sync state (UI thread only)
+	inSizeMove               bool
+	movePendingWebViewNotify bool
+	eagerStageSynced         bool
+	lastEagerStage           StageLayoutInfo
+	stageProxy               stageProxyController
+	focusGen                 uint64
+	holdReleaseGen           uint64
+	transferringFocus        bool
 
 	// Native sash drag state (UI thread only)
-	sashHovered    bool
-	sashDragging   bool
-	dragStartX     int32
-	dragStartDIP   int
-	lastSashSync   time.Time
-	hasLaidOut     bool
-	prevSidePx     int
-	prevStageX     int
-	prevStageW     int
-	prevStageH     int
-	prevCollapsed  bool
-	sidebarSeq     atomic.Uint64
-	sidebarSaveMu  sync.Mutex
-	nativeTheme    theme.NativeTheme
-	brushApp       uintptr
-	brushIdle      uintptr
-	brushHot       uintptr
-	brushCanvas    uintptr
-	layoutMu     sync.RWMutex
-	stageX       int
-	stageW       int
-	stageH       int
-	dockX        int
-	dockY        int
-	dockW        int
-	dockH        int
+	sashHovered      bool
+	sashDragging     bool
+	dragStartX       int32
+	dragStartDIP     int
+	dragStartWinRect rect
+	dragStartStageK  int
+	layoutGen        uint64
+	hasLaidOut       bool
+	prevClientW      int
+	prevClientH      int
+	prevBodyH        int
+	prevSidePx       int
+	prevStageX       int
+	prevStageW       int
+	prevStageH       int
+	prevCollapsed    bool
+	prevDockX        int
+	prevDockY        int
+	prevDockW        int
+	prevDockH        int
+	prevDockVisible  bool
+	sidebarSeq    atomic.Uint64
+	sidebarSaveMu sync.Mutex
+	nativeTheme   theme.NativeTheme
+	brushApp      uintptr
+	brushIdle     uintptr
+	brushHot      uintptr
+	brushCanvas   uintptr
+	layoutMu      sync.RWMutex
+	stageX        int
+	stageY        int
+	stageW        int
+	stageH        int
+	dockX         int
+	dockY         int
+	dockW         int
+	dockH         int
 }
 
 type StartupOptions struct {
@@ -405,17 +435,22 @@ func RunAppWindow(mgr *Manager, uiURL string, debugUI bool, startup StartupOptio
 		initTheme = mgr.Theme().State().Native
 	}
 	w := &Window{
-		startup:            startup,
-		mgr:                mgr,
-		uiURL:              uiURL,
-		debugUI:            debugUI,
-		sidebarDIP:         prefs.SidebarWidth,
-		lastExpandedDIP:    prefs.SidebarWidth,
-		collapsed:          prefs.SidebarCollapsed,
-		lastRulerEnabled:   prefs.RulerEnabled,
-		lastBottomExtraDIP: computeBottomExtraDIP(prefs),
-		nativeTheme:        initTheme,
+		startup:             startup,
+		mgr:                 mgr,
+		uiURL:               uiURL,
+		debugUI:             debugUI,
+		doneCh:              make(chan struct{}),
+		sidebarDIP:          prefs.SidebarWidth,
+		lastExpandedDIP:     prefs.SidebarWidth,
+		collapsed:           prefs.SidebarCollapsed,
+		lastRulerEnabled:    prefs.RulerEnabled,
+		lastBottomExtraDIP:  computeBottomExtraDIP(prefs),
+		lastLockStageAspect: prefs.LockStageAspect,
+		wasZoomed:           prefs.WindowMaximized,
+		mainActive:          true,
+		nativeTheme:         initTheme,
 	}
+	defer w.closeDone()
 	if w.sidebarDIP < minSidebarDIP {
 		w.sidebarDIP = 244
 		w.lastExpandedDIP = 244
@@ -472,10 +507,11 @@ func (w *Window) createWindowsOnUI(prefs account.Preferences) error {
 	bgLight, _, _ := procCreateSolidBrush.Call(0x00F3F3F3)
 	dpi := getDPI(0)
 	hIconBig, hIconSm := loadEmbeddedAppIcons(dpi)
+	w.smallIcon = hIconSm
 
 	wcMain := wndClassExW{
 		CbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
-		Style:         csHRedraw | csVRedraw,
+		Style:         csHRedraw | csVRedraw | csDblClks,
 		LpfnWndProc:   mainWndProcCB,
 		HInstance:     hInst,
 		HIcon:         hIconBig,
@@ -508,10 +544,11 @@ func (w *Window) createWindowsOnUI(prefs account.Preferences) error {
 	}
 	procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wcSash)))
 
+	topPx := mainTopInsetPx(dpi)
 	initW := scaleDIP(prefs.WindowWidth, dpi)
-	initH := scaleDIP(prefs.WindowHeight, dpi)
+	initH := scaleDIP(prefs.WindowHeight, dpi) + topPx
 	style := uintptr(wsOverlappedWindow | wsClipChildren | wsClipSiblings)
-	maxCW, maxCH := maxClientArea(0, style, 0, dpi)
+	maxCW, maxCH := maxMainClientArea(0, dpi)
 	if maxCW > 0 && initW > maxCW {
 		initW = maxCW
 	}
@@ -520,7 +557,7 @@ func (w *Window) createWindowsOnUI(prefs account.Preferences) error {
 	}
 
 	rc := rect{Right: int32(initW), Bottom: int32(initH)}
-	adjustRectForDPI(&rc, style, 0, dpi)
+	adjustMainWindowRectForDPI(&rc, dpi, false)
 	titlePtr, _ := syscall.UTF16PtrFromString("DDT Hub")
 
 	mainHWND, _, lastErr := procCreateWindowExW.Call(
@@ -534,24 +571,21 @@ func (w *Window) createWindowsOnUI(prefs account.Preferences) error {
 	w.mainHWND = mainHWND
 	gWindows.Store(mainHWND, w)
 	applyWindowDarkTitlebar(mainHWND, w.nativeTheme.DarkTitlebar)
+	applyMainWindowCorners(mainHWND)
+	procSetWindowPos.Call(mainHWND, 0, 0, 0, 0, 0, swpNoMove|swpNoSizeShell|swpNoZOrder|swpNoActivate|swpFrameChangedMain)
 
 	initLaunchpad := w.shouldUseLaunchpad()
 	w.launchpadMode = initLaunchpad
-	initSideW := scaleDIP(w.sidebarDIP, dpi)
-	if w.collapsed {
-		initSideW = scaleDIP(collapsedRailDIP, dpi)
-	}
-	if initSideW < 36 {
-		initSideW = 36
-	}
+	initSideW := mainSidebarPx(w.sidebarDIP, w.collapsed, dpi)
 	if initLaunchpad {
 		initSideW = initW
 	}
+	initBodyH := max(1, initH-topPx)
 
-	// 1. Left WS_CHILD WebView2 host container (spans full client area when in 0-session launchpad mode)
+	// 1. Left WS_CHILD WebView2 host container (spans full client body below custom menu bar in launchpad mode)
 	sideHWND, _, errSide := procCreateWindowExW.Call(
 		0, uintptr(unsafe.Pointer(clsSide)), 0, uintptr(wsChild|wsVisible|wsClipChildren|wsClipSiblings),
-		0, 0, uintptr(initSideW), uintptr(initH), mainHWND, 0, hInst, 0,
+		0, uintptr(topPx), uintptr(initSideW), uintptr(initBodyH), mainHWND, 0, hInst, 0,
 	)
 	if sideHWND == 0 {
 		return fmt.Errorf("CreateWindowExW(sidebar) failed: %v", errSide)
@@ -559,15 +593,15 @@ func (w *Window) createWindowsOnUI(prefs account.Preferences) error {
 	w.sideHWND = sideHWND
 	gSideContainers.Store(sideHWND, w)
 
-	// 2. Native 5px draggable splitter sash (hidden while in 0-session launchpad mode)
+	// 2. Native 5px draggable splitter sash (hidden while in launchpad mode)
 	sashStyle := uintptr(wsChild | wsClipSiblings)
 	if !initLaunchpad {
 		sashStyle |= wsVisible
 	}
-	initSashPx := max(4, scaleDIP(sashDIPWidth, dpi))
+	initSashPx := mainSashPx(dpi)
 	sashHWND, _, errSash := procCreateWindowExW.Call(
 		0, uintptr(unsafe.Pointer(clsSash)), 0, sashStyle,
-		uintptr(initSideW), 0, uintptr(initSashPx), uintptr(initH), mainHWND, 0, hInst, 0,
+		uintptr(initSideW), uintptr(topPx), uintptr(initSashPx), uintptr(initBodyH), mainHWND, 0, hInst, 0,
 	)
 	if sashHWND == 0 {
 		return fmt.Errorf("CreateWindowExW(sash) failed: %v", errSash)
@@ -617,6 +651,14 @@ func (w *Window) createWindowsOnUI(prefs account.Preferences) error {
 	}
 
 	w.layoutChildrenOnUI()
+	if !prefs.WindowMaximized {
+		if w.isNoMarginActiveOnUI() {
+			w.snapWindowToNoMarginOnUI(0)
+			w.layoutChildrenOnUI()
+		} else if w.ensureMinTrackBoundsOnUI() {
+			w.layoutChildrenOnUI()
+		}
+	}
 	cr.Navigate(w.uiURL)
 	w.syncAnchorOnUI()
 	return nil
@@ -639,19 +681,23 @@ func (w *Window) layoutChildrenOnUI() {
 		return
 	}
 	dpi := getDPI(w.mainHWND)
-	sashPx := max(4, scaleDIP(sashDIPWidth, dpi))
-	var sidePx int
-	if w.collapsed {
-		sidePx = scaleDIP(collapsedRailDIP, dpi)
-	} else {
-		sidePx = scaleDIP(w.sidebarDIP, dpi)
-		maxSidePx := cw - scaleDIP(480, dpi)
-		if maxSidePx > scaleDIP(minSidebarDIP, dpi) && sidePx > maxSidePx {
+	topPx := mainTopInsetPx(dpi)
+	bodyH := max(60, ch-topPx)
+	sashPx := mainSashPx(dpi)
+	sidePx := mainSidebarPx(w.sidebarDIP, w.collapsed, dpi)
+	if !w.collapsed {
+		if !w.isNoMarginActiveOnUI() {
+			maxSidePx := cw - sashPx - scaleDIP(minMainGameStageWDIP, dpi)
+			minSidePx := scaleDIP(minSidebarDIP, dpi)
+			if maxSidePx < minSidePx {
+				maxSidePx = minSidePx
+			}
+			if sidePx > maxSidePx {
+				sidePx = maxSidePx
+			}
+		} else if maxSidePx := cw - sashPx - 100; maxSidePx >= 36 && sidePx > maxSidePx {
 			sidePx = maxSidePx
 		}
-	}
-	if sidePx < 36 {
-		sidePx = 36
 	}
 	stageX := sidePx + sashPx
 	stageW := cw - stageX
@@ -663,19 +709,29 @@ func (w *Window) layoutChildrenOnUI() {
 	w.launchpadMode = wantLaunchpad
 
 	dockPx := 0
+	rulerOn := false
+	rulerPx := 0
 	if !wantLaunchpad && w.mgr != nil {
 		prefs := w.mgr.EffectivePreferencesForActive()
-		dockDIP := PowerTableDockHeightDIP(prefs)
-		if dockDIP > 0 {
-			dockPx = scaleDIP(dockDIP, dpi)
-			maxDockPx := max(0, ch-scaleDIP(360, dpi))
-			if dockPx > maxDockPx {
-				dockPx = maxDockPx
-			}
-		}
+		rulerOn = prefs.RulerEnabled
+		rulerPx = mainRulerPx(prefs, dpi)
+		zoomed, _, _ := procIsZoomed.Call(w.mainHWND)
+		noMarginWin := prefs.LockStageAspect && zoomed == 0
+		dockPx = mainLayoutDockPx(prefs, bodyH, w.currentWorkBodyHOnUI(dpi), dpi, noMarginWin)
 	}
-	stageH := max(60, ch-dockPx)
+	stageH := max(60, bodyH-dockPx)
+	if !wantLaunchpad {
+		gameRC, _, _ := ComputeStageAndRulerInWorkspace(stageW, stageH, dpi, rulerOn)
+		if gw := int(gameRC.Right - gameRC.Left); gw > 0 {
+			w.lastStageK = gw / 5
+		}
+		w.lastRulerEnabled = rulerOn
+		w.lastBottomExtraPx = rulerPx + dockPx
+	}
 
+	prevClientW := w.prevClientW
+	prevClientH := w.prevClientH
+	prevBodyH := w.prevBodyH
 	prevSidePx := w.prevSidePx
 	prevStageX := w.prevStageX
 	prevStageW := w.prevStageW
@@ -685,24 +741,41 @@ func (w *Window) layoutChildrenOnUI() {
 
 	w.layoutMu.Lock()
 	w.stageX = stageX
+	w.stageY = topPx
 	w.stageW = stageW
 	w.stageH = stageH
 	w.dockX = stageX
-	w.dockY = stageH
+	w.dockY = topPx + stageH
 	w.dockW = stageW
 	w.dockH = dockPx
 	w.layoutMu.Unlock()
 
+	w.layoutGen++
 	w.hasLaidOut = true
+	w.prevClientW = cw
+	w.prevClientH = ch
+	w.prevBodyH = bodyH
 	w.prevSidePx = sidePx
 	w.prevStageX = stageX
 	w.prevStageW = stageW
 	w.prevStageH = stageH
 	w.prevCollapsed = w.collapsed
 
+	clientWChanged := !hadLayout || prevClientW != cw
+	clientHChanged := !hadLayout || prevClientH != ch
 	collapsedChanged := hadLayout && prevCollapsed != w.collapsed
 	geomChanged := !hadLayout || prevSidePx != sidePx || prevStageX != stageX || prevStageW != stageW || prevStageH != stageH
 	discreteJump := modeChanged || collapsedChanged || (!w.inSizeMove && !w.sashDragging && geomChanged)
+
+	// During interactive outer-border resize or sash drag, refresh the in-shell live stage proxy
+	// (up to 60Hz) and publish the freshly computed 5:3 stage rect to shared memory.
+	if !wantLaunchpad && (w.inSizeMove || w.sashDragging) && w.mgr != nil {
+		w.stageProxy.onResizeStep(w.dockedStageProxyChannelOnUI())
+		lay := w.computeStageLayoutOnUI()
+		w.mgr.SyncStageLayout(lay)
+		w.eagerStageSynced = true
+		w.lastEagerStage = lay
+	}
 
 	// Push collapsed state directly to Vue BEFORE resizing WebView2 so the rail/sidebar DOM
 	// flips on the same UI turn instead of racing with the async HTTP SSE broadcast.
@@ -720,6 +793,9 @@ func (w *Window) layoutChildrenOnUI() {
 	}
 
 	if wantLaunchpad {
+		if w.stageProxy.active {
+			w.stageProxy.completeHandoff(w.mainHWND)
+		}
 		if w.sashDragging {
 			w.sashDragging = false
 			procReleaseCapture.Call()
@@ -740,19 +816,22 @@ func (w *Window) layoutChildrenOnUI() {
 		if w.sideHWND != 0 {
 			sideFlags := uintptr(swpNoZOrder|swpNoActivate) | copyFlag
 			if hdwp != 0 {
-				hdwp, _, _ = procDeferWindowPos.Call(hdwp, w.sideHWND, 0, 0, 0, uintptr(cw), uintptr(ch), sideFlags)
+				hdwp, _, _ = procDeferWindowPos.Call(hdwp, w.sideHWND, 0, 0, uintptr(topPx), uintptr(cw), uintptr(bodyH), sideFlags)
 			} else {
-				procSetWindowPos.Call(w.sideHWND, 0, 0, 0, uintptr(cw), uintptr(ch), sideFlags)
+				procSetWindowPos.Call(w.sideHWND, 0, 0, uintptr(topPx), uintptr(cw), uintptr(bodyH), sideFlags)
 			}
 		}
 		if hdwp != 0 {
 			procEndDeferWindowPos.Call(hdwp)
 		}
-		if w.chromium != nil {
+		if w.chromium != nil && (!hadLayout || modeChanged || clientWChanged || clientHChanged || prevBodyH != bodyH) {
 			w.chromium.Resize()
 		}
+		if modeChanged || clientWChanged {
+			w.redrawTitlebarOnUI()
+		}
 		w.syncChannelBrowserVisibilityOnUI()
-		w.hideOverlayOnUI()
+		w.guides.hide()
 		w.hidePVPOverlayOnUI()
 		w.syncPowerFloatOnUI()
 		w.syncLabyrinthFloatOnUI()
@@ -774,9 +853,9 @@ func (w *Window) layoutChildrenOnUI() {
 	if w.sideHWND != 0 {
 		sideFlags := uintptr(swpNoZOrder|swpNoActivate) | copyFlag
 		if hdwp != 0 {
-			hdwp, _, _ = procDeferWindowPos.Call(hdwp, w.sideHWND, 0, 0, 0, uintptr(sidePx), uintptr(ch), sideFlags)
+			hdwp, _, _ = procDeferWindowPos.Call(hdwp, w.sideHWND, 0, 0, uintptr(topPx), uintptr(sidePx), uintptr(bodyH), sideFlags)
 		} else {
-			procSetWindowPos.Call(w.sideHWND, 0, 0, 0, uintptr(sidePx), uintptr(ch), sideFlags)
+			procSetWindowPos.Call(w.sideHWND, 0, 0, uintptr(topPx), uintptr(sidePx), uintptr(bodyH), sideFlags)
 		}
 	}
 	sashWasHidden := false
@@ -787,46 +866,73 @@ func (w *Window) layoutChildrenOnUI() {
 			sashWasHidden = true
 		}
 		if hdwp != 0 {
-			hdwp, _, _ = procDeferWindowPos.Call(hdwp, w.sashHWND, 0, uintptr(sidePx), 0, uintptr(sashPx), uintptr(ch), sashFlags)
+			hdwp, _, _ = procDeferWindowPos.Call(hdwp, w.sashHWND, 0, uintptr(sidePx), uintptr(topPx), uintptr(sashPx), uintptr(bodyH), sashFlags)
 		} else {
-			procSetWindowPos.Call(w.sashHWND, 0, uintptr(sidePx), 0, uintptr(sashPx), uintptr(ch), sashFlags)
+			procSetWindowPos.Call(w.sashHWND, 0, uintptr(sidePx), uintptr(topPx), uintptr(sashPx), uintptr(bodyH), sashFlags)
 		}
 	}
 	dockUpdated := false
+	dockWasHidden := false
+	dockTargetW := max(100, stageW)
+	dockTargetH := max(40, dockPx)
+	dockGeomChanged := false
 	if dockPx > 0 && w.powerDockHWND != 0 {
 		dockFlags := uintptr(swpNoZOrder|swpNoActivate) | copyFlag
 		if vis, _, _ := procIsWindowVisible.Call(w.powerDockHWND); vis == 0 {
 			dockFlags |= swpShowWindowShell
+			dockWasHidden = true
 		}
-		if hdwp != 0 {
-			hdwp, _, _ = procDeferWindowPos.Call(hdwp, w.powerDockHWND, 0, uintptr(stageX), uintptr(stageH), uintptr(stageW), uintptr(dockPx), dockFlags)
-		} else {
-			procSetWindowPos.Call(w.powerDockHWND, 0, uintptr(stageX), uintptr(stageH), uintptr(stageW), uintptr(dockPx), dockFlags)
+		dockGeomChanged = dockWasHidden || !w.prevDockVisible || w.prevDockX != stageX || w.prevDockY != topPx+stageH || w.prevDockW != dockTargetW || w.prevDockH != dockTargetH
+		if dockGeomChanged {
+			if hdwp != 0 {
+				hdwp, _, _ = procDeferWindowPos.Call(hdwp, w.powerDockHWND, 0, uintptr(stageX), uintptr(topPx+stageH), uintptr(dockTargetW), uintptr(dockTargetH), dockFlags)
+			} else {
+				procSetWindowPos.Call(w.powerDockHWND, 0, uintptr(stageX), uintptr(topPx+stageH), uintptr(dockTargetW), uintptr(dockTargetH), dockFlags)
+			}
+			w.prevDockX, w.prevDockY, w.prevDockW, w.prevDockH = stageX, topPx+stageH, dockTargetW, dockTargetH
+			w.prevDockVisible = true
 		}
 		dockUpdated = true
 	}
 	if activeBV != nil && stageW > 0 && stageH > 0 {
 		bvFlags := uintptr(swpNoZOrder|swpNoActivate|swpShowWindowShell) | copyFlag
 		if hdwp != 0 {
-			hdwp, _, _ = procDeferWindowPos.Call(hdwp, activeBV.hostHWND, 0, uintptr(stageX), 0, uintptr(stageW), uintptr(stageH), bvFlags)
+			hdwp, _, _ = procDeferWindowPos.Call(hdwp, activeBV.hostHWND, 0, uintptr(stageX), uintptr(topPx), uintptr(stageW), uintptr(stageH), bvFlags)
 		} else {
-			procSetWindowPos.Call(activeBV.hostHWND, 0, uintptr(stageX), 0, uintptr(stageW), uintptr(stageH), bvFlags)
+			procSetWindowPos.Call(activeBV.hostHWND, 0, uintptr(stageX), uintptr(topPx), uintptr(stageW), uintptr(stageH), bvFlags)
 		}
 	}
 	if hdwp != 0 {
 		procEndDeferWindowPos.Call(hdwp)
 	}
 
+	// Always invalidate full right-hand stage body (topPx..ch) and commit GDI WM_PAINT BEFORE
+	// cross-process WebView2 put_Bounds IPC so the live stage proxy, bottom 0-10 ruler, and custom
+	// titlebar commit to DWM immediately with zero waiting on msedgewebview2.exe!
+	stageRC := rect{Left: int32(stageX), Top: int32(topPx), Right: int32(cw), Bottom: int32(ch)}
+	procInvalidateRect.Call(w.mainHWND, uintptr(unsafe.Pointer(&stageRC)), 0)
+	if modeChanged || collapsedChanged || clientWChanged {
+		w.redrawTitlebarOnUI()
+	}
 	if w.sashHWND != 0 && (sashWasHidden || modeChanged || prevSidePx != sidePx) {
 		procInvalidateRect.Call(w.sashHWND, 0, 0)
 	}
-	if w.chromium != nil {
+	if discreteJump || w.stageProxy.isActive() || w.inSizeMove || w.sashDragging {
+		procUpdateWindow.Call(w.mainHWND)
+		if w.sashHWND != 0 && (discreteJump || w.sashDragging) {
+			procUpdateWindow.Call(w.sashHWND)
+		}
+	}
+
+	if w.chromium != nil && (!hadLayout || modeChanged || collapsedChanged || prevSidePx != sidePx || prevBodyH != bodyH) {
 		w.chromium.Resize()
 	}
 	if dockPx > 0 {
 		if dockUpdated {
-			if w.powerDockCr != nil {
-				_ = w.powerDockCr.Show()
+			if w.powerDockCr != nil && dockGeomChanged {
+				if dockWasHidden {
+					_ = w.powerDockCr.Show()
+				}
 				w.powerDockCr.Resize()
 			}
 		} else if !w.powerDockCreating {
@@ -844,16 +950,93 @@ func (w *Window) layoutChildrenOnUI() {
 	} else if len(w.browserViews) > 0 {
 		w.syncChannelBrowserVisibilityOnUI()
 	}
+}
 
-	// Always invalidate full right-hand client height (0..ch) so transitioning stageX/stageH never leaves stale pixels,
-	// and synchronously commit WM_PAINT on discrete jumps (e.g. Ctrl+B collapse/expand) before waking workers!
-	stageRC := rect{Left: int32(stageX), Top: 0, Right: int32(cw), Bottom: int32(ch)}
-	procInvalidateRect.Call(w.mainHWND, uintptr(unsafe.Pointer(&stageRC)), 0)
-	if discreteJump {
+func (w *Window) dockedStageProxyChannelOnUI() *worker.FrameChannel {
+	if w == nil || w.mainHWND == 0 || w.closingMain || w.launchpadMode || w.mgr == nil {
+		return nil
+	}
+	dockedID := w.mgr.DockedSessionID()
+	if dockedID == "" {
+		return nil
+	}
+	v, ok := w.mgr.sessionViewByID(dockedID)
+	if !ok || v.Detached || v.Stage == "browser_login" || v.Stage == "error" {
+		return nil
+	}
+	return w.mgr.SessionFrameChannel(dockedID)
+}
+
+func (w *Window) paintMainStageImmediateOnUI() {
+	if w == nil || w.mainHWND == 0 || w.closingMain || w.launchpadMode {
+		return
+	}
+	var cr rect
+	procGetClientRect.Call(w.mainHWND, uintptr(unsafe.Pointer(&cr)))
+	w.layoutMu.RLock()
+	sx, sy := w.stageX, w.stageY
+	w.layoutMu.RUnlock()
+	if cr.Right > int32(sx) && cr.Bottom > int32(sy) {
+		stageRC := rect{Left: int32(sx), Top: int32(sy), Right: cr.Right, Bottom: cr.Bottom}
+		procInvalidateRect.Call(w.mainHWND, uintptr(unsafe.Pointer(&stageRC)), 0)
 		procUpdateWindow.Call(w.mainHWND)
-		if w.sashHWND != 0 {
-			procUpdateWindow.Call(w.sashHWND)
-		}
+	}
+}
+
+func (w *Window) invalidateMainGameRectOnlyOnUI() {
+	if w == nil || w.mainHWND == 0 || w.closingMain || w.launchpadMode {
+		return
+	}
+	w.layoutMu.RLock()
+	sx, sy, sw, sh := w.stageX, w.stageY, w.stageW, w.stageH
+	w.layoutMu.RUnlock()
+	if sw <= 0 || sh <= 0 {
+		return
+	}
+	dpi := getDPI(w.mainHWND)
+	rulerOn := false
+	if w.mgr != nil {
+		rulerOn = w.mgr.EffectivePreferencesForActive().RulerEnabled
+	}
+	gameRC, _, _ := ComputeStageAndRulerInWorkspace(sw, sh, dpi, rulerOn)
+	if gameRC.Right <= gameRC.Left || gameRC.Bottom <= gameRC.Top {
+		return
+	}
+	clientGameRC := rect{
+		Left:   int32(sx) + gameRC.Left,
+		Top:    int32(sy) + gameRC.Top,
+		Right:  int32(sx) + gameRC.Right,
+		Bottom: int32(sy) + gameRC.Bottom,
+	}
+	procInvalidateRect.Call(w.mainHWND, uintptr(unsafe.Pointer(&clientGameRC)), 0)
+}
+
+func (w *Window) beginMainStageProxyOnUI() {
+	if w == nil || w.mainHWND == 0 || w.closingMain || w.launchpadMode || w.mgr == nil {
+		return
+	}
+	ch := w.dockedStageProxyChannelOnUI()
+	if ch == nil {
+		return
+	}
+	lay := w.computeStageLayoutOnUI()
+	if !lay.HostVisible || lay.StageW <= 0 || lay.StageH <= 0 {
+		return
+	}
+	liveCap, bgCap := w.mgr.Store().CaptureFlags()
+	allowCloak := !liveCap && !bgCap
+	w.stageProxy.begin(w.mainHWND, w.mgr.DockedSessionID(), ch, lay.StageW, lay.StageH, allowCloak, w.paintMainStageImmediateOnUI)
+}
+
+func (w *Window) restoreMainStageFocusAfterDragOnUI() {
+	if w == nil || w.mainHWND == 0 || w.closingMain || w.launchpadMode || w.mgr == nil {
+		return
+	}
+	if fg, _, _ := procGetForegroundWindow.Call(); fg != w.mainHWND {
+		return
+	}
+	if ch := w.mgr.ActiveFrameChannel(); ch != nil {
+		w.transferFocusToWorkerOnUI(ch)
 	}
 }
 
@@ -876,13 +1059,20 @@ func (w *Window) syncSessionLayoutModeOnUI() bool {
 				if zoomed, _, _ := procIsZoomed.Call(w.mainHWND); zoomed == 0 {
 					switch prefs.WindowPreset {
 					case "compact", "standard", "medium", "large":
-						w.applyWindowPresetOnUI(prefs.WindowPreset)
+						w.applyWindowPresetForModeOnUI(prefs.WindowPreset, false)
 						return true
 					}
 				}
 			}
 		}
 		w.layoutChildrenOnUI()
+		if !wantLaunchpad && w.isNoMarginActiveOnUI() {
+			w.snapWindowToNoMarginOnUI(0)
+			w.layoutChildrenOnUI()
+		} else if w.ensureMinTrackBoundsOnUI() {
+			w.layoutChildrenOnUI()
+		}
+		w.redrawTitlebarOnUI()
 		return true
 	}
 	return false
@@ -893,14 +1083,14 @@ func (w *Window) computeStageLayoutOnUI() StageLayoutInfo {
 		return StageLayoutInfo{}
 	}
 	w.layoutMu.RLock()
-	stageX, stageW, stageH := w.stageX, w.stageW, w.stageH
+	stageX, stageY, stageW, stageH := w.stageX, w.stageY, w.stageW, w.stageH
 	w.layoutMu.RUnlock()
 
 	iconic, _, _ := procIsIconic.Call(w.mainHWND)
 	visible, _, _ := procIsWindowVisible.Call(w.mainHWND)
 	var wr rect
 	procGetWindowRect.Call(w.mainHWND, uintptr(unsafe.Pointer(&wr)))
-	pt := point{X: int32(stageX), Y: 0}
+	pt := point{X: int32(stageX), Y: int32(stageY)}
 	procClientToScreen.Call(w.mainHWND, uintptr(unsafe.Pointer(&pt)))
 
 	dpi := getDPI(w.mainHWND)
@@ -923,6 +1113,16 @@ func (w *Window) computeStageLayoutOnUI() StageLayoutInfo {
 	}
 }
 
+func (w *Window) notifyWebViewsMovedOnUI() {
+	if w.chromium != nil {
+		_ = w.chromium.NotifyParentWindowPositionChanged()
+	}
+	if w.powerDockCr != nil {
+		_ = w.powerDockCr.NotifyParentWindowPositionChanged()
+	}
+	w.notifyChannelBrowserMovedOnUI()
+}
+
 func (w *Window) syncAnchorOnUI() {
 	// ShowWindow and the nested WebView2 pump can dispatch WM_SIZE before
 	// the main view has selected a working profile. Defer auxiliary views.
@@ -934,7 +1134,7 @@ func (w *Window) syncAnchorOnUI() {
 	}
 	if w.launchpadMode {
 		w.mgr.SyncLiveCanvasLayout(w.computeStageLayoutOnUI())
-		w.hideOverlayOnUI()
+		w.guides.hide()
 		w.syncFocusedOverlaysOnUI(StageLayoutInfo{})
 		w.syncPowerFloatOnUI()
 		w.syncLabyrinthFloatOnUI()
@@ -950,7 +1150,12 @@ func (w *Window) syncAnchorOnUI() {
 		return
 	}
 	lay := w.computeStageLayoutOnUI()
-	w.mgr.SyncStageLayout(lay)
+	if w.eagerStageSynced && lay == w.lastEagerStage {
+		w.eagerStageSynced = false
+	} else {
+		w.eagerStageSynced = false
+		w.mgr.SyncStageLayout(lay)
+	}
 	w.syncOverlayOnUI(lay)
 	w.syncFocusedOverlaysOnUI(lay)
 	w.syncPowerDockOnUI()
@@ -1120,12 +1325,19 @@ func (w *Window) toggleSidebarCollapsedOnUI() {
 	if w == nil || w.mainHWND == 0 || w.closingMain || w.launchpadMode {
 		return
 	}
+	keepK := w.currentStageKOnUI()
 	w.collapsed = !w.collapsed
 	if !w.collapsed && w.sidebarDIP < minSidebarDIP {
 		w.sidebarDIP = w.lastExpandedDIP
 	}
+	if w.isNoMarginActiveOnUI() {
+		w.snapWindowToNoMarginOnUI(keepK)
+	} else if !w.collapsed {
+		w.ensureMinTrackBoundsOnUI()
+	}
 	w.layoutChildrenOnUI()
 	w.syncAnchorOnUI()
+	w.redrawTitlebarOnUI()
 	w.persistSidebarLayoutAsync(w.lastExpandedDIP, w.collapsed)
 }
 
@@ -1144,21 +1356,114 @@ func (w *Window) persistSidebarLayoutAsync(widthDIP int, collapsed bool) {
 	}()
 }
 
-func (w *Window) runOnUI(fn func()) {
-	if w.mainHWND == 0 {
+func (w *Window) closeDone() {
+	if w == nil || w.doneCh == nil {
 		return
 	}
+	w.doneOnce.Do(func() {
+		close(w.doneCh)
+	})
+}
+
+func (w *Window) drainPendingFns() {
+	if w == nil {
+		return
+	}
+	w.pendingFns.Range(func(k, _ any) bool {
+		w.pendingFns.Delete(k)
+		return true
+	})
+}
+
+func (w *Window) tryRunOnUI(fn func()) bool {
+	if w == nil || fn == nil {
+		return false
+	}
+	w.runMu.Lock()
+	if w.mainHWND == 0 || w.closed.Load() {
+		w.runMu.Unlock()
+		return false
+	}
+	if w.doneCh != nil {
+		select {
+		case <-w.doneCh:
+			w.runMu.Unlock()
+			return false
+		default:
+		}
+	}
 	id := gRunID.Add(1)
-	gRunFns.Store(id, fn)
-	procPostMessageW.Call(w.mainHWND, wmShellRunUI, id, 0)
+	w.pendingFns.Store(id, fn)
+	ok, _, _ := procPostMessageW.Call(w.mainHWND, wmShellRunUI, id, 0)
+	if ok == 0 {
+		w.pendingFns.Delete(id)
+		w.runMu.Unlock()
+		return false
+	}
+	w.runMu.Unlock()
+	return true
+}
+
+func (w *Window) runOnUI(fn func()) {
+	_ = w.tryRunOnUI(fn)
 }
 
 // --- ShellHooks implementation ---
+
+// ConfirmSpeedDisclaimer prompts the user with a lightweight native risk notice
+// when manual speed is triggered from a hotkey or detached titlebar before confirmation.
+func (w *Window) ConfirmSpeedDisclaimer(sessionID string) bool {
+	if w == nil || w.closingMain || w.closed.Load() {
+		return false
+	}
+	if !w.speedDisclaimerOpen.CompareAndSwap(false, true) {
+		return false
+	}
+	defer w.speedDisclaimerOpen.Store(false)
+
+	var owner uintptr
+	ch := make(chan uintptr, 1)
+	if w.tryRunOnUI(func() {
+		if sessionID != "" {
+			if g := w.frames[sessionID]; g != nil && g.frame != nil && g.frame.hwnd != 0 {
+				ch <- g.frame.hwnd
+				return
+			}
+		}
+		ch <- w.mainHWND
+	}) {
+		select {
+		case owner = <-ch:
+		case <-w.doneCh:
+			return false
+		}
+	}
+
+	const (
+		mbYesNo         = 0x00000004
+		mbIconInfo      = 0x00000040
+		mbDefButton2    = 0x00000100
+		mbSetForeground = 0x00010000
+		idYes           = 6
+	)
+	title, _ := syscall.UTF16PtrFromString("变速功能使用说明 - DDT Hub")
+	body, _ := syscall.UTF16PtrFromString(
+		"游戏变速属于调整客户端时间流速的辅助功能，原则上不符合游戏运营条款。\n" +
+			"常规游玩通常影响不大，但仍存在被官方抽查或触发风控的潜在风险。\n\n" +
+			"点击「是」表示您已知悉上述说明并自愿承担相应后果，后续将记住选择不再重复提示。\n" +
+			"是否确认开启变速功能？",
+	)
+	ans, _, _ := procMessageBoxShell.Call(owner, uintptr(unsafe.Pointer(body)), uintptr(unsafe.Pointer(title)), mbYesNo|mbIconInfo|mbDefButton2|mbSetForeground)
+	return ans == idYes
+}
 
 func (w *Window) OnActiveChannelChanged(ch *worker.FrameChannel, activeView *SessionView, focusStage bool) {
 	w.runOnUI(func() {
 		if w.closingMain || w.mgr == nil {
 			return
+		}
+		if w.stageProxy.isActive() && ((!w.inSizeMove && !w.sashDragging) || w.stageProxy.channel != w.dockedStageProxyChannelOnUI()) {
+			w.stageProxy.completeHandoff(w.mainHWND)
 		}
 		w.reconcileFramesOnUI()
 		if activeView != nil && activeView.Detached {
@@ -1173,20 +1478,11 @@ func (w *Window) OnActiveChannelChanged(ch *worker.FrameChannel, activeView *Ses
 				activeView = nil
 			}
 		}
-		title := "DDT Hub"
-		if activeView != nil {
-			lbl := activeView.Remark
-			if lbl == "" {
-				lbl = activeView.Username
-			}
-			title = fmt.Sprintf("DDT Hub - %s [%s]", lbl, activeView.ServerShort)
-		}
-		if p, err := syscall.UTF16PtrFromString(title); err == nil {
-			procSetWindowTextW.Call(w.mainHWND, uintptr(unsafe.Pointer(p)))
-		}
+		w.syncMainWindowTextOnUI()
 		if !w.syncSessionLayoutModeOnUI() && !w.launchpadMode {
 			procInvalidateRect.Call(w.mainHWND, 0, 0)
 		}
+		w.redrawTitlebarOnUI()
 		w.syncChannelBrowserVisibilityOnUI()
 		w.syncAnchorOnUI()
 		if focusStage && !w.launchpadMode && ch != nil && (activeView == nil || activeView.Stage != "browser_login") {
@@ -1276,6 +1572,13 @@ func (w *Window) scheduleReleaseInactiveWorkersOnUI(gen uint64, delay time.Durat
 func (w *Window) onWorkerPresentedOnUI(presentedHWND uintptr) {
 	if w.mainHWND == 0 || w.closingMain || w.launchpadMode || w.mgr == nil || presentedHWND == 0 {
 		return
+	}
+	if w.stageProxy.isActive() && !w.inSizeMove && !w.sashDragging {
+		if proxyHW := w.stageProxy.hostHWND(); proxyHW == 0 || proxyHW == presentedHWND {
+			if !isWindowCloakedForWGC(presentedHWND) {
+				w.stageProxy.completeHandoff(w.mainHWND)
+			}
+		}
 	}
 	ch := w.mgr.ActiveFrameChannel()
 	if ch == nil || ch.FlashHostHWND() != presentedHWND {
@@ -1403,18 +1706,45 @@ func (w *Window) transferFocusToWorkerOnUI(ch *worker.FrameChannel) {
 	}
 }
 
+func (w *Window) syncMainWindowTextOnUI() {
+	if w == nil || w.mainHWND == 0 {
+		return
+	}
+	// Keep "DDT Hub" in the native OS window title (Taskbar & Alt+Tab) while omitting it
+	// from the compact drawn caption strip so narrow windows keep the character/remark visible.
+	title := "DDT Hub"
+	if !w.launchpadMode && w.mgr != nil {
+		info := w.mgr.ActiveBackdropInfo()
+		if info.HasActive {
+			if lbl := backdropDisplayLabel(info); lbl != "" {
+				if info.ServerShort != "" {
+					title = fmt.Sprintf("DDT Hub - %s [%s]", lbl, info.ServerShort)
+				} else {
+					title = fmt.Sprintf("DDT Hub - %s", lbl)
+				}
+			}
+		}
+	}
+	if p, err := syscall.UTF16PtrFromString(title); err == nil {
+		procSetWindowTextW.Call(w.mainHWND, uintptr(unsafe.Pointer(p)))
+	}
+}
+
 func (w *Window) OnSessionStateUpdated() {
 	w.runOnUI(func() {
 		if w.mainHWND != 0 {
+			w.reconcileFramesOnUI()
+			w.syncMainWindowTextOnUI()
 			if !w.syncSessionLayoutModeOnUI() && !w.launchpadMode {
 				var cliRC rect
 				procGetClientRect.Call(w.mainHWND, uintptr(unsafe.Pointer(&cliRC)))
 				w.layoutMu.RLock()
-				sx := w.stageX
+				sx, sy := w.stageX, w.stageY
 				w.layoutMu.RUnlock()
-				stageRC := rect{Left: int32(sx), Top: 0, Right: cliRC.Right, Bottom: cliRC.Bottom}
+				stageRC := rect{Left: int32(sx), Top: int32(sy), Right: cliRC.Right, Bottom: cliRC.Bottom}
 				procInvalidateRect.Call(w.mainHWND, uintptr(unsafe.Pointer(&stageRC)), 0)
 			}
+			w.redrawTitlebarOnUI()
 			w.syncChannelBrowserVisibilityOnUI()
 			w.syncAnchorOnUI()
 		}
@@ -1423,14 +1753,19 @@ func (w *Window) OnSessionStateUpdated() {
 
 func (w *Window) OnSidebarLayoutChanged(widthDIP int, collapsed bool) {
 	w.runOnUI(func() {
+		keepK := w.currentStageKOnUI()
 		w.collapsed = collapsed
 		if widthDIP >= minSidebarDIP && widthDIP <= maxSidebarDIP {
 			w.sidebarDIP = widthDIP
 			w.lastExpandedDIP = widthDIP
 		}
-		// Never alter outer window bounds when toggling/resizing sidebar!
+		// Keep outer window bounds untouched in free mode; lock exact 5:3 width when no-margin mode is enabled.
+		if w.isNoMarginActiveOnUI() {
+			w.snapWindowToNoMarginOnUI(keepK)
+		}
 		w.layoutChildrenOnUI()
 		w.syncAnchorOnUI()
+		w.redrawTitlebarOnUI()
 	})
 }
 
@@ -1441,6 +1776,10 @@ func (w *Window) ApplyWindowPreset(preset string) {
 }
 
 func (w *Window) applyWindowPresetOnUI(preset string) {
+	w.applyWindowPresetForModeOnUI(preset, w.launchpadMode)
+}
+
+func (w *Window) applyWindowPresetForModeOnUI(preset string, launchpad bool) {
 	if w.mainHWND == 0 {
 		return
 	}
@@ -1463,40 +1802,47 @@ func (w *Window) applyWindowPresetOnUI(preset string) {
 	default: // "medium"
 		gameW, gameH = 1250, 750
 	}
-	sideDIP := w.sidebarDIP
-	if w.collapsed {
-		sideDIP = collapsedRailDIP
-	}
-	extraBottomDIP := 0
-	if w.mgr != nil {
-		extraBottomDIP = computeBottomExtraDIP(w.mgr.EffectivePreferencesForActive())
-	}
-	sideAndSashPx := scaleDIP(sideDIP+sashDIPWidth, dpi)
-	extraBottomPx := scaleDIP(extraBottomDIP, dpi)
-	wantStageW := scaleDIP(gameW, dpi)
-	wantStageH := scaleDIP(gameH, dpi)
+	var cur rect
+	procGetWindowRect.Call(w.mainHWND, uintptr(unsafe.Pointer(&cur)))
+	mi, _ := detachedMonitorInfo(w.mainHWND)
 
-	style, _, _ := procGetWindowLongW.Call(w.mainHWND, gwlStyle)
-	exStyle, _, _ := procGetWindowLongW.Call(w.mainHWND, gwlExStyle)
-	maxCW, maxCH := maxClientArea(w.mainHWND, style, exStyle, dpi)
-	if maxCW > 0 && maxCH > 0 {
-		maxAvailW := maxCW - sideAndSashPx
-		maxAvailH := maxCH - extraBottomPx
-		if maxAvailW > 100 && maxAvailH > 60 {
-			fitW, fitH := fitExact5x3(min(wantStageW, maxAvailW), min(wantStageH, maxAvailH))
-			wantStageW, wantStageH = fitW, fitH
+	var next rect
+	if !launchpad {
+		m := w.mainFrameMetricsOnUI()
+		wantK := min(scaleDIP(gameW, dpi)/5, scaleDIP(gameH, dpi)/3)
+		next = computeLockedRectForK(cur, mi.RcWork, m, wantK)
+	} else {
+		sideAndSashPx := w.currentSideAndSashPxOnUI(dpi)
+		topPx := mainTopInsetPx(dpi)
+		extraBottomPx := w.currentBottomExtraPxOnUI(dpi)
+		reqW := sideAndSashPx + scaleDIP(gameW, dpi)
+		reqH := topPx + scaleDIP(gameH, dpi) + extraBottomPx
+		maxCW, maxCH := maxMainClientArea(w.mainHWND, dpi)
+		if maxCW > 0 && reqW > maxCW {
+			reqW = maxCW
 		}
+		if maxCH > 0 && reqH > maxCH {
+			reqH = maxCH
+		}
+		rc := rect{Right: int32(reqW), Bottom: int32(reqH)}
+		adjustMainWindowRectForDPI(&rc, dpi, false)
+		m := w.mainFrameMetricsOnUI()
+		next = clampRectToWorkBounds(rect{
+			Left:   cur.Left,
+			Top:    cur.Top,
+			Right:  cur.Left + (rc.Right - rc.Left),
+			Bottom: cur.Top + (rc.Bottom - rc.Top),
+		}, mi.RcWork, m)
 	}
-	reqW := sideAndSashPx + wantStageW
-	reqH := wantStageH + extraBottomPx
-	if maxCH > 0 && reqH > maxCH {
-		reqH = maxCH
-	}
-	rc := rect{Right: int32(reqW), Bottom: int32(reqH)}
-	adjustRectForDPI(&rc, style, exStyle, dpi)
-	procSetWindowPos.Call(w.mainHWND, 0, 0, 0, uintptr(rc.Right-rc.Left), uintptr(rc.Bottom-rc.Top), swpNoMove|swpNoZOrder|swpNoActivate)
+	procSetWindowPos.Call(
+		w.mainHWND, 0,
+		uintptr(next.Left), uintptr(next.Top),
+		uintptr(next.Right-next.Left), uintptr(next.Bottom-next.Top),
+		swpNoZOrder|swpNoActivate,
+	)
 	w.layoutChildrenOnUI()
 	w.syncAnchorOnUI()
+	w.redrawTitlebarOnUI()
 }
 
 func (w *Window) OnVisualPrefsChanged() {
@@ -1506,18 +1852,23 @@ func (w *Window) OnVisualPrefsChanged() {
 		}
 		w.reconcileFramesOnUI()
 		prefs := w.mgr.EffectivePreferencesForActive()
-		if w.overlayHWND != 0 {
-			configureOverlayWindowAffinity(w.overlayHWND, prefs)
+		if w.guides.hwnd != 0 {
+			configureOverlayWindowAffinity(w.guides.hwnd, prefs)
 		}
 		for _, g := range w.frames {
-			if h := g.frame.guideHWND; h != 0 {
+			if h := g.frame.guides.hwnd; h != 0 {
 				configureOverlayWindowAffinity(h, prefs)
 			}
 		}
+		dpi := getDPI(w.mainHWND)
+		keepK := w.currentStageKOnUI()
 		nextExtraDIP := computeBottomExtraDIP(prefs)
 		prevExtraDIP := w.lastBottomExtraDIP
-		w.lastRulerEnabled = prefs.RulerEnabled
+		nextBottomPx := w.currentBottomExtraPxOnUI(dpi)
+		prevBottomPx := w.lastBottomExtraPx
+		prevLock := w.lastLockStageAspect
 		w.lastBottomExtraDIP = nextExtraDIP
+		w.lastLockStageAspect = prefs.LockStageAspect
 
 		// The workbench mode is independent of session count. Switch between
 		// full-window launchpad and classic sidebar + empty stage layout.
@@ -1527,28 +1878,48 @@ func (w *Window) OnVisualPrefsChanged() {
 			return
 		}
 
+		// When LockStageAspect is enabled in aggregated mode, snap immediately on enable or on
+		// bottom ruler/power-dock height changes so zero side whitespace ever appears.
+		if w.isNoMarginActiveOnUI() {
+			if zoomed, _, _ := procIsZoomed.Call(w.mainHWND); zoomed == 0 {
+				if nextBottomPx != prevBottomPx || nextExtraDIP != prevExtraDIP {
+					w.snapWindowToNoMarginOnUI(keepK)
+					w.layoutChildrenOnUI()
+					w.syncAnchorOnUI()
+					w.redrawTitlebarOnUI()
+					return
+				}
+				if !prevLock {
+					w.snapWindowToNoMarginOnUI(0)
+					w.layoutChildrenOnUI()
+					w.syncAnchorOnUI()
+					w.redrawTitlebarOnUI()
+					return
+				}
+			}
+		}
+
 		// When toggling bottom ruler or bottom power-table dock on a windowed preset,
 		// expand/contract outer height so the 5:3 game stage maintains its exact resolution without shrinking!
-		if nextExtraDIP != prevExtraDIP && !w.launchpadMode {
+		if (nextBottomPx != prevBottomPx || nextExtraDIP != prevExtraDIP) && !w.launchpadMode {
 			if zoomed, _, _ := procIsZoomed.Call(w.mainHWND); zoomed == 0 {
 				switch prefs.WindowPreset {
 				case "compact", "standard", "medium", "large":
 					w.applyWindowPresetOnUI(prefs.WindowPreset)
 					return
 				default:
-					dpi := getDPI(w.mainHWND)
-					var cliRC rect
+					var cliRC, curWin rect
 					procGetClientRect.Call(w.mainHWND, uintptr(unsafe.Pointer(&cliRC)))
+					procGetWindowRect.Call(w.mainHWND, uintptr(unsafe.Pointer(&curWin)))
 					curCW := int(cliRC.Right - cliRC.Left)
 					curCH := int(cliRC.Bottom - cliRC.Top)
-					wantCH := curCH + scaleDIP(nextExtraDIP-prevExtraDIP, dpi)
-					minCH := scaleDIP(minOuterClientHDIP, dpi)
-					if prefs.RulerEnabled {
-						minCH += scaleDIP(rulerDIPHeight, dpi)
+					deltaPx := nextBottomPx - prevBottomPx
+					if deltaPx == 0 {
+						deltaPx = scaleDIP(nextExtraDIP-prevExtraDIP, dpi)
 					}
-					style, _, _ := procGetWindowLongW.Call(w.mainHWND, gwlStyle)
-					exStyle, _, _ := procGetWindowLongW.Call(w.mainHWND, gwlExStyle)
-					_, maxCH := maxClientArea(w.mainHWND, style, exStyle, dpi)
+					wantCH := curCH + deltaPx
+					minCH := mainTopInsetPx(dpi) + scaleDIP(minOuterClientHDIP, dpi) + nextBottomPx
+					_, maxCH := maxMainClientArea(w.mainHWND, dpi)
 					if wantCH < minCH {
 						wantCH = minCH
 					}
@@ -1556,13 +1927,27 @@ func (w *Window) OnVisualPrefsChanged() {
 						wantCH = maxCH
 					}
 					rc := rect{Right: int32(curCW), Bottom: int32(wantCH)}
-					adjustRectForDPI(&rc, style, exStyle, dpi)
-					procSetWindowPos.Call(w.mainHWND, 0, 0, 0, uintptr(rc.Right-rc.Left), uintptr(rc.Bottom-rc.Top), swpNoMove|swpNoZOrder|swpNoActivate)
+					adjustMainWindowRectForDPI(&rc, dpi, false)
+					mi, _ := detachedMonitorInfo(w.mainHWND)
+					m := w.mainFrameMetricsOnUI()
+					next := clampRectToWorkBounds(rect{
+						Left:   curWin.Left,
+						Top:    curWin.Top,
+						Right:  curWin.Left + (rc.Right - rc.Left),
+						Bottom: curWin.Top + (rc.Bottom - rc.Top),
+					}, mi.RcWork, m)
+					procSetWindowPos.Call(
+						w.mainHWND, 0,
+						uintptr(next.Left), uintptr(next.Top),
+						uintptr(next.Right-next.Left), uintptr(next.Bottom-next.Top),
+						swpNoZOrder|swpNoActivate,
+					)
 				}
 			}
 		}
 		w.layoutChildrenOnUI()
 		w.syncAnchorOnUI()
+		w.redrawTitlebarOnUI()
 	})
 }
 
@@ -1594,9 +1979,9 @@ func (w *Window) OnLiveCaptureConfigChanged() {
 			var cliRC rect
 			procGetClientRect.Call(w.mainHWND, uintptr(unsafe.Pointer(&cliRC)))
 			w.layoutMu.RLock()
-			sx := w.stageX
+			sx, sy := w.stageX, w.stageY
 			w.layoutMu.RUnlock()
-			stageRC := rect{Left: int32(sx), Top: 0, Right: cliRC.Right, Bottom: cliRC.Bottom}
+			stageRC := rect{Left: int32(sx), Top: int32(sy), Right: cliRC.Right, Bottom: cliRC.Bottom}
 			procInvalidateRect.Call(w.mainHWND, uintptr(unsafe.Pointer(&stageRC)), 0)
 		}
 	})
@@ -1661,13 +2046,14 @@ func (w *Window) applyNativeThemeOnUI(nt theme.NativeTheme) {
 	if w.sashHWND != 0 {
 		procInvalidateRect.Call(w.sashHWND, 0, 0)
 	}
+	w.redrawTitlebarOnUI()
 	if !w.launchpadMode {
 		var cr rect
 		procGetClientRect.Call(w.mainHWND, uintptr(unsafe.Pointer(&cr)))
 		w.layoutMu.RLock()
-		sx := w.stageX
+		sx, sy := w.stageX, w.stageY
 		w.layoutMu.RUnlock()
-		stageRC := rect{Left: int32(sx), Top: 0, Right: cr.Right, Bottom: cr.Bottom}
+		stageRC := rect{Left: int32(sx), Top: int32(sy), Right: cr.Right, Bottom: cr.Bottom}
 		procInvalidateRect.Call(w.mainHWND, uintptr(unsafe.Pointer(&stageRC)), 0)
 	}
 }
@@ -1694,24 +2080,116 @@ func mainWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 	}
 
 	switch m {
+	case wmNCCalcSizeMain:
+		if lParam != 0 {
+			// Both wParam == FALSE (*RECT) and wParam == TRUE (*NCCALCSIZE_PARAMS, whose first field is rgrc[0])
+			// begin with the target window RECT at lParam. Applying insets for both guarantees initial CreateWindowExW
+			// client bounds and left/right/bottom resize borders are consistent from frame 0.
+			rc := (*rect)(*(*unsafe.Pointer)(unsafe.Pointer(&lParam)))
+			if zoomed, _, _ := procIsZoomed.Call(hwnd); zoomed != 0 {
+				if mi, ok := detachedMonitorInfo(hwnd); ok {
+					*rc = detachedMaxClient(*rc, mi.RcWork)
+				}
+				return 0
+			}
+			dpi := getDPI(hwnd)
+			ncL, _, ncR, ncB := mainNonClientInsets(hwnd, dpi, false)
+			rc.Left += int32(ncL)
+			rc.Right -= int32(ncR)
+			rc.Bottom -= int32(ncB)
+			return 0
+		}
+		return 0
+
+	case wmNCActivateMain:
+		if w != nil {
+			w.mainActive = wParam != 0
+			w.redrawTitlebarOnUI()
+		}
+		lParam = ^uintptr(0)
+
+	case wmNCHitTestMain:
+		if w != nil {
+			if hit := w.mainHitTestOnUI(lParam); hit != 0 {
+				return hit
+			}
+		}
+
+	case wmNCMouseMoveMain:
+		if w != nil {
+			if wParam == htMaxButtonMain {
+				w.hoverMainTitleButton("maximize")
+			} else {
+				w.hoverMainTitleButton("")
+			}
+		}
+
+	case wmNCLButtonDownMain:
+		if w != nil && wParam == htMaxButtonMain {
+			w.titlePressed = "maximize"
+			procSetCapture.Call(hwnd)
+			w.redrawTitlebarOnUI()
+			return 0
+		}
+
+	case wmNCRButtonUpMain:
+		if w != nil && wParam == htCaptionMain {
+			w.showMainPopupMenuOnUI("menu:window")
+			return 0
+		}
+
+	case wmNCMouseLeaveMain, wmMouseLeave:
+		if w != nil && ((m == wmNCMouseLeaveMain) == (w.titleHover == "maximize")) {
+			w.hoverMainTitleButton("")
+		}
+
+	case wmCaptureChangedMain:
+		if w != nil && w.titlePressed != "" {
+			w.titlePressed = ""
+			w.redrawTitlebarOnUI()
+		}
+
 	case wmGetMinMaxInfo:
 		if lParam != 0 {
 			mmi := (*minMaxInfo)(*(*unsafe.Pointer)(unsafe.Pointer(&lParam)))
 			dpi := getDPI(hwnd)
-			style, _, _ := procGetWindowLongW.Call(hwnd, gwlStyle)
-			exStyle, _, _ := procGetWindowLongW.Call(hwnd, gwlExStyle)
-			minHDIP := minOuterClientHDIP
-			if w != nil && w.mgr != nil && w.mgr.EffectivePreferencesForActive().RulerEnabled {
-				minHDIP += rulerDIPHeight
+			var work rect
+			mi, hasMI := detachedMonitorInfo(hwnd)
+			if hasMI {
+				work = mi.RcWork
+				mmi.PtMaxPosition = point{mi.RcWork.Left - mi.RcMonitor.Left, mi.RcWork.Top - mi.RcMonitor.Top}
+				mmi.PtMaxSize = point{mi.RcWork.Right - mi.RcWork.Left, mi.RcWork.Bottom - mi.RcWork.Top}
 			}
-			rc := rect{
-				Right:  int32(scaleDIP(minOuterClientWDIP, dpi)),
-				Bottom: int32(scaleDIP(minHDIP, dpi)),
+			var minTrackW, minTrackH int
+			if w != nil {
+				minTrackW, minTrackH = w.computeMinTrackSizeForWorkOnUI(dpi, work)
+			} else {
+				ncL, ncT, ncR, ncB := mainNonClientInsets(hwnd, dpi, false)
+				// Before gWindows.Store completes during CreateWindowExW, use the smallest valid
+				// cross-mode client bounds so restored compact windows are never inflated prematurely.
+				minCW := scaleDIP(min(minLaunchpadClientWDIP, minOuterClientWDIP), dpi)
+				minCH := mainTopInsetPx(dpi) + scaleDIP(minOuterClientHDIP, dpi)
+				minTrackW = minCW + ncL + ncR
+				minTrackH = minCH + ncT + ncB
+				if work.Right > work.Left && work.Bottom > work.Top {
+					maxWinW := int(work.Right-work.Left) + ncL + ncR
+					maxWinH := int(work.Bottom-work.Top) + ncT + ncB
+					if minTrackW > maxWinW {
+						minTrackW = maxWinW
+					}
+					if minTrackH > maxWinH {
+						minTrackH = maxWinH
+					}
+				}
 			}
-			adjustRectForDPI(&rc, style, exStyle, dpi)
-			mmi.PtMinTrackSize.X = rc.Right - rc.Left
-			mmi.PtMinTrackSize.Y = rc.Bottom - rc.Top
+			mmi.PtMinTrackSize.X = int32(minTrackW)
+			mmi.PtMinTrackSize.Y = int32(minTrackH)
 			return 0
+		}
+
+	case wmSizing:
+		if w != nil && w.handleMainSizingOnUI(wParam, lParam) {
+			return 1
 		}
 
 	case wmEraseBkgnd:
@@ -1726,38 +2204,78 @@ func mainWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 	case wmEnterSizeMove:
 		if w != nil {
 			w.inSizeMove = true
+			w.beginMainStageProxyOnUI()
 		}
 		return 0
 
 	case wmExitSizeMove:
 		if w != nil {
 			w.inSizeMove = false
+			if !w.sashDragging {
+				w.stageProxy.prepareHandoff()
+			}
+			if w.isNoMarginActiveOnUI() {
+				w.snapWindowToNoMarginOnUI(0)
+			}
 			w.layoutChildrenOnUI()
+			w.guides.checkBounds()
 			w.syncAnchorOnUI()
+			if !w.sashDragging {
+				w.stageProxy.flushHandoffWake()
+			}
 			w.syncCustomWindowPresetAfterManualResize()
+			w.restoreMainStageFocusAfterDragOnUI()
 		}
 		return 0
 
 	case wmSize:
 		if w != nil {
+			if wParam == sizeMinimizedMain {
+				w.stageProxy.completeHandoff(hwnd)
+			} else {
+				zoomed := wParam == sizeMaximizedMain
+				restoredFromMax := w.wasZoomed && !zoomed
+				w.wasZoomed = zoomed
+				if !zoomed && w.isNoMarginActiveOnUI() && !w.snappingNoMargin && !w.inSizeMove && !w.sashDragging {
+					if (restoredFromMax || w.needsNoMarginSnapOnUI()) && w.pendingNoMarginSnap.CompareAndSwap(false, true) {
+						if !w.tryRunOnUI(func() {
+							w.pendingNoMarginSnap.Store(false)
+							if w.mainHWND != 0 && !w.closingMain && w.isNoMarginActiveOnUI() {
+								w.snapWindowToNoMarginOnUI(0)
+								w.layoutChildrenOnUI()
+								w.syncAnchorOnUI()
+								w.redrawTitlebarOnUI()
+							}
+						}) {
+							w.pendingNoMarginSnap.Store(false)
+						}
+					}
+				}
+			}
 			w.layoutChildrenOnUI()
-			if !w.inSizeMove || time.Since(w.lastSizeSync) >= 32*time.Millisecond {
-				w.lastSizeSync = time.Now()
-				w.syncAnchorOnUI()
+			w.syncAnchorOnUI()
+			if w.movePendingWebViewNotify {
+				w.movePendingWebViewNotify = false
+				w.notifyWebViewsMovedOnUI()
 			}
 		}
 		return 0
 
 	case wmMove:
 		if w != nil {
-			if w.chromium != nil {
-				_ = w.chromium.NotifyParentWindowPositionChanged()
+			// During Top/Left border resize, Windows DefWindowProc(WM_WINDOWPOSCHANGED) sends WM_MOVE
+			// BEFORE WM_SIZE while GetClientRect already reflects the new client dimensions. Defer to
+			// the immediately-following WM_SIZE instead of broadcasting hybrid (new X/Y, stale stage W/H).
+			var rc rect
+			procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&rc)))
+			if w.hasLaidOut && (int(rc.Right-rc.Left) != w.prevClientW || int(rc.Bottom-rc.Top) != w.prevClientH) {
+				w.movePendingWebViewNotify = true
+				return 0
 			}
-			if w.powerDockCr != nil {
-				_ = w.powerDockCr.NotifyParentWindowPositionChanged()
-			}
-			w.notifyChannelBrowserMovedOnUI()
+			w.movePendingWebViewNotify = false
+			// Wake the cross-process Flash worker FIRST before WebView2 NotifyParentWindowPositionChanged IPC.
 			w.syncAnchorOnUI()
+			w.notifyWebViewsMovedOnUI()
 		}
 		return 0
 
@@ -1767,21 +2285,88 @@ func mainWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 			w.syncAnchorOnUI()
 		}
 
-	case wmLButtonDown:
-		if w != nil && !w.launchpadMode && w.mgr != nil {
+	case wmMouseMove:
+		if w != nil {
+			x := int(int16(lParam & 0xFFFF))
+			y := int(int16((lParam >> 16) & 0xFFFF))
+			w.hoverMainTitleButton(w.mainTitleButtonAt(x, y))
+		}
+
+	case wmLButtonDown, wmLButtonDblClk:
+		if w != nil {
 			clickX := int(int16(lParam & 0xFFFF))
-			w.layoutMu.RLock()
-			sx := w.stageX
-			w.layoutMu.RUnlock()
-			if clickX >= sx {
-				w.focusMainStageOnUI()
+			clickY := int(int16((lParam >> 16) & 0xFFFF))
+			topPx := mainTopInsetPx(getDPI(hwnd))
+			if clickY >= 0 && clickY < topPx {
+				btn := w.mainTitleButtonAt(clickX, clickY)
+				if m == wmLButtonDblClk && btn == "appicon" {
+					procPostMessageW.Call(hwnd, wmClose, 0, 0)
+					return 0
+				}
+				if strings.HasPrefix(btn, "menu:") {
+					w.titlePressed = btn
+					w.redrawTitlebarOnUI()
+					w.showMainPopupMenuOnUI(btn)
+					w.titlePressed = ""
+					w.redrawTitlebarOnUI()
+					return 0
+				}
+				if btn != "" {
+					w.titlePressed = btn
+					procSetCapture.Call(hwnd)
+					w.redrawTitlebarOnUI()
+					return 0
+				}
+			} else if !w.launchpadMode && w.mgr != nil {
+				w.layoutMu.RLock()
+				sx := w.stageX
+				w.layoutMu.RUnlock()
+				if clickX >= sx {
+					w.focusMainStageOnUI()
+				}
+			}
+		}
+
+	case wmLButtonUp:
+		if w != nil && w.titlePressed != "" {
+			action := w.titlePressed
+			w.titlePressed = ""
+			procReleaseCapture.Call()
+			w.redrawTitlebarOnUI()
+			x := int(int16(lParam & 0xFFFF))
+			y := int(int16((lParam >> 16) & 0xFFFF))
+			if w.mainTitleButtonAt(x, y) == action {
+				w.dispatchMainTitleActionOnUI(action)
+			}
+			return 0
+		}
+
+	case wmRButtonUp:
+		if w != nil {
+			clickY := int(int16((lParam >> 16) & 0xFFFF))
+			if clickY >= 0 && clickY < mainTopInsetPx(getDPI(hwnd)) {
+				w.showMainPopupMenuOnUI("menu:window")
+				return 0
 			}
 		}
 
 	case wmDpiChanged:
 		if w != nil {
+			if lParam != 0 {
+				suggested := (*rect)(*(*unsafe.Pointer)(unsafe.Pointer(&lParam)))
+				procSetWindowPos.Call(
+					hwnd, 0,
+					uintptr(suggested.Left), uintptr(suggested.Top),
+					uintptr(suggested.Right-suggested.Left), uintptr(suggested.Bottom-suggested.Top),
+					swpNoZOrder|swpNoActivate,
+				)
+			}
+			if w.isNoMarginActiveOnUI() {
+				w.snapWindowToNoMarginOnUI(0)
+			}
 			w.layoutChildrenOnUI()
 			w.syncAnchorOnUI()
+			w.redrawTitlebarOnUI()
 		}
 		return 0
 
@@ -1807,15 +2392,14 @@ func mainWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 					w.mgr.SyncStageLayout(lay)
 				}
 			}
-			if w.minimizeOverGameOnUI() {
-				return 0
-			}
 		}
 
 	case wmShellRunUI:
-		if fn, ok := gRunFns.LoadAndDelete(wParam); ok {
-			fn.(func())()
-			return 1
+		if w != nil {
+			if fn, ok := w.pendingFns.LoadAndDelete(wParam); ok {
+				fn.(func())()
+				return 1
+			}
 		}
 		return 0
 
@@ -1849,6 +2433,19 @@ func mainWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 			w.onWorkerPresentedOnUI(wParam)
 		}
 		return 0
+
+	case flashhost.WmShellProxyFrameReady:
+		if w != nil && w.stageProxy.isActive() {
+			w.stageProxy.onWorkerFrameReady(w.paintMainStageImmediateOnUI)
+		}
+		return 0
+
+	case wmTimerLC:
+		if w != nil && wParam == stageProxyTimerID {
+			lay := w.computeStageLayoutOnUI()
+			w.stageProxy.onTimerTick(w.mainHWND, w.inSizeMove || w.sashDragging, lay.StageW, lay.StageH, w.invalidateMainGameRectOnlyOnUI)
+			return 0
+		}
 
 	case flashhost.WmShellHotkey:
 		if w != nil && w.mgr != nil {
@@ -1926,25 +2523,25 @@ func mainWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 				}
 			}
 			w.closingMain = true
+			w.closed.Store(true)
+			w.stageProxy.release(hwnd)
+			if w.popupMenuOpen {
+				procEndMenu.Call()
+			}
 			w.persistWindowBoundsOnClose()
 			// Hide all Flash worker stages, the tucked live-canvas, overlays, and mainHWND together
 			// in the same frame BEFORE tearing down WebView2 and worker processes in the background.
 			if w.mgr != nil {
 				w.mgr.BeginShutdown()
 			}
-			if w.overlayHWND != 0 {
-				procShowWindow.Call(w.overlayHWND, swHide)
-			}
+			w.guides.hide()
 			procShowWindow.Call(hwnd, swHide)
 			w.removeTrayIconOnUI()
 			w.closeCloseConfirmOnUI()
 			w.closeAllChannelBrowsersOnUI()
 			w.destroyFramesOnUI()
 			w.closeAllRechargeWindowsOnUI()
-			if w.overlayHWND != 0 {
-				procDestroyWindow.Call(w.overlayHWND)
-				w.overlayHWND = 0
-			}
+			w.guides.destroy()
 			w.destroyPlaymodOverlayOnUI()
 			if w.settingsHWND != 0 {
 				procDestroyWindow.Call(w.settingsHWND)
@@ -1961,6 +2558,7 @@ func mainWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 			if w.powerDockHWND != 0 {
 				procDestroyWindow.Call(w.powerDockHWND)
 				w.powerDockHWND = 0
+				w.prevDockVisible = false
 			}
 			w.destroyChatBubbleOnUI()
 			w.destroyStreamerWindowsOnUI()
@@ -1976,6 +2574,13 @@ func mainWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 
 	case wmDestroy:
 		if w != nil {
+			w.stageProxy.release(hwnd)
+			w.runMu.Lock()
+			w.closingMain = true
+			w.closed.Store(true)
+			w.drainPendingFns()
+			w.closeDone()
+			w.runMu.Unlock()
 			w.removeTrayIconOnUI()
 		}
 		gWindows.Delete(hwnd)
@@ -1987,7 +2592,7 @@ func mainWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 		w.readdTrayIconOnUI()
 		w.runOnUI(func() {
 			if !w.closingMain {
-				w.rebuildGameTaskbar()
+				w.refreshDetachedTaskbarOnUI()
 			}
 		})
 		return 0
@@ -1997,16 +2602,12 @@ func mainWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 	return r
 }
 
-// paintLightBackdropOnUI double-buffers the right-hand workspace in a clean light theme (#FAFAFA)
-// matching the left sidebar whenever no game frame is currently visible.
+// paintLightBackdropOnUI double-buffers the custom top menu bar and the right-hand workspace
+// backdrop matching the active theme whenever no game frame is currently visible.
 func (w *Window) paintLightBackdropOnUI() {
 	var ps paintStruct
 	hdc, _, _ := procBeginPaint.Call(w.mainHWND, uintptr(unsafe.Pointer(&ps)))
 	defer procEndPaint.Call(w.mainHWND, uintptr(unsafe.Pointer(&ps)))
-
-	if w.launchpadMode {
-		return
-	}
 
 	var cr rect
 	procGetClientRect.Call(w.mainHWND, uintptr(unsafe.Pointer(&cr)))
@@ -2016,14 +2617,27 @@ func (w *Window) paintLightBackdropOnUI() {
 		return
 	}
 
-	// Paint the FULL right-side client height (0..ch) so transitioning bottom dock height NEVER leaves stale ruler pixels!
+	dpi := getDPI(w.mainHWND)
+	topPx := mainTopInsetPx(dpi)
+	if ps.RcPaint.Top < int32(topPx) {
+		w.paintMainTitlebarOnUI(hdc, cw, dpi)
+	}
+	if w.launchpadMode || ps.RcPaint.Bottom <= int32(topPx) {
+		return
+	}
+
+	// Paint the right-side stage body (topPx..ch) so transitioning bottom dock height NEVER leaves stale ruler pixels!
 	// (mainHWND has WS_CLIPCHILDREN, so any visible powerDockHWND child is automatically preserved without flicker.)
 	w.layoutMu.RLock()
 	rx := w.stageX
 	paintH := w.stageH
 	w.layoutMu.RUnlock()
-	if paintH <= 0 || paintH > ch {
-		paintH = ch
+	bodyH := ch - topPx
+	if bodyH <= 0 {
+		return
+	}
+	if paintH <= 0 || paintH > bodyH {
+		paintH = bodyH
 	}
 	rw := cw - rx
 	if rw <= 0 {
@@ -2032,13 +2646,13 @@ func (w *Window) paintLightBackdropOnUI() {
 
 	memDC, _, _ := procCreateCompatibleDC.Call(hdc)
 	if memDC == 0 {
-		fillRC := rect{Left: int32(rx), Top: 0, Right: int32(cw), Bottom: int32(ch)}
+		fillRC := rect{Left: int32(rx), Top: int32(topPx), Right: int32(cw), Bottom: int32(ch)}
 		procFillRect.Call(hdc, uintptr(unsafe.Pointer(&fillRC)), w.brushCanvas)
 		return
 	}
 	defer procDeleteDC.Call(memDC)
 
-	bmp, _, _ := procCreateCompatibleBitmap.Call(hdc, uintptr(rw), uintptr(ch))
+	bmp, _, _ := procCreateCompatibleBitmap.Call(hdc, uintptr(rw), uintptr(bodyH))
 	if bmp == 0 {
 		return
 	}
@@ -2046,7 +2660,7 @@ func (w *Window) paintLightBackdropOnUI() {
 	oldBmp, _, _ := procSelectObject.Call(memDC, bmp)
 	defer procSelectObject.Call(memDC, oldBmp)
 
-	localRC := rect{Left: 0, Top: 0, Right: int32(rw), Bottom: int32(ch)}
+	localRC := rect{Left: 0, Top: 0, Right: int32(rw), Bottom: int32(bodyH)}
 	procFillRect.Call(memDC, uintptr(unsafe.Pointer(&localRC)), w.brushCanvas)
 	procSetBkMode.Call(memDC, transparentBk)
 
@@ -2060,11 +2674,7 @@ func (w *Window) paintLightBackdropOnUI() {
 		titleText = "DDT Hub"
 		subText = ""
 	} else {
-		lbl := info.Remark
-		if lbl == "" {
-			lbl = info.Username
-		}
-		titleText = lbl
+		titleText = backdropDisplayLabel(info)
 		switch info.Stage {
 		case "browser_login":
 			subText = "正在加载渠道登录 / 选服页..."
@@ -2112,10 +2722,14 @@ func (w *Window) paintLightBackdropOnUI() {
 		}
 	}
 
-	dpi := getDPI(w.mainHWND)
 	effPrefs := w.mgr.EffectivePreferencesForActive()
 	showRuler := effPrefs.RulerEnabled && (!info.HasActive || info.Stage != "browser_login")
 	gameRC, rulerRC, hasRuler := ComputeStageAndRulerInWorkspace(rw, paintH, dpi, showRuler)
+	if info.HasActive && info.Stage != "browser_login" && info.Stage != "error" && w.stageProxy.paintTo(memDC, gameRC) {
+		titleText = ""
+		subText = ""
+		hintText = ""
+	}
 	cy := int(gameRC.Top+gameRC.Bottom) / 2
 	if cy <= 0 {
 		cy = paintH / 2
@@ -2262,7 +2876,7 @@ func (w *Window) paintLightBackdropOnUI() {
 		paintBottomRulerGDI(memDC, rulerRC, dpi, w.nativeTheme)
 	}
 
-	procBitBlt.Call(hdc, uintptr(rx), 0, uintptr(rw), uintptr(ch), memDC, 0, 0, srcCopy)
+	procBitBlt.Call(hdc, uintptr(rx), uintptr(topPx), uintptr(rw), uintptr(bodyH), memDC, 0, 0, srcCopy)
 }
 
 func (w *Window) syncCustomWindowPresetAfterManualResize() {
@@ -2321,10 +2935,10 @@ func (w *Window) persistWindowBoundsOnClose() {
 	procGetClientRect.Call(w.mainHWND, uintptr(unsafe.Pointer(&rc)))
 	dpi := getDPI(w.mainHWND)
 	dipW := unscaleDIP(int(rc.Right-rc.Left), dpi)
-	dipH := unscaleDIP(int(rc.Bottom-rc.Top), dpi)
+	dipH := unscaleDIP(max(0, int(rc.Bottom-rc.Top)-mainTopInsetPx(dpi)), dpi)
 	_, _ = w.mgr.Store().UpdatePreferences(func(p *account.Preferences) {
 		p.WindowMaximized = zoomed != 0
-		if zoomed == 0 && dipW >= minOuterClientWDIP && dipH >= minOuterClientHDIP {
+		if zoomed == 0 && dipW >= account.MinSavedWindowWidthDIP && dipH >= account.MinSavedWindowHeightDIP {
 			p.WindowWidth = dipW
 			p.WindowHeight = dipH
 		}
@@ -2453,30 +3067,57 @@ func sashWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 				pt := point{X: int32(int16(lParam & 0xFFFF)), Y: int32(int16((lParam >> 16) & 0xFFFF))}
 				procClientToScreen.Call(hwnd, uintptr(unsafe.Pointer(&pt)))
 				dpi := getDPI(w.mainHWND)
-				deltaDIP := unscaleDIP(int(pt.X-w.dragStartX), dpi)
-				rawDIP := w.dragStartDIP + deltaDIP
-
 				prevCollapsed := w.collapsed
-				if rawDIP < snapCollapseDIP {
-					w.collapsed = true
-				} else {
-					w.collapsed = false
-					clamped := rawDIP
-					if clamped < minSidebarDIP {
-						clamped = minSidebarDIP
-					} else if clamped > maxSidebarDIP {
-						clamped = maxSidebarDIP
+				zoomed, _, _ := procIsZoomed.Call(w.mainHWND)
+				genBefore := w.layoutGen
+				if w.isNoMarginActiveOnUI() && zoomed == 0 {
+					mi, _ := detachedMonitorInfo(w.mainHWND)
+					base := w.mainFrameMetricsOnUI()
+					res := computeSashDragNoMargin(
+						pt.X, w.dragStartX,
+						w.dragStartDIP, w.lastExpandedDIP,
+						w.dragStartWinRect, mi.RcWork,
+						w.dragStartStageK, dpi, base,
+					)
+					w.collapsed = res.collapsed
+					w.sidebarDIP = res.sidebarDIP
+					w.lastExpandedDIP = res.lastExpandedDIP
+					var cur rect
+					procGetWindowRect.Call(w.mainHWND, uintptr(unsafe.Pointer(&cur)))
+					if res.winRect != cur {
+						w.snappingNoMargin = true
+						procSetWindowPos.Call(
+							w.mainHWND, 0,
+							uintptr(res.winRect.Left), uintptr(res.winRect.Top),
+							uintptr(res.winRect.Right-res.winRect.Left), uintptr(res.winRect.Bottom-res.winRect.Top),
+							swpNoZOrder|swpNoActivate,
+						)
+						w.snappingNoMargin = false
 					}
-					w.sidebarDIP = clamped
-					w.lastExpandedDIP = clamped
+				} else {
+					deltaDIP := unscaleDIP(int(pt.X-w.dragStartX), dpi)
+					rawDIP := w.dragStartDIP + deltaDIP
+					if rawDIP < snapCollapseDIP {
+						w.collapsed = true
+					} else {
+						w.collapsed = false
+						clamped := rawDIP
+						if clamped < minSidebarDIP {
+							clamped = minSidebarDIP
+						} else if clamped > maxSidebarDIP {
+							clamped = maxSidebarDIP
+						}
+						w.sidebarDIP = clamped
+						w.lastExpandedDIP = clamped
+					}
 				}
-				w.layoutChildrenOnUI()
-				if prevCollapsed != w.collapsed || time.Since(w.lastSashSync) >= 16*time.Millisecond {
-					w.lastSashSync = time.Now()
+				if w.layoutGen == genBefore {
+					w.layoutChildrenOnUI()
 					w.syncAnchorOnUI()
 				}
 				if prevCollapsed != w.collapsed {
 					// Immediately inform Vue to flip between 2x2 four-char rail and full explorer
+					w.redrawTitlebarOnUI()
 					w.persistSidebarLayoutAsync(w.lastExpandedDIP, w.collapsed)
 				}
 			}
@@ -2501,18 +3142,32 @@ func sashWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 			} else {
 				w.dragStartDIP = w.sidebarDIP
 			}
+			procGetWindowRect.Call(w.mainHWND, uintptr(unsafe.Pointer(&w.dragStartWinRect)))
+			w.dragStartStageK = w.currentStageKOnUI()
+			w.beginMainStageProxyOnUI()
 			procSetCapture.Call(hwnd)
 			procInvalidateRect.Call(hwnd, 0, 0)
 		}
 		return 0
 
-	case wmLButtonUp:
+	case wmLButtonUp, wmCaptureChangedMain:
 		if w != nil && w.sashDragging {
 			w.sashDragging = false
-			procReleaseCapture.Call()
+			if m == wmLButtonUp {
+				procReleaseCapture.Call()
+			}
 			procInvalidateRect.Call(hwnd, 0, 0)
+			if !w.inSizeMove {
+				w.stageProxy.prepareHandoff()
+			}
+			w.layoutChildrenOnUI()
+			w.guides.checkBounds()
 			w.syncAnchorOnUI()
+			if !w.inSizeMove {
+				w.stageProxy.flushHandoffWake()
+			}
 			w.persistSidebarLayoutAsync(w.lastExpandedDIP, w.collapsed)
+			w.restoreMainStageFocusAfterDragOnUI()
 		}
 		return 0
 

@@ -3,6 +3,7 @@
 package shell
 
 import (
+	"log"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,10 +34,11 @@ const (
 	ulwAlpha              = 0x00000002
 	acSrcOver             = 0x00
 	acSrcAlpha            = 0x01
-	gwlpHwndParentShell = ^uintptr(7) // -8: sets/clears Owner HWND on WS_POPUP
-	swpNoSizeShell      = 0x0001
-	swpShowWindowShell  = 0x0040
-	swpHideWindowShell  = 0x0080
+	gwlpHwndParentShell   = ^uintptr(7) // -8: sets/clears Owner HWND on WS_POPUP
+	swpNoSizeShell        = 0x0001
+	swpShowWindowShell    = 0x0040
+	swpHideWindowShell    = 0x0080
+	swpNoOwnerZOrderShell = 0x0200
 
 	biRGB        = 0
 	dibRGBColors = 0
@@ -378,9 +380,9 @@ func ensureOverlayClassRegistered() {
 		hInst, _, _ := procGetModuleHandleW.Call(0)
 		clsName, _ := syscall.UTF16PtrFromString("DDTHubGuidesOverlay")
 		wc := wndClassExW{
-			CbSize:      uint32(unsafe.Sizeof(wndClassExW{})),
-			LpfnWndProc: overlayWndProcCB,
-			HInstance:   hInst,
+			CbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
+			LpfnWndProc:   overlayWndProcCB,
+			HInstance:     hInst,
 			LpszClassName: clsName,
 		}
 		procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
@@ -405,19 +407,42 @@ func overlayWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 	return r
 }
 
-func (w *Window) ensureOverlayWindowOnUI() uintptr {
-	if w.overlayHWND != 0 {
-		if ok, _, _ := procDetachedIsWindow.Call(w.overlayHWND); ok != 0 {
-			return w.overlayHWND
+// Each stage has one click-through popup, managed on the shell UI thread.
+type guideOverlay struct {
+	hwnd    uintptr
+	key     overlayRenderKey
+	x, y    int32
+	visible bool
+}
+
+func (g *guideOverlay) destroy() bool {
+	if g.hwnd != 0 {
+		if ok, _, err := procDestroyWindow.Call(g.hwnd); ok == 0 {
+			if alive, _, _ := procDetachedIsWindow.Call(g.hwnd); alive != 0 {
+				log.Printf("[guides] destroy failed: %v", err)
+				return false
+			}
 		}
-		w.overlayVisible = false
-		w.lastOverlayKey = overlayRenderKey{}
 	}
-	w.overlayHWND = createGuidesWindow(w.mainHWND)
-	if w.overlayHWND != 0 && w.mgr != nil {
-		configureOverlayWindowAffinity(w.overlayHWND, w.mgr.Store().Preferences())
+	*g = guideOverlay{}
+	return true
+}
+
+// Only sample actual geometry at drag end. The immediately following layout
+// sync can then repair drift even when its target coordinates haven't changed.
+func (g *guideOverlay) checkBounds() {
+	if g.hwnd == 0 || !g.visible {
+		return
 	}
-	return w.overlayHWND
+	var r rect
+	ok, _, _ := procGetWindowRect.Call(g.hwnd, uintptr(unsafe.Pointer(&r)))
+	if ok == 0 || r.Right-r.Left != g.key.w || r.Bottom-r.Top != g.key.h {
+		g.key = overlayRenderKey{}
+	} else {
+		g.x, g.y = r.Left, r.Top
+	}
+	vis, _, _ := procIsWindowVisible.Call(g.hwnd)
+	g.visible = vis != 0
 }
 
 func createGuidesWindow(owner uintptr) uintptr {
@@ -440,16 +465,18 @@ func createGuidesWindow(owner uintptr) uintptr {
 	return hwnd
 }
 
-func (w *Window) hideOverlayOnUI() {
-	if w.overlayHWND == 0 || !w.overlayVisible {
+func (g *guideOverlay) hide() {
+	if !g.visible {
 		return
 	}
-	procSetWindowPos.Call(
-		w.overlayHWND,
-		0, 0, 0, 0, 0,
-		swpNoMove|swpNoSizeShell|swpNoZOrder|swpNoActivate|swpHideWindowShell,
-	)
-	w.overlayVisible = false
+	ok, _, err := procSetWindowPos.Call(g.hwnd, 0, 0, 0, 0, 0,
+		swpNoMove|swpNoSizeShell|swpNoZOrder|swpNoActivate|swpHideWindowShell)
+	if ok == 0 {
+		log.Printf("[guides] hide failed: %v", err)
+		g.destroy()
+		return
+	}
+	g.visible = false
 }
 
 // syncOverlayOnUI aligns the click-through 9-dashed-lines layered window strictly above the foreground
@@ -457,12 +484,12 @@ func (w *Window) hideOverlayOnUI() {
 // the ARGB bitmap only when dimensions or guide preferences change.
 func (w *Window) syncOverlayOnUI(lay StageLayoutInfo) {
 	if w.mainHWND == 0 || w.closingMain {
-		w.hideOverlayOnUI()
+		w.guides.hide()
 		return
 	}
 	prefs := w.mgr.EffectivePreferencesForActive()
 	if (!prefs.GuidesEnabled && !prefs.HeightGuidesEnabled) || !lay.HostVisible || lay.StageW <= 20 || lay.StageH <= 20 {
-		w.hideOverlayOnUI()
+		w.guides.hide()
 		return
 	}
 
@@ -472,45 +499,80 @@ func (w *Window) syncOverlayOnUI(lay StageLayoutInfo) {
 	v, ok := w.mgr.sessionViewByID(dockedID)
 	flashHWND := w.mgr.SessionHostHWND(dockedID)
 	if !ok || v.Detached || v.Stage != "online" || !v.InBattle || flashHWND == 0 {
-		w.hideOverlayOnUI()
+		w.guides.hide()
 		return
 	}
 
-	hwnd := w.ensureOverlayWindowOnUI()
-	if hwnd == 0 {
-		return
-	}
-
-	moveGuidesSurface(hwnd, flashHWND, lay, prefs, &w.lastOverlayKey, &w.lastOverlayX, &w.lastOverlayY)
-	if !w.overlayVisible {
-		insertAfter := uintptr(0) // HWND_TOP when settings window is closed
-		if w.isSettingsVisibleOnUI() {
-			insertAfter = w.settingsHWND // Insert directly behind open Settings window
-		}
-		procSetWindowPos.Call(
-			hwnd,
-			insertAfter,
-			uintptr(lay.StageX),
-			uintptr(lay.StageY),
-			uintptr(lay.StageW),
-			uintptr(lay.StageH),
-			swpNoActivate|swpShowWindowShell,
-		)
-		w.overlayVisible = true
-	}
+	w.guides.sync(flashHWND, lay, &prefs, w)
 	w.keepSettingsAboveStageOnUI()
 	w.keepRechargeWindowsAboveStageOnUI()
 	w.keepPowerFloatAboveStageOnUI()
 }
 
-func moveGuidesSurface(hwnd, flashHWND uintptr, lay StageLayoutInfo, prefs account.Preferences, keyPrev *overlayRenderKey, x, y *int32) {
-	// Chain Owner to the active Flash window so clicking inside the game NEVER pushes Flash above the guides,
-	// while Alt+Tab to external apps naturally covers mainHWND + Flash + guides together!
-	curOwner, _, _ := procGetWindowLongPtrShell.Call(hwnd, gwlpHwndParentShell)
-	if curOwner != flashHWND {
-		procSetWindowLongPtrShell.Call(hwnd, gwlpHwndParentShell, flashHWND)
+// Reuse the popup on the normal path. If an existing one fails, make one
+// fresh attempt with an empty cache, never a retry loop inside a drag.
+func (g *guideOverlay) sync(host uintptr, lay StageLayoutInfo, prefs *account.Preferences, main *Window) {
+	if g.hwnd != 0 {
+		if alive, _, _ := procDetachedIsWindow.Call(g.hwnd); alive == 0 {
+			*g = guideOverlay{}
+		} else if g.apply(host, lay, prefs, main) {
+			return
+		} else if !g.destroy() {
+			return
+		}
 	}
+	g.hwnd = createGuidesWindow(host)
+	if g.hwnd == 0 {
+		return
+	}
+	configureOverlayWindowAffinity(g.hwnd, *prefs)
+	if !g.apply(host, lay, prefs, main) {
+		g.destroy()
+	}
+}
 
+func (g *guideOverlay) apply(host uintptr, lay StageLayoutInfo, prefs *account.Preferences, main *Window) bool {
+	// A docked popup can change owners on account switch.
+	if owner, _, _ := procGetWindowLongPtrShell.Call(g.hwnd, gwlpHwndParentShell); owner != host {
+		procSetWindowLongPtrShell.Call(g.hwnd, gwlpHwndParentShell, host)
+		if current, _, _ := procGetWindowLongPtrShell.Call(g.hwnd, gwlpHwndParentShell); current != host {
+			log.Print("[guides] owner change failed")
+			return false
+		}
+	}
+	if !g.move(lay, prefs) {
+		return false
+	}
+	if main == nil {
+		// Windows can hide an owned popup when its detached frame minimizes.
+		vis, _, _ := procIsWindowVisible.Call(g.hwnd)
+		g.visible = vis != 0
+	}
+	if g.visible {
+		return true
+	}
+	flags := uintptr(swpNoMove | swpNoSizeShell | swpNoActivate | swpShowWindowShell)
+	var after uintptr
+	if main == nil {
+		flags |= swpNoZOrder
+	} else {
+		flags |= swpNoOwnerZOrderShell
+		if main.isSettingsVisibleOnUI() {
+			after = main.settingsHWND
+		} else if prev, _, _ := procGetWindowShell.Call(host, 3 /* GW_HWNDPREV */); prev != g.hwnd {
+			after = prev
+		}
+	}
+	ok, _, err := procSetWindowPos.Call(g.hwnd, after, 0, 0, 0, 0, flags)
+	if ok == 0 {
+		log.Printf("[guides] show failed: %v", err)
+		return false
+	}
+	g.visible = true
+	return true
+}
+
+func (g *guideOverlay) move(lay StageLayoutInfo, prefs *account.Preferences) bool {
 	heightDivs := prefs.HeightGuidesDivisions
 	if heightDivs < 3 || heightDivs > 6 {
 		heightDivs = 3
@@ -528,7 +590,7 @@ func moveGuidesSurface(hwnd, flashHWND uintptr, lay StageLayoutInfo, prefs accou
 		showLabels:      prefs.GuidesShowLabels,
 	}
 
-	if key != *keyPrev {
+	if key != g.key {
 		opts := GuidesRenderOptions{
 			GuidesEnabled:       prefs.GuidesEnabled,
 			HeightGuidesEnabled: prefs.HeightGuidesEnabled,
@@ -537,21 +599,21 @@ func moveGuidesSurface(hwnd, flashHWND uintptr, lay StageLayoutInfo, prefs accou
 			OpacityPct:          prefs.GuidesOpacity,
 			ShowLabels:          prefs.GuidesShowLabels,
 		}
-		if renderGuidesLayeredWindow(hwnd, lay.StageX, lay.StageY, int(lay.StageW), int(lay.StageH), dpi, opts) {
-			*keyPrev = key
-			*x, *y = lay.StageX, lay.StageY
+		if !renderGuidesLayeredWindow(g.hwnd, lay.StageX, lay.StageY, int(lay.StageW), int(lay.StageH), dpi, opts) {
+			log.Printf("[guides] redraw failed: %dx%d", lay.StageW, lay.StageH)
+			return false
 		}
-	} else if lay.StageX != *x || lay.StageY != *y {
-		procSetWindowPos.Call(
-			hwnd,
-			0,
-			uintptr(lay.StageX),
-			uintptr(lay.StageY),
-			0, 0,
-			swpNoSizeShell|swpNoZOrder|swpNoActivate,
-		)
-		*x, *y = lay.StageX, lay.StageY
+		g.key = key
+	} else if lay.StageX != g.x || lay.StageY != g.y {
+		ok, _, err := procSetWindowPos.Call(g.hwnd, 0, uintptr(lay.StageX), uintptr(lay.StageY),
+			0, 0, swpNoSizeShell|swpNoZOrder|swpNoActivate)
+		if ok == 0 {
+			log.Printf("[guides] move failed: %v", err)
+			return false
+		}
 	}
+	g.x, g.y = lay.StageX, lay.StageY
+	return true
 }
 
 func parseHexRGB(hexStr string) (r, g, b uint8) {

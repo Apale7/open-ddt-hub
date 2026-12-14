@@ -6,7 +6,10 @@ import type {
   ChatAnchorRect,
   ChatBubbleItem,
   ChatBubbleSnapshot,
+  DataDirInspection,
+  OldDataDirCleanupResult,
   LiveCaptureStatus,
+  NativePopupMenuItem,
   PerfOverview,
   Preferences,
   RuntimeStatus,
@@ -22,6 +25,21 @@ import type {
 } from './types'
 import { editionApi } from './edition/api'
 
+export class ApiError extends Error {
+  status: number
+  code?: string
+  constructor(message: string, status: number, code?: string) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+    this.code = code
+  }
+}
+
+export function isSpeedDisclaimerRequiredError(err: unknown): boolean {
+  return err instanceof ApiError && err.code === 'speed_disclaimer_required'
+}
+
 async function req<T = unknown>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
@@ -29,7 +47,8 @@ async function req<T = unknown>(url: string, init?: RequestInit): Promise<T> {
   })
   const data = await res.json().catch(() => ({}))
   if (!res.ok) {
-    throw new Error((data as { error?: string }).error || `HTTP ${res.status}`)
+    const body = data as { error?: string; code?: string }
+    throw new ApiError(body.error || `HTTP ${res.status}`, res.status, body.code)
   }
   return data as T
 }
@@ -196,6 +215,8 @@ export const api = {
     toggle?: boolean
     toggle_multiplier?: number
     preset_index?: number
+    accept_disclaimer?: boolean
+    prompt_native?: boolean
   }) => req<Preferences>('/api/speed', { method: 'POST', body: JSON.stringify(payload) }),
 
   updatePreferences: (patch: Partial<Preferences>) =>
@@ -213,6 +234,17 @@ export const api = {
   openSettingsWindow: (tab = '') =>
     req('/api/window/settings', { method: 'POST', body: JSON.stringify({ tab }) }),
 
+  showPopupMenu: (payload: {
+    items: NativePopupMenuItem[]
+    client_x?: number
+    client_y?: number
+    use_cursor?: boolean
+  }) =>
+    req<{ selected: string }>('/api/window/popup-menu', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
   submitCloseDecision: (payload: { action: 'tray' | 'exit' | 'cancel'; remember?: boolean }) =>
     req<{ ok: boolean }>('/api/window/close-decision', {
       method: 'POST',
@@ -224,10 +256,50 @@ export const api = {
       method: 'POST',
     }),
 
+  pickDataDir: () =>
+    req<{ cancelled: boolean; inspection?: DataDirInspection }>('/api/dialog/pick-datadir', {
+      method: 'POST',
+    }),
+
+  inspectDataDir: (payload: { target_dir?: string; target_mode: 'custom' | 'portable' | 'standard' }) =>
+    req<DataDirInspection>('/api/runtime/datadir/inspect', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  migrateDataDir: (payload: {
+    target_dir?: string
+    target_mode: 'custom' | 'portable' | 'standard'
+    action: 'migrate' | 'use_existing'
+    keep_old?: boolean
+    expected_target_dir?: string
+    expected_existing_sha256?: string
+    allow_overwrite_existing?: boolean
+  }) =>
+    req<{ ok: boolean }>('/api/runtime/datadir/migrate', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  cleanupOldDataDir: () =>
+    req<OldDataDirCleanupResult>('/api/runtime/datadir/cleanup-old', {
+      method: 'POST',
+    }),
+
+  dismissPostMigrationNotice: (scope: 'banner' | 'all' = 'banner') =>
+    req<{ ok: boolean }>('/api/runtime/datadir/dismiss-migration-notice', {
+      method: 'POST',
+      body: JSON.stringify({ scope }),
+    }),
+
   openExternalURL: (url: string) =>
     req('/api/actions/open-url', { method: 'POST', body: JSON.stringify({ url }) }),
 
   openDataDir: () => req('/api/actions/open-datadir', { method: 'POST' }),
+
+  openInstallDir: () => req('/api/actions/open-installdir', { method: 'POST' }),
+
+  dismissSetupNotice: () => req('/api/actions/dismiss-setup-notice', { method: 'POST' }),
 
   testTurnSound: () =>
     req<{

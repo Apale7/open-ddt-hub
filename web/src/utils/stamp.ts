@@ -8,10 +8,10 @@ export interface FourCharStamp {
  * Extracts a crisp 2x2 four-character stamp from account remark (or username fallback)
  * for high recognizability in the 54px collapsed sidebar rail.
  */
-export function buildFourCharStamp(remark: string, username: string): FourCharStamp {
-  const trimmedRemark = (remark || '').trim()
-  if (trimmedRemark !== '') {
-    const clean = trimmedRemark.replace(/[\s·\-_./|()（）【】\[\]]+/g, '')
+export function buildFourCharStamp(remark: string, username: string, roleNick?: string): FourCharStamp {
+  const preferred = (remark || '').trim() || (roleNick || '').trim()
+  if (preferred !== '') {
+    const clean = preferred.replace(/[\s·\-_./|()（）【】\[\]]+/g, '')
     const chars = Array.from(clean)
     if (chars.length <= 2) {
       return { mode: 'short', top: chars.join(''), bottom: '' }
@@ -52,7 +52,10 @@ export function buildFourCharStamp(remark: string, username: string): FourCharSt
   }
 }
 
-export function accountLabel(remark: string, username: string): string {
+export function accountLabel(remark: string, username: string, roleNick?: string): string {
   const r = (remark || '').trim()
-  return r !== '' ? r : username
+  if (r !== '') return r
+  const nick = (roleNick || '').trim()
+  if (nick !== '') return nick
+  return username
 }

@@ -316,6 +316,32 @@ func flushPendingPaintLocked(nowNs, interval int64) (hwnd uintptr, hasRect bool,
 	return hwnd, hasRect, rc, erase, true
 }
 
+// ClearPendingPaintForWindowOnUI drops any deferred dirty rect queued for targetHWND (or its host)
+// right after a synchronous full-window RedrawWindow(RDW_UPDATENOW) has already painted 100% of
+// the viewport, avoiding a redundant duplicate full-screen trailing paint under >1x manual speed pacing.
+func ClearPendingPaintForWindowOnUI(targetHWND uintptr) {
+	if targetHWND == 0 {
+		return
+	}
+	now := paintNowNs()
+	itv := paintThrottleIntervalForWindow(targetHWND, currentEffRateAtomic())
+	if !gPaintHasPending.Load() && itv == 0 {
+		return
+	}
+	gPaintState.mu.Lock()
+	if gPaintState.hasPending && (gPaintState.pendingHWND == 0 || gPaintState.pendingHWND == targetHWND) {
+		gPaintState.hasPending = false
+		gPaintState.pendingFull = false
+		gPaintState.pendingErase = false
+		gPaintState.pendingHWND = 0
+		gPaintHasPending.Store(false)
+	}
+	if itv > 0 {
+		gPaintState.lastPaintNs = now
+	}
+	gPaintState.mu.Unlock()
+}
+
 // FlushPendingPaintOnUI flushes any deferred dirty rectangle accumulated during speedup
 // or background-capture paint throttling so the final frame of an animation never remains unpainted.
 func FlushPendingPaintOnUI() {
@@ -499,7 +525,9 @@ func hookedPaintInvalidateRect(hwnd, lpRect, bErase uintptr) uintptr {
 	return callOrigInvalidateRect(hwnd, 0, outErase)
 }
 
-func hookedPaintUpdateWindow(hwnd uintptr) uintptr {
+// suppressPaintUpdateWindow returns 1 for an already handled paint, 0 to forward.
+// The Go callback must return before UpdateWindow can re-enter Flash on amd64.
+func suppressPaintUpdateWindow(hwnd uintptr) uintptr {
 	perfOn := gPerfTelemetryEnabled.Load()
 	if perfOn {
 		gPerfUpdateTotal.Add(1)
@@ -539,9 +567,8 @@ func hookedPaintUpdateWindow(hwnd uintptr) uintptr {
 				callOrigInvalidateRect(pHWND, 0, erase)
 			}
 		}
-		return callOrigUpdateWindow(hwnd)
 	}
-	return callOrigUpdateWindow(hwnd)
+	return 0
 }
 
 func hookedPaintBeginPaint(hwnd, lpPaint uintptr) uintptr {
@@ -651,6 +678,16 @@ func hookedPaintRedrawWindow(hwnd, lprcUpdate, hrgnUpdate, flags uintptr) uintpt
 	return 0
 }
 
+func initPaintCallbacks() {
+	paintInstallOnce.Do(func() {
+		cbPaintInvalidateRect = syscall.NewCallback(hookedPaintInvalidateRect)
+		cbPaintUpdateWindow = paintUpdateWindowCallback()
+		cbPaintRedrawWindow = syscall.NewCallback(hookedPaintRedrawWindow)
+		cbPaintBeginPaint = syscall.NewCallback(hookedPaintBeginPaint)
+		cbPaintEndPaint = syscall.NewCallback(hookedPaintEndPaint)
+	})
+}
+
 // InstallFlashPaintIATHook patches USER32!InvalidateRect, UpdateWindow, RedrawWindow,
 // BeginPaint, and EndPaint in Flash OCX's IAT to enable zero-paint hidden background sync,
 // artifact-free high-speed paint coalescing, and non-intrusive paint duration telemetry.
@@ -658,13 +695,7 @@ func InstallFlashPaintIATHook(ocxModuleHandle uintptr) (int, error) {
 	if ocxModuleHandle == 0 {
 		return 0, errors.New("nil OCX module handle")
 	}
-	paintInstallOnce.Do(func() {
-		cbPaintInvalidateRect = syscall.NewCallback(hookedPaintInvalidateRect)
-		cbPaintUpdateWindow = syscall.NewCallback(hookedPaintUpdateWindow)
-		cbPaintRedrawWindow = syscall.NewCallback(hookedPaintRedrawWindow)
-		cbPaintBeginPaint = syscall.NewCallback(hookedPaintBeginPaint)
-		cbPaintEndPaint = syscall.NewCallback(hookedPaintEndPaint)
-	})
+	initPaintCallbacks()
 	return patchModuleIAT(ocxModuleHandle, "USER32.dll", map[string]struct {
 		hook uintptr
 		orig *uintptr

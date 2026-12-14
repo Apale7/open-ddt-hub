@@ -253,7 +253,9 @@ const (
 	wmSize        = 0x0005
 	wmActivate    = 0x0006
 	wmSetFocus    = 0x0007
-	wmClose         = 0x0010
+	wmClose       = 0x0010
+	wmQuitFH      = 0x0012
+	wmEraseBkgnd  = 0x0014
 	wmContextMenu   = 0x007B
 	wmNcDestroy     = 0x0082
 	wmTimer         = 0x0113
@@ -1071,8 +1073,6 @@ type Host struct {
 	hwndAtomic   atomic.Uintptr
 	parent       uintptr
 	ownerHWND    uintptr
-	previewFrame uintptr
-	previewFrozen bool
 	ocxMu        sync.Mutex
 	hOcx         uintptr
 	uiThreadID   atomic.Uint32
@@ -1082,9 +1082,11 @@ type Host struct {
 	connPt       uintptr
 	cookie       uint32
 	site         *comSiteNative
-	onEvent      func(h *Host, ev Event)
-	onSyncLayout func()
-	closed       chan struct{}
+	onEvent         func(h *Host, ev Event)
+	onSyncLayout    func()
+	inSyncLayout    bool
+	syncLayoutDirty bool
+	closed          chan struct{}
 
 	designW              int
 	designH              int
@@ -1098,6 +1100,8 @@ type Host struct {
 	resizedWhileHidden   bool
 	dwmCloaked           bool
 	scaleHealCloaked     bool
+	interactiveCloaked   bool
+	interactiveCloakAtom atomic.Bool
 	scaleGuardActive     bool
 	scaleGuardIntervalMs uint32
 	guardFastUntil       time.Time
@@ -1108,10 +1112,12 @@ type Host struct {
 	salignCleared             bool
 	prePaintScaleGuarding     bool
 	prePaintClearSAlignPending bool
-	hasObjRect                bool
-	lastObjRect          rect
-	lastStageRect        rect
-	stageMu              sync.RWMutex
+	hasObjRect                 bool
+	lastObjRect                rect
+	lastStageRect              rect
+	cachedChildHWND            uintptr
+	subclassedChildHWND        uintptr
+	stageMu                    sync.RWMutex
 	scaleCheckPosted     atomic.Bool
 	trimFastGuardPending atomic.Bool
 	paintFlushTimerArmed atomic.Bool
@@ -1292,7 +1298,9 @@ func (h *Host) stepScaleHealOnUI() {
 		}
 		if h.scaleHealCloaked {
 			h.scaleHealCloaked = false
-			h.setCloakedOnUI(false)
+			if !h.interactiveCloaked {
+				h.setCloakedOnUI(false)
+			}
 		}
 		return
 	}
@@ -1320,6 +1328,10 @@ func (h *Host) stepScaleHealOnUI() {
 }
 
 func (h *Host) resizeFlashToClient() {
+	h.resizeFlashToClientWithOpts(false)
+}
+
+func (h *Host) resizeFlashToClientWithOpts(forceSetRects bool) {
 	if h.hwnd == 0 || h.inPlace == 0 || h.scaleHealing {
 		return
 	}
@@ -1334,6 +1346,7 @@ func (h *Host) resizeFlashToClient() {
 	// Never expose a non-1000x600 ObjectRects to Flash while ScaleMode != ShowAll:
 	//   - If Flash was in NoScale at 1000x600 (e.g. booted hidden in background), flip to ShowAll FIRST.
 	//   - If Flash flipped to NoScale while ObjectRects was already != 1000x600, run Phase 1 heal first.
+	scaleFixed := false
 	if h.proportionalScale && h.flash != 0 {
 		mode, hr := h.getScaleModeOnUI()
 		if hrSucceeded(hr) && mode == ScaleModeNoScale {
@@ -1345,15 +1358,18 @@ func (h *Host) resizeFlashToClient() {
 			h.putBSTRProp(49, "ShowAll")                    // put_Scale("ShowAll")
 			h.putBSTRProp(43, "")                           // put_SAlign("") — always clear because AS Stage.align="TL" is invisible to get_SAlign
 			h.salignCleared = true
+			scaleFixed = true
 		} else {
 			if hrSucceeded(hr) && mode != ScaleModeShowAll {
 				comCall(h.flash, 14, uintptr(ScaleModeShowAll))
 				h.putBSTRProp(49, "ShowAll")
 				h.putBSTRProp(43, "")
 				h.salignCleared = true
+				scaleFixed = true
 			} else if !h.salignCleared || !h.movieSettled.Load() {
 				if salign, _ := h.getBSTRProp(42); salign != "" {
 					h.putBSTRProp(43, "")
+					scaleFixed = true
 				}
 				h.salignCleared = true
 			}
@@ -1365,7 +1381,9 @@ func (h *Host) resizeFlashToClient() {
 	h.stageMu.Lock()
 	h.lastStageRect = stageRC
 	h.stageMu.Unlock()
-	comCall(h.inPlace, 7, uintptr(unsafe.Pointer(&stageRC)), uintptr(unsafe.Pointer(&stageRC))) // SetObjectRects
+	if rectChanged || scaleFixed || forceSetRects {
+		comCall(h.inPlace, 7, uintptr(unsafe.Pointer(&stageRC)), uintptr(unsafe.Pointer(&stageRC))) // SetObjectRects
+	}
 	if h.proportionalScale && stageRC != rc && rectChanged {
 		procInvalidateRect.Call(h.hwnd, 0, 1)
 	}
@@ -1476,13 +1494,13 @@ func (h *Host) finishScaleHealOnUI() {
 	wasCloaked := h.scaleHealCloaked
 	h.scaleHealCloaked = false
 	if !h.proportionalScale || h.flash == 0 {
-		if wasCloaked {
+		if wasCloaked && !h.interactiveCloaked {
 			h.setCloakedOnUI(false)
 		}
 		return
 	}
 	h.bounceShowAllOnUI()
-	if wasCloaked {
+	if wasCloaked && !h.interactiveCloaked {
 		h.syncRedrawVisibleOnUI()
 		h.setCloakedOnUI(false)
 	}
@@ -1495,9 +1513,18 @@ func (h *Host) putBSTRProp(slot int, val string) uintptr {
 }
 
 func (h *Host) runOnUI(fn func()) bool {
-	hwnd := h.hwnd
+	hwnd := h.hwndAtomic.Load()
+	if hwnd == 0 {
+		hwnd = h.hwnd
+	}
 	if hwnd == 0 {
 		return false
+	}
+	if uiTID := h.uiThreadID.Load(); uiTID != 0 {
+		if curTID, _, _ := procGetCurrentThreadId.Call(); uint32(curTID) == uiTID {
+			fn()
+			return true
+		}
 	}
 	id := gUICallID.Add(1)
 	gUICalls.Store(id, fn)
@@ -1563,6 +1590,11 @@ func flashHostWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 			}
 		}
 
+	case wmEraseBkgnd:
+		if h != nil && h.borderlessPopup && h.hasObjRect && !h.scaleHealing {
+			return 1
+		}
+
 	case wmSize:
 		if h != nil {
 			if h.proportionalScale {
@@ -1576,10 +1608,6 @@ func flashHostWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		r, _, _ := procDefWindowProcW.Call(hwnd, msg, wParam, lParam)
 		if h != nil {
 			if (wParam & 0xFFFF) != 0 {
-				if h.previewFrame != 0 && h.ownerHWND == h.previewFrame && isWindowIconic(h.previewFrame) {
-					procPostMessageW.Call(h.previewFrame, WmShellRestorePreview, hwnd, 0)
-					return r
-				}
 				if !h.hiddenOwned && !h.parkedBackground && !h.offscreen {
 					if h.ownerHWND != 0 {
 						procPostMessageW.Call(h.ownerHWND, WmShellWorkerActivated, h.hwnd, 0)
@@ -1643,20 +1671,38 @@ func flashHostWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		}
 		return 0
 
-	case WmHostPreviewTitle:
-		if h != nil && h.ownerHWND == wParam && wParam != 0 {
-			// GetWindowText reads a foreign top-level caption without sending
-			// a synchronous cross-process message to the shell UI thread.
-			h.previewFrame = wParam
-			var title [512]uint16
-			if n, _, _ := procGetPreviewTitle.Call(wParam, uintptr(unsafe.Pointer(&title[0])), uintptr(len(title))); n != 0 {
-				procSetPreviewTitle.Call(hwnd, uintptr(unsafe.Pointer(&title[0])))
-			}
-		}
-		return 0
 	case WmHostSyncLayout:
-		if h != nil && h.onSyncLayout != nil {
-			h.onSyncLayout()
+		if h != nil {
+			// Note: Win32 PeekMessageW always retrieves WM_QUIT regardless of filter range; re-post if seen.
+			var dup msgStruct
+			for {
+				r, _, _ := procPeekMessageW.Call(uintptr(unsafe.Pointer(&dup)), hwnd, WmHostSyncLayout, WmHostSyncLayout, pmRemoveFH)
+				if r == 0 {
+					break
+				}
+				if dup.Message == wmQuitFH {
+					procPostQuitMessage.Call(dup.WParam)
+					break
+				}
+			}
+			// Guard against COM/ActiveX re-entrant message pumping inside onSyncLayout: if a nested pump
+			// dequeues a newer WmHostSyncLayout mid-call, mark dirty and replay cleanly after the outer pass
+			// finishes so stale outer stack coordinates can never overwrite newer inner geometry!
+			if h.inSyncLayout {
+				h.syncLayoutDirty = true
+				return 0
+			}
+			h.inSyncLayout = true
+			for {
+				h.syncLayoutDirty = false
+				if h.onSyncLayout != nil {
+					h.onSyncLayout()
+				}
+				if !h.syncLayoutDirty || h.quitPosted || h.hwnd == 0 {
+					break
+				}
+			}
+			h.inSyncLayout = false
 		}
 		return 0
 
@@ -1997,7 +2043,39 @@ func Start(cfg Config) (*Host, error) {
 			} else if gUIInputPending.Load() {
 				gUIInputPending.Store(false)
 			}
-			if !gotInput {
+			// Prioritize and coalesce outer shell geometry sync (WmHostSyncLayout) ahead of queued 0x0401
+			// Flash timer ticks during active window drag/resize so cloak/uncloak and geometry updates execute in 0ms.
+			// Note: Win32 PeekMessageW always dequeues WM_QUIT regardless of filter min/max!
+			if gotInput && m.Message == wmQuitFH {
+				break
+			}
+			gotSyncLayout := false
+			if !gotInput && fnPeekMsg != 0 && h.hwnd != 0 {
+				if pr, _, _ := syscall.SyscallN(fnPeekMsg, uintptr(unsafe.Pointer(&m)), h.hwnd, WmHostSyncLayout, WmHostSyncLayout, pmRemoveFH); pr != 0 {
+					if m.Message == wmQuitFH {
+						break
+					}
+					var dup msgStruct
+					quitSeen := false
+					var quitCode uintptr
+					for {
+						r2, _, _ := syscall.SyscallN(fnPeekMsg, uintptr(unsafe.Pointer(&dup)), h.hwnd, WmHostSyncLayout, WmHostSyncLayout, pmRemoveFH)
+						if r2 == 0 {
+							break
+						}
+						if dup.Message == wmQuitFH {
+							quitSeen = true
+							quitCode = dup.WParam
+							break
+						}
+					}
+					if quitSeen {
+						procPostQuitMessage.Call(quitCode)
+					}
+					gotSyncLayout = true
+				}
+			}
+			if !gotInput && !gotSyncLayout {
 				r, _, _ := syscall.SyscallN(fnGetMsg, uintptr(unsafe.Pointer(&m)), 0, 0, 0)
 				if int32(r) <= 0 {
 					break
@@ -2082,7 +2160,7 @@ func Start(cfg Config) (*Host, error) {
 			if gPerfTelemetryEnabled.Load() {
 				tDisp := time.Now()
 				paintBefore := gPerfPaintTotalNs.Load()
-				if h.site != nil && h.site.activeObj != 0 {
+				if m.Message >= wmKeyFirstFH && m.Message <= wmKeyLastFH && h.site != nil && h.site.activeObj != 0 {
 					if comCall1(h.site.activeObj, 5, uintptr(unsafe.Pointer(&m))) == sOK {
 						paintDelta := int64(gPerfPaintTotalNs.Load() - paintBefore)
 						elapsed := time.Since(tDisp)
@@ -2106,7 +2184,7 @@ func Start(cfg Config) (*Host, error) {
 				if incidentCapture.enabled.Load() && incidentDispatchObserved(m.Message) {
 					tDisp = time.Now()
 				}
-				if h.site != nil && h.site.activeObj != 0 {
+				if m.Message >= wmKeyFirstFH && m.Message <= wmKeyLastFH && h.site != nil && h.site.activeObj != 0 {
 					if comCall1(h.site.activeObj, 5, uintptr(unsafe.Pointer(&m))) == sOK {
 						if !tDisp.IsZero() {
 							recordIncidentDispatch(m.Message, time.Since(tDisp))
@@ -2463,7 +2541,7 @@ func (h *Host) initOnUIThread(absOCX string, cfg Config) error {
 
 	comCall(h.oleObj, 0, uintptr(unsafe.Pointer(&iidIOleInPlaceObject)), uintptr(unsafe.Pointer(&h.inPlace)))
 	h.installFlashRightClickBlockOnUI()
-	h.resizeFlashToClient()
+	h.resizeFlashToClientWithOpts(true)
 
 	if cfg.InitialMuted {
 		setProcessAudioMuted(true)
@@ -2514,6 +2592,7 @@ func (h *Host) cleanupOnUIThread() {
 		procShowWindow.Call(h.hwnd, swHide)
 	}
 	h.scaleHealCloaked = false
+	h.setInteractiveCloakedOnUI(false)
 	h.setCloakedOnUI(false)
 	h.SetPaintHidden(false)
 	h.SetBackgroundCapturePaintCap(false)
@@ -2635,6 +2714,8 @@ func (h *Host) LoadMovie(movie, flashVars, baseURL string) error {
 		h.movieSettled.Store(false)
 		h.trimFastGuardPending.Store(false)
 		h.salignCleared = false
+		h.cachedChildHWND = 0
+		h.subclassedChildHWND = 0
 		h.SetPaintHidden(false)
 		if h.scaleHealing && h.hwnd != 0 {
 			procKillTimer.Call(h.hwnd, timerIDScaleHeal)
@@ -2642,8 +2723,9 @@ func (h *Host) LoadMovie(movie, flashVars, baseURL string) error {
 			h.scaleHealingAtomic.Store(false)
 			h.scaleHealTicks = 0
 		}
-		if h.scaleHealCloaked {
+		if h.scaleHealCloaked || h.interactiveCloaked {
 			h.scaleHealCloaked = false
+			h.setInteractiveCloakedOnUI(false)
 			h.setCloakedOnUI(false)
 		}
 		if (h.hiddenOwned || h.parkedBackground) && h.hwnd != 0 {
@@ -2659,10 +2741,10 @@ func (h *Host) LoadMovie(movie, flashVars, baseURL string) error {
 			comCall(h.flash, 14, uintptr(ScaleModeShowAll))
 			h.putBSTRProp(49, "ShowAll")
 			h.putBSTRProp(43, "")
-			h.resizeFlashToClient()
+			h.resizeFlashToClientWithOpts(true)
 			h.syncScaleGuardTimerOnUI()
 		} else if h.hiddenOwned || h.parkedBackground {
-			h.resizeFlashToClient()
+			h.resizeFlashToClientWithOpts(true)
 		}
 		if baseURL != "" {
 			h.putBSTRProp(47, baseURL)
@@ -2779,14 +2861,11 @@ func (h *Host) installFlashRightClickBlockOnUI() {
 	if h == nil || h.hwnd == 0 {
 		return
 	}
-	var child uintptr
-	if h.inPlace != 0 {
-		comCall(h.inPlace, 3, uintptr(unsafe.Pointer(&child))) // IOleWindow::GetWindow
-	}
-	if child == 0 {
-		child, _, _ = procGetWindow.Call(h.hwnd, gwChild)
-	}
+	child := h.flashChildHWNDOnUI()
 	if child == 0 || child == h.hwnd {
+		return
+	}
+	if child == h.subclassedChildHWND {
 		return
 	}
 	gFlashChildOnce.Do(func() {
@@ -2797,12 +2876,17 @@ func (h *Host) installFlashRightClickBlockOnUI() {
 		gFlashChildCB = flashChildWndProcCallback(goCB, gCallWindowProcAddr.Load())
 	})
 	curProc, _, _ := procGetWindowLongPtrW.Call(child, gwlpWndProc)
-	if curProc == 0 || curProc == gFlashChildCB {
+	if curProc == 0 {
+		return
+	}
+	if curProc == gFlashChildCB {
+		h.subclassedChildHWND = child
 		return
 	}
 	prev, _, _ := procSetWindowLongPtrW.Call(child, gwlpWndProc, gFlashChildCB)
 	if prev != 0 && prev != gFlashChildCB {
 		storeFlashChildOrig(child, prev)
+		h.subclassedChildHWND = child
 	}
 }
 
@@ -2810,13 +2894,9 @@ func (h *Host) restoreFlashRightClickSubclassOnUI() {
 	if h == nil || h.hwnd == 0 {
 		return
 	}
-	var child uintptr
-	if h.inPlace != 0 {
-		comCall(h.inPlace, 3, uintptr(unsafe.Pointer(&child))) // IOleWindow::GetWindow
-	}
-	if child == 0 {
-		child, _, _ = procGetWindow.Call(h.hwnd, gwChild)
-	}
+	h.subclassedChildHWND = 0
+	child := h.flashChildHWNDOnUI()
+	h.cachedChildHWND = 0
 	if child == 0 || child == h.hwnd {
 		return
 	}
@@ -2983,7 +3063,7 @@ func (h *Host) SetScaleMode(mode int) error {
 			return
 		}
 		hr = comCall(h.flash, 14, uintptr(int32(mode)))
-		h.resizeFlashToClient()
+		h.resizeFlashToClientWithOpts(true)
 	})
 	if !ok {
 		return errors.New("host closed")
@@ -3033,7 +3113,7 @@ func (h *Host) SetSAlign(align string) error {
 		}
 		hr = h.putBSTRProp(43, align)
 		h.salignCleared = align == ""
-		h.resizeFlashToClient()
+		h.resizeFlashToClientWithOpts(true)
 	})
 	if !ok {
 		return errors.New("host closed")
@@ -3066,7 +3146,7 @@ func (h *Host) SetProportionalScale(enabled bool) error {
 				h.putBSTRProp(43, "TL")
 			}
 		}
-		h.resizeFlashToClient()
+		h.resizeFlashToClientWithOpts(true)
 	})
 	if !ok {
 		return errors.New("host closed")
@@ -3093,7 +3173,7 @@ func (h *Host) SetBounds(x, y, width, height int) error {
 		if h.proportionalScale {
 			h.checkScaleGuardOnUI()
 		}
-		h.resizeFlashToClient()
+		h.resizeFlashToClientWithOpts(true)
 	})
 	if !ok {
 		return errors.New("host closed")
@@ -3186,7 +3266,7 @@ func (h *Host) SetScale(scale string) error {
 			return
 		}
 		hr = h.putBSTRProp(49, scale)
-		h.resizeFlashToClient()
+		h.resizeFlashToClientWithOpts(true)
 	})
 	if !ok {
 		return errors.New("host closed")
@@ -3216,7 +3296,7 @@ func (h *Host) ResizeClient(width, height int) error {
 		if h.proportionalScale {
 			h.checkScaleGuardOnUI()
 		}
-		h.resizeFlashToClient()
+		h.resizeFlashToClientWithOpts(true)
 	})
 	if !ok {
 		return errors.New("host closed")

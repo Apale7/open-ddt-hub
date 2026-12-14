@@ -73,6 +73,13 @@ export type SpeedScope = 'all' | 'active'
 export type PowerTableMode = 'dock' | 'float'
 export type PowerTableFloatLayout = 'split' | 'wide'
 
+export interface PowerMethodConfig {
+  id: string
+  label: string
+  wind_note?: string
+  powers: Array<number | null>
+}
+
 export type LiveCaptureResolution = '1000x600' | '1250x750' | '1500x900'
 
 export type HomeLayout = 'launchpad' | 'sidebar'
@@ -98,6 +105,7 @@ export interface Preferences extends EditionPreferencesFields {
   window_width: number
   window_height: number
   window_maximized: boolean
+  lock_stage_aspect?: boolean
   sidebar_width: number
   sidebar_collapsed: boolean
   home_layout?: HomeLayout
@@ -134,6 +142,9 @@ export interface Preferences extends EditionPreferencesFields {
   power_table_enabled: boolean
   power_table_mode: PowerTableMode
   power_table_methods: string[]
+  power_table_overrides?: Record<string, PowerMethodConfig>
+  power_table_custom_methods?: PowerMethodConfig[]
+  power_table_hidden_builtins?: string[]
   power_table_show_notes: boolean
   power_table_float_topmost: boolean
   power_table_float_layout: PowerTableFloatLayout
@@ -141,6 +152,7 @@ export interface Preferences extends EditionPreferencesFields {
   labyrinth_enabled: boolean
   labyrinth_float_topmost: boolean
   labyrinth_auto_open: boolean
+  speed_disclaimer_accepted?: boolean
   speed_enabled: boolean
   speed_multiplier: number
   speed_scope: SpeedScope
@@ -213,6 +225,35 @@ export interface OCXCandidate {
   version?: string
 }
 
+export interface ExistingStoreSummary {
+  account_count: number
+  group_count: number
+  team_count: number
+}
+
+export interface DataDirInspection {
+  current_dir: string
+  current_mode: 'standard' | 'custom' | 'portable' | string
+  selected_dir: string
+  target_dir: string
+  target_mode: 'standard' | 'custom' | 'portable'
+  auto_appended: boolean
+  same_volume: boolean
+  source_bytes: number
+  target_free_bytes: number
+  has_existing_data: boolean
+  existing_valid: boolean
+  existing_error?: string
+  existing_store_sha256?: string
+  existing_summary?: ExistingStoreSummary
+  can_migrate: boolean
+  can_overwrite_migrate: boolean
+  can_use_existing: boolean
+  space_error?: string
+  error?: string
+  active_session_count?: number
+}
+
 export interface RuntimeStatus {
   ocx_ready: boolean
   ocx_path?: string
@@ -223,6 +264,10 @@ export interface RuntimeStatus {
   has_system_ocx: boolean
   has_builtin_ocx: boolean
   data_dir: string
+  data_dir_mode?: 'standard' | 'custom' | 'portable'
+  data_dir_custom?: boolean
+  default_data_dir?: string
+  portable_data_dir?: string
   portable: boolean
   bundled_ocx: boolean
   ocx_expect_dir: string
@@ -397,6 +442,40 @@ export interface LiveCaptureStatus {
   last_error?: string
 }
 
+export interface PostSetupNotice {
+  install_dir: string
+  data_dir: string
+}
+
+export interface PostMigrationNotice {
+  kind: 'cleanup_backup' | 'cleanup_partial' | 'migrated_clean' | 'switched_existing'
+  migrated_at?: string
+  from_dir: string
+  original_from_dir?: string
+  to_dir: string
+  from_was_portable?: boolean
+  from_holds_pointer?: boolean
+  can_cleanup: boolean
+  reclaimable_bytes: number
+  has_replaced_backup?: boolean
+  replaced_backup_dir?: string
+  replaced_backup_bytes?: number
+  banner_dismissed?: boolean
+}
+
+export interface OldDataDirCleanupResult {
+  from_dir: string
+  removed_files: number
+  freed_bytes: number
+  removed_empty_root?: boolean
+  cleaned_replaced_backup?: boolean
+  all_cleaned: boolean
+  remaining_items?: string[]
+  remaining_bytes?: number
+  pointer_preserved?: boolean
+  source_store_modified?: boolean
+}
+
 export interface AppState extends EditionAppStateFields {
   app_version?: string
   state_rev?: number
@@ -414,6 +493,8 @@ export interface AppState extends EditionAppStateFields {
   session_order_customized?: boolean
   theme?: ThemeState
   live_capture?: LiveCaptureStatus
+  post_setup_notice?: PostSetupNotice
+  post_migration_notice?: PostMigrationNotice
 }
 
 export interface ChannelImportItem {
@@ -753,4 +834,12 @@ export interface PerfOverview {
   asset_cache?: AssetCacheStats
   asset_cache_trace?: AssetCacheTraceReport
   sessions: SessionPerfEntry[]
+}
+
+export interface NativePopupMenuItem {
+  id?: string
+  label?: string
+  checked?: boolean
+  disabled?: boolean
+  separator?: boolean
 }

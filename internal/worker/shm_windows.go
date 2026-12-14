@@ -5,6 +5,7 @@ package worker
 import (
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"unsafe"
@@ -129,9 +130,19 @@ type ShmHeader struct {
 	IncidentCapture       int32
 	IncidentMarkSeq       uint32
 	SlowAssetSec          uint32
+	InteractiveProxy      int32  // 1=shell composites live stage proxy during interactive move/resize; cloak worker popup
+	InteractiveCloaked    int32  // 1=worker popup is currently DWM-cloaked for InteractiveProxy
+	InteractiveSharpenSeq uint32 // bumped by shell on mid-drag pause to request background crisp vector resize
+	WorkerResizeSeq       uint32 // seqlock: odd while worker is resizing/redrawing HWND, even when surface is settled
 }
 
+var _ [ShmHeaderSize - unsafe.Sizeof(ShmHeader{})]byte
+
 func (c *FrameChannel) SetIncidentCapture(enabled bool) {
+	if !c.lockMapping() {
+		return
+	}
+	defer c.mu.RUnlock()
 	var value int32
 	if enabled {
 		value = 1
@@ -140,27 +151,49 @@ func (c *FrameChannel) SetIncidentCapture(enabled bool) {
 }
 
 func (c *FrameChannel) IncidentCapture() bool {
+	if !c.lockMapping() {
+		return false
+	}
+	defer c.mu.RUnlock()
 	return atomic.LoadInt32(&c.hdr.IncidentCapture) != 0
 }
 
 func (c *FrameChannel) SignalSlowAsset(sec uint32) {
+	if !c.lockMapping() {
+		return
+	}
+	defer c.mu.RUnlock()
 	atomic.StoreUint32(&c.hdr.SlowAssetSec, sec)
 }
 
 func (c *FrameChannel) takeSlowAsset() uint32 {
+	if !c.lockMapping() {
+		return 0
+	}
+	defer c.mu.RUnlock()
 	return atomic.SwapUint32(&c.hdr.SlowAssetSec, 0)
 }
 
 func (c *FrameChannel) MarkIncident() {
+	if !c.lockMapping() {
+		return
+	}
+	defer c.mu.RUnlock()
 	atomic.AddUint32(&c.hdr.IncidentMarkSeq, 1)
 }
 
 func (c *FrameChannel) IncidentMarkSeq() uint32 {
+	if !c.lockMapping() {
+		return 0
+	}
+	defer c.mu.RUnlock()
 	return atomic.LoadUint32(&c.hdr.IncidentMarkSeq)
 }
 
-// FrameChannel is a lock-free 256-byte shared-memory control channel between the main shell and one worker.
+// FrameChannel shares atomic fields across processes. The local lock guards only
+// the mapping lifetime: Close waits until all in-flight accesses have finished.
 type FrameChannel struct {
+	mu     sync.RWMutex
 	name   string
 	handle uintptr
 	base   uintptr
@@ -239,10 +272,24 @@ func mapChannel(name string, handle uintptr, zeroHeader bool) (*FrameChannel, er
 	}, nil
 }
 
+func (c *FrameChannel) lockMapping() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.RLock()
+	if c.hdr == nil {
+		c.mu.RUnlock()
+		return false
+	}
+	return true
+}
+
 func (c *FrameChannel) Close() {
 	if c == nil {
 		return
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.base != 0 {
 		procUnmapViewOfFile.Call(c.base)
 		c.base = 0
@@ -257,9 +304,10 @@ func (c *FrameChannel) Close() {
 func (c *FrameChannel) Name() string { return c.name }
 
 func (c *FrameChannel) SetActive(active bool) {
-	if c == nil || c.hdr == nil {
+	if !c.lockMapping() {
 		return
 	}
+	defer c.mu.RUnlock()
 	var v int32
 	if active {
 		v = 1
@@ -268,16 +316,18 @@ func (c *FrameChannel) SetActive(active bool) {
 }
 
 func (c *FrameChannel) IsActive() bool {
-	if c == nil || c.hdr == nil {
+	if !c.lockMapping() {
 		return false
 	}
+	defer c.mu.RUnlock()
 	return atomic.LoadInt32(&c.hdr.Active) != 0
 }
 
 func (c *FrameChannel) SetMuted(muted bool) {
-	if c == nil || c.hdr == nil {
+	if !c.lockMapping() {
 		return
 	}
+	defer c.mu.RUnlock()
 	var v int32
 	if muted {
 		v = 1
@@ -286,30 +336,34 @@ func (c *FrameChannel) SetMuted(muted bool) {
 }
 
 func (c *FrameChannel) IsMuted() bool {
-	if c == nil || c.hdr == nil {
+	if !c.lockMapping() {
 		return false
 	}
+	defer c.mu.RUnlock()
 	return atomic.LoadInt32(&c.hdr.Muted) != 0
 }
 
 func (c *FrameChannel) SetFlashQuality(code int32) {
-	if c == nil || c.hdr == nil {
+	if !c.lockMapping() {
 		return
 	}
+	defer c.mu.RUnlock()
 	atomic.StoreInt32(&c.hdr.FlashQuality, code)
 }
 
 func (c *FrameChannel) FlashQuality() int32 {
-	if c == nil || c.hdr == nil {
+	if !c.lockMapping() {
 		return FlashQualityHigh
 	}
+	defer c.mu.RUnlock()
 	return atomic.LoadInt32(&c.hdr.FlashQuality)
 }
 
 func (c *FrameChannel) SetStageLayout(mainHWND uintptr, hostVisible bool, sx, sy, sw, sh int32) {
-	if c == nil || c.hdr == nil {
+	if !c.lockMapping() {
 		return
 	}
+	defer c.mu.RUnlock()
 	atomic.StoreUint64(&c.hdr.MainHWND, uint64(mainHWND))
 	atomic.StoreInt32(&c.hdr.StageScreenX, sx)
 	atomic.StoreInt32(&c.hdr.StageScreenY, sy)
@@ -323,9 +377,10 @@ func (c *FrameChannel) SetStageLayout(mainHWND uintptr, hostVisible bool, sx, sy
 }
 
 func (c *FrameChannel) StageLayout() (mainHWND uintptr, hostVisible bool, sx, sy, sw, sh int32) {
-	if c == nil || c.hdr == nil {
+	if !c.lockMapping() {
 		return 0, false, 0, 0, 0, 0
 	}
+	defer c.mu.RUnlock()
 	return uintptr(atomic.LoadUint64(&c.hdr.MainHWND)),
 		atomic.LoadInt32(&c.hdr.HostVisible) != 0,
 		atomic.LoadInt32(&c.hdr.StageScreenX),
@@ -335,95 +390,108 @@ func (c *FrameChannel) StageLayout() (mainHWND uintptr, hostVisible bool, sx, sy
 }
 
 func (c *FrameChannel) BumpFocus() {
-	if c == nil || c.hdr == nil {
+	if !c.lockMapping() {
 		return
 	}
+	defer c.mu.RUnlock()
 	atomic.AddUint32(&c.hdr.FocusSeq, 1)
 }
 
 func (c *FrameChannel) FocusSeq() uint32 {
-	if c == nil || c.hdr == nil {
+	if !c.lockMapping() {
 		return 0
 	}
+	defer c.mu.RUnlock()
 	return atomic.LoadUint32(&c.hdr.FocusSeq)
 }
 
 func (c *FrameChannel) RequestShutdown() {
-	if c == nil || c.hdr == nil {
+	if !c.lockMapping() {
 		return
 	}
+	defer c.mu.RUnlock()
 	atomic.StoreInt32(&c.hdr.Shutdown, 1)
 }
 
 func (c *FrameChannel) ShutdownRequested() bool {
-	if c == nil || c.hdr == nil {
+	if !c.lockMapping() {
 		return true
 	}
+	defer c.mu.RUnlock()
 	return atomic.LoadInt32(&c.hdr.Shutdown) != 0
 }
 
 func (c *FrameChannel) RequestReload() {
-	if c == nil || c.hdr == nil {
+	if !c.lockMapping() {
 		return
 	}
+	defer c.mu.RUnlock()
 	atomic.AddUint32(&c.hdr.ReloadSeq, 1)
 }
 
 func (c *FrameChannel) ReloadSeq() uint32 {
-	if c == nil || c.hdr == nil {
+	if !c.lockMapping() {
 		return 0
 	}
+	defer c.mu.RUnlock()
 	return atomic.LoadUint32(&c.hdr.ReloadSeq)
 }
 
 func (c *FrameChannel) SetWorkerHandles(pid uint32, hostHWND, childHWND uintptr) {
-	if c == nil || c.hdr == nil {
+	if !c.lockMapping() {
 		return
 	}
+	defer c.mu.RUnlock()
 	atomic.StoreUint32(&c.hdr.WorkerPID, pid)
 	atomic.StoreUint64(&c.hdr.FlashHostHWND, uint64(hostHWND))
 	atomic.StoreUint64(&c.hdr.FlashChildHWND, uint64(childHWND))
 }
 
 func (c *FrameChannel) WorkerPID() uint32 {
-	if c == nil || c.hdr == nil {
+	if !c.lockMapping() {
 		return 0
 	}
+	defer c.mu.RUnlock()
 	return atomic.LoadUint32(&c.hdr.WorkerPID)
 }
 
 func (c *FrameChannel) FlashChildHWND() uintptr {
-	if c == nil || c.hdr == nil {
+	if !c.lockMapping() {
 		return 0
 	}
+	defer c.mu.RUnlock()
 	return uintptr(atomic.LoadUint64(&c.hdr.FlashChildHWND))
 }
 
 func (c *FrameChannel) FlashHostHWND() uintptr {
-	if c == nil || c.hdr == nil {
+	if !c.lockMapping() {
 		return 0
 	}
+	defer c.mu.RUnlock()
 	return uintptr(atomic.LoadUint64(&c.hdr.FlashHostHWND))
 }
 
 func (c *FrameChannel) SetHotkeys(guidesPacked uint32) {
-	if c == nil || c.hdr == nil {
+	if !c.lockMapping() {
 		return
 	}
+	defer c.mu.RUnlock()
 	atomic.StoreUint32(&c.hdr.HotkeyGuides, guidesPacked)
 }
 
 func (c *FrameChannel) Hotkeys() uint32 {
-	if c == nil || c.hdr == nil {
+	if !c.lockMapping() {
 		return 0
 	}
+	defer c.mu.RUnlock()
 	return atomic.LoadUint32(&c.hdr.HotkeyGuides)
 }
 
 func (c *FrameChannel) SetHotkeyBindings(b flashhost.HotkeyBindings) {
-	if c == nil || c.hdr == nil {
+	if !c.lockMapping() {
 		return
 	}
+	defer c.mu.RUnlock()
 	atomic.StoreUint32(&c.hdr.HotkeyGuides, b.ToggleGuides)
 	atomic.StoreUint32(&c.hdr.HotkeySpeed, b.ToggleSpeed)
 	atomic.StoreUint32(&c.hdr.HotkeyPrevTab, b.PrevSession)
@@ -433,9 +501,10 @@ func (c *FrameChannel) SetHotkeyBindings(b flashhost.HotkeyBindings) {
 }
 
 func (c *FrameChannel) HotkeyBindings() flashhost.HotkeyBindings {
-	if c == nil || c.hdr == nil {
+	if !c.lockMapping() {
 		return flashhost.HotkeyBindings{}
 	}
+	defer c.mu.RUnlock()
 	return flashhost.HotkeyBindings{
 		ToggleGuides:     atomic.LoadUint32(&c.hdr.HotkeyGuides),
 		ToggleSpeed:      atomic.LoadUint32(&c.hdr.HotkeySpeed),
@@ -447,9 +516,10 @@ func (c *FrameChannel) HotkeyBindings() flashhost.HotkeyBindings {
 }
 
 func (c *FrameChannel) SetSpeedCenti(centi uint32) {
-	if c == nil || c.hdr == nil {
+	if !c.lockMapping() {
 		return
 	}
+	defer c.mu.RUnlock()
 	if centi == 0 {
 		centi = flashhost.DefaultSpeedCenti
 	}
@@ -457,9 +527,10 @@ func (c *FrameChannel) SetSpeedCenti(centi uint32) {
 }
 
 func (c *FrameChannel) SpeedCenti() uint32 {
-	if c == nil || c.hdr == nil {
+	if !c.lockMapping() {
 		return flashhost.DefaultSpeedCenti
 	}
+	defer c.mu.RUnlock()
 	v := atomic.LoadUint32(&c.hdr.SpeedCenti)
 	if v == 0 {
 		return flashhost.DefaultSpeedCenti
@@ -468,9 +539,10 @@ func (c *FrameChannel) SpeedCenti() uint32 {
 }
 
 func (c *FrameChannel) SetBackgroundSyncMode(code int32) {
-	if c == nil || c.hdr == nil {
+	if !c.lockMapping() {
 		return
 	}
+	defer c.mu.RUnlock()
 	if code < BackgroundSyncOff || code > BackgroundSyncAlways {
 		code = BackgroundSyncOff
 	}
@@ -478,9 +550,10 @@ func (c *FrameChannel) SetBackgroundSyncMode(code int32) {
 }
 
 func (c *FrameChannel) BackgroundSyncMode() int32 {
-	if c == nil || c.hdr == nil {
+	if !c.lockMapping() {
 		return BackgroundSyncOff
 	}
+	defer c.mu.RUnlock()
 	v := atomic.LoadInt32(&c.hdr.BackgroundSyncMode)
 	if v < BackgroundSyncOff || v > BackgroundSyncAlways {
 		return BackgroundSyncOff
@@ -489,9 +562,10 @@ func (c *FrameChannel) BackgroundSyncMode() int32 {
 }
 
 func (c *FrameChannel) SetSpeedBattleSync(enabled bool) {
-	if c == nil || c.hdr == nil {
+	if !c.lockMapping() {
 		return
 	}
+	defer c.mu.RUnlock()
 	var disabled uint32
 	if !enabled {
 		disabled = 1
@@ -500,13 +574,18 @@ func (c *FrameChannel) SetSpeedBattleSync(enabled bool) {
 }
 
 func (c *FrameChannel) SpeedBattleSync() bool {
-	return c != nil && c.hdr != nil && atomic.LoadUint32(&c.hdr.DisableSpeedBattleSync) == 0
+	if !c.lockMapping() {
+		return false
+	}
+	defer c.mu.RUnlock()
+	return atomic.LoadUint32(&c.hdr.DisableSpeedBattleSync) == 0
 }
 
 func (c *FrameChannel) SetBackgroundCapture(enabled bool) {
-	if c == nil || c.hdr == nil {
+	if !c.lockMapping() {
 		return
 	}
+	defer c.mu.RUnlock()
 	var v int32
 	if enabled {
 		v = 1
@@ -515,16 +594,18 @@ func (c *FrameChannel) SetBackgroundCapture(enabled bool) {
 }
 
 func (c *FrameChannel) BackgroundCapture() bool {
-	if c == nil || c.hdr == nil {
+	if !c.lockMapping() {
 		return false
 	}
+	defer c.mu.RUnlock()
 	return atomic.LoadInt32(&c.hdr.BackgroundCapture) != 0
 }
 
 func (c *FrameChannel) SetPerfTelemetry(enabled bool) {
-	if c == nil || c.hdr == nil {
+	if !c.lockMapping() {
 		return
 	}
+	defer c.mu.RUnlock()
 	var v int32
 	if enabled {
 		v = 1
@@ -533,16 +614,18 @@ func (c *FrameChannel) SetPerfTelemetry(enabled bool) {
 }
 
 func (c *FrameChannel) PerfTelemetry() bool {
-	if c == nil || c.hdr == nil {
+	if !c.lockMapping() {
 		return false
 	}
+	defer c.mu.RUnlock()
 	return atomic.LoadInt32(&c.hdr.PerfTelemetry) != 0
 }
 
 func (c *FrameChannel) SetExtObserverActive(active bool) {
-	if c == nil || c.hdr == nil {
+	if !c.lockMapping() {
 		return
 	}
+	defer c.mu.RUnlock()
 	var v int32
 	if active {
 		v = 1
@@ -551,16 +634,18 @@ func (c *FrameChannel) SetExtObserverActive(active bool) {
 }
 
 func (c *FrameChannel) ExtObserverActive() bool {
-	if c == nil || c.hdr == nil {
+	if !c.lockMapping() {
 		return false
 	}
+	defer c.mu.RUnlock()
 	return atomic.LoadInt32(&c.hdr.ExtObserverActive) != 0
 }
 
 func (c *FrameChannel) SetPlaymodActive(active bool) {
-	if c == nil || c.hdr == nil {
+	if !c.lockMapping() {
 		return
 	}
+	defer c.mu.RUnlock()
 	var v int32
 	if active {
 		v = 1
@@ -569,30 +654,34 @@ func (c *FrameChannel) SetPlaymodActive(active bool) {
 }
 
 func (c *FrameChannel) PlaymodActive() bool {
-	if c == nil || c.hdr == nil {
+	if !c.lockMapping() {
 		return false
 	}
+	defer c.mu.RUnlock()
 	return atomic.LoadInt32(&c.hdr.PlaymodActive) != 0
 }
 
 func (c *FrameChannel) BumpPerfReset() {
-	if c == nil || c.hdr == nil {
+	if !c.lockMapping() {
 		return
 	}
+	defer c.mu.RUnlock()
 	atomic.AddUint32(&c.hdr.PerfResetSeq, 1)
 }
 
 func (c *FrameChannel) PerfResetSeq() uint32 {
-	if c == nil || c.hdr == nil {
+	if !c.lockMapping() {
 		return 0
 	}
+	defer c.mu.RUnlock()
 	return atomic.LoadUint32(&c.hdr.PerfResetSeq)
 }
 
 func (c *FrameChannel) SetHoldVisible(hold bool) {
-	if c == nil || c.hdr == nil {
+	if !c.lockMapping() {
 		return
 	}
+	defer c.mu.RUnlock()
 	var v int32
 	if hold {
 		v = 1
@@ -601,8 +690,109 @@ func (c *FrameChannel) SetHoldVisible(hold bool) {
 }
 
 func (c *FrameChannel) HoldVisible() bool {
-	if c == nil || c.hdr == nil {
+	if !c.lockMapping() {
 		return false
 	}
+	defer c.mu.RUnlock()
 	return atomic.LoadInt32(&c.hdr.HoldVisible) != 0
+}
+
+func (c *FrameChannel) SetInteractiveProxy(active bool) {
+	if !c.lockMapping() {
+		return
+	}
+	defer c.mu.RUnlock()
+	var v int32
+	if active {
+		v = 1
+	}
+	atomic.StoreInt32(&c.hdr.InteractiveProxy, v)
+}
+
+func (c *FrameChannel) InteractiveProxy() bool {
+	if !c.lockMapping() {
+		return false
+	}
+	defer c.mu.RUnlock()
+	return atomic.LoadInt32(&c.hdr.InteractiveProxy) != 0
+}
+
+func (c *FrameChannel) SetInteractiveCloaked(cloaked bool) {
+	if !c.lockMapping() {
+		return
+	}
+	defer c.mu.RUnlock()
+	var v int32
+	if cloaked {
+		v = 1
+	}
+	atomic.StoreInt32(&c.hdr.InteractiveCloaked, v)
+}
+
+func (c *FrameChannel) InteractiveCloaked() bool {
+	if !c.lockMapping() {
+		return false
+	}
+	defer c.mu.RUnlock()
+	return atomic.LoadInt32(&c.hdr.InteractiveCloaked) != 0
+}
+
+func (c *FrameChannel) RequestInteractiveSharpen() uint32 {
+	if !c.lockMapping() {
+		return 0
+	}
+	defer c.mu.RUnlock()
+	return atomic.AddUint32(&c.hdr.InteractiveSharpenSeq, 1)
+}
+
+func (c *FrameChannel) InteractiveSharpenSeq() uint32 {
+	if !c.lockMapping() {
+		return 0
+	}
+	defer c.mu.RUnlock()
+	return atomic.LoadUint32(&c.hdr.InteractiveSharpenSeq)
+}
+
+func (c *FrameChannel) BeginWorkerResize() {
+	if !c.lockMapping() {
+		return
+	}
+	defer c.mu.RUnlock()
+	for {
+		cur := atomic.LoadUint32(&c.hdr.WorkerResizeSeq)
+		if (cur & 1) != 0 {
+			return
+		}
+		if atomic.CompareAndSwapUint32(&c.hdr.WorkerResizeSeq, cur, cur+1) {
+			return
+		}
+	}
+}
+
+func (c *FrameChannel) EndWorkerResize() {
+	if !c.lockMapping() {
+		return
+	}
+	defer c.mu.RUnlock()
+	for {
+		cur := atomic.LoadUint32(&c.hdr.WorkerResizeSeq)
+		if (cur & 1) == 0 {
+			return
+		}
+		if atomic.CompareAndSwapUint32(&c.hdr.WorkerResizeSeq, cur, cur+1) {
+			return
+		}
+	}
+}
+
+func (c *FrameChannel) WorkerResizeSeq() uint32 {
+	if !c.lockMapping() {
+		return 0
+	}
+	defer c.mu.RUnlock()
+	return atomic.LoadUint32(&c.hdr.WorkerResizeSeq)
+}
+
+func (c *FrameChannel) WorkerResizing() bool {
+	return (c.WorkerResizeSeq() & 1) != 0
 }

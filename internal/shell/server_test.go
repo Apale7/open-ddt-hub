@@ -230,6 +230,7 @@ func (h *countingHooks) PickOCXFile() (string, error)                           
 func (h *countingHooks) PickWallpaperFile() (string, error)                        { return "", nil }
 func (h *countingHooks) PickThemeCSSFile() (string, error)                         { return "", nil }
 func (h *countingHooks) PickTangoConfigFile() (string, error)                      { return "", nil }
+func (h *countingHooks) PickDataDirFolder(string) (string, error)                  { return "", nil }
 func (h *countingHooks) SaveErrorLogFile(string) (string, error)                   { return h.saveLogPath, nil }
 func (h *countingHooks) StageScreenLayout() StageLayoutInfo                        { return StageLayoutInfo{} }
 func (h *countingHooks) RequestCloseWindow()                                       {}
@@ -680,9 +681,22 @@ func TestManagerSpeedControlTabCyclingAndHotkeyConflicts(t *testing.T) {
 		t.Fatalf("expected reverse wrap-around to sess_3, got %s", got)
 	}
 
-	// 2. Global speed mode ("all"): enabling 5.56x normalizes to 5.6x and updates all 3 sessions
-	spResp, err := http.Post(srv.URL()+"/api/speed", "application/json",
+	// 2. Speed disclaimer gate: enabling speed before acknowledging notice returns 409 speed_disclaimer_required
+	blockedResp, err := http.Post(srv.URL()+"/api/speed", "application/json",
 		bytes.NewBufferString(`{"enabled":true,"multiplier":5.56,"scope":"all"}`))
+	if err != nil {
+		t.Fatalf("POST /api/speed blocked check failed: %v", err)
+	}
+	var blockedBody map[string]string
+	_ = json.NewDecoder(blockedResp.Body).Decode(&blockedBody)
+	_ = blockedResp.Body.Close()
+	if blockedResp.StatusCode != http.StatusConflict || blockedBody["code"] != "speed_disclaimer_required" {
+		t.Fatalf("expected 409 speed_disclaimer_required before acceptance, got status=%d body=%v", blockedResp.StatusCode, blockedBody)
+	}
+
+	// Global speed mode ("all"): accepting disclaimer and enabling 5.56x normalizes to 5.6x and updates all 3 sessions
+	spResp, err := http.Post(srv.URL()+"/api/speed", "application/json",
+		bytes.NewBufferString(`{"enabled":true,"multiplier":5.56,"scope":"all","accept_disclaimer":true}`))
 	if err != nil || spResp.StatusCode != 200 {
 		t.Fatalf("POST /api/speed failed: err=%v status=%v", err, spResp)
 	}
@@ -1862,12 +1876,12 @@ func TestBackgroundSyncModePreferencesAndSHMHotSwitch(t *testing.T) {
 	}
 	defer srv.Close()
 
-	// The independent speedup guard defaults on, without promoting the 1x mode.
+	// Background sync defaults to "smart" (room/battle sync) alongside speed_battle_sync=true.
 	if !store.Preferences().SpeedBattleSync {
 		t.Fatal("manual speedup guard should default on")
 	}
-	if got := store.Preferences().BackgroundSyncMode; got != "off" {
-		t.Fatalf("expected default background_sync_mode='off', got %q", got)
+	if got := store.Preferences().BackgroundSyncMode; got != "smart" {
+		t.Fatalf("expected default background_sync_mode='smart', got %q", got)
 	}
 
 	fc, err := worker.CreateFrameChannel(fmt.Sprintf("Local\\DDTHubTestBgSync_%d", time.Now().UnixNano()))
@@ -3807,5 +3821,126 @@ func TestSeamlessHandoffHoldVisibleLifecycle(t *testing.T) {
 		if !ch.ShutdownRequested() {
 			t.Fatalf("expected BeginShutdown to mark ShutdownRequested on %s", name)
 		}
+	}
+}
+
+type mockDisclaimerHooks struct {
+	countingHooks
+	allow  bool
+	called int
+}
+
+func (h *mockDisclaimerHooks) ConfirmSpeedDisclaimer(_ string) bool {
+	h.called++
+	return h.allow
+}
+
+func TestSpeedDisclaimerNativePromptAndPowerTableCustomAPI(t *testing.T) {
+	store, err := account.OpenStore(filepath.Join(t.TempDir(), "store.json"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	mgr, err := NewManager(store)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	srv, err := StartServer(mgr, nil)
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+
+	// 1. Without native hook, prompt_native falls back to 409 speed_disclaimer_required so Web UI modal can prompt.
+	resp, err := http.Post(srv.URL()+"/api/speed", "application/json",
+		bytes.NewBufferString(`{"toggle":true,"prompt_native":true}`))
+	if err != nil || resp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 without native hook, got err=%v resp=%v", err, resp)
+	}
+	_ = resp.Body.Close()
+
+	// 2. With native hook returning false (user declined), returns 200 OK silently without enabling speed.
+	hooks := &mockDisclaimerHooks{allow: false}
+	mgr.SetHooks(hooks)
+	resp2, err := http.Post(srv.URL()+"/api/speed", "application/json",
+		bytes.NewBufferString(`{"toggle":true,"prompt_native":true}`))
+	if err != nil || resp2.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on declined native prompt, got err=%v resp=%v", err, resp2)
+	}
+	var pDeclined account.Preferences
+	_ = json.NewDecoder(resp2.Body).Decode(&pDeclined)
+	_ = resp2.Body.Close()
+	if hooks.called != 1 || pDeclined.SpeedEnabled || pDeclined.SpeedDisclaimerAccepted {
+		t.Fatalf("expected declined prompt to stay disabled, called=%d prefs=%+v", hooks.called, pDeclined)
+	}
+
+	// 3. With native hook returning true (user accepted), persists acceptance and enables speed immediately.
+	hooks.allow = true
+	resp3, err := http.Post(srv.URL()+"/api/speed", "application/json",
+		bytes.NewBufferString(`{"toggle":true,"prompt_native":true}`))
+	if err != nil || resp3.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on accepted native prompt, got err=%v resp=%v", err, resp3)
+	}
+	var pAccepted account.Preferences
+	_ = json.NewDecoder(resp3.Body).Decode(&pAccepted)
+	_ = resp3.Body.Close()
+	if hooks.called != 2 || !pAccepted.SpeedEnabled || !pAccepted.SpeedDisclaimerAccepted {
+		t.Fatalf("expected accepted prompt to enable speed, called=%d prefs=%+v", hooks.called, pAccepted)
+	}
+
+	// 4. Revoking speed_disclaimer_accepted via /api/preferences immediately stops active speed.
+	resp4, err := http.Post(srv.URL()+"/api/preferences", "application/json",
+		bytes.NewBufferString(`{"speed_disclaimer_accepted":false}`))
+	if err != nil || resp4.StatusCode != http.StatusOK {
+		t.Fatalf("revoke disclaimer failed: err=%v resp=%v", err, resp4)
+	}
+	var pRevoked account.Preferences
+	_ = json.NewDecoder(resp4.Body).Decode(&pRevoked)
+	_ = resp4.Body.Close()
+	if pRevoked.SpeedDisclaimerAccepted || pRevoked.SpeedEnabled {
+		t.Fatalf("expected revoke to disable speed, got %+v", pRevoked)
+	}
+
+	// 5. Power table customization via /api/preferences (override + custom + soft-hide + visual notify).
+	beforeVisual := hooks.visualChangedCount
+	ptResp, err := http.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{
+		"power_table_overrides":{"65":{"id":"65","label":"65°自改","wind_note":"顺+逆-","powers":[16,23,29,34,39]}},
+		"power_table_custom_methods":[{"id":"custom_demo","label":"定力45°","wind_note":"测试","powers":[12,20,28]}],
+		"power_table_hidden_builtins":["70"],
+		"power_table_methods":["70","65","custom_demo"]
+	}`))
+	if err != nil || ptResp.StatusCode != http.StatusOK {
+		t.Fatalf("power table custom PATCH failed: err=%v resp=%v", err, ptResp)
+	}
+	var ptPrefs account.Preferences
+	_ = json.NewDecoder(ptResp.Body).Decode(&ptPrefs)
+	_ = ptResp.Body.Close()
+	if hooks.visualChangedCount <= beforeVisual {
+		t.Fatalf("expected visual prefs notification on power table customization")
+	}
+	if ptPrefs.PowerTableOverrides["65"].Label != "65°自改" || len(ptPrefs.PowerTableCustomMethods) != 1 {
+		t.Fatalf("unexpected custom power table prefs: %+v", ptPrefs)
+	}
+	if len(ptPrefs.PowerTableHiddenBuiltins) != 1 || ptPrefs.PowerTableHiddenBuiltins[0] != "70" {
+		t.Fatalf("unexpected hidden builtins: %+v", ptPrefs.PowerTableHiddenBuiltins)
+	}
+	if len(ptPrefs.PowerTableMethods) != 2 || ptPrefs.PowerTableMethods[0] != "65" || ptPrefs.PowerTableMethods[1] != "custom_demo" {
+		t.Fatalf("hidden built-in 70 should be stripped from methods: %+v", ptPrefs.PowerTableMethods)
+	}
+	empty, err := http.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"power_table_methods":[]}`))
+	if err != nil {
+		t.Fatal(err)
+}
+	defer empty.Body.Close()
+	if err := json.NewDecoder(empty.Body).Decode(&ptPrefs); err != nil || ptPrefs.PowerTableMethods == nil || len(ptPrefs.PowerTableMethods) != 0 {
+		t.Fatalf("empty selection response: %v %v", ptPrefs.PowerTableMethods, err)
+	}
+	reopened, err := account.OpenStore(store.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reopened.Preferences().PowerTableMethods; got == nil || len(got) != 0 {
+		t.Fatalf("empty selection lost after restart: %#v", got)
 	}
 }

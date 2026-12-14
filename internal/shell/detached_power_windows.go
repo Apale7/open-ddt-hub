@@ -16,44 +16,124 @@ import (
 // A native strip in the frame's client area. No extra focus, lifetime,
 // popup z-order, WebView profile or state stream to coordinate.
 type gamePowerDock struct {
-	ids    []string
-	notes  bool
-	offset int
-	second bool
+	ids     []string
+	methods []gamePowerMethod
+	notes   bool
+	offset  int
+	second  bool
 }
 
 type gamePowerMethod struct {
 	ID, Label, WindNote string
+	Powers              []string
+}
+
+type rawBuiltinPowerMethod struct {
+	ID, Label, WindNote string
 	Powers              []json.Number
 }
 
-var powerMethodsByID = sync.OnceValue(func() map[string]gamePowerMethod {
-	var data []gamePowerMethod
+var builtinPowerMethodsByID = sync.OnceValue(func() map[string]gamePowerMethod {
+	var data []rawBuiltinPowerMethod
 	if err := json.Unmarshal([]byte(web.PowerMethodsJSON), &data); err != nil {
 		return nil
 	}
 	index := make(map[string]gamePowerMethod, len(data))
 	for _, m := range data {
-		if len(m.Powers) == 20 {
-			index[m.ID] = m
+		if len(m.Powers) != 20 {
+			continue
+		}
+		cells := make([]string, 20)
+		for i, n := range m.Powers {
+			cells[i] = n.String()
+		}
+		index[m.ID] = gamePowerMethod{
+			ID:       m.ID,
+			Label:    m.Label,
+			WindNote: m.WindNote,
+			Powers:   cells,
 		}
 	}
 	return index
 })
+
+func formatPowerFloatCell(v *float64) string {
+	if v == nil {
+		return ""
+	}
+	return strconv.FormatFloat(*v, 'f', -1, 64)
+}
+
+func powerMethodFromConfig(cfg account.PowerMethodConfig) gamePowerMethod {
+	cells := make([]string, 20)
+	for i := 0; i < 20 && i < len(cfg.Powers); i++ {
+		cells[i] = formatPowerFloatCell(cfg.Powers[i])
+	}
+	return gamePowerMethod{
+		ID:       cfg.ID,
+		Label:    cfg.Label,
+		WindNote: cfg.WindNote,
+		Powers:   cells,
+	}
+}
+
+func resolveDetachedPowerMethods(p account.Preferences) []gamePowerMethod {
+	builtins := builtinPowerMethodsByID()
+	hidden := make(map[string]struct{}, len(p.PowerTableHiddenBuiltins))
+	for _, id := range p.PowerTableHiddenBuiltins {
+		hidden[id] = struct{}{}
+	}
+	customByID := make(map[string]gamePowerMethod, len(p.PowerTableCustomMethods))
+	for _, cm := range p.PowerTableCustomMethods {
+		customByID[cm.ID] = powerMethodFromConfig(cm)
+	}
+	out := make([]gamePowerMethod, 0, len(p.PowerTableMethods))
+	for _, id := range p.PowerTableMethods {
+		if _, isHidden := hidden[id]; isHidden {
+			continue
+		}
+		if ov, ok := p.PowerTableOverrides[id]; ok {
+			out = append(out, powerMethodFromConfig(ov))
+			continue
+		}
+		if m, ok := builtins[id]; ok {
+			out = append(out, m)
+			continue
+		}
+		if cm, ok := customByID[id]; ok {
+			out = append(out, cm)
+		}
+	}
+	return out
+}
+
+func equalPowerMethods(a, b []gamePowerMethod) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].ID != b[i].ID || a[i].Label != b[i].Label || a[i].WindNote != b[i].WindNote || !slices.Equal(a[i].Powers, b[i].Powers) {
+			return false
+		}
+	}
+	return true
+}
 
 const dockLineDIP = 16
 
 func (g *gameWindow) syncPowerDock(p account.Preferences) bool {
 	f, d := g.frame, &g.power
 	height := 0
+	var resolved []gamePowerMethod
 	if g.powerOn {
-		height = (1 + min(max(1, len(p.PowerTableMethods)), 6)) * dockLineDIP
+		resolved = resolveDetachedPowerMethods(p)
+		height = (1 + min(max(1, len(resolved)), 6)) * dockLineDIP
 	}
-	if f.dockDIP == height && (height == 0 || (slices.Equal(d.ids, p.PowerTableMethods) && d.notes == p.PowerTableShowNotes)) {
+	if f.dockDIP == height && (height == 0 || (slices.Equal(d.ids, p.PowerTableMethods) && equalPowerMethods(d.methods, resolved) && d.notes == p.PowerTableShowNotes)) {
 		return false
 	}
 	f.dockDIP = height
-	*d = gamePowerDock{ids: slices.Clone(p.PowerTableMethods), notes: p.PowerTableShowNotes}
+	*d = gamePowerDock{ids: slices.Clone(p.PowerTableMethods), methods: resolved, notes: p.PowerTableShowNotes}
 	if f.hwnd != 0 {
 		procInvalidateRect.Call(f.hwnd, 0, 0)
 	}
@@ -63,7 +143,7 @@ func (g *gameWindow) syncPowerDock(p account.Preferences) bool {
 type dockGrid struct{ rows, first, cols, label, notes int }
 
 func (d *gamePowerDock) grid(width, height int, dpi uint32) dockGrid {
-	rows := min(len(d.ids), max(1, (unscaleDIP(height, dpi)/dockLineDIP)-1))
+	rows := min(len(d.methods), max(1, (unscaleDIP(height, dpi)/dockLineDIP)-1))
 	label := scaleDIP(46, dpi)
 	cols, first := 20, 0
 	if width-label < scaleDIP(20*26, dpi) {
@@ -80,11 +160,14 @@ func (d *gamePowerDock) grid(width, height int, dpi uint32) dockGrid {
 }
 
 func (f *detachedFrame) paintPowerDock(dc uintptr) {
+	f.paintPowerDockAt(dc, f.dockRect())
+}
+
+func (f *detachedFrame) paintPowerDockAt(dc uintptr, r rect) {
 	g := f.owner.frames[f.sessionID]
 	if g == nil {
 		return
 	}
-	r := f.dockRect()
 	w, h := int(r.Right-r.Left), int(r.Bottom-r.Top)
 	if w <= 0 || h <= 0 {
 		return
@@ -92,7 +175,7 @@ func (f *detachedFrame) paintPowerDock(dc uintptr) {
 	d := &g.power
 	dpi := getDPI(f.hwnd)
 	grid := d.grid(w, h, dpi)
-	d.offset = min(d.offset, max(0, len(d.ids)-grid.rows))
+	d.offset = min(d.offset, max(0, len(d.methods)-grid.rows))
 	theme := f.title.palette
 	bg := parseHexColorBGR(theme.RulerBgColor, 0xfafafa)
 	ink := parseHexColorBGR(theme.RulerTextColor, 0x252525)
@@ -113,10 +196,9 @@ func (f *detachedFrame) paintPowerDock(dc uintptr) {
 	old, _, _ := procSelectObject.Call(mem, bmp)
 	defer procSelectObject.Call(mem, old)
 	detachedFill(mem, bg, 0, 0, w, h)
-	if len(d.ids) == 0 {
+	if len(d.methods) == 0 {
 		detachedText(mem, font, ink, rect{0, 0, int32(w), int32(h)}, "请在设置中选择力度表打法", dtCenter|dtSingleLine|dtVCenter)
 	} else {
-		methods := powerMethodsByID()
 		for i := 0; i <= grid.rows; i++ {
 			y, bottom := i*h/(grid.rows+1), (i+1)*h/(grid.rows+1)
 			rowBg := bg
@@ -138,7 +220,7 @@ func (f *detachedFrame) paintPowerDock(dc uintptr) {
 				}
 			}
 			if i > 0 {
-				method = methods[d.ids[d.offset+i-1]]
+				method = d.methods[d.offset+i-1]
 				title = method.Label
 				note = method.WindNote
 			}
@@ -154,7 +236,7 @@ func (f *detachedFrame) paintPowerDock(dc uintptr) {
 				if i > 0 {
 					text = "—"
 					if idx < len(method.Powers) && method.Powers[idx] != "" {
-						text = method.Powers[idx].String()
+						text = method.Powers[idx]
 					} else {
 						color = blendBGR(ink, bg, 50)
 					}
@@ -165,9 +247,9 @@ func (f *detachedFrame) paintPowerDock(dc uintptr) {
 				draw(w-grid.notes, w, note, ink)
 			}
 		}
-		if grid.rows < len(d.ids) {
-			top := d.offset * h / len(d.ids)
-			detachedFill(mem, accent, w-3, top, 3, max(1, grid.rows*h/len(d.ids)))
+		if grid.rows < len(d.methods) {
+			top := d.offset * h / len(d.methods)
+			detachedFill(mem, accent, w-3, top, 3, max(1, grid.rows*h/len(d.methods)))
 		}
 	}
 	procBitBlt.Call(dc, uintptr(r.Left), uintptr(r.Top), uintptr(w), uintptr(h), mem, 0, 0, srcCopy)
@@ -201,7 +283,7 @@ func (f *detachedFrame) powerDockMessage(msg, wp, lp uintptr) bool {
 		if delta > 0 {
 			step = -1
 		}
-		d.offset = max(0, min(len(d.ids)-grid.rows, d.offset+step))
+		d.offset = max(0, min(len(d.methods)-grid.rows, d.offset+step))
 	} else if msg == wmLButtonDown {
 		if grid.cols == 10 && int(pt.Y-r.Top) < h/(grid.rows+1) {
 			d.second = !d.second

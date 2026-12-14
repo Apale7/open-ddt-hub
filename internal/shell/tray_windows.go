@@ -174,9 +174,7 @@ func (w *Window) minimizeToTrayOnUI() {
 		lay.HostVisible = false
 		w.mgr.SyncStageLayout(lay)
 	}
-	if w.overlayHWND != 0 {
-		procShowWindow.Call(w.overlayHWND, swHide)
-	}
+	w.guides.hide()
 	procShowWindow.Call(w.mainHWND, swHide)
 	w.syncAnchorOnUI()
 }

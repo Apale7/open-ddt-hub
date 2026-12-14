@@ -115,10 +115,18 @@ type AppState struct {
 	Sessions               []SessionView                  `json:"sessions"`
 	ActiveSessionID        string                         `json:"active_session_id"`
 	SessionOrderCustomized bool                           `json:"session_order_customized"`
-	Theme                  theme.State                    `json:"theme"`
-	LiveCapture            LiveCaptureStatus              `json:"live_capture"`
+	Theme                  theme.State                     `json:"theme"`
+	LiveCapture            LiveCaptureStatus               `json:"live_capture"`
+	PostSetupNotice        *PostSetupNotice                `json:"post_setup_notice,omitempty"`
+	PostMigrationNotice    *appruntime.PostMigrationStatus `json:"post_migration_notice,omitempty"`
 	ProAppState
 	StreamerAppState
+}
+
+// PostSetupNotice holds a one-time welcome banner shown after first-run cross-directory placement.
+type PostSetupNotice struct {
+	InstallDir string `json:"install_dir"`
+	DataDir    string `json:"data_dir"`
 }
 
 // LiveCaptureStatus reports isolated live capture capability, fixed-size canvas status, and target state.
@@ -154,8 +162,10 @@ type AppStateLite struct {
 	Sessions               []SessionView                  `json:"sessions"`
 	ActiveSessionID        string                         `json:"active_session_id"`
 	SessionOrderCustomized bool                           `json:"session_order_customized"`
-	Theme                  theme.State                    `json:"theme"`
-	LiveCapture            LiveCaptureStatus              `json:"live_capture"`
+	Theme                  theme.State                     `json:"theme"`
+	LiveCapture            LiveCaptureStatus               `json:"live_capture"`
+	PostSetupNotice        *PostSetupNotice                `json:"post_setup_notice,omitempty"`
+	PostMigrationNotice    *appruntime.PostMigrationStatus `json:"post_migration_notice,omitempty"`
 	ProAppState
 	StreamerAppState
 }
@@ -176,6 +186,8 @@ func (st AppState) Lite() AppStateLite {
 		SessionOrderCustomized: st.SessionOrderCustomized,
 		Theme:                  st.Theme,
 		LiveCapture:            st.LiveCapture,
+		PostSetupNotice:        st.PostSetupNotice,
+		PostMigrationNotice:    st.PostMigrationNotice,
 		ProAppState:            st.ProAppState,
 		StreamerAppState:       st.StreamerAppState,
 	}
@@ -210,6 +222,7 @@ type ShellHooks interface {
 	PickWallpaperFile() (string, error)
 	PickThemeCSSFile() (string, error)
 	PickTangoConfigFile() (string, error)
+	PickDataDirFolder(initialDir string) (string, error)
 	SaveErrorLogFile(defaultName string) (string, error)
 	StageScreenLayout() StageLayoutInfo
 	RequestCloseWindow()
@@ -221,6 +234,16 @@ type ShellHooks interface {
 	CloseChannelBrowser(sessionID string)
 	CloseChannelBrowserSync(sessionID string, clearCookies bool)
 	OpenRechargeWindow(req RechargeWindowRequest)
+}
+
+// ErrSpeedDisclaimerRequired is returned when an API call attempts to enable
+// manual speed control before the user has acknowledged the compliance notice.
+var ErrSpeedDisclaimerRequired = errors.New("首次使用变速功能前，请先阅读并确认风险提示")
+
+// speedDisclaimerHook is an optional hook implemented by native desktop hosts
+// to prompt the user when speed is triggered from a native hotkey or detached titlebar.
+type speedDisclaimerHook interface {
+	ConfirmSpeedDisclaimer(sessionID string) bool
 }
 
 var procShowWindowAsyncShell = modUser32.NewProc("ShowWindowAsync")
@@ -250,6 +273,7 @@ func (m *Manager) BeginShutdown() {
 	if m == nil {
 		return
 	}
+	m.TryBeginExitAction(ExitActionClosing)
 	m.mu.RLock()
 	list := append([]*managedSession(nil), m.sessions...)
 	m.mu.RUnlock()
@@ -300,11 +324,16 @@ type Manager struct {
 	lastStageLayout            StageLayoutInfo
 	liveCanvas                 *liveCanvasHost
 	labyrinthSiteURL           string
+	postSetupNotice            *PostSetupNotice
+	postMigrationNotice        *appruntime.PostMigrationStatus
 	hooks                      ShellHooks
 
-	broadcastMu sync.Mutex
-	stateRev    atomic.Uint64
-	shellPerf   shellPerfTracker
+	broadcastMu        sync.Mutex
+	stateRev           atomic.Uint64
+	shellPerf          shellPerfTracker
+	cliStoreOverride   string
+	exitAction         atomic.Int32
+	cleaningOldDataDir atomic.Bool
 
 	sseStaticMu         sync.Mutex
 	sseStaticCatalogRev uint64
@@ -501,6 +530,7 @@ func (m *Manager) RefreshRuntime() appruntime.Status {
 
 // Close shuts down all worker processes cleanly and releases shared memory & Job Object.
 func (m *Manager) Close() {
+	m.TryBeginExitAction(ExitActionClosing)
 	m.closePlaymodManager()
 	m.mu.Lock()
 	m.closing = true
@@ -583,12 +613,24 @@ func terminateSession(ms *managedSession) {
 // BackdropSessionInfo is a zero-allocation snapshot of the active session's stage/status
 // used by mainHWND WM_PAINT without cloning accounts, groups, or full AppState.
 type BackdropSessionInfo struct {
-	HasActive bool
-	Remark    string
-	Username  string
-	Stage     string
-	Error     string
-	ErrorCode string
+	HasActive   bool
+	Remark      string
+	RoleNick    string
+	Username    string
+	ServerShort string
+	Stage       string
+	Error       string
+	ErrorCode   string
+}
+
+func backdropDisplayLabel(info BackdropSessionInfo) string {
+	if s := strings.TrimSpace(info.Remark); s != "" {
+		return s
+	}
+	if s := strings.TrimSpace(info.RoleNick); s != "" {
+		return s
+	}
+	return strings.TrimSpace(info.Username)
 }
 
 func (m *Manager) ActiveBackdropInfo() BackdropSessionInfo {
@@ -598,12 +640,14 @@ func (m *Manager) ActiveBackdropInfo() BackdropSessionInfo {
 		for _, ms := range m.sessions {
 			if ms.view.ID == activeID {
 				info := BackdropSessionInfo{
-					HasActive: true,
-					Remark:    ms.view.Remark,
-					Username:  ms.view.Username,
-					Stage:     ms.view.Stage,
-					Error:     ms.view.Error,
-					ErrorCode: ms.view.ErrorCode,
+					HasActive:   true,
+					Remark:      ms.view.Remark,
+					RoleNick:    ms.view.RoleNick,
+					Username:    ms.view.Username,
+					ServerShort: ms.view.ServerShort,
+					Stage:       ms.view.Stage,
+					Error:       ms.view.Error,
+					ErrorCode:   ms.view.ErrorCode,
 				}
 				m.mu.RUnlock()
 				return info
@@ -647,6 +691,16 @@ func (m *Manager) State() AppState {
 	snap := m.store.Snapshot()
 	m.mu.RLock()
 	rt, activeID, orderCustomized, sessViews := m.snapshotSessionsLocked()
+	var setupNotice *PostSetupNotice
+	if m.postSetupNotice != nil {
+		cp := *m.postSetupNotice
+		setupNotice = &cp
+	}
+	var migrationNotice *appruntime.PostMigrationStatus
+	if m.postMigrationNotice != nil {
+		cp := *m.postMigrationNotice
+		migrationNotice = &cp
+	}
 	m.mu.RUnlock()
 
 	st := AppState{
@@ -665,6 +719,8 @@ func (m *Manager) State() AppState {
 		SessionOrderCustomized: orderCustomized,
 		Theme:                  m.themeMgr.State(),
 		LiveCapture:            m.LiveCaptureState(),
+		PostSetupNotice:        setupNotice,
+		PostMigrationNotice:    migrationNotice,
 	}
 	m.fillProAppState(&st.ProAppState, st.Runtime.HasBuiltinOCX, len(st.Accounts), len(st.Groups))
 	m.fillStreamerAppState(&st.StreamerAppState)
@@ -677,6 +733,16 @@ func (m *Manager) StateLite() AppStateLite {
 	snap := m.store.LiteSnapshot()
 	m.mu.RLock()
 	rt, activeID, orderCustomized, sessViews := m.snapshotSessionsLocked()
+	var setupNotice *PostSetupNotice
+	if m.postSetupNotice != nil {
+		cp := *m.postSetupNotice
+		setupNotice = &cp
+	}
+	var migrationNotice *appruntime.PostMigrationStatus
+	if m.postMigrationNotice != nil {
+		cp := *m.postMigrationNotice
+		migrationNotice = &cp
+	}
 	m.mu.RUnlock()
 
 	st := AppStateLite{
@@ -693,6 +759,8 @@ func (m *Manager) StateLite() AppStateLite {
 		SessionOrderCustomized: orderCustomized,
 		Theme:                  m.themeMgr.State(),
 		LiveCapture:            m.LiveCaptureState(),
+		PostSetupNotice:        setupNotice,
+		PostMigrationNotice:    migrationNotice,
 	}
 	m.fillProAppState(&st.ProAppState, st.Runtime.HasBuiltinOCX, snap.AccountCount, snap.GroupCount)
 	m.fillStreamerAppState(&st.StreamerAppState)
@@ -739,7 +807,9 @@ type appStateLiteWire struct {
 	ActiveSessionID        string              `json:"active_session_id"`
 	SessionOrderCustomized bool                `json:"session_order_customized"`
 	Theme                  theme.State         `json:"theme"`
-	LiveCapture            LiveCaptureStatus   `json:"live_capture"`
+	LiveCapture            LiveCaptureStatus               `json:"live_capture"`
+	PostSetupNotice        *PostSetupNotice                `json:"post_setup_notice,omitempty"`
+	PostMigrationNotice    *appruntime.PostMigrationStatus `json:"post_migration_notice,omitempty"`
 	ProAppState
 	StreamerAppState
 }
@@ -789,6 +859,8 @@ func (b *StateBroadcast) LiteSSEFrame() []byte {
 					SessionOrderCustomized: b.lite.SessionOrderCustomized,
 					Theme:                  b.lite.Theme,
 					LiveCapture:            b.lite.LiveCapture,
+					PostSetupNotice:        b.lite.PostSetupNotice,
+					PostMigrationNotice:    b.lite.PostMigrationNotice,
 					ProAppState:            b.lite.ProAppState,
 					StreamerAppState:       b.lite.StreamerAppState,
 				}
@@ -1991,9 +2063,8 @@ func (m *Manager) SyncLiveCanvasLayout(info StageLayoutInfo) {
 	m.mu.Lock()
 	m.lastStageLayout = info
 	m.mu.Unlock()
-	prefs := m.store.Preferences()
-	if prefs.LiveCaptureEnabled {
-		_ = m.syncLiveCanvasHost(prefs)
+	if liveCap, _ := m.store.CaptureFlags(); liveCap {
+		_ = m.syncLiveCanvasHost(m.store.Preferences())
 	}
 }
 
@@ -2001,28 +2072,45 @@ func (m *Manager) SyncLiveCanvasLayout(info StageLayoutInfo) {
 // waking the active foreground worker immediately via WmHostSyncLayout for lag-free drag/resize tracking
 // (or waking all workers when host visibility drops, e.g. minimize).
 func (m *Manager) SyncStageLayout(info StageLayoutInfo) {
-	prefs := m.store.Preferences()
+	liveCap, bgCap := m.store.CaptureFlags()
 	m.mu.Lock()
+	layoutChanged := m.lastStageLayout != info
 	m.lastStageLayout = info
 	activeID := m.dockedIDLocked()
 	lockedID := m.liveCaptureLockedSessionID
+	var activeCh *worker.FrameChannel
+	var extraWake []*worker.FrameChannel
 	for _, ms := range m.sessions {
 		if ms.shm != nil && !ms.view.Detached {
 			if !info.HostVisible {
 				ms.shm.SetHoldVisible(false)
 			}
 			ms.shm.SetStageLayout(info.MainHWND, info.HostVisible, info.StageX, info.StageY, info.StageW, info.StageH)
-			if !info.HostVisible || prefs.BackgroundCapture || ms.view.ID == activeID || (prefs.LiveCaptureEnabled && lockedID != "" && ms.view.ID == lockedID) {
-				wakeWorkerHost(ms.shm)
+			if ms.view.ID == activeID {
+				activeCh = ms.shm
+			} else if !info.HostVisible || bgCap || (liveCap && lockedID != "" && ms.view.ID == lockedID) {
+				extraWake = append(extraWake, ms.shm)
 			}
 		}
 	}
 	m.mu.Unlock()
-	if prefs.LiveCaptureEnabled {
-		_ = m.syncLiveCanvasHost(prefs)
+
+	// Wake the visible docked foreground worker FIRST before any background/live-capture bookkeeping.
+	if activeCh != nil {
+		wakeWorkerHost(activeCh)
 	}
-	m.nudgeLiveCapture()
-	m.notifyExtPro()
+	for _, ch := range extraWake {
+		wakeWorkerHost(ch)
+	}
+	if liveCap {
+		_ = m.syncLiveCanvasHost(m.store.Preferences())
+		m.nudgeLiveCapture()
+	} else if m.liveCanvas != nil && m.liveCanvas.Channel() != nil {
+		m.nudgeLiveCapture()
+	}
+	if layoutChanged {
+		m.notifyExtPro()
+	}
 }
 
 func (m *Manager) SetSessionMuted(sessionID string, muted bool) error {
@@ -2100,6 +2188,9 @@ func (m *Manager) SetGlobalMute(enabled bool) {
 	m.mu.Lock()
 	m.syncActiveAndAudioLocked(p.GlobalMute, p.AudioFollow, false)
 	m.mu.Unlock()
+	if w := m.desktop.Load(); w != nil {
+		w.runOnUI(w.redrawTitlebarOnUI)
+	}
 	m.BroadcastState()
 }
 
@@ -2110,6 +2201,9 @@ func (m *Manager) SetAudioFollow(enabled bool) {
 	m.mu.Lock()
 	m.syncActiveAndAudioLocked(p.GlobalMute, p.AudioFollow, false)
 	m.mu.Unlock()
+	if w := m.desktop.Load(); w != nil {
+		w.runOnUI(w.redrawTitlebarOnUI)
+	}
 	m.BroadcastState()
 }
 
@@ -2618,6 +2712,7 @@ func (m *Manager) HandleWorkerReport(rep worker.WorkerReport) {
 		prevStage := found.view.Stage
 		prevErr := found.view.Error
 		prevInBattle := found.view.InBattle
+		prevRoleNick := found.view.RoleNick
 		prevAttention := found.view.Attention
 		prevDeadline := found.view.TurnDeadlineMs
 		var prevLabAutoSeq uint64
@@ -2723,7 +2818,8 @@ func (m *Manager) HandleWorkerReport(rep worker.WorkerReport) {
 
 		stageOrBattleChanged = found.view.Stage != prevStage ||
 			found.view.Error != prevErr ||
-			found.view.InBattle != prevInBattle
+			found.view.InBattle != prevInBattle ||
+			found.view.RoleNick != prevRoleNick
 		becameNewTurn := found.view.Attention == "my_turn" &&
 			(prevAttention != "my_turn" || (found.view.TurnDeadlineMs > 0 && found.view.TurnDeadlineMs != prevDeadline))
 		if !isAct && found.view.Muted && becameNewTurn {
@@ -2812,8 +2908,11 @@ func (m *Manager) RefreshAccountLabels() {
 		grpMap[g.ID] = g
 	}
 	m.mu.Lock()
+	changed := false
 	for _, ms := range m.sessions {
 		if a, ok := accMap[ms.view.AccountID]; ok {
+			prevUser, prevRemark := ms.view.Username, ms.view.Remark
+			prevSrvName, prevSrvShort := ms.view.ServerName, ms.view.ServerShort
 			ms.view.Username = a.Username
 			ms.view.Remark = a.Remark
 			ms.view.HasSecondaryPassword = a.HasSecondaryPassword
@@ -2823,9 +2922,20 @@ func (m *Manager) RefreshAccountLabels() {
 				ms.view.ServerKey = g.ServerKey
 				ms.view.ServerName, ms.view.ServerShort = protocol.ResolveChannelServerDisplay(g.Channel, g.ServerKey)
 			}
+			if ms.view.Username != prevUser || ms.view.Remark != prevRemark ||
+				ms.view.ServerName != prevSrvName || ms.view.ServerShort != prevSrvShort {
+				changed = true
+			}
 		}
 	}
+	hooks := m.hooks
 	m.mu.Unlock()
+	if changed {
+		if hooks != nil {
+			hooks.OnSessionStateUpdated()
+		}
+		m.pushLiveCanvasMetadata()
+	}
 }
 
 // SetFlashQuality persists Flash Quality2 ("low"|"medium"|"high"|"best") and hot-switches all running workers live!
@@ -3066,10 +3176,7 @@ func (m *Manager) buildLiveCanvasSnapshot(prefs account.Preferences) (
 			if ms.view.Detached {
 				stage = ms.detachedLayout
 			}
-			targetLabel = ms.view.Remark
-			if targetLabel == "" {
-				targetLabel = ms.view.Username
-			}
+			targetLabel = sessionDisplayLabel(ms.view)
 			break
 		}
 	}
@@ -3169,10 +3276,7 @@ func (m *Manager) resolveLiveMirrorTarget() liveMirrorTarget {
 		if ms.view.ID != targetID {
 			continue
 		}
-		lbl := ms.view.Remark
-		if lbl == "" {
-			lbl = ms.view.Username
-		}
+		lbl := sessionDisplayLabel(ms.view)
 		if ms.shm == nil || ms.view.Stage == "browser_login" || ms.view.Stage == "error" {
 			return liveMirrorTarget{
 				Enabled:   true,
@@ -3211,10 +3315,7 @@ func (m *Manager) LiveCaptureState() LiveCaptureStatus {
 		for _, ms := range m.sessions {
 			if ms.view.ID == wantID {
 				targetID = ms.view.ID
-				targetLabel = ms.view.Remark
-				if targetLabel == "" {
-					targetLabel = ms.view.Username
-				}
+				targetLabel = sessionDisplayLabel(ms.view)
 				break
 			}
 		}
@@ -3592,9 +3693,63 @@ func applySessionSpeedLocked(ms *managedSession) {
 	}
 }
 
+// SetSpeedDisclaimerAccepted persists the user's speed compliance notice status.
+// Revoking acceptance immediately turns off active manual speed on all sessions.
+func (m *Manager) SetSpeedDisclaimerAccepted(accepted bool) (account.Preferences, error) {
+	if !accepted {
+		m.mu.Lock()
+		for _, ms := range m.sessions {
+			if ms.speedEnabled {
+				ms.speedEnabled = false
+				applySessionSpeedLocked(ms)
+			}
+		}
+		m.mu.Unlock()
+	}
+	updated, err := m.store.UpdatePreferences(func(p *account.Preferences) {
+		p.SpeedDisclaimerAccepted = accepted
+		if !accepted {
+			p.SpeedEnabled = false
+		}
+	})
+	if err != nil {
+		return updated, err
+	}
+	m.BroadcastState()
+	return updated, nil
+}
+
+// PromptSpeedDisclaimerNative invokes the native desktop confirmation dialog if available.
+// It returns (accepted, prompted): prompted=false indicates no native hook is attached.
+func (m *Manager) PromptSpeedDisclaimerNative(sessionID string) (accepted bool, prompted bool) {
+	if m.store.Preferences().SpeedDisclaimerAccepted {
+		return true, false
+	}
+	m.mu.RLock()
+	hooks := m.hooks
+	m.mu.RUnlock()
+	dh, ok := hooks.(speedDisclaimerHook)
+	if !ok || dh == nil {
+		return false, false
+	}
+	if !dh.ConfirmSpeedDisclaimer(sessionID) {
+		return false, true
+	}
+	_, err := m.SetSpeedDisclaimerAccepted(true)
+	return err == nil, true
+}
+
+func (m *Manager) ensureSpeedDisclaimerConfirmed(sessionID string) bool {
+	accepted, _ := m.PromptSpeedDisclaimerNative(sessionID)
+	return accepted
+}
+
 // UpdateSpeedState updates global or per-session speed state, persists preferences, and hot-switches workers immediately.
 func (m *Manager) UpdateSpeedState(enabled *bool, multiplier *float64, scope *string) (account.Preferences, error) {
 	curPrefs := m.store.Preferences()
+	if enabled != nil && *enabled && !curPrefs.SpeedDisclaimerAccepted {
+		return curPrefs, ErrSpeedDisclaimerRequired
+	}
 	nextScope := curPrefs.SpeedScope
 	if scope != nil {
 		if strings.EqualFold(strings.TrimSpace(*scope), "active") {
@@ -3668,9 +3823,11 @@ func (m *Manager) UpdateSpeedState(enabled *bool, multiplier *float64, scope *st
 	return updated, nil
 }
 
-func (m *Manager) ToggleSpeedHotkey() {
+// ToggleSpeedState toggles manual speed on/off for the active scope and returns
+// ErrSpeedDisclaimerRequired if turning speed on before the user confirms the notice.
+func (m *Manager) ToggleSpeedState() (account.Preferences, bool, error) {
 	if m.isActiveManualSpeedLockedOff() {
-		return
+		return m.store.Preferences(), false, nil
 	}
 	prefs := m.store.Preferences()
 	m.mu.RLock()
@@ -3691,6 +3848,20 @@ func (m *Manager) ToggleSpeedHotkey() {
 	}
 	next := !curEnabled
 	updated, err := m.UpdateSpeedState(&next, nil, nil)
+	return updated, next, err
+}
+
+func (m *Manager) ToggleSpeedHotkey() {
+	if m.isActiveManualSpeedLockedOff() {
+		return
+	}
+	updated, next, err := m.ToggleSpeedState()
+	if errors.Is(err, ErrSpeedDisclaimerRequired) {
+		if !m.ensureSpeedDisclaimerConfirmed("") {
+			return
+		}
+		updated, next, err = m.ToggleSpeedState()
+	}
 	if err != nil {
 		return
 	}
@@ -3752,7 +3923,14 @@ func (m *Manager) ToggleSpeedPresetByIndex(slot int) {
 	if !prefs.SpeedPresetHotkeys || slot < 0 || slot >= len(prefs.SpeedPresets) {
 		return
 	}
-	updated, enabledNow, err := m.ToggleSpeedPresetValue(prefs.SpeedPresets[slot])
+	target := prefs.SpeedPresets[slot]
+	updated, enabledNow, err := m.ToggleSpeedPresetValue(target)
+	if errors.Is(err, ErrSpeedDisclaimerRequired) {
+		if !m.ensureSpeedDisclaimerConfirmed("") {
+			return
+		}
+		updated, enabledNow, err = m.ToggleSpeedPresetValue(target)
+	}
 	if err != nil {
 		return
 	}
@@ -3963,6 +4141,201 @@ func (m *Manager) PickTangoConfigFile() (string, error) {
 	return hooks.PickTangoConfigFile()
 }
 
+func (m *Manager) SetCLIStoreOverride(path string) {
+	m.mu.Lock()
+	m.cliStoreOverride = strings.TrimSpace(path)
+	m.mu.Unlock()
+}
+
+const (
+	ExitActionIdle int32 = iota
+	ExitActionMigrating
+	ExitActionUpdating
+	ExitActionClosing
+)
+
+func (m *Manager) ExitAction() int32 {
+	if m == nil {
+		return ExitActionIdle
+	}
+	return m.exitAction.Load()
+}
+
+func (m *Manager) TryBeginExitAction(action int32) bool {
+	if m == nil {
+		return false
+	}
+	return m.exitAction.CompareAndSwap(ExitActionIdle, action)
+}
+
+func (m *Manager) CancelExitAction(action int32) {
+	if m == nil {
+		return
+	}
+	m.exitAction.CompareAndSwap(action, ExitActionIdle)
+}
+
+func (m *Manager) ActiveSessionID() string {
+	if m == nil {
+		return ""
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.activeSessionID
+}
+
+func (m *Manager) IsDataDirMigrating() bool {
+	return m != nil && m.exitAction.Load() == ExitActionMigrating
+}
+
+func (m *Manager) PickDataDirFolder() (string, error) {
+	m.mu.RLock()
+	hooks := m.hooks
+	m.mu.RUnlock()
+	if hooks == nil {
+		return "", errors.New("主窗口尚未初始化")
+	}
+	curDir := filepath.Dir(m.store.Path())
+	return hooks.PickDataDirFolder(curDir)
+}
+
+func (m *Manager) InspectDataDirChange(targetDir, targetMode string) appruntime.DataDirInspection {
+	curDir := filepath.Dir(m.store.Path())
+	ins := appruntime.InspectDataDirChange(curDir, targetDir, targetMode)
+	ins.ActiveSessionCount = m.SessionCount()
+	m.mu.RLock()
+	hasCLIStore := m.cliStoreOverride != ""
+	m.mu.RUnlock()
+	if hasCLIStore && ins.Error == "" {
+		ins.CanMigrate = false
+		ins.CanOverwriteMigrate = false
+		ins.CanUseExisting = false
+		ins.Error = "当前使用命令行 --store 指定了配置文件，不支持在界面中迁移目录"
+	}
+	return ins
+}
+
+type DataDirMigrationRequest struct {
+	TargetDir              string `json:"target_dir"`
+	TargetMode             string `json:"target_mode"`
+	Action                 string `json:"action"`
+	KeepOld                bool   `json:"keep_old"`
+	ExpectedTargetDir      string `json:"expected_target_dir,omitempty"`
+	ExpectedExistingSHA256 string `json:"expected_existing_sha256,omitempty"`
+	AllowOverwriteExisting bool   `json:"allow_overwrite_existing,omitempty"`
+}
+
+func (m *Manager) StartDataDirMigration(req DataDirMigrationRequest) error {
+	m.mu.RLock()
+	hooks := m.hooks
+	hasCLIStore := m.cliStoreOverride != ""
+	closing := m.closing
+	m.mu.RUnlock()
+	if hasCLIStore {
+		return errors.New("当前使用命令行 --store 指定了配置文件，不支持在界面中迁移目录")
+	}
+	if closing {
+		return errors.New("程序正在关闭，无法启动数据目录迁移")
+	}
+	if hooks == nil {
+		return errors.New("主窗口尚未初始化")
+	}
+	if !m.TryBeginExitAction(ExitActionMigrating) {
+		switch m.ExitAction() {
+		case ExitActionMigrating:
+			return errors.New("数据目录迁移已在进行中")
+		case ExitActionUpdating:
+			return errors.New("正在应用版本更新，请等待重启完成后再更改数据目录")
+		default:
+			return errors.New("程序正在退出，无法启动数据目录迁移")
+		}
+	}
+	started := false
+	defer func() {
+		if !started {
+			m.CancelExitAction(ExitActionMigrating)
+		}
+	}()
+
+	ins := m.InspectDataDirChange(req.TargetDir, req.TargetMode)
+	if !ins.CanMigrate {
+		if ins.Error != "" {
+			return errors.New(ins.Error)
+		}
+		return errors.New("目标目录不可用")
+	}
+	if expTarget := strings.TrimSpace(req.ExpectedTargetDir); expTarget != "" {
+		if !strings.EqualFold(filepath.Clean(expTarget), filepath.Clean(ins.TargetDir)) {
+			return errors.New("目标目录解析结果已发生变化，请重新选择并确认")
+		}
+	}
+	act := strings.ToLower(strings.TrimSpace(req.Action))
+	if act == "" {
+		act = appruntime.DataDirActionMigrate
+	}
+	var allowOverwrite bool
+	var expectedSHA string
+	switch act {
+	case appruntime.DataDirActionMigrate:
+		if !ins.CanOverwriteMigrate {
+			if ins.SpaceError != "" {
+				return errors.New(ins.SpaceError)
+			}
+			return errors.New("目标目录暂不满足迁移条件")
+		}
+		if ins.HasExistingData {
+			if !req.AllowOverwriteExisting {
+				return errors.New("目标目录中检测到已有数据，请重新确认是否覆盖迁移")
+			}
+			expSHA := strings.TrimSpace(req.ExpectedExistingSHA256)
+			if expSHA == "" || ins.ExistingStoreSHA256 == "" || !strings.EqualFold(expSHA, ins.ExistingStoreSHA256) {
+				return errors.New("目标目录中的已有数据摘要缺失或在确认后发生变化，请重新检查后再操作")
+			}
+			allowOverwrite = true
+			expectedSHA = expSHA
+		} else {
+			// Target had no store.json at confirmation time; reject if one appears before helper runs.
+			if strings.TrimSpace(req.ExpectedExistingSHA256) != "" {
+				return errors.New("目标目录状态已发生变化，请重新检查后再操作")
+			}
+			allowOverwrite = false
+			expectedSHA = ""
+		}
+	case appruntime.DataDirActionUseExisting:
+		if !ins.HasExistingData || !ins.CanUseExisting {
+			if ins.ExistingError != "" {
+				return errors.New(ins.ExistingError)
+			}
+			return errors.New("目标目录中不存在有效的 DDT Hub 账号库，无法直接切换")
+		}
+		if expSHA := strings.TrimSpace(req.ExpectedExistingSHA256); expSHA != "" && !strings.EqualFold(expSHA, ins.ExistingStoreSHA256) {
+			return errors.New("目标目录中的账号库在确认后发生变化，请重新检查后再切换")
+		}
+		expectedSHA = ins.ExistingStoreSHA256
+	default:
+		return errors.New("不支持的迁移方式")
+	}
+
+	err := appruntime.SpawnDataDirMigrationHelper(appruntime.DataDirMigrationOptions{
+		FromDir:                ins.CurrentDir,
+		ToDir:                  ins.TargetDir,
+		TargetMode:             ins.TargetMode,
+		Action:                 act,
+		TargetExe:              m.exePath,
+		KeepOld:                req.KeepOld,
+		ExpectedExistingSHA256: expectedSHA,
+		AllowOverwriteExisting: allowOverwrite,
+	})
+	if err != nil {
+		return err
+	}
+	started = true
+	time.AfterFunc(120*time.Millisecond, func() {
+		hooks.RequestCloseWindow()
+	})
+	return nil
+}
+
 func (m *Manager) OpenThemesDir() error {
 	dir := filepath.Join(filepath.Dir(m.store.Path()), "themes")
 	_ = os.MkdirAll(dir, 0o755)
@@ -4082,6 +4455,150 @@ func (m *Manager) StartChannelRefresh() {
 
 func (m *Manager) OpenDataDir() error {
 	dir := filepath.Dir(m.store.Path())
+	_ = os.MkdirAll(dir, 0o755)
+	return exec.Command("explorer.exe", dir).Start()
+}
+
+// SetPostSetupNotice attaches a one-time welcome banner describing where first-run placement
+// placed the program so the user knows the original downloaded copy can be safely removed.
+func (m *Manager) SetPostSetupNotice(installDir, dataDir string) {
+	installDir = strings.TrimSpace(installDir)
+	if installDir == "" {
+		return
+	}
+	m.mu.Lock()
+	m.postSetupNotice = &PostSetupNotice{
+		InstallDir: filepath.Clean(installDir),
+		DataDir:    filepath.Clean(strings.TrimSpace(dataDir)),
+	}
+	m.mu.Unlock()
+}
+
+// DismissPostSetupNotice clears the one-time first-run placement banner for this session.
+func (m *Manager) DismissPostSetupNotice() {
+	m.mu.Lock()
+	changed := m.postSetupNotice != nil
+	m.postSetupNotice = nil
+	m.mu.Unlock()
+	if changed {
+		m.BroadcastState()
+	}
+}
+
+// LoadPostMigrationNotice inspects <ActiveDataDir>/post_migration.json after the main shell
+// opens its store cleanly. Persistent cleanup guidance remains on disk across restarts until
+// cleaned or permanently dismissed; one-time completion notices are consumed on load.
+func (m *Manager) LoadPostMigrationNotice() {
+	m.mu.RLock()
+	hasCLIStore := m.cliStoreOverride != ""
+	m.mu.RUnlock()
+	if hasCLIStore {
+		return
+	}
+	dataDir := filepath.Dir(m.store.Path())
+	st := appruntime.InspectPostMigration(dataDir)
+	if st != nil && !st.CanCleanup {
+		// One-time completion/switch notice: consume on load so future restarts do not repeat it.
+		_ = appruntime.RemovePostMigrationRecord(dataDir)
+	}
+	m.mu.Lock()
+	m.postMigrationNotice = st
+	m.mu.Unlock()
+}
+
+// CleanupOldDataDir executes a verified, whitelist-scoped cleanup of the previous data
+// directory recorded after migration, strictly preserving data_dir.json and non-app files.
+func (m *Manager) CleanupOldDataDir() (appruntime.OldDataDirCleanupResult, error) {
+	var zero appruntime.OldDataDirCleanupResult
+	m.mu.RLock()
+	hasCLIStore := m.cliStoreOverride != ""
+	closing := m.closing
+	m.mu.RUnlock()
+	if hasCLIStore {
+		return zero, errors.New("当前使用命令行 --store 指定了配置文件，不支持清理旧数据目录")
+	}
+	if closing || m.IsDataDirMigrating() {
+		return zero, errors.New("程序正在退出或迁移数据目录，暂无法执行清理")
+	}
+	if !m.cleaningOldDataDir.CompareAndSwap(false, true) {
+		return zero, errors.New("正在清理旧目录数据，请稍候")
+	}
+	defer m.cleaningOldDataDir.Store(false)
+
+	dataDir := filepath.Dir(m.store.Path())
+	res, err := appruntime.CleanupOldDataDir(dataDir)
+
+	next := appruntime.InspectPostMigration(dataDir)
+	if next != nil && !next.CanCleanup {
+		_ = appruntime.RemovePostMigrationRecord(dataDir)
+		next = nil
+	}
+	m.mu.Lock()
+	m.postMigrationNotice = next
+	m.mu.Unlock()
+	m.BroadcastState()
+	return res, err
+}
+
+// DismissPostMigrationNotice hides the main-window banner ("banner") while keeping the cleanup
+// card in Settings, or permanently keeps the old backup and clears all reminders ("all").
+func (m *Manager) DismissPostMigrationNotice(scope string) error {
+	s := strings.ToLower(strings.TrimSpace(scope))
+	if s == "" {
+		s = "banner"
+	}
+	if s != "banner" && s != "all" {
+		return errors.New("不支持的关闭范围")
+	}
+
+	dataDir := filepath.Dir(m.store.Path())
+	m.mu.Lock()
+	cur := m.postMigrationNotice
+	if cur == nil {
+		m.mu.Unlock()
+		return nil
+	}
+	canCleanup := cur.CanCleanup
+	m.mu.Unlock()
+
+	if s == "all" || !canCleanup {
+		if err := appruntime.RemovePostMigrationRecord(dataDir); err != nil {
+			return fmt.Errorf("清除迁移提醒失败: %w", err)
+		}
+		m.mu.Lock()
+		m.postMigrationNotice = nil
+		m.mu.Unlock()
+		m.BroadcastState()
+		return nil
+	}
+
+	if err := appruntime.SetPostMigrationBannerDismissed(dataDir, true); err != nil {
+		return fmt.Errorf("保存提醒状态失败: %w", err)
+	}
+	m.mu.Lock()
+	if m.postMigrationNotice != nil {
+		cp := *m.postMigrationNotice
+		cp.BannerDismissed = true
+		m.postMigrationNotice = &cp
+	}
+	m.mu.Unlock()
+	m.BroadcastState()
+	return nil
+}
+
+// OpenInstallDir opens the folder containing the running executable in Windows Explorer.
+func (m *Manager) OpenInstallDir() error {
+	m.mu.RLock()
+	var dir string
+	if m.postSetupNotice != nil && strings.TrimSpace(m.postSetupNotice.InstallDir) != "" {
+		dir = m.postSetupNotice.InstallDir
+	} else if strings.TrimSpace(m.exePath) != "" {
+		dir = filepath.Dir(m.exePath)
+	}
+	m.mu.RUnlock()
+	if dir == "" {
+		dir = filepath.Dir(m.store.Path())
+	}
 	_ = os.MkdirAll(dir, 0o755)
 	return exec.Command("explorer.exe", dir).Start()
 }

@@ -648,7 +648,6 @@ func RunWorker(shmName, reportURL, authToken string) int {
 	waterfall.mark("flash", time.Now())
 	log.Printf("[worker] flashhost started ok")
 
-	host.SetSyncLayoutHandler(nudgeSync)
 	pmBridge.AttachHost(host)
 
 	childHWND := host.FlashChildHWND()
@@ -659,6 +658,7 @@ func RunWorker(shmName, reportURL, authToken string) int {
 	defer perfCol.Close()
 
 	// Step 5: Event-driven layout, audio, reload, background sync, 1ms timer pacing & live Quality2 loop
+	var syncMu sync.Mutex
 	lastMuted := payload.InitialMuted
 	lastReload := fc.ReloadSeq()
 	lastQuality := FlashQualityCode(initQuality)
@@ -691,8 +691,94 @@ func RunWorker(shmName, reportURL, authToken string) int {
 	presentMode := presentHidden
 	var lastSX, lastSY, lastSW, lastSH int32
 	var lastMainHWND uintptr
+	lastSharpenSeq := fc.InteractiveSharpenSeq()
+	lastProxyActive := false
+
+	applyForegroundLayout := func(mainHWND uintptr, sx, sy, sw, sh int32, focusSeq uint32) (ran bool, elapsedNs int64) {
+		proxyActive := fc.InteractiveProxy() && !fc.BackgroundCapture() && presentMode == presentForeground
+		if proxyActive {
+			curSharpen := fc.InteractiveSharpenSeq()
+			wantSharpen := curSharpen != lastSharpenSeq
+			if !lastProxyActive || wantSharpen || sx != lastSX || sy != lastSY || mainHWND != lastMainHWND {
+				t0 := time.Now()
+				cloaked := host.ApplyInteractiveProxyRect(mainHWND, int(sx), int(sy), int(sw), int(sh), wantSharpen, fc.BeginWorkerResize, fc.EndWorkerResize)
+				fc.SetInteractiveCloaked(cloaked)
+				if cloaked {
+					lastProxyActive = true
+					lastSharpenSeq = curSharpen
+					lastMainHWND = mainHWND
+					lastSX, lastSY = sx, sy
+					if wantSharpen {
+						lastSW, lastSH = sw, sh
+					}
+					return true, time.Since(t0).Nanoseconds()
+				}
+			} else {
+				return false, 0
+			}
+		}
+
+		wasProxy := lastProxyActive
+		lastProxyActive = false
+		lastSharpenSeq = fc.InteractiveSharpenSeq()
+		wantFocus := focusSeq != lastFocusSeq
+		geomChanged := sx != lastSX || sy != lastSY || sw != lastSW || sh != lastSH || mainHWND != lastMainHWND
+		needRepair := wasProxy || (presentMode == presentForeground && !geomChanged && !wantFocus && host.NeedsDirectNativeRepair(mainHWND))
+		if presentMode != presentForeground || geomChanged || wantFocus || needRepair {
+			t0 := time.Now()
+			host.ApplyDirectNativeRectWithHooks(mainHWND, int(sx), int(sy), int(sw), int(sh), wantFocus, fc.BeginWorkerResize, fc.EndWorkerResize)
+			fc.SetInteractiveCloaked(false)
+			presentMode = presentForeground
+			lastSX, lastSY, lastSW, lastSH = sx, sy, sw, sh
+			lastMainHWND = mainHWND
+			lastFocusSeq = focusSeq
+			return true, time.Since(t0).Nanoseconds()
+		}
+		return false, 0
+	}
+
+	onSyncLayoutOnUI := func() {
+		if fc.ShutdownRequested() {
+			nudgeSync()
+			return
+		}
+		if !syncMu.TryLock() {
+			nudgeSync()
+			return
+		}
+		// Zero-hop fast path for steady-state foreground move/resize directly on the Flash STA UI thread:
+		// eliminates UI -> syncCh goroutine -> SendMessageW(wmDDTRunUI) ping-pong during interactive drag.
+		if presentMode == presentForeground &&
+			fc.ReloadSeq() == lastReload &&
+			fc.IsMuted() == lastMuted &&
+			fc.FlashQuality() == lastQuality &&
+			fc.SpeedCenti() == lastSpeedCenti &&
+			fc.HotkeyBindings() == lastHK &&
+			fc.PerfTelemetry() == lastPerfTelemetry &&
+			fc.PerfResetSeq() == lastPerfResetSeq &&
+			fc.ExtObserverActive() == lastExtObserverActive &&
+			fc.PlaymodActive() == lastPlaymodActive &&
+			movieSettled.Load() == lastSettled {
+			mainHWND, hostVisible, sx, sy, sw, sh := fc.StageLayout()
+			if mainHWND == 0 {
+				mainHWND = ownerHWND
+			}
+			if fc.IsActive() && hostVisible && sw > 0 && sh > 0 {
+				if ran, dtNs := applyForegroundLayout(mainHWND, sx, sy, sw, sh, fc.FocusSeq()); ran {
+					perfCol.UpdateState(true, "fg", false, FlashQualityName(lastQuality), dtNs)
+				}
+				syncMu.Unlock()
+				return
+			}
+		}
+		syncMu.Unlock()
+		nudgeSync()
+	}
+	host.SetSyncLayoutHandler(onSyncLayoutOnUI)
 
 	syncState := func() {
+		syncMu.Lock()
+		defer syncMu.Unlock()
 		syncStart := time.Now()
 		now := syncStart
 		lastFg := false
@@ -813,6 +899,8 @@ func RunWorker(shmName, reportURL, authToken string) int {
 		}
 
 		if !foreground {
+			lastProxyActive = false
+			fc.SetInteractiveCloaked(false)
 			// Hold the outgoing foreground window visibly in place underneath the incoming active
 			// worker during seamless tab handoffs so the main-window backdrop never flashes through.
 			// Minimizing main shell (!hostVisible) always bypasses hold and hides immediately.
@@ -857,14 +945,8 @@ func RunWorker(shmName, reportURL, authToken string) int {
 			return
 		}
 
-		wantFocus := focusSeq != lastFocusSeq
-		needRepair := presentMode == presentForeground && host.NeedsDirectNativeRepair(mainHWND)
-		if sw > 0 && sh > 0 && (presentMode != presentForeground || needRepair || sx != lastSX || sy != lastSY || sw != lastSW || sh != lastSH || mainHWND != lastMainHWND || wantFocus) {
-			host.ApplyDirectNativeRect(mainHWND, int(sx), int(sy), int(sw), int(sh), wantFocus)
-			presentMode = presentForeground
-			lastSX, lastSY, lastSW, lastSH = sx, sy, sw, sh
-			lastMainHWND = mainHWND
-			lastFocusSeq = focusSeq
+		if sw > 0 && sh > 0 {
+			applyForegroundLayout(mainHWND, sx, sy, sw, sh, focusSeq)
 		}
 	}
 

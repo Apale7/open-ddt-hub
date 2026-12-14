@@ -9,7 +9,33 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 )
+
+var (
+	pinnedDataDirMu       sync.RWMutex
+	pinnedDataDir         string
+	pinnedDataDirPortable bool
+)
+
+// SetActiveDataDir pins the startup-resolved data directory for the lifetime of this process
+// (and exports DDTHUB_DATA_DIR to worker/live-canvas child processes) so runtime, store, logs,
+// and child workers never diverge by re-reading data_dir.json independently.
+func SetActiveDataDir(dir string, portable bool) {
+	clean := cleanAbsPath(dir)
+	pinnedDataDirMu.Lock()
+	pinnedDataDir = clean
+	pinnedDataDirPortable = portable
+	pinnedDataDirMu.Unlock()
+	if clean != "" {
+		_ = os.Setenv("DDTHUB_DATA_DIR", clean)
+		if portable {
+			_ = os.Setenv("DDTHUB_DATA_DIR_PORTABLE", "1")
+		} else {
+			_ = os.Setenv("DDTHUB_DATA_DIR_PORTABLE", "0")
+		}
+	}
+}
 
 const (
 	ExpectedOCXFileName = "Flash64_19_0_0_162.ocx"
@@ -34,12 +60,16 @@ type Status struct {
 	OCXVersion    string         `json:"ocx_version,omitempty"`
 	SelectedOCX   string         `json:"selected_ocx"`
 	Candidates    []OCXCandidate `json:"candidates"`
-	HasSystemOCX  bool           `json:"has_system_ocx"`
-	HasBuiltinOCX bool           `json:"has_builtin_ocx"`
-	DataDir       string         `json:"data_dir"`
-	Portable      bool           `json:"portable"`
-	BundledOCX    bool           `json:"bundled_ocx"`
-	OCXExpectDir  string         `json:"ocx_expect_dir"`
+	HasSystemOCX    bool           `json:"has_system_ocx"`
+	HasBuiltinOCX   bool           `json:"has_builtin_ocx"`
+	DataDir         string         `json:"data_dir"`
+	DataDirMode     string         `json:"data_dir_mode,omitempty"` // "standard" | "custom" | "portable"
+	DataDirCustom   bool           `json:"data_dir_custom,omitempty"`
+	DefaultDataDir  string         `json:"default_data_dir,omitempty"`
+	PortableDataDir string         `json:"portable_data_dir,omitempty"`
+	Portable        bool           `json:"portable"`
+	BundledOCX      bool           `json:"bundled_ocx"`
+	OCXExpectDir    string         `json:"ocx_expect_dir"`
 }
 
 func executableDir() string {
@@ -74,16 +104,50 @@ func DetectPortableRoot(exeDir string) (portableDir string, ok bool) {
 	return "", false
 }
 
+// ActiveDataDirDetail returns the DataDirResolution pinned for this running process (via
+// SetActiveDataDir or DDTHUB_DATA_DIR), falling back to ResolveDataDirDetail() only if unpinned.
+// Use this for Runtime status display and OCX scanning so runtime never diverges from the store.
+func ActiveDataDirDetail() DataDirResolution {
+	res := ResolveDataDirDetail()
+	activeDir, activePort := ResolveDataDir()
+	if activeDir == "" || samePath(activeDir, res.DataDir) {
+		return res
+	}
+	res.DataDir = activeDir
+	res.Portable = activePort
+	switch {
+	case activePort || samePath(activeDir, res.PortableDir):
+		res.Mode = DataDirModePortable
+		res.Portable = true
+		res.Custom = false
+		res.CustomTarget = ""
+	case samePath(activeDir, res.DefaultDir):
+		res.Mode = DataDirModeStandard
+		res.Portable = false
+		res.Custom = false
+		res.CustomTarget = ""
+	default:
+		res.Mode = DataDirModeCustom
+		res.Portable = false
+		res.Custom = true
+		res.CustomTarget = activeDir
+	}
+	return res
+}
+
 // ResolveDataDir returns the active root data directory and whether Portable Mode is active.
 func ResolveDataDir() (dataDir string, portable bool) {
-	exeDir := executableDir()
-	if pDir, ok := DetectPortableRoot(exeDir); ok {
-		return pDir, true
+	pinnedDataDirMu.RLock()
+	pDir, pPort := pinnedDataDir, pinnedDataDirPortable
+	pinnedDataDirMu.RUnlock()
+	if pDir != "" {
+		return pDir, pPort
 	}
-	if appData, err := os.UserConfigDir(); err == nil && strings.TrimSpace(appData) != "" {
-		return filepath.Join(appData, "ddt-hub"), false
+	if envDir := strings.TrimSpace(os.Getenv("DDTHUB_DATA_DIR")); envDir != "" {
+		return cleanAbsPath(envDir), os.Getenv("DDTHUB_DATA_DIR_PORTABLE") == "1"
 	}
-	return filepath.Join(exeDir, PortableDirName), true
+	res := ResolveDataDirDetail()
+	return res.DataDir, res.Portable
 }
 
 func DefaultDataDir() string {
@@ -97,11 +161,13 @@ func IsPortableMode() bool {
 }
 
 // MutexNameForDataDir derives a deterministic per-DataDir single-instance Win32 mutex name
-// so separate portable installations do not collide, while duplicate launches on the same
-// data directory reliably activate the existing window.
+// from the resolved physical directory path so NTFS Junctions / symlinks pointing to the same
+// physical directory share the exact same lock.
 func MutexNameForDataDir(dataDir string) string {
 	clean := strings.TrimSpace(dataDir)
-	if abs, err := filepath.Abs(clean); err == nil {
+	if phys, err := resolvePhysicalPath(clean); err == nil && phys != "" {
+		clean = phys
+	} else if abs, err := filepath.Abs(clean); err == nil {
 		clean = abs
 	}
 	norm := strings.ToLower(filepath.Clean(clean))
@@ -165,9 +231,14 @@ func Inspect() Status {
 // managed-builtin editions exclusively select the built-in 19.0.0.162 runtime rather than silently
 // falling back to system Flash, whereas non-managed editions prefer local imports then system Flash.
 func InspectWithPreference(selectedOCX string) Status {
-	dataDir, portable := ResolveDataDir()
-	roots := candidateRoots(dataDir)
-	return inspectWithPolicy(dataDir, portable, roots, hasBundledOCX(), managedBuiltinRuntime(), discoverSystemOCXCandidates(), selectedOCX)
+	res := ActiveDataDirDetail()
+	roots := candidateRoots(res.DataDir)
+	st := inspectWithPolicy(res.DataDir, res.Portable, roots, hasBundledOCX(), managedBuiltinRuntime(), discoverSystemOCXCandidates(), selectedOCX)
+	st.DataDirMode = res.Mode
+	st.DataDirCustom = res.Custom
+	st.DefaultDataDir = res.DefaultDir
+	st.PortableDataDir = res.PortableDir
+	return st
 }
 
 func inspectWithOptions(

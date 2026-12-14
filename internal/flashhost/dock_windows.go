@@ -22,10 +22,9 @@ const (
 	// WmShellWorkerPresented is posted to the main shell OwnerHWND right after ApplyDirectNativeRect finishes
 	// synchronous redraw and uncloaks the incoming foreground worker window (wParam = host HWND), letting
 	// main shell hide outgoing workers seamlessly after DWM commits the newly revealed frame.
-	WmShellWorkerPresented = wmApp + 313
-	WmShellWorkerActivated = wmApp + 314
-	WmShellRestorePreview  = wmApp + 315
-	WmHostPreviewTitle     = wmApp + 108
+	WmShellWorkerPresented  = wmApp + 313
+	WmShellWorkerActivated  = wmApp + 314
+	WmShellProxyFrameReady  = wmApp + 315
 	// WmHostSyncLayout wakes the worker UI thread immediately when the main shell moves/resizes or hot-switches quality/speed.
 	WmHostSyncLayout = wmApp + 105
 	// WmHostActivateFocus asks a visible foreground worker to claim OS foreground and UI-activate/focus its Flash child HWND.
@@ -61,8 +60,6 @@ const (
 )
 
 var (
-	procGetPreviewTitle            = modUser32.NewProc("GetWindowTextW")
-	procSetPreviewTitle            = modUser32.NewProc("SetWindowTextW")
 	modDwmapiFH                    = syscall.NewLazyDLL("dwmapi.dll")
 	procDwmSetWindowAttrFH         = modDwmapiFH.NewProc("DwmSetWindowAttribute")
 	procDwmGetWindowAttrFH         = modDwmapiFH.NewProc("DwmGetWindowAttribute")
@@ -302,10 +299,12 @@ func (h *Host) syncRedrawVisibleOnUI() {
 		// directly instead of triggering two full-resolution software rasterizations (RDW_ALLCHILDREN + child).
 		if rcChild.Right-rcChild.Left >= rcHost.Right-rcHost.Left && rcChild.Bottom-rcChild.Top >= rcHost.Bottom-rcHost.Top {
 			procRedrawWindow.Call(child, 0, 0, rdwInvalidate|rdwUpdatenow)
+			ClearPendingPaintForWindowOnUI(child)
 			return
 		}
 	}
 	procRedrawWindow.Call(h.hwnd, 0, 0, rdwInvalidate|rdwAllChildren|rdwUpdatenow)
+	ClearPendingPaintForWindowOnUI(h.hwnd)
 }
 
 func (h *Host) bounceShowAllOnUI() {
@@ -317,7 +316,7 @@ func (h *Host) bounceShowAllOnUI() {
 	h.putBSTRProp(49, "ShowAll")
 	h.putBSTRProp(43, "")
 	h.salignCleared = true
-	h.resizeFlashToClient()
+	h.resizeFlashToClientWithOpts(true)
 }
 
 func isWindowIconic(hwnd uintptr) bool {
@@ -445,12 +444,22 @@ func canSafelyActivateFocus(self, owner uintptr) bool {
 }
 
 func (h *Host) flashChildHWNDOnUI() uintptr {
+	if h.cachedChildHWND != 0 {
+		if ok, _, _ := procIsWindow.Call(h.cachedChildHWND); ok != 0 {
+			return h.cachedChildHWND
+		}
+		h.cachedChildHWND = 0
+		h.subclassedChildHWND = 0
+	}
 	var child uintptr
 	if h.inPlace != 0 {
 		comCall(h.inPlace, 3, uintptr(unsafe.Pointer(&child))) // IOleWindow::GetWindow
 	}
 	if child == 0 && h.hwnd != 0 {
 		child, _, _ = procGetWindow.Call(h.hwnd, gwChild)
+	}
+	if child != 0 && child != h.hwnd {
+		h.cachedChildHWND = child
 	}
 	return child
 }
@@ -583,11 +592,70 @@ func (h *Host) IsUIActive() bool {
 	return active
 }
 
+func (h *Host) setInteractiveCloakedOnUI(v bool) {
+	if h == nil {
+		return
+	}
+	h.interactiveCloaked = v
+	h.interactiveCloakAtom.Store(v)
+}
+
+func getMonitorFullBounds(hwnd uintptr) (rect, bool) {
+	var hMon uintptr
+	if hwnd != 0 {
+		hMon, _, _ = procMonitorFromWindow.Call(hwnd, monitorDefaultNear)
+	}
+	if hMon == 0 {
+		hMon, _, _ = procMonitorFromPoint.Call(0, monitorDefaultPrim)
+	}
+	if hMon == 0 {
+		return rect{}, false
+	}
+	var mi monitorInfo
+	mi.CbSize = uint32(unsafe.Sizeof(mi))
+	ok, _, _ := procGetMonitorInfoW.Call(hMon, uintptr(unsafe.Pointer(&mi)))
+	if ok == 0 {
+		return rect{}, false
+	}
+	return mi.RcMonitor, true
+}
+
+func clampCloakedPosToMonitor(refHWND uintptr, x, y, w, h int) (int, int) {
+	mon, ok := getMonitorFullBounds(refHWND)
+	if !ok || mon.Right <= mon.Left || mon.Bottom <= mon.Top {
+		return x, y
+	}
+	minX := int(mon.Left)
+	minY := int(mon.Top)
+	maxX := int(mon.Right) - w
+	maxY := int(mon.Bottom) - h
+	if maxX < minX {
+		maxX = minX
+	}
+	if maxY < minY {
+		maxY = minY
+	}
+	if x < minX {
+		x = minX
+	} else if x > maxX {
+		x = maxX
+	}
+	if y < minY {
+		y = minY
+	} else if y > maxY {
+		y = maxY
+	}
+	return x, y
+}
+
 // NeedsDirectNativeRepair checks (without COM or UI-thread hops) whether a supposed-visible
-// DirectNative host window lost visibility, owner attachment, or slipped behind ownerHWND.
+// DirectNative host window lost visibility, owner attachment, remained proxy-cloaked, or slipped behind ownerHWND.
 func (h *Host) NeedsDirectNativeRepair(ownerHWND uintptr) bool {
 	if h == nil || h.hwnd == 0 {
 		return false
+	}
+	if h.interactiveCloakAtom.Load() {
+		return true
 	}
 	if !isWindowVisible(h.hwnd) {
 		return true
@@ -604,10 +672,117 @@ func (h *Host) NeedsDirectNativeRepair(ownerHWND uintptr) bool {
 	return false
 }
 
+// ApplyInteractiveProxyRect keeps an active foreground worker DWM-cloaked and strictly inside
+// monitor bounds while the outer shell smoothly composites its live GDI surface during an active
+// move/resize drag. When sharpenResize is true (on a mid-drag pause), it synchronously rasterizes
+// a crisp native vector frame at the paused dimensions while still cloaked and notifies ownerHWND.
+func (h *Host) ApplyInteractiveProxyRect(ownerHWND uintptr, screenX, screenY, width, height int, sharpenResize bool, onResizeBegin, onResizeEnd func()) bool {
+	if h == nil || h.hwnd == 0 {
+		return false
+	}
+	var cloaked bool
+	h.runOnUI(func() {
+		if h.hwnd == 0 || !isWindowVisible(h.hwnd) || h.hiddenOwned || h.parkedBackground || h.offscreen || h.scaleHealing || h.scaleHealCloaked {
+			if h.interactiveCloaked {
+				h.setInteractiveCloakedOnUI(false)
+				if !h.scaleHealCloaked {
+					h.setCloakedOnUI(false)
+				}
+			}
+			return
+		}
+		if ownerHWND != 0 {
+			h.ownerHWND = ownerHWND
+		}
+		h.setCloakedOnUI(true)
+		if !h.dwmCloaked {
+			h.setInteractiveCloakedOnUI(false)
+			return
+		}
+		h.setInteractiveCloakedOnUI(true)
+		cloaked = true
+
+		var curRC rect
+		procGetClientRect.Call(h.hwnd, uintptr(unsafe.Pointer(&curRC)))
+		curW := int(curRC.Right - curRC.Left)
+		curH := int(curRC.Bottom - curRC.Top)
+		targetW, targetH := curW, curH
+		doResize := false
+		if sharpenResize && width > 0 && height > 0 {
+			reqW, reqH := width, height
+			if mon, ok := getMonitorFullBounds(h.ownerHWND); ok {
+				monW := int(mon.Right - mon.Left)
+				monH := int(mon.Bottom - mon.Top)
+				if monW > 0 && monH > 0 && (reqW > monW || reqH > monH) {
+					if reqW > monW {
+						reqW = monW
+					}
+					if reqH > monH {
+						reqH = monH
+					}
+					reqW, reqH = FitExactAspect(reqW, reqH, h.designW, h.designH)
+				}
+			}
+			if reqW > 0 && reqH > 0 && (reqW != curW || reqH != curH) {
+				targetW, targetH = reqW, reqH
+				doResize = true
+			}
+		}
+
+		clampX, clampY := clampCloakedPosToMonitor(h.ownerHWND, screenX, screenY, targetW, targetH)
+		var winRC rect
+		procGetWindowRectFH.Call(h.hwnd, uintptr(unsafe.Pointer(&winRC)))
+
+		if doResize {
+			if onResizeBegin != nil {
+				onResizeBegin()
+			}
+			procSetWindowPos.Call(
+				h.hwnd,
+				0,
+				uintptr(int32(clampX)),
+				uintptr(int32(clampY)),
+				uintptr(targetW),
+				uintptr(targetH),
+				swpNoZOrder|swpNoActivate|swpNoOwnerZOrder,
+			)
+			wantObj := rect{Right: int32(targetW), Bottom: int32(targetH)}
+			if !h.hasObjRect || h.lastObjRect != wantObj {
+				h.checkScaleGuardOnUI()
+				h.resizeFlashToClient()
+			}
+			if !h.scaleHealing {
+				h.syncRedrawVisibleOnUI()
+			}
+			if onResizeEnd != nil {
+				onResizeEnd()
+			}
+			if h.ownerHWND != 0 {
+				procPostMessageW.Call(h.ownerHWND, WmShellProxyFrameReady, h.hwnd, 0)
+			}
+		} else if int(winRC.Left) != clampX || int(winRC.Top) != clampY {
+			procSetWindowPos.Call(
+				h.hwnd,
+				0,
+				uintptr(int32(clampX)),
+				uintptr(int32(clampY)),
+				0,
+				0,
+				swpNoSize|swpNoZOrder|swpNoActivate|swpNoOwnerZOrder,
+			)
+		}
+	})
+	return cloaked
+}
+
 // ApplyDirectNativeRect presents this Flash host directly on screen as a borderless Owned popup
 // over the main shell's exact 5:3 stage area. Native hardware keyboard/mouse/IME go directly
 // to Flash 19 with 0.0ms forwarding latency and two-phase StageReferance self-healing.
 func (h *Host) ApplyDirectNativeRect(ownerHWND uintptr, screenX, screenY, width, height int, activateFocus bool) {
+	h.ApplyDirectNativeRectWithHooks(ownerHWND, screenX, screenY, width, height, activateFocus, nil, nil)
+}
+
+func (h *Host) ApplyDirectNativeRectWithHooks(ownerHWND uintptr, screenX, screenY, width, height int, activateFocus bool, onResizeBegin, onResizeEnd func()) {
 	if h == nil || h.hwnd == 0 || width <= 0 || height <= 0 {
 		return
 	}
@@ -641,6 +816,8 @@ func (h *Host) ApplyDirectNativeRect(ownerHWND uintptr, screenX, screenY, width,
 		wasHiddenOwned := h.hiddenOwned
 		wasParkedBg := h.parkedBackground
 		wasResizedHidden := h.resizedWhileHidden
+		wasInteractiveCloaked := h.interactiveCloaked
+		h.setInteractiveCloakedOnUI(false)
 		h.hiddenOwned = false
 		h.parkedBackground = false
 		h.resizedWhileHidden = false
@@ -696,12 +873,23 @@ func (h *Host) ApplyDirectNativeRect(ownerHWND uintptr, screenX, screenY, width,
 		// full-resolution, un-dimmed frame during RedrawWindow, while DWM withholds composition
 		// until uncloak — eliminating any brief 1000x600 top-left flash.
 		keepCloakedForHeal := false
-		if !wasVisible {
+		if !wasVisible || wasInteractiveCloaked {
 			h.setCloakedOnUI(true)
 			defer func() {
 				if !keepCloakedForHeal {
 					h.scaleHealCloaked = false
 					h.setCloakedOnUI(false)
+				}
+			}()
+		}
+
+		resizingHooked := false
+		if sizeChanged && onResizeBegin != nil {
+			onResizeBegin()
+			resizingHooked = true
+			defer func() {
+				if resizingHooked && onResizeEnd != nil {
+					onResizeEnd()
 				}
 			}()
 		}
@@ -712,7 +900,7 @@ func (h *Host) ApplyDirectNativeRect(ownerHWND uintptr, screenX, screenY, width,
 		// behind mainHWND (producing a #FAFAFA white screen until the user clicks).
 		needZOrder := !wasVisible || ownerChanged || styleChanged || modeChanged || behindOwner
 		flags := uintptr(swpShowWindow | swpNoActivate | swpNoOwnerZOrder)
-		if sizeChanged {
+		if sizeChanged && (!wasVisible || modeChanged || wasHiddenOwned || wasParkedBg) {
 			flags |= swpNoCopyBits
 		}
 		insertAfter := uintptr(hwndTop)
@@ -734,8 +922,8 @@ func (h *Host) ApplyDirectNativeRect(ownerHWND uintptr, screenX, screenY, width,
 			uintptr(height),
 			flags,
 		)
-		// Safety net: verify Z-order immediately in case the sibling above ownerHWND vanished mid-call.
-		if h.ownerHWND != 0 && isBehindInZOrder(h.hwnd, h.ownerHWND) {
+		// Safety net: verify Z-order immediately when changing Z-order in case the sibling above ownerHWND vanished mid-call.
+		if needZOrder && h.ownerHWND != 0 && isBehindInZOrder(h.hwnd, h.ownerHWND) {
 			procSetWindowPos.Call(
 				h.hwnd,
 				hwndTop,
@@ -751,8 +939,12 @@ func (h *Host) ApplyDirectNativeRect(ownerHWND uintptr, screenX, screenY, width,
 		h.SetBackgroundCapturePaintCap(false)
 
 		if sizeChanged || modeChanged || !wasVisible || wasHiddenOwned || wasParkedBg {
-			h.checkScaleGuardOnUI()
-			h.resizeFlashToClient()
+			wantObj := rect{Right: int32(width), Bottom: int32(height)}
+			wmSizeAlreadySynced := wasVisible && !modeChanged && !wasHiddenOwned && !wasParkedBg && h.hasObjRect && h.lastObjRect == wantObj
+			if !wmSizeAlreadySynced {
+				h.checkScaleGuardOnUI()
+				h.resizeFlashToClient()
+			}
 			// Only bounce ExactFit -> ShowAll when dimensions changed from hidden/parked boot/resize
 			// and not already bounced prior to show (or if pre-show bounce ran while paintHidden suppressed invalidation).
 			if (!bouncedBeforeShow || wasPaintHidden) && ((sizeChanged && (!wasVisible || wasHiddenOwned || wasParkedBg)) || wasResizedHidden) && !h.scaleHealing && h.flash != 0 {
@@ -775,8 +967,14 @@ func (h *Host) ApplyDirectNativeRect(ownerHWND uintptr, screenX, screenY, width,
 		if activateFocus {
 			focusedNow = h.activateForegroundAndFocusOnUI()
 		}
-		if (!wasVisible || sizeChanged) && !h.scaleHealing {
+		if (!wasVisible || sizeChanged || wasInteractiveCloaked) && !h.scaleHealing {
 			h.syncRedrawVisibleOnUI()
+		}
+		if resizingHooked {
+			resizingHooked = false
+			if onResizeEnd != nil {
+				onResizeEnd()
+			}
 		}
 		if activateFocus && !focusedNow {
 			h.activateForegroundAndFocusOnUI()
@@ -786,14 +984,11 @@ func (h *Host) ApplyDirectNativeRect(ownerHWND uintptr, screenX, screenY, width,
 
 		// Explicitly uncloak BEFORE signaling main shell so the incoming window is 100% visible,
 		// freshly painted, and sitting directly above the outgoing window when handoff completes.
-		if !wasVisible && !keepCloakedForHeal {
+		if (!wasVisible || wasInteractiveCloaked) && !keepCloakedForHeal {
 			h.scaleHealCloaked = false
 			h.setCloakedOnUI(false)
 		}
-		if h.previewFrozen {
-			h.freezePreview(false)
-		}
-		if !keepCloakedForHeal && h.ownerHWND != 0 && (ownerChanged || !wasVisible || wasHiddenOwned || wasParkedBg) {
+		if !keepCloakedForHeal && h.ownerHWND != 0 && (ownerChanged || !wasVisible || wasInteractiveCloaked || wasHiddenOwned || wasParkedBg) {
 			procPostMessageW.Call(h.ownerHWND, WmShellWorkerPresented, h.hwnd, 0)
 		}
 	})
@@ -823,9 +1018,6 @@ func (h *Host) HideOwned() {
 				procSetForegroundWindowFH.Call(h.ownerHWND)
 			}
 		}
-		if !h.hiddenOwned && h.previewFrame == h.ownerHWND && h.previewFrame != 0 && isWindowIconic(h.previewFrame) {
-			h.freezePreview(true)
-		}
 		h.hiddenOwned = true
 		h.parkedBackground = false
 		h.hiddenScaleTick = 0
@@ -837,6 +1029,7 @@ func (h *Host) HideOwned() {
 			swpNoMove|swpNoSize|swpNoZOrder|swpNoActivate|swpHideWindow,
 		)
 		h.scaleHealCloaked = false
+		h.setInteractiveCloakedOnUI(false)
 		h.setCloakedOnUI(false)
 		h.SetBackgroundCapturePaintCap(false)
 		if h.movieSettled.Load() {
@@ -888,6 +1081,7 @@ func (h *Host) ParkCapturableBackground(ownerHWND uintptr, dockBehindOwner bool,
 			return
 		}
 		h.scaleHealCloaked = false
+		h.setInteractiveCloakedOnUI(false)
 		h.setCloakedOnUI(false)
 		h.SetPaintHidden(false)
 		h.SetBackgroundCapturePaintCap(true)
@@ -1009,7 +1203,7 @@ func (h *Host) ParkCapturableBackground(ownerHWND uintptr, dockBehindOwner bool,
 				comCall(h.flash, 14, uintptr(ScaleModeShowAll))
 				h.putBSTRProp(49, "ShowAll")
 				h.putBSTRProp(43, "")
-				h.resizeFlashToClient()
+				h.resizeFlashToClientWithOpts(true)
 			}
 		}
 		if !wasVisible {
@@ -1220,19 +1414,4 @@ func (h *Host) SetHotkeyBindings(b HotkeyBindings) {
 	h.hotkeyNextTab.Store(b.NextSession)
 	h.hotkeyPowerTable.Store(b.TogglePowerTable)
 	h.hotkeySpeedPresetMask.Store(b.SpeedPresetMask)
-}
-
-// DWMWA_FREEZE_REPRESENTATION lets DWM keep the existing image when a
-// minimized frame parks its Worker. Never paint or wake Flash for a preview.
-func (h *Host) freezePreview(freeze bool) {
-	if procDwmSetWindowAttrFH.Find() != nil {
-		return
-	}
-	const dwmwaFreezeRepresentation = 15
-	var v uint32
-	if freeze {
-		v = 1
-	}
-	hr, _, _ := procDwmSetWindowAttrFH.Call(h.hwnd, dwmwaFreezeRepresentation, uintptr(unsafe.Pointer(&v)), unsafe.Sizeof(v))
-	h.previewFrozen = freeze && int32(hr) >= 0
 }

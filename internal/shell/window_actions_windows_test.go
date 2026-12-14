@@ -79,6 +79,14 @@ func TestWindowActionsTwoPresentationTargets(t *testing.T) {
 			t.Fatalf("stage overwritten %s %v %v", v.view.ID, own, vis)
 		}
 	}
+	// Before accepting the speed disclaimer, detached speed toggle stays blocked in headless mode.
+	m.toggleLocalSpeed("D", 10)
+	if m.sessions[3].shm.SpeedCenti() == 1000 {
+		t.Fatal("local speed enabled before disclaimer acceptance")
+	}
+	if _, err := m.SetSpeedDisclaimerAccepted(true); err != nil {
+		t.Fatal(err)
+	}
 	m.toggleLocalSpeed("D", 10)
 	if m.sessions[3].shm.SpeedCenti() != 1000 || m.sessions[1].shm.SpeedCenti() == 1000 {
 		t.Fatal("local speed escaped popup")
@@ -286,6 +294,124 @@ func TestWindowArrangementAcrossDPI(t *testing.T) {
 		restored := clampPlacement(area, saved, dpi)
 		if restored.Right != area.Right || restored.Top != area.Top {
 			t.Fatal("placement out of work area", restored)
+		}
+	}
+}
+
+func TestWindowActionsDetachActiveTransfersVisibleStageWithoutFocusSteal(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	store, err := account.OpenStore(filepath.Join(t.TempDir(), "store.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cls, _ := syscall.UTF16PtrFromString("STATIC")
+	offX, offY := int32(-15000), int32(-15000)
+	mainHWND, _, err := procCreateWindowExW.Call(0, uintptr(unsafe.Pointer(cls)), 0,
+		wsOverlappedWindow, uintptr(offX), uintptr(offY), 800, 600, 0, 0, 0, 0)
+	if mainHWND == 0 {
+		t.Fatalf("create test main window: %v", err)
+	}
+	defer procDestroyWindow.Call(mainHWND)
+	procShowWindow.Call(mainHWND, swShowNoActivate)
+
+	m := &Manager{store: store, activeSessionID: "A", dockedSessionID: "A"}
+	for _, id := range []string{"A", "B"} {
+		fc, e := worker.CreateFrameChannel(fmt.Sprintf("Local\\DDT_DetachActiveTest_%d_%d_%s", os.Getpid(), time.Now().UnixNano(), id))
+		if e != nil {
+			t.Fatal(e)
+		}
+		t.Cleanup(fc.Close)
+		m.sessions = append(m.sessions, &managedSession{
+			shm:  fc,
+			view: SessionView{ID: id, AccountID: "acc-" + id, Stage: "online", Active: id == "A"},
+		})
+	}
+	mainStage := StageLayoutInfo{MainHWND: mainHWND, HostVisible: true, StageX: 220, StageY: 60, StageW: 1000, StageH: 600}
+	m.SyncStageLayout(mainStage)
+	m.syncActiveAndAudioLocked(false, false, false)
+
+	w := &Window{mainHWND: mainHWND, mgr: m, focusGen: 7}
+	defer w.destroyFramesOnUI()
+
+	// Move newly detached frame offscreen via drop so we never disturb the desktop.
+	offPt := point{X: -15000, Y: -15000}
+	n, err := w.applyWindowActionOnUI(windowRequest{
+		Action:     "detach",
+		AccountIDs: []string{"acc-A"},
+		drop:       &offPt,
+	})
+	if err != nil || n != 1 {
+		t.Fatalf("detach active failed: n=%d err=%v", n, err)
+	}
+	g := w.frames["A"]
+	if g == nil || g.frame == nil || g.frame.hwnd == 0 {
+		t.Fatal("detached frame for active session not created")
+	}
+	// Stale main-stage focus retry timers must be invalidated.
+	if w.focusGen <= 7 {
+		t.Fatalf("focusGen not bumped on detach: got %d", w.focusGen)
+	}
+	// Worker A must transition directly to the visible detached frame (never HostVisible=false).
+	own, vis, _, _, sw, sh := m.sessions[0].shm.StageLayout()
+	if own != g.frame.hwnd || !vis || sw <= 0 || sh <= 0 || sw*3 != sh*5 {
+		t.Fatalf("detached worker stage invalid: own=%#x (want %#x) vis=%v size=%dx%d", own, g.frame.hwnd, vis, sw, sh)
+	}
+	// Active focus remains on the newly detached account while B fills the main stage.
+	if m.activeSessionID != "A" || m.DockedSessionID() != "B" {
+		t.Fatalf("active=%q docked=%q, want A / B", m.activeSessionID, m.DockedSessionID())
+	}
+	if ch := m.ActiveFrameChannel(); ch != nil {
+		t.Fatalf("detached active session must not expose a docked ActiveFrameChannel: %v", ch)
+	}
+	if !m.sessions[1].shm.IsActive() {
+		t.Fatal("remaining docked session B should be visible on main stage")
+	}
+	// Detached frame must sit strictly above mainHWND in desktop Z-order.
+	ranks := frameRanks([]*gameWindow{g, {frame: &detachedFrame{hwnd: mainHWND}}})
+	if ranks[g.frame.hwnd] >= ranks[mainHWND] {
+		t.Fatalf("detached frame fell behind main window: frameRank=%d mainRank=%d", ranks[g.frame.hwnd], ranks[mainHWND])
+	}
+}
+
+func TestWindowArrangementWithMixedDocksAndRuler(t *testing.T) {
+	for _, dpi := range []uint32{96, 120, 144, 168, 192} {
+		area := rect{0, 0, int32(scaleDIP(1920, dpi)), int32(scaleDIP(1032, dpi))}
+		for _, dock := range []int{0, 112} {
+			var prev []rect
+			for i := 0; i < 4; i++ {
+				rulerOn := i%2 == 0
+				d := 0
+				if i >= 2 {
+					d = dock
+				}
+				r := arrangeGameWithDockAndRuler(area, rect{}, dpi, 4, i, false, dock, d, true, rulerOn)
+				w, h := int(r.Right-r.Left), int(r.Bottom-r.Top)
+				dockRC := detachedDockRect(w, h, dpi, d)
+				gameRC, rulerRC, hasRuler := detachedStageAndRulerRect(w, h, dpi, d, rulerOn)
+				if hasRuler != rulerOn {
+					t.Fatalf("tile %d @%d hasRuler=%v want %v", i, dpi, hasRuler, rulerOn)
+				}
+				gw, gh := int(gameRC.Right-gameRC.Left), int(gameRC.Bottom-gameRC.Top)
+				if gw <= 0 || gw*3 != gh*5 {
+					t.Fatalf("tile %d @%d game not 5:3: %dx%d", i, dpi, gw, gh)
+				}
+				if hasRuler {
+					if rulerRC.Left != gameRC.Left || rulerRC.Right != gameRC.Right || rulerRC.Top != gameRC.Bottom {
+						t.Fatalf("tile %d @%d ruler misaligned: game=%+v ruler=%+v", i, dpi, gameRC, rulerRC)
+					}
+					if d > 0 && rulerRC.Bottom > dockRC.Top {
+						t.Fatalf("tile %d @%d ruler overlaps dock: ruler=%+v dock=%+v", i, dpi, rulerRC, dockRC)
+					}
+				}
+				for _, other := range prev {
+					if r.Left < other.Right && r.Right > other.Left && r.Top < other.Bottom && r.Bottom > other.Top {
+						t.Fatalf("mixed ruler/dock tiles overlap: %v / %v", r, other)
+					}
+				}
+				prev = append(prev, r)
+			}
 		}
 	}
 }

@@ -3,6 +3,7 @@
 package shell
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"syscall"
 	"unsafe"
 
+	appruntime "ddt-hub/internal/runtime"
 	"ddt-hub/internal/webview2/edge"
 )
 
@@ -488,6 +490,38 @@ func (w *Window) PickTangoConfigFile() (string, error) {
 	)
 }
 
+// PickDataDirFolder opens the modern Windows folder picker dialog on the UI thread.
+func (w *Window) PickDataDirFolder(initialDir string) (string, error) {
+	type res struct {
+		path string
+		err  error
+	}
+	ch := make(chan res, 1)
+	if !w.tryRunOnUI(func() {
+		owner := w.mainHWND
+		if w.settingsHWND != 0 {
+			if vis, _, _ := procIsWindowVisible.Call(w.settingsHWND); vis != 0 {
+				owner = w.settingsHWND
+			}
+		}
+		p, err := appruntime.PickFolderNative(owner, "选择 DDT Hub 数据存储目录", initialDir)
+		if owner != 0 {
+			if vis, _, _ := procIsWindowVisible.Call(owner); vis != 0 {
+				procSetForegroundWin.Call(owner)
+			}
+		}
+		ch <- res{path: p, err: err}
+	}) {
+		return "", errors.New("主窗口已关闭，无法打开目录选择器")
+	}
+	select {
+	case out := <-ch:
+		return out.path, out.err
+	case <-w.doneCh:
+		return "", errors.New("主窗口已关闭")
+	}
+}
+
 // SaveErrorLogFile opens a native Windows Save File Dialog to export a privacy-sanitized diagnostic log file.
 func (w *Window) SaveErrorLogFile(defaultName string) (string, error) {
 	type res struct {
@@ -495,7 +529,7 @@ func (w *Window) SaveErrorLogFile(defaultName string) (string, error) {
 		err  error
 	}
 	ch := make(chan res, 1)
-	w.runOnUI(func() {
+	if !w.tryRunOnUI(func() {
 		owner := w.mainHWND
 		if w.settingsHWND != 0 {
 			if vis, _, _ := procIsWindowVisible.Call(w.settingsHWND); vis != 0 {
@@ -515,9 +549,15 @@ func (w *Window) SaveErrorLogFile(defaultName string) (string, error) {
 			}
 		}
 		ch <- res{path: p, err: err}
-	})
-	out := <-ch
-	return out.path, out.err
+	}) {
+		return "", errors.New("主窗口已关闭，无法打开文件保存框")
+	}
+	select {
+	case out := <-ch:
+		return out.path, out.err
+	case <-w.doneCh:
+		return "", errors.New("主窗口已关闭")
+	}
 }
 
 func (w *Window) pickFileDialog(title string, filters []string) (string, error) {
@@ -526,7 +566,7 @@ func (w *Window) pickFileDialog(title string, filters []string) (string, error) 
 		err  error
 	}
 	ch := make(chan res, 1)
-	w.runOnUI(func() {
+	if !w.tryRunOnUI(func() {
 		owner := w.mainHWND
 		if w.settingsHWND != 0 {
 			if vis, _, _ := procIsWindowVisible.Call(w.settingsHWND); vis != 0 {
@@ -540,9 +580,15 @@ func (w *Window) pickFileDialog(title string, filters []string) (string, error) 
 			}
 		}
 		ch <- res{path: p, err: err}
-	})
-	out := <-ch
-	return out.path, out.err
+	}) {
+		return "", errors.New("主窗口已关闭，无法打开文件选择框")
+	}
+	select {
+	case out := <-ch:
+		return out.path, out.err
+	case <-w.doneCh:
+		return "", errors.New("主窗口已关闭")
+	}
 }
 
 func showOpenFileDialogOnUI(owner uintptr, title string, filters []string) (string, error) {

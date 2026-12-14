@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import Icon from './Icon.vue'
-import { api } from '../api'
+import SpeedDisclaimerModal from './SpeedDisclaimerModal.vue'
+import { api, isSpeedDisclaimerRequiredError } from '../api'
 import type { AppState, SpeedScope } from '../types'
 import {
   DEFAULT_SPEED_PRESETS,
@@ -55,6 +56,57 @@ const presets = computed<number[]>(() => {
 const hotkeyLabel = computed(() => prefs.value?.hotkey_toggle_speed || '')
 const presetHotkeysEnabled = computed(() => prefs.value?.speed_preset_hotkeys ?? true)
 const presetConflicts = computed(() => getSpeedPresetHotkeyConflicts(prefs.value))
+const disclaimerAccepted = computed(() => Boolean(prefs.value?.speed_disclaimer_accepted))
+
+type SpeedPayload = Parameters<typeof api.updateSpeed>[0]
+const pendingSpeedPayload = ref<SpeedPayload | null>(null)
+const disclaimerModalOpen = ref(false)
+const disclaimerBusy = ref(false)
+
+function preferNativeDisclaimerPrompt(): boolean {
+  return typeof window !== 'undefined' && window.innerWidth < 430
+}
+
+async function sendSpeedRequest(payload: SpeedPayload) {
+  const reqPayload: SpeedPayload =
+    !disclaimerAccepted.value && preferNativeDisclaimerPrompt()
+      ? { ...payload, prompt_native: true }
+      : payload
+  try {
+    await api.updateSpeed(reqPayload)
+  } catch (e) {
+    if (isSpeedDisclaimerRequiredError(e)) {
+      pendingSpeedPayload.value = payload
+      disclaimerModalOpen.value = true
+      return
+    }
+    emit('notify', (e as Error).message, true)
+  }
+}
+
+async function onConfirmSpeedDisclaimer() {
+  if (disclaimerBusy.value) return
+  disclaimerBusy.value = true
+  const pending = pendingSpeedPayload.value
+  try {
+    if (pending) {
+      await api.updateSpeed({ ...pending, accept_disclaimer: true })
+    } else {
+      await api.updatePreferences({ speed_disclaimer_accepted: true })
+    }
+    disclaimerModalOpen.value = false
+    pendingSpeedPayload.value = null
+  } catch (e) {
+    emit('notify', (e as Error).message, true)
+  } finally {
+    disclaimerBusy.value = false
+  }
+}
+
+function onCancelSpeedDisclaimer() {
+  disclaimerModalOpen.value = false
+  pendingSpeedPayload.value = null
+}
 
 function presetKey(v: number): string {
   return String(Math.round(normalizeSpeed(v) * 100))
@@ -236,11 +288,7 @@ const presetTicks = computed(() =>
 )
 
 async function toggleSpeedPower() {
-  try {
-    await api.updateSpeed({ toggle: true })
-  } catch (e) {
-    emit('notify', (e as Error).message, true)
-  }
+  await sendSpeedRequest({ toggle: true })
 }
 
 async function toggleScope() {
@@ -267,25 +315,17 @@ async function togglePanelOpen() {
 async function applySpeedImmediate(mult: number, autoEnable = true) {
   const norm = normalizeSpeed(mult)
   localSpeed.value = norm
-  try {
-    const payload: { multiplier: number; enabled?: boolean } = { multiplier: norm }
-    if (autoEnable && !serverEnabled.value && norm !== 1.0) {
-      payload.enabled = true
-    }
-    await api.updateSpeed(payload)
-  } catch (e) {
-    emit('notify', (e as Error).message, true)
+  const payload: SpeedPayload = { multiplier: norm }
+  if (autoEnable && !serverEnabled.value && norm !== 1.0) {
+    payload.enabled = true
   }
+  await sendSpeedRequest(payload)
 }
 
 async function togglePresetSpeed(mult: number) {
   const norm = normalizeSpeed(mult)
   localSpeed.value = norm
-  try {
-    await api.updateSpeed({ toggle_multiplier: norm })
-  } catch (e) {
-    emit('notify', (e as Error).message, true)
-  }
+  await sendSpeedRequest({ toggle_multiplier: norm })
 }
 
 async function onRailSelectPreset(mult: number) {
@@ -311,8 +351,8 @@ function scheduleLiveSpeedPush(mult: number) {
     const target = pendingSpeed
     pendingSpeed = null
     try {
-      const payload: { multiplier: number; enabled?: boolean } = { multiplier: target }
-      if (!serverEnabled.value && target !== 1.0) {
+      const payload: SpeedPayload = { multiplier: target }
+      if (!serverEnabled.value && target !== 1.0 && disclaimerAccepted.value) {
         payload.enabled = true
       }
       await api.updateSpeed(payload)
@@ -331,7 +371,7 @@ function updateFromClientX(clientX: number, shiftKey: boolean) {
   const res = snapSliderT(rawT, presets.value, shiftKey)
   localSpeed.value = res.speed
   snappedNow.value = res.snapped
-  scheduleLiveSpeedPush(res.speed)
+  if (disclaimerAccepted.value) scheduleLiveSpeedPush(res.speed)
 }
 
 function onTrackPointerDown(ev: PointerEvent) {
@@ -930,4 +970,11 @@ function onPresetDragStart(ev: PointerEvent, val: number) {
       </div>
     </div>
   </template>
+
+  <SpeedDisclaimerModal
+    :open="disclaimerModalOpen"
+    :busy="disclaimerBusy"
+    @confirm="onConfirmSpeedDisclaimer"
+    @cancel="onCancelSpeedDisclaimer"
+  />
 </template>

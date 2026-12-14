@@ -158,11 +158,17 @@ async function submit(remove = false) {
             <span class="truncate" :title="g.label">{{ g.label }}</span>
             <span class="ml-auto tabular-nums text-[var(--ddt-text-muted)]">{{ g.accounts.length }}</span>
           </label>
-          <label v-for="a in g.accounts" :key="a.id" class="member" :title="[a.remark, a.role_nick, a.username].filter(Boolean).join(' · ')">
+          <label
+            v-for="a in g.accounts"
+            :key="a.id"
+            class="member"
+            :title="(a.remark ? [a.remark, a.role_nick] : [a.role_nick, a.username]).filter(Boolean).join(' · ')"
+          >
             <input type="checkbox" :checked="checked(a.id)" :disabled="existing.has(a.id)" @change="toggle([a.id])" />
             <span class="truncate">{{ a.remark || a.role_nick || a.username }}</span>
             <span v-if="existing.has(a.id)" class="ml-auto shrink-0 text-[var(--ddt-text-muted)]">已在组内</span>
-            <span v-else-if="a.remark || a.role_nick" class="ml-auto truncate max-w-[45%] text-[var(--ddt-text-muted)]">{{ a.username }}</span>
+            <span v-else-if="a.remark && a.role_nick && a.role_nick.trim() !== a.remark.trim()" class="ml-auto truncate max-w-[45%] text-[var(--ddt-text-muted)]">{{ a.role_nick }}</span>
+            <span v-else-if="!a.remark && a.role_nick" class="ml-auto truncate max-w-[45%] text-[var(--ddt-text-muted)]">{{ a.username }}</span>
           </label>
         </section>
       </div>

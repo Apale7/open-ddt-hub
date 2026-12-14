@@ -20,13 +20,26 @@ export interface EditionConfig {
   getMissingOcxText: (state: AppState | null) => string
   getRuntimeNotice: (state: AppState | null) => { tone: 'info' | 'warn'; text: string } | null
   extraDrawerTitle: string
-  extraSettingsTabs: Array<{ key: string; label: string; icon: 'monitor' | 'grid' | 'ruler' | 'keyboard' | 'crown' | 'folder-open'; insertBefore?: string }>
+  extraSettingsTabs: Array<{
+    key: string
+    label: string
+    icon: 'monitor' | 'bell' | 'grid' | 'ruler' | 'keyboard' | 'crown' | 'folder-open' | 'info'
+    insertBefore?: string
+  }>
   extraSettingsSearchEntries: SettingsSearchEntry[]
   extraWorkbenchModules: WorkbenchModuleDef[]
   buildFallbackChannels: (servers4399: ClassicServerOption[]) => ChannelOption[]
   trackPV: (view: string) => void
   settingsButtonTitle: (state: AppState | null, fallback: string) => string
   settingsButtonTargetTab: (state: AppState | null) => string
+  getAboutNavBadge: (
+    state: AppState | null,
+    isMacOS?: boolean
+  ) => { label: string; tone: 'danger' | 'warn' | 'accent' } | null
+  getSettingsFooterMeta: (
+    state: AppState | null,
+    isMacOS?: boolean
+  ) => { version: string; statusText: string; highlight: boolean }
   LaunchpadHeaderExtra: Component | null
   SettingsBadge: Component | null
   LaunchpadAlerts: Component | null
@@ -35,6 +48,7 @@ export interface EditionConfig {
   ExtDrawer: Component | null
   SettingsExtraTab: Component | null
   SettingsVersionCard: Component | null
+  AboutCommunityCard: Component | null
   RuntimeSetupAction: Component | null
   RuntimeFooterSection: Component | null
   MeasureExtra: Component | null
@@ -59,7 +73,7 @@ export interface EditionConfig {
 export const edition: EditionConfig = {
   appName: 'Open DDT Hub',
   missingOcxText: '尚未检测到可用的 64 位 Flash 运行时，启动游戏前请先安装系统版 Flash 或在设置中导入本地 .ocx 文件。',
-  runtimeSubtitle: '运行数据保存位置、Flash 缓存及本地 / 系统级 Flash 切换',
+  runtimeSubtitle: '本地数据存储位置、Flash 缓存清理、本地 / 系统级 Flash 切换及问题排查与性能诊断',
   runtimeAutoOptionLabel: '自动选择（优先本地导入，默认复用系统 Flash）',
   isRuntimeSyncing: () => false,
   getMissingOcxText: () => edition.missingOcxText,
@@ -116,6 +130,12 @@ export const edition: EditionConfig = {
   trackPV: () => {},
   settingsButtonTitle: (_state: AppState | null, fallback: string) => fallback,
   settingsButtonTargetTab: () => '',
+  getAboutNavBadge: () => null,
+  getSettingsFooterMeta: (state: AppState | null) => ({
+    version: state?.app_version || '1.0.0',
+    statusText: '关于 ›',
+    highlight: false,
+  }),
   LaunchpadHeaderExtra: null,
   SettingsBadge: null,
   LaunchpadAlerts: null,
@@ -124,6 +144,7 @@ export const edition: EditionConfig = {
   ExtDrawer: null,
   SettingsExtraTab: null,
   SettingsVersionCard: null,
+  AboutCommunityCard: null,
   RuntimeSetupAction: null,
   RuntimeFooterSection: null,
   MeasureExtra: null,

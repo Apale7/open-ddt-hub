@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -79,9 +80,17 @@ func StartServer(mgr *Manager, uiFS fs.FS) (*Server, error) {
 	mux.HandleFunc("/api/preferences", s.handlePreferences)
 	mux.HandleFunc("/api/window/preset", s.handleWindowPreset)
 	mux.HandleFunc("/api/window/settings", s.handleWindowSettings)
+	mux.HandleFunc("/api/window/popup-menu", s.handleWindowPopupMenu)
 	mux.HandleFunc("/api/window/close-decision", s.handleWindowCloseDecision)
 	mux.HandleFunc("/api/dialog/pick-ocx", s.handlePickOCX)
+	mux.HandleFunc("/api/dialog/pick-datadir", s.handlePickDataDir)
+	mux.HandleFunc("/api/runtime/datadir/inspect", s.handleInspectDataDir)
+	mux.HandleFunc("/api/runtime/datadir/migrate", s.handleMigrateDataDir)
+	mux.HandleFunc("/api/runtime/datadir/cleanup-old", s.handleCleanupOldDataDir)
+	mux.HandleFunc("/api/runtime/datadir/dismiss-migration-notice", s.handleDismissMigrationNotice)
 	mux.HandleFunc("/api/actions/open-datadir", s.handleOpenDataDir)
+	mux.HandleFunc("/api/actions/open-installdir", s.handleOpenInstallDir)
+	mux.HandleFunc("/api/actions/dismiss-setup-notice", s.handleDismissSetupNotice)
 	mux.HandleFunc("/api/actions/clear-cache", s.handleClearCache)
 	mux.HandleFunc("/api/actions/open-url", s.handleOpenURL)
 	mux.HandleFunc("/api/actions/test-turn-sound", s.handleTestTurnSound)
@@ -808,14 +817,60 @@ func (s *Server) handleSpeed(w http.ResponseWriter, r *http.Request) {
 		Toggle           bool     `json:"toggle"`
 		ToggleMultiplier *float64 `json:"toggle_multiplier"`
 		PresetIndex      *int     `json:"preset_index"`
+		AcceptDisclaimer bool     `json:"accept_disclaimer"`
+		PromptNative     bool     `json:"prompt_native"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if req.AcceptDisclaimer {
+		if _, err := s.mgr.SetSpeedDisclaimerAccepted(true); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	writeSpeedErr := func(err error) {
+		if errors.Is(err, ErrSpeedDisclaimerRequired) {
+			writeJSON(w, http.StatusConflict, map[string]string{
+				"error": err.Error(),
+				"code":  "speed_disclaimer_required",
+			})
+			return
+		}
+		writeErr(w, http.StatusBadRequest, err.Error())
+	}
+	tryNativeDisclaimer := func(err error) bool {
+		if !req.PromptNative || !errors.Is(err, ErrSpeedDisclaimerRequired) {
+			return false
+		}
+		accepted, prompted := s.mgr.PromptSpeedDisclaimerNative("")
+		if accepted {
+			return true
+		}
+		if prompted {
+			// User saw the native notice and declined; return current unchanged preferences silently.
+			writeJSON(w, http.StatusOK, s.mgr.Store().Preferences())
+			return false
+		}
+		writeSpeedErr(err)
+		return false
+	}
 	if req.Toggle {
-		s.mgr.ToggleSpeedHotkey()
-		writeJSON(w, http.StatusOK, s.mgr.Store().Preferences())
+		prefs, _, err := s.mgr.ToggleSpeedState()
+		if err != nil {
+			if req.PromptNative && errors.Is(err, ErrSpeedDisclaimerRequired) {
+				if !tryNativeDisclaimer(err) {
+					return
+				}
+				prefs, _, err = s.mgr.ToggleSpeedState()
+			}
+			if err != nil {
+				writeSpeedErr(err)
+				return
+			}
+		}
+		writeJSON(w, http.StatusOK, prefs)
 		return
 	}
 	if req.PresetIndex != nil {
@@ -825,10 +880,19 @@ func (s *Server) handleSpeed(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, "无效的变速档位索引")
 			return
 		}
-		prefs, _, err := s.mgr.ToggleSpeedPresetValue(curPrefs.SpeedPresets[idx])
+		target := curPrefs.SpeedPresets[idx]
+		prefs, _, err := s.mgr.ToggleSpeedPresetValue(target)
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
-			return
+			if req.PromptNative && errors.Is(err, ErrSpeedDisclaimerRequired) {
+				if !tryNativeDisclaimer(err) {
+					return
+				}
+				prefs, _, err = s.mgr.ToggleSpeedPresetValue(target)
+			}
+			if err != nil {
+				writeSpeedErr(err)
+				return
+			}
 		}
 		writeJSON(w, http.StatusOK, prefs)
 		return
@@ -836,16 +900,32 @@ func (s *Server) handleSpeed(w http.ResponseWriter, r *http.Request) {
 	if req.ToggleMultiplier != nil {
 		prefs, _, err := s.mgr.ToggleSpeedPresetValue(*req.ToggleMultiplier)
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
-			return
+			if req.PromptNative && errors.Is(err, ErrSpeedDisclaimerRequired) {
+				if !tryNativeDisclaimer(err) {
+					return
+				}
+				prefs, _, err = s.mgr.ToggleSpeedPresetValue(*req.ToggleMultiplier)
+			}
+			if err != nil {
+				writeSpeedErr(err)
+				return
+			}
 		}
 		writeJSON(w, http.StatusOK, prefs)
 		return
 	}
 	prefs, err := s.mgr.UpdateSpeedState(req.Enabled, req.Multiplier, req.Scope)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
+		if req.PromptNative && errors.Is(err, ErrSpeedDisclaimerRequired) {
+			if !tryNativeDisclaimer(err) {
+				return
+			}
+			prefs, err = s.mgr.UpdateSpeedState(req.Enabled, req.Multiplier, req.Scope)
+		}
+		if err != nil {
+			writeSpeedErr(err)
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, prefs)
 }
@@ -960,6 +1040,7 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 		FontEnhance            *bool            `json:"font_enhance"`
 		SidebarWidth           *int             `json:"sidebar_width"`
 		SidebarCollapsed       *bool            `json:"sidebar_collapsed"`
+		LockStageAspect        *bool            `json:"lock_stage_aspect"`
 		AccountViewMode        *string          `json:"account_view_mode"`
 		DetachedPowerInherit   *bool            `json:"detached_power_inherit"`
 		HomeLayout             *string          `json:"home_layout"`
@@ -991,17 +1072,21 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 		HotkeyToggleGuides     *string          `json:"hotkey_toggle_guides"`
 		HeightGuidesEnabled    *bool            `json:"height_guides_enabled"`
 		HeightGuidesDivisions  *int             `json:"height_guides_divisions"`
-		PowerTableEnabled      *bool            `json:"power_table_enabled"`
-		PowerTableMode         *string          `json:"power_table_mode"`
-		PowerTableMethods      *[]string        `json:"power_table_methods"`
-		PowerTableShowNotes    *bool            `json:"power_table_show_notes"`
-		PowerTableFloatTopmost *bool            `json:"power_table_float_topmost"`
-		PowerTableFloatLayout  *string          `json:"power_table_float_layout"`
-		HotkeyTogglePowerTable *string          `json:"hotkey_toggle_power_table"`
-		LabyrinthEnabled       *bool            `json:"labyrinth_enabled"`
-		LabyrinthFloatTopmost  *bool            `json:"labyrinth_float_topmost"`
-		LabyrinthAutoOpen      *bool            `json:"labyrinth_auto_open"`
-		SpeedEnabled           *bool            `json:"speed_enabled"`
+		PowerTableEnabled        *bool                                 `json:"power_table_enabled"`
+		PowerTableMode           *string                               `json:"power_table_mode"`
+		PowerTableMethods        *[]string                             `json:"power_table_methods"`
+		PowerTableOverrides      *map[string]account.PowerMethodConfig `json:"power_table_overrides"`
+		PowerTableCustomMethods  *[]account.PowerMethodConfig          `json:"power_table_custom_methods"`
+		PowerTableHiddenBuiltins *[]string                             `json:"power_table_hidden_builtins"`
+		PowerTableShowNotes      *bool                                 `json:"power_table_show_notes"`
+		PowerTableFloatTopmost   *bool                                 `json:"power_table_float_topmost"`
+		PowerTableFloatLayout    *string                               `json:"power_table_float_layout"`
+		HotkeyTogglePowerTable   *string                               `json:"hotkey_toggle_power_table"`
+		LabyrinthEnabled         *bool                                 `json:"labyrinth_enabled"`
+		LabyrinthFloatTopmost    *bool                                 `json:"labyrinth_float_topmost"`
+		LabyrinthAutoOpen        *bool                                 `json:"labyrinth_auto_open"`
+		SpeedDisclaimerAccepted  *bool                                 `json:"speed_disclaimer_accepted"`
+		SpeedEnabled             *bool                                 `json:"speed_enabled"`
 		SpeedMultiplier        *float64         `json:"speed_multiplier"`
 		SpeedScope             *string          `json:"speed_scope"`
 		SpeedPresets           *[]float64       `json:"speed_presets"`
@@ -1125,8 +1210,21 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if req.SpeedDisclaimerAccepted != nil {
+		if _, err := s.mgr.SetSpeedDisclaimerAccepted(*req.SpeedDisclaimerAccepted); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
 	if req.SpeedEnabled != nil || req.SpeedMultiplier != nil || req.SpeedScope != nil {
 		if _, err := s.mgr.UpdateSpeedState(req.SpeedEnabled, req.SpeedMultiplier, req.SpeedScope); err != nil {
+			if errors.Is(err, ErrSpeedDisclaimerRequired) {
+				writeJSON(w, http.StatusConflict, map[string]string{
+					"error": err.Error(),
+					"code":  "speed_disclaimer_required",
+				})
+				return
+			}
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -1232,9 +1330,11 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 	}
 
 	visualChanged := req.HomeLayout != nil ||
+		req.LockStageAspect != nil ||
 		req.RulerEnabled != nil || req.GuidesEnabled != nil || req.GuidesShowLabels != nil || req.GuidesColor != nil || req.GuidesOpacity != nil ||
 		req.HeightGuidesEnabled != nil || req.HeightGuidesDivisions != nil ||
 		req.PowerTableEnabled != nil || req.PowerTableMode != nil || req.PowerTableMethods != nil ||
+		req.PowerTableOverrides != nil || req.PowerTableCustomMethods != nil || req.PowerTableHiddenBuiltins != nil ||
 		req.PowerTableShowNotes != nil || req.PowerTableFloatTopmost != nil || req.PowerTableFloatLayout != nil ||
 		req.LabyrinthEnabled != nil || req.LabyrinthFloatTopmost != nil || req.LabyrinthAutoOpen != nil ||
 		isStreamerVisualPatch(req.streamerPreferencesPatch)
@@ -1270,6 +1370,9 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 			}
 			if req.HomeLayout != nil {
 				p.HomeLayout = account.NormalizeHomeLayout(*req.HomeLayout)
+			}
+			if req.LockStageAspect != nil {
+				p.LockStageAspect = *req.LockStageAspect
 			}
 			if req.CloseAction != nil {
 				p.CloseAction = account.NormalizeCloseAction(*req.CloseAction)
@@ -1350,7 +1453,16 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 				p.PowerTableMode = *req.PowerTableMode
 			}
 			if req.PowerTableMethods != nil {
-				p.PowerTableMethods = append([]string(nil), (*req.PowerTableMethods)...)
+				p.PowerTableMethods = slices.Clone(*req.PowerTableMethods)
+			}
+			if req.PowerTableOverrides != nil {
+				p.PowerTableOverrides = *req.PowerTableOverrides
+			}
+			if req.PowerTableCustomMethods != nil {
+				p.PowerTableCustomMethods = *req.PowerTableCustomMethods
+			}
+			if req.PowerTableHiddenBuiltins != nil {
+				p.PowerTableHiddenBuiltins = append([]string(nil), (*req.PowerTableHiddenBuiltins)...)
 			}
 			if req.PowerTableShowNotes != nil {
 				p.PowerTableShowNotes = *req.PowerTableShowNotes
@@ -1644,6 +1756,90 @@ func (s *Server) handlePickOCX(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"cancelled": false, "path": dst, "runtime": st})
 }
 
+func (s *Server) handlePickDataDir(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	chosen, err := s.mgr.PickDataDirFolder()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if chosen == "" {
+		writeJSON(w, http.StatusOK, map[string]any{"cancelled": true})
+		return
+	}
+	ins := s.mgr.InspectDataDirChange(chosen, appruntime.DataDirModeCustom)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"cancelled":  false,
+		"inspection": ins,
+	})
+}
+
+func (s *Server) handleInspectDataDir(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req struct {
+		TargetDir  string `json:"target_dir"`
+		TargetMode string `json:"target_mode"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	ins := s.mgr.InspectDataDirChange(req.TargetDir, req.TargetMode)
+	writeJSON(w, http.StatusOK, ins)
+}
+
+func (s *Server) handleMigrateDataDir(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req DataDirMigrationRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.mgr.StartDataDirMigration(req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleCleanupOldDataDir(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	res, err := s.mgr.CleanupOldDataDir()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleDismissMigrationNotice(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req struct {
+		Scope string `json:"scope"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	if err := s.mgr.DismissPostMigrationNotice(req.Scope); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
 func (s *Server) handleOpenURL(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeErr(w, http.StatusMethodNotAllowed, "POST required")
@@ -1728,6 +1924,27 @@ func (s *Server) handleOpenDataDir(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleOpenInstallDir(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	if err := s.mgr.OpenInstallDir(); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleDismissSetupNotice(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	s.mgr.DismissPostSetupNotice()
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

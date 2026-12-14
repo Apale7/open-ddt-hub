@@ -5,11 +5,12 @@ import TeamSessionActions from './components/TeamSessionActions.vue'
 import TeamEditor from './components/TeamEditor.vue'
 import TeamWindowMenu from './components/TeamWindowMenu.vue'
 import { accountActions } from './utils/accountActions'
-import { StreamerSidebarButton, streamerWorkbenchModules } from './edition/streamer'
+import { STREAMER_ENABLED, StreamerSidebarButton, streamerWorkbenchModules } from './edition/streamer'
 import SpeedControl from './components/SpeedControl.vue'
 import PowerTable from './components/PowerTable.vue'
 import TangoImportPanel from './components/TangoImportPanel.vue'
 import ChannelImportPanel from './components/ChannelImportPanel.vue'
+import DataDirCleanupModal from './components/DataDirCleanupModal.vue'
 import { api } from './api'
 import { edition } from './edition'
 import { isLaunchpadLayout, syncAppTheme } from './theme/engine'
@@ -21,6 +22,7 @@ import type {
   ClassicServerOption,
   FlashQuality,
   Group,
+  NativePopupMenuItem,
   SessionView,
   Team,
   WindowAction,
@@ -193,11 +195,13 @@ const sessCtxMenu = ref<{
   visible: boolean
   x: number
   y: number
+  compact: boolean
   session: SessionView | null
 }>({
   visible: false,
   x: 0,
   y: 0,
+  compact: false,
   session: null,
 })
 
@@ -491,6 +495,14 @@ function onGlobalKeydown(ev: KeyboardEvent) {
   }
 }
 
+function onMenuOpenCreateAccount() {
+  void openCreateAccount().catch(() => {})
+}
+
+function onMenuOpenBatchImport() {
+  void openBatchImport().catch(() => {})
+}
+
 onMounted(async () => {
   updateRootWidth()
   ;(window as Window & { __ddtSyncSidebarCollapsed?: (c: boolean) => void }).__ddtSyncSidebarCollapsed =
@@ -499,6 +511,8 @@ onMounted(async () => {
   window.addEventListener('click', closeContextMenu)
   window.addEventListener('keydown', onGlobalKeydown)
   window.addEventListener('ddt:focus-search', focusAccountSearch)
+  window.addEventListener('ddt:open-create-account', onMenuOpenCreateAccount)
+  window.addEventListener('ddt:open-batch-import', onMenuOpenBatchImport)
   await stateStream.start()
 })
 
@@ -510,6 +524,8 @@ onBeforeUnmount(() => {
   window.removeEventListener('click', closeContextMenu)
   window.removeEventListener('keydown', onGlobalKeydown)
   window.removeEventListener('ddt:focus-search', focusAccountSearch)
+  window.removeEventListener('ddt:open-create-account', onMenuOpenCreateAccount)
+  window.removeEventListener('ddt:open-batch-import', onMenuOpenBatchImport)
   window.clearInterval(turnClockTimer)
   window.clearInterval(previewCountdownTimer)
   window.clearTimeout(searchDebounceTimer)
@@ -600,6 +616,7 @@ const isCollapsed = computed(() => {
 watch([isLaunchpad, isCollapsed], ([launchpad, collapsed], [prevLaunchpad, prevCollapsed]) => {
   if (!state.value) return
   if (launchpad !== prevLaunchpad || collapsed !== prevCollapsed) {
+    closeContextMenu()
     edition.trackPV(launchpad ? 'launchpad' : collapsed ? 'sidebar_collapsed' : 'sidebar_expanded')
   }
 })
@@ -1018,7 +1035,7 @@ const lastSquadAccounts = computed<AccountView[]>(() => {
   return out
 })
 const lastSquadSummaryTitle = computed(() =>
-  lastSquadAccounts.value.map((a) => accountLabel(a.remark, a.username)).join('、')
+  lastSquadAccounts.value.map((a) => accountLabel(a.remark, a.username, a.role_nick)).join('、')
 )
 const canRelaunchLastSquad = computed(() => lastSquadAccounts.value.length >= 2 &&
   lastSquadAccounts.value.some(a => {
@@ -1440,10 +1457,11 @@ function accountCardSub(a: AccountView): string {
   const prefix = ch === 'qqgame_classic' ? 'QQ' : ch === '4399_classic' ? '4399' : '账号'
   const r = (a.remark || '').trim()
   const nick = (a.role_nick || '').trim()
-  if (r && nick && nick !== r) {
-    return `${nick} · ${maskUsername(a.username)}`
+  // Privacy: once a remark is set, never expose the login username (not even masked).
+  if (r) {
+    return nick && nick !== r ? nick : ''
   }
-  if (r || nick) {
+  if (nick) {
     return `${prefix} ${maskUsername(a.username)}`
   }
   if (ch === 'qqgame_classic') return `QQ ${a.username}`
@@ -1774,6 +1792,82 @@ async function openSettings(tab = '') {
   }
 }
 
+async function onOpenInstallDir() {
+  try {
+    await api.openInstallDir()
+  } catch (e) {
+    notify((e as Error).message, true)
+  }
+}
+
+async function onDismissSetupNotice() {
+  if (state.value?.post_setup_notice) {
+    state.value = { ...state.value, post_setup_notice: undefined }
+  }
+  try {
+    await api.dismissSetupNotice()
+  } catch {
+    // Non-fatal: already hidden locally for this session.
+  }
+}
+
+const showOldDataCleanupModal = ref(false)
+const activePostMigrationNotice = computed(() => {
+  const n = state.value?.post_migration_notice
+  if (!n || n.banner_dismissed) return null
+  return n
+})
+
+function formatBytesHuman(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
+  const units = ['B', 'KB', 'MB', 'GB']
+  let v = bytes
+  let idx = 0
+  while (v >= 1024 && idx < units.length - 1) {
+    v /= 1024
+    idx++
+  }
+  return idx >= 2 ? `${v.toFixed(idx === 3 ? 2 : 1)} ${units[idx]}` : `${Math.round(v)} ${units[idx]}`
+}
+
+const postMigrationBannerText = computed(() => {
+  const n = activePostMigrationNotice.value
+  if (!n) return ''
+  if (n.can_cleanup) {
+    const sizeText = formatBytesHuman(n.reclaimable_bytes)
+    if (n.kind === 'cleanup_partial') {
+      return `数据目录已迁移至新位置，旧目录仍有少量被占用文件残留（约 ${sizeText}），请点击重试安全清理`
+    }
+    const ptrHint = n.from_holds_pointer ? '，自动保留 C 盘定位文件' : ''
+    return `数据目录已迁移至新位置。确认账号与配置正常后，请一键安全清理旧目录备份（约 ${sizeText}${ptrHint}）`
+  }
+  if (n.kind === 'switched_existing') {
+    return `已切换至已有数据目录 ${n.to_dir}，原目录数据仍完整保留`
+  }
+  return `数据目录已成功迁移至 ${n.to_dir}，旧目录受管文件已自动清理完成`
+})
+
+async function onDismissMigrationBanner() {
+  const n = activePostMigrationNotice.value
+  if (!n) return
+  if (state.value?.post_migration_notice) {
+    state.value = {
+      ...state.value,
+      post_migration_notice: n.can_cleanup
+        ? { ...state.value.post_migration_notice, banner_dismissed: true }
+        : undefined,
+    }
+  }
+  try {
+    await api.dismissPostMigrationNotice('banner')
+    if (n.can_cleanup) {
+      notify('已隐藏横幅，稍后可在「设置 → 存储与维护 → 本地数据存储目录」中清理旧数据')
+    }
+  } catch (e) {
+    notify((e as Error).message, true)
+  }
+}
+
 async function applyPreset(ev: Event) {
   const val = (ev.target as HTMLSelectElement).value
   if (!val || val === 'custom') return
@@ -1922,7 +2016,7 @@ function onAccountAuxClick(ev: MouseEvent, acc: AccountView, sectionId: string) 
   ev.stopPropagation()
   const existing = sessionByAccount.value[acc.id]
   if (existing && existing.stage !== 'error') {
-    notify(`「${accountLabel(acc.remark, acc.username)}」已在运行中`)
+    notify(`「${accountLabel(acc.remark, acc.username, acc.role_nick)}」已在运行中`)
     return
   }
   void onLaunchAccount(acc.id, false, sectionId)
@@ -2162,7 +2256,7 @@ async function onToggleAccountOnlineGuard(acc: AccountView, explicitEnabled?: bo
   const target = explicitEnabled !== undefined ? explicitEnabled : !isAccountOnlineGuardMarked(acc)
   try {
     await edition.setAccountOnlineGuard(acc.id, target)
-    const label = accountLabel(acc.remark, acc.username)
+    const label = accountLabel(acc.remark, acc.username, acc.role_nick)
     if (target) {
       const suffix = acc.role_nick ? '' : '（首次登录成功后自动采集角色昵称生效）'
       notify(`已为「${label}」开启登录前防顶号${suffix}`)
@@ -2642,7 +2736,7 @@ async function onToggleLiveCaptureLock(s: SessionView) {
       notify('已取消直播画面锁定（切回跟随当前账号）')
     } else {
       await api.setLiveCaptureLock(s.id)
-      notify(`已锁定直播画面：${accountLabel(s.remark, s.username)}`)
+      notify(`已锁定直播画面：${accountLabel(s.remark, s.username, s.role_nick)}`)
     }
   } catch (e) {
     if (isSessionNotFoundError(e)) {
@@ -2661,24 +2755,169 @@ async function onStopLiveCanvas() {
   }
 }
 
-function openSessionContextMenu(ev: MouseEvent, s: SessionView) {
-  closeContextMenu()
-  ctxMenu.value.visible = false
-  footerCtxMenu.value.visible = false
-  const menuW = 160
+let nativePopupPending = false
+
+function buildSessionNativePopupItems(s: SessionView): NativePopupMenuItem[] {
+  const items: NativePopupMenuItem[] = []
+  const label = accountLabel(s.remark, s.username, s.role_nick)
+  items.push({
+    label: s.server_name ? `${label} · ${s.server_name}` : label,
+    disabled: true,
+  })
+  items.push({ separator: true })
+
+  if (!isMacOS && !isLaunchpad.value) {
+    items.push({
+      id: s.detached ? 'dock' : 'detach',
+      label: s.detached ? '收回主工作台' : '弹出独立窗口',
+    })
+  }
+  if (!isMacOS && s.detached) {
+    items.push({ id: 'minimize', label: '最小化窗口' })
+  }
+  if (!isMacOS && s.stage !== 'browser_login' && (state.value?.live_capture?.supported ?? true)) {
+    items.push({
+      id: 'live_lock',
+      label: isLiveLockedSession(s.id) ? '取消直播锁定' : '锁定为直播画面',
+    })
+  }
+  if (s.has_secondary_password) {
+    items.push({ id: 'copy_sec_pwd', label: '复制二级密码' })
+  }
+  items.push({ id: 'mute', label: s.muted ? '取消静音' : '静音此号' })
+  items.push({ id: 'reload', label: browserReloadLabel(s.channel, s.stage) })
+  if (isBrowserChannel(s.channel) || s.stage === 'browser_login') {
+    items.push({ id: 'clear_login', label: '清除登录态重登' })
+  } else {
+    items.push({ id: 'restart', label: '完全重启进程' })
+  }
+  if (state.value?.session_order_customized && displayedSessions.value.length > 1) {
+    items.push({ id: 'reset_order', label: '恢复账号列表排序' })
+  }
+  items.push({ separator: true })
+  items.push({ id: 'close', label: '退出账号\t中键' })
+  return items
+}
+
+function executeSessionContextAction(action: string, sessionId: string) {
+  if (action === 'reset_order') {
+    void onResetSessionOrder()
+    return
+  }
+  const current = sessions.value.find((item) => item.id === sessionId)
+  if (!current) return
+  switch (action) {
+    case 'detach':
+      void windowAction('detach', [current.account_id])
+      break
+    case 'dock':
+      void windowAction('dock', [current.account_id])
+      break
+    case 'minimize':
+      void windowAction('minimize', [current.account_id])
+      break
+    case 'live_lock':
+      void onToggleLiveCaptureLock(current)
+      break
+    case 'copy_sec_pwd':
+      void onCopySessionSecondaryPassword(current)
+      break
+    case 'mute':
+      void onToggleMute(current)
+      break
+    case 'reload':
+      void onReloadSession(current.id)
+      break
+    case 'clear_login':
+      void onClearSessionLogin(current.id)
+      break
+    case 'restart':
+      void onRestartSession(current.id)
+      break
+    case 'close':
+      void onCloseSession(current.id)
+      break
+  }
+}
+
+function openHtmlSessionContextMenu(ev: MouseEvent, s: SessionView, compact: boolean) {
+  const hasDetach = !isMacOS && !isLaunchpad.value
+  const hasMin = !isMacOS && Boolean(s.detached)
   const hasLiveAction = !isMacOS && s.stage !== 'browser_login' && (state.value?.live_capture?.supported ?? true)
+  const hasResetOrder = Boolean(state.value?.session_order_customized && displayedSessions.value.length > 1)
+  if (compact) {
+    const itemCount =
+      (hasDetach ? 1 : 0) +
+      (hasMin ? 1 : 0) +
+      (hasLiveAction ? 1 : 0) +
+      (s.has_secondary_password ? 1 : 0) +
+      (hasResetOrder ? 1 : 0) +
+      4
+    const menuW = Math.min(46, Math.max(40, window.innerWidth - 8))
+    const menuH = itemCount * 24 + 14
+    const x = Math.max(4, Math.floor((window.innerWidth - menuW) / 2))
+    const y = Math.max(4, Math.min(window.innerHeight - menuH - 4, ev.clientY))
+    sessCtxMenu.value = { visible: true, x, y, compact: true, session: s }
+    return
+  }
+  const menuW = 160
   const menuH =
-    (state.value?.session_order_customized ? 160 : 128) +
+    (hasResetOrder ? 160 : 128) +
     (s.has_secondary_password ? 30 : 0) +
-    (hasLiveAction ? 30 : 0) + 80
+    (hasLiveAction ? 30 : 0) +
+    (hasDetach ? 30 : 0) +
+    (hasMin ? 30 : 0) +
+    24
   const x = Math.max(4, Math.min(window.innerWidth - menuW - 4, ev.clientX))
   const y = Math.max(4, Math.min(window.innerHeight - menuH - 4, ev.clientY))
   sessCtxMenu.value = {
     visible: true,
     x,
     y,
+    compact: false,
     session: s,
   }
+}
+
+async function openSessionContextMenu(ev: MouseEvent, s: SessionView) {
+  closeContextMenu()
+  ctxMenu.value.visible = false
+  footerCtxMenu.value.visible = false
+  const narrowRail = isCollapsed.value || rootWidth.value < 168 || window.innerWidth < 168
+  if (!narrowRail) {
+    openHtmlSessionContextMenu(ev, s, false)
+    return
+  }
+  if (!isMacOS) {
+    if (nativePopupPending) return
+    nativePopupPending = true
+    const items = buildSessionNativePopupItems(s)
+    const hasPointerCoords = ev.clientX > 0 || ev.clientY > 0
+    let clientX = ev.clientX
+    let clientY = ev.clientY
+    if (!hasPointerCoords && ev.currentTarget instanceof HTMLElement) {
+      const rect = ev.currentTarget.getBoundingClientRect()
+      clientX = rect.right
+      clientY = rect.top
+    }
+    try {
+      const res = await api.showPopupMenu({
+        items,
+        client_x: clientX,
+        client_y: clientY,
+        use_cursor: hasPointerCoords,
+      })
+      if (res?.selected) {
+        executeSessionContextAction(res.selected, s.id)
+      }
+      return
+    } catch {
+      // Fallback to compact 46px rail menu if native popup endpoint is unavailable.
+    } finally {
+      nativePopupPending = false
+    }
+  }
+  openHtmlSessionContextMenu(ev, s, true)
 }
 
 async function onToggleGroupCollapse(g: Group) {
@@ -2756,7 +2995,7 @@ function openFooterContextMenu(ev: MouseEvent) {
   ev.preventDefault()
   if (isCollapsed.value) {
     closeContextMenu()
-    void openSettings('modules')
+    void openSettings('window#sec-workbench-modules')
     return
   }
   ctxMenu.value.visible = false
@@ -3198,7 +3437,7 @@ async function onCopyAccountSecondaryPassword(a: AccountView) {
   try {
     await api.copyAccountSecondaryPassword(a.id)
     markCopiedSec(`acc:${a.id}`)
-    notify(`已复制「${accountLabel(a.remark, a.username)}」的二级密码`)
+    notify(`已复制「${accountLabel(a.remark, a.username, a.role_nick)}」的二级密码`)
   } catch (e) {
     notify((e as Error).message, true)
   }
@@ -3209,7 +3448,7 @@ async function onCopySessionSecondaryPassword(s: SessionView) {
   try {
     await api.copySessionSecondaryPassword(s.id)
     markCopiedSec(`sess:${s.id}`)
-    notify(`已复制「${accountLabel(s.remark, s.username)}」的二级密码`)
+    notify(`已复制「${accountLabel(s.remark, s.username, s.role_nick)}」的二级密码`)
   } catch (e) {
     if (isSessionNotFoundError(e)) {
       void stateStream.syncNow({ forceReconnect: true })
@@ -3301,22 +3540,25 @@ function stageDotClass(s: SessionView): string {
 
     <!-- ==================== FULL-WINDOW GRID LAUNCHPAD ==================== -->
     <template v-if="isLaunchpad">
-      <!-- Top Workbench Toolbar -->
+      <!-- Top Workbench Toolbar (compact on Windows since native custom top menu bar hosts brand & window controls) -->
       <div
         data-ddt-part="topbar"
-        class="relative z-10 h-[44px] px-4 bg-[var(--ddt-bg-toolbar)] border-b border-[var(--ddt-border)] flex items-center justify-between gap-3 shrink-0"
+        class="relative z-10 bg-[var(--ddt-bg-toolbar)] border-b border-[var(--ddt-border)] flex flex-wrap items-center justify-between gap-x-2.5 gap-y-1.5 shrink-0"
+        :class="isMacOS ? 'min-h-[44px] px-4 py-1.5' : 'min-h-[36px] px-3 py-1'"
       >
-        <!-- Left: Brand + Account Count + Inline Search -->
-        <div class="flex items-center gap-3 min-w-0">
+        <!-- Left: Brand (macOS) + Account Count + Inline Search -->
+        <div class="flex flex-wrap items-center gap-2 min-w-0">
           <div class="flex items-center gap-2 shrink-0">
-            <Icon name="grid" :size="15" class="text-[var(--ddt-accent)]" />
-            <span class="text-[13px] font-semibold tracking-tight text-[var(--ddt-text-primary)]">{{ edition.appName }}</span>
+            <template v-if="isMacOS">
+              <Icon name="grid" :size="15" class="text-[var(--ddt-accent)]" />
+              <span class="text-[13px] font-semibold tracking-tight text-[var(--ddt-text-primary)]">{{ edition.appName }}</span>
+            </template>
             <span class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] bg-[var(--ddt-bg-subtle)] border border-[var(--ddt-border)] text-[var(--ddt-text-secondary)] font-mono text-[11px]">
               {{ sessions.length ? sessions.length + ' / ' : '' }}{{ accounts.length }} 账号
             </span>
           </div>
 
-          <div class="relative w-[190px] sm:w-[230px] md:w-[260px] min-w-[130px]">
+          <div class="relative flex-1 sm:flex-none w-[160px] sm:w-[220px] md:w-[260px] min-w-[120px]">
             <Icon
               name="search"
               :size="13"
@@ -3362,7 +3604,7 @@ function stageDotClass(s: SessionView): string {
         </div>
 
         <!-- Right: Primary Account Actions + Utility Controls -->
-        <div class="flex items-center gap-1.5 shrink-0" @contextmenu="openFooterContextMenu($event)">
+        <div class="flex flex-wrap items-center gap-1.5 min-w-0" @contextmenu="openFooterContextMenu($event)">
           <button
             type="button"
             data-ddt-guard="keep"
@@ -3490,10 +3732,88 @@ function stageDotClass(s: SessionView): string {
             data-ddt-guard="keep"
             class="relative w-[28px] h-[28px] bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] border border-[var(--ddt-border-strong)] rounded-[var(--ddt-radius-sm)] text-[var(--ddt-text-primary)] flex items-center justify-center cursor-pointer transition"
             :title="edition.settingsButtonTitle(state, '打开设置窗口')"
-            @click="openSettings()"
+            @click="openSettings(edition.settingsButtonTargetTab(state))"
           >
             <Icon name="settings" :size="14" />
             <component :is="edition.SettingsBadge" v-if="edition.SettingsBadge" :state="state" />
+          </button>
+        </div>
+      </div>
+
+      <!-- One-time Post-Setup Placement Notice -->
+      <div
+        v-if="state?.post_setup_notice"
+        data-ddt-part="post-setup-banner"
+        class="relative z-10 px-4 py-2 border-b flex items-center justify-between gap-2 shrink-0 bg-[var(--ddt-info-bg)] border-[var(--ddt-info-border)] text-[var(--ddt-info-text)] text-[12px]"
+      >
+        <div class="flex items-center gap-2 min-w-0">
+          <Icon name="check" :size="14" class="text-[var(--ddt-info-text)] shrink-0" />
+          <span class="truncate" :title="`已安放至 ${state.post_setup_notice.install_dir}，以后请从此目录或已创建的快捷方式启动，原下载文件可自行删除`">
+            已安放至 <span class="font-mono">{{ state.post_setup_notice.install_dir }}</span>，以后请从此目录或已创建的快捷方式启动，原下载文件可自行删除
+          </span>
+        </div>
+        <div class="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            class="px-2 py-0.5 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-info-border)] bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] text-[var(--ddt-info-text)] cursor-pointer flex items-center gap-1"
+            @click="onOpenInstallDir"
+          >
+            <Icon name="folder-open" :size="12" />
+            <span>打开安放目录</span>
+          </button>
+          <button
+            type="button"
+            class="px-2 py-0.5 rounded-[var(--ddt-radius-sm)] bg-[#0066b8] hover:bg-[#005499] text-white cursor-pointer"
+            @click="onDismissSetupNotice"
+          >
+            知道了
+          </button>
+        </div>
+      </div>
+
+      <!-- Post-Migration Old Data Cleanup / Completion Notice -->
+      <div
+        v-if="activePostMigrationNotice"
+        data-ddt-part="post-migration-banner"
+        class="relative z-10 px-4 py-2 border-b flex items-center justify-between gap-2 shrink-0 text-[12px]"
+        :class="
+          activePostMigrationNotice.kind === 'cleanup_partial'
+            ? 'bg-[var(--ddt-warn-bg)] border-[var(--ddt-warn-border)] text-[var(--ddt-warn-text)]'
+            : 'bg-[var(--ddt-info-bg)] border-[var(--ddt-info-border)] text-[var(--ddt-info-text)]'
+        "
+      >
+        <div class="flex items-center gap-2 min-w-0">
+          <Icon
+            :name="activePostMigrationNotice.kind === 'cleanup_partial' ? 'alert' : 'check'"
+            :size="14"
+            class="shrink-0"
+          />
+          <span class="truncate" :title="postMigrationBannerText">
+            {{ postMigrationBannerText }}
+          </span>
+        </div>
+        <div class="flex items-center gap-1.5 shrink-0">
+          <button
+            v-if="activePostMigrationNotice.can_cleanup"
+            type="button"
+            class="px-2.5 py-0.5 rounded-[var(--ddt-radius-sm)] bg-[var(--ddt-accent)] hover:bg-[var(--ddt-accent-hover)] text-[var(--ddt-text-on-accent)] font-medium cursor-pointer flex items-center gap-1"
+            @click="showOldDataCleanupModal = true"
+          >
+            <Icon name="broom" :size="12" />
+            <span>{{ activePostMigrationNotice.kind === 'cleanup_partial' ? '重试安全清理' : '安全清理旧数据' }}</span>
+          </button>
+          <button
+            type="button"
+            class="px-2 py-0.5 rounded-[var(--ddt-radius-sm)] border cursor-pointer"
+            :class="
+              activePostMigrationNotice.can_cleanup
+                ? 'border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] text-[var(--ddt-text-secondary)]'
+                : 'border-transparent bg-[var(--ddt-accent)] hover:bg-[var(--ddt-accent-hover)] text-[var(--ddt-text-on-accent)]'
+            "
+            :title="activePostMigrationNotice.can_cleanup ? '仅隐藏本横幅，稍后仍可在 设置 → 存储与维护 中清理' : undefined"
+            @click="onDismissMigrationBanner"
+          >
+            {{ activePostMigrationNotice.can_cleanup ? '稍后处理' : '知道了' }}
           </button>
         </div>
       </div>
@@ -3520,7 +3840,7 @@ function stageDotClass(s: SessionView): string {
           type="button"
           class="px-2.5 py-1 text-white rounded-[var(--ddt-radius-sm)] shrink-0 cursor-pointer"
           :class="edition.isRuntimeSyncing(state) ? 'bg-[#0066b8] hover:bg-[#005499]' : 'bg-amber-600 hover:bg-amber-700'"
-          @click="openSettings('runtime')"
+          @click="openSettings('runtime#sec-flash-runtime')"
         >
           {{ edition.isRuntimeSyncing(state) ? '查看状态' : '配置运行时' }}
         </button>
@@ -3573,7 +3893,7 @@ function stageDotClass(s: SessionView): string {
           <button
             type="button"
             class="px-2 py-0.5 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] text-[var(--ddt-text-secondary)] text-[11px] cursor-pointer transition"
-            @click="openSettings('streaming:capture')"
+            @click="openSettings(STREAMER_ENABLED ? 'live_capture' : 'streaming')"
           >
             画布设置
           </button>
@@ -3590,7 +3910,7 @@ function stageDotClass(s: SessionView): string {
       <!-- Secondary Navigation & Density Bar (Quick Group Jump + Collapse All + Cards/Compact Toggle) -->
       <div
         v-if="sections.length > 0 || sessions.length > 0"
-        class="relative z-10 px-4 py-1.5 bg-[var(--ddt-bg-panel)] border-b border-[var(--ddt-border)] flex items-center justify-between gap-2 shrink-0"
+        class="relative z-10 px-4 py-1.5 bg-[var(--ddt-bg-panel)] border-b border-[var(--ddt-border)] flex flex-wrap items-center justify-between gap-2 shrink-0"
       >
         <div
           v-if="visibleGroups.length > 3"
@@ -3617,7 +3937,7 @@ function stageDotClass(s: SessionView): string {
           {{ visibleGroups.length }} 个分组 · {{ totalMatchedAccounts }} 个账号
         </div>
 
-        <div class="flex items-center gap-1.5 shrink-0">
+        <div class="flex flex-wrap items-center gap-1.5 min-w-0">
           <button
             v-if="!isMacOS && runningCount" type="button"
             class="h-[24px] px-2 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-accent-border)] bg-[var(--ddt-accent-soft)] hover:bg-[var(--ddt-bg-card-hover)] text-[var(--ddt-text-on-active)] text-[11px] flex items-center gap-1 cursor-pointer"
@@ -3949,7 +4269,10 @@ function stageDotClass(s: SessionView): string {
                             :title="accountShieldTitle(a, accountShieldState(a))"
                           />
                         </div>
-                        <div class="text-[11px] font-mono text-[var(--ddt-text-muted)] truncate mt-0.5">
+                        <div
+                          v-if="accountCardSub(a)"
+                          class="text-[11px] font-mono text-[var(--ddt-text-muted)] truncate mt-0.5"
+                        >
                           {{ accountCardSub(a) }}
                         </div>
                       </div>
@@ -4139,7 +4462,10 @@ function stageDotClass(s: SessionView): string {
                   </span>
                   <span v-if="showingTeams" class="shrink-0 text-[11px] px-1 rounded-[var(--ddt-radius-sm)]" :class="channelBadgeClass(accountChannel(row.account))">{{ memberBadge(row.account) }}</span>
                   <span v-if="runningTeamLabel(row.account.id, row.group.id)" class="text-[10px] text-[var(--ddt-text-muted)] truncate max-w-[18%]" :title="runningTeamLabel(row.account.id, row.group.id)">{{ runningTeamLabel(row.account.id, row.group.id) }}</span>
-                  <span class="text-[11px] font-mono text-[var(--ddt-text-muted)] truncate max-w-[26%]">
+                  <span
+                    v-if="accountCardSub(row.account)"
+                    class="text-[11px] font-mono text-[var(--ddt-text-muted)] truncate max-w-[26%]"
+                  >
                     {{ accountCardSub(row.account) }}
                   </span>
                   <span v-if="row.account.role_grade" class="px-1 bg-[var(--ddt-bg-subtle)] text-[var(--ddt-text-secondary)] rounded-[var(--ddt-radius-sm)] font-mono text-[10px] shrink-0">
@@ -4261,7 +4587,7 @@ function stageDotClass(s: SessionView): string {
             }}
           </span>
         </div>
-        <div class="flex items-center gap-1.5 shrink-0">
+        <div class="flex flex-wrap items-center gap-1.5 min-w-0">
           <button v-if="selectedAccountIds.length" type="button" class="p-1 rounded-[var(--ddt-radius-sm)] text-[var(--ddt-text-secondary)] hover:text-[var(--ddt-accent)] hover:bg-[var(--ddt-bg-card-hover)] cursor-pointer flex items-center gap-1 text-[11px]" title="添加到分组"
             @click="editTeam(undefined, sortAccountIdsByVisibleOrder(selectedAccountIds))">
             <Icon name="folder-plus" :size="13" /> 添加到分组
@@ -4331,7 +4657,7 @@ function stageDotClass(s: SessionView): string {
             :data-session-id="s.id"
             :data-ddt-part="isTurnAlert(s) ? 'turn-alert' : 'rail-session'"
             :data-ddt-state="isTurnAlert(s) ? 'turn-alert' : s.active ? 'active' : s.stage === 'error' ? 'error' : undefined"
-            :title="`${accountLabel(s.remark, s.username)} · ${s.server_name} (Ctrl+${idx + 1} · ${tabDragHint(s)}中键退出)${s.stage === 'browser_login' ? ` · ${browserStageLabel(s.channel)}` : ''}${s.speed_enabled && s.effective_speed !== 1 ? ` · 变速 ${formatSpeedChip(s.effective_speed)}` : ''}${isLiveLockedSession(s.id) ? ' · 已锁定直播画面' : ''}${isTurnAlert(s) ? ` · 轮到出手 (${sessionTurnRemaining(s)}s)` : ''}${sessionUnreadChatCount(s) > 0 ? ` · ${sessionUnreadChatCount(s)} 条未读消息` : ''}`"
+            :title="`${accountLabel(s.remark, s.username, s.role_nick)} · ${s.server_name} (Ctrl+${idx + 1} · ${tabDragHint(s)}中键退出)${s.stage === 'browser_login' ? ` · ${browserStageLabel(s.channel)}` : ''}${s.speed_enabled && s.effective_speed !== 1 ? ` · 变速 ${formatSpeedChip(s.effective_speed)}` : ''}${isLiveLockedSession(s.id) ? ' · 已锁定直播画面' : ''}${isTurnAlert(s) ? ` · 轮到出手 (${sessionTurnRemaining(s)}s)` : ''}${sessionUnreadChatCount(s) > 0 ? ` · ${sessionUnreadChatCount(s)} 条未读消息` : ''}`"
             class="relative w-[40px] h-[38px] rounded-[var(--ddt-radius-sm)] flex flex-col items-center justify-center transition shrink-0 cursor-pointer"
             :class="[
               drag.dragSessionId.value === s.id
@@ -4344,7 +4670,7 @@ function stageDotClass(s: SessionView): string {
             ]"
             @mouseenter="onChatRowEnter(s)"
             @mouseleave="onChatRowLeave(s)"
-            @pointerdown="drag.onSessionPointerDown($event, s.id, accountLabel(s.remark, s.username))"
+            @pointerdown="drag.onSessionPointerDown($event, s.id, accountLabel(s.remark, s.username, s.role_nick))"
             @click="onActivateSession(s.id)"
             @mousedown="onSessionMiddleDown"
             @auxclick="onSessionAuxClick($event, s.id)"
@@ -4352,17 +4678,17 @@ function stageDotClass(s: SessionView): string {
           >
             <Icon v-if="s.detached" name="external" :size="9" class="absolute top-0.5 right-0.5 text-[var(--ddt-accent)]" />
             <span v-if="s.active" class="absolute -left-[6px] inset-y-1.5 w-[3px] bg-[var(--ddt-accent)]" />
-            <template v-if="buildFourCharStamp(s.remark, s.username).mode === 'short'">
+            <template v-if="buildFourCharStamp(s.remark, s.username, s.role_nick).mode === 'short'">
               <span class="text-[12px] leading-none tracking-tight">{{
-                buildFourCharStamp(s.remark, s.username).top
+                buildFourCharStamp(s.remark, s.username, s.role_nick).top
               }}</span>
             </template>
             <template v-else>
               <span class="text-[12px] leading-[13px] tracking-[0.5px] block">{{
-                buildFourCharStamp(s.remark, s.username).top
+                buildFourCharStamp(s.remark, s.username, s.role_nick).top
               }}</span>
               <span class="text-[12px] leading-[13px] tracking-[0.5px] block">{{
-                buildFourCharStamp(s.remark, s.username).bottom
+                buildFourCharStamp(s.remark, s.username, s.role_nick).bottom
               }}</span>
             </template>
             <span
@@ -4421,7 +4747,7 @@ function stageDotClass(s: SessionView): string {
                 ? 'border-[var(--ddt-success-border)] bg-[var(--ddt-success-bg)] text-[var(--ddt-success-text)]'
                 : 'border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] text-[var(--ddt-text-secondary)] hover:text-[var(--ddt-accent)]'
             "
-            :title="`一键复制当前账号（${accountLabel(activeSession.remark, activeSession.username)}）的二级密码`"
+            :title="`一键复制当前账号（${accountLabel(activeSession.remark, activeSession.username, activeSession.role_nick)}）的二级密码`"
             @click="onCopySessionSecondaryPassword(activeSession)"
           >
             <Icon :name="copiedSecKey === `sess:${activeSession.id}` ? 'check' : 'key'" :size="13" />
@@ -4532,6 +4858,101 @@ function stageDotClass(s: SessionView): string {
 
     <!-- ==================== EXPANDED IDE EXPLORER SIDEBAR ==================== -->
     <template v-else>
+      <!-- One-time Post-Setup Placement compact notice -->
+      <div
+        v-if="state?.post_setup_notice"
+        data-ddt-part="post-setup-banner-compact"
+        class="relative z-10 px-2 py-1.5 border-b flex flex-col gap-1 shrink-0 bg-[var(--ddt-info-bg)] border-[var(--ddt-info-border)] text-[var(--ddt-info-text)] text-[11px]"
+      >
+        <div class="flex items-start justify-between gap-1">
+          <div class="flex items-start gap-1 min-w-0">
+            <Icon name="check" :size="12" class="text-[var(--ddt-info-text)] mt-[2px] shrink-0" />
+            <span class="leading-snug break-all" :title="state.post_setup_notice.install_dir">
+              已安放至 {{ state.post_setup_notice.install_dir }}，以后请从此目录或已创建的快捷方式启动，原下载文件可自行删除
+            </span>
+          </div>
+          <button
+            type="button"
+            class="p-0.5 rounded hover:bg-black/5 text-[var(--ddt-info-text)] shrink-0 cursor-pointer"
+            title="关闭提示"
+            @click="onDismissSetupNotice"
+          >
+            <Icon name="close" :size="12" />
+          </button>
+        </div>
+        <div class="flex items-center gap-1.5 pl-4">
+          <button
+            type="button"
+            class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-info-border)] bg-white/75 hover:bg-white text-[var(--ddt-info-text)] cursor-pointer"
+            @click="onOpenInstallDir"
+          >
+            打开安放目录
+          </button>
+          <button
+            type="button"
+            class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] bg-[#0066b8] hover:bg-[#005499] text-white cursor-pointer"
+            @click="onDismissSetupNotice"
+          >
+            知道了
+          </button>
+        </div>
+      </div>
+
+      <!-- Post-Migration Old Data Cleanup / Completion compact notice -->
+      <div
+        v-if="activePostMigrationNotice"
+        data-ddt-part="post-migration-banner-compact"
+        class="relative z-10 px-2 py-1.5 border-b flex flex-col gap-1 shrink-0 text-[11px]"
+        :class="
+          activePostMigrationNotice.kind === 'cleanup_partial'
+            ? 'bg-[var(--ddt-warn-bg)] border-[var(--ddt-warn-border)] text-[var(--ddt-warn-text)]'
+            : 'bg-[var(--ddt-info-bg)] border-[var(--ddt-info-border)] text-[var(--ddt-info-text)]'
+        "
+      >
+        <div class="flex items-start justify-between gap-1">
+          <div class="flex items-start gap-1 min-w-0">
+            <Icon
+              :name="activePostMigrationNotice.kind === 'cleanup_partial' ? 'alert' : 'check'"
+              :size="12"
+              class="mt-[2px] shrink-0"
+            />
+            <span class="leading-snug break-all" :title="postMigrationBannerText">
+              {{ postMigrationBannerText }}
+            </span>
+          </div>
+          <button
+            type="button"
+            class="p-0.5 rounded hover:bg-black/5 shrink-0 cursor-pointer"
+            :title="activePostMigrationNotice.can_cleanup ? '稍后处理（可在设置中继续清理）' : '关闭提示'"
+            @click="onDismissMigrationBanner"
+          >
+            <Icon name="close" :size="12" />
+          </button>
+        </div>
+        <div class="flex items-center gap-1.5 pl-4 flex-wrap">
+          <button
+            v-if="activePostMigrationNotice.can_cleanup"
+            type="button"
+            class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] bg-[var(--ddt-accent)] hover:bg-[var(--ddt-accent-hover)] text-[var(--ddt-text-on-accent)] font-medium cursor-pointer"
+            @click="showOldDataCleanupModal = true"
+          >
+            {{ activePostMigrationNotice.kind === 'cleanup_partial' ? '重试清理' : '安全清理旧数据' }}
+          </button>
+          <button
+            type="button"
+            class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] border cursor-pointer"
+            :class="
+              activePostMigrationNotice.can_cleanup
+                ? 'border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] text-[var(--ddt-text-secondary)]'
+                : 'border-transparent bg-[var(--ddt-accent)] hover:bg-[var(--ddt-accent-hover)] text-[var(--ddt-text-on-accent)]'
+            "
+            @click="onDismissMigrationBanner"
+          >
+            {{ activePostMigrationNotice.can_cleanup ? '稍后处理' : '知道了' }}
+          </button>
+        </div>
+      </div>
+
       <!-- Missing OCX compact alert banner -->
       <div
         v-if="state && !state.runtime.ocx_ready"
@@ -4553,7 +4974,7 @@ function stageDotClass(s: SessionView): string {
         <button
           class="px-1.5 py-0.5 text-white rounded-[var(--ddt-radius-sm)] shrink-0 cursor-pointer"
           :class="edition.isRuntimeSyncing(state) ? 'bg-[#0066b8] hover:bg-[#005499]' : 'bg-amber-600 hover:bg-amber-700'"
-          @click="openSettings('runtime')"
+          @click="openSettings('runtime#sec-flash-runtime')"
         >
           {{ edition.isRuntimeSyncing(state) ? '查看' : '配置' }}
         </button>
@@ -4701,10 +5122,10 @@ function stageDotClass(s: SessionView): string {
                     : 'hover:bg-[var(--ddt-bg-card-hover)]',
               !isMacOS || displayedSessions.length > 1 ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer',
             ]"
-            :title="`${accountLabel(s.remark, s.username)} · ${s.server_name} (Ctrl+${idx + 1} · ${tabDragHint(s)}中键直接退出)${s.stage === 'browser_login' ? ` · ${browserStageLabel(s.channel)}` : ''}${isTurnAlert(s) ? ` · 轮到出手 (${sessionTurnRemaining(s)}s)` : ''}${sessionUnreadChatCount(s) > 0 ? ` · ${sessionUnreadChatCount(s)} 条未读消息（悬停预览）` : ''}`"
+            :title="`${accountLabel(s.remark, s.username, s.role_nick)} · ${s.server_name} (Ctrl+${idx + 1} · ${tabDragHint(s)}中键直接退出)${s.stage === 'browser_login' ? ` · ${browserStageLabel(s.channel)}` : ''}${isTurnAlert(s) ? ` · 轮到出手 (${sessionTurnRemaining(s)}s)` : ''}${sessionUnreadChatCount(s) > 0 ? ` · ${sessionUnreadChatCount(s)} 条未读消息（悬停预览）` : ''}`"
             @mouseenter="onChatRowEnter(s)"
             @mouseleave="onChatRowLeave(s)"
-            @pointerdown="drag.onSessionPointerDown($event, s.id, accountLabel(s.remark, s.username))"
+            @pointerdown="drag.onSessionPointerDown($event, s.id, accountLabel(s.remark, s.username, s.role_nick))"
             @click="onActivateSession(s.id)"
             @mousedown="onSessionMiddleDown"
             @auxclick="onSessionAuxClick($event, s.id)"
@@ -4720,7 +5141,7 @@ function stageDotClass(s: SessionView): string {
               />
               <span class="w-1.5 h-1.5 rounded-full shrink-0" :class="stageDotClass(s)" />
               <span class="truncate" :class="s.active ? 'font-medium' : ''">{{
-                accountLabel(s.remark, s.username)
+                accountLabel(s.remark, s.username, s.role_nick)
               }}</span>
               <Icon v-if="s.detached" name="external" :size="11" title="已弹出独立窗口" class="text-[var(--ddt-accent)]" />
               <Icon
@@ -4731,9 +5152,9 @@ function stageDotClass(s: SessionView): string {
                 :title="sessionGuardPassedTitle(s.account_id)"
               />
               <span
-                v-if="showSubDetail && s.remark"
-                class="ddt-sidebar-muted font-mono text-[var(--ddt-text-muted)] truncate opacity-75"
-              >{{ s.username }}</span>
+                v-if="showSubDetail && s.remark && s.role_nick && s.role_nick.trim() !== s.remark.trim()"
+                class="ddt-sidebar-muted text-[var(--ddt-text-muted)] truncate opacity-75"
+              >{{ s.role_nick }}</span>
             </div>
 
             <div class="flex items-center gap-0.5 shrink-0" @mousedown.stop @auxclick.stop>
@@ -5121,7 +5542,7 @@ function stageDotClass(s: SessionView): string {
                     ? '单击勾选 / 取消勾选（右键或点底部批量登录）'
                     : '双击或点 ▶ 登录 · 中键后台登录 · 拖拽调整顺序 · Ctrl/Shift 多选（右键更多操作）'
                 "
-                @pointerdown="onAccountPointerDown($event, row.group.id, row.account.id, accountLabel(row.account.remark, row.account.username))"
+                @pointerdown="onAccountPointerDown($event, row.group.id, row.account.id, accountLabel(row.account.remark, row.account.username, row.account.role_nick))"
                 @click="onAccountClick($event, row.account, row.group.id)"
                 @dblclick="onAccountDblClick(row.account)"
                 @mousedown="onAccountMiddleDown"
@@ -5153,7 +5574,7 @@ function stageDotClass(s: SessionView): string {
                     class="truncate"
                     :class="isAccountChecked(row.account.id) || isSelectedRow(row.account.id, row.group.id) ? 'font-medium' : ''"
                   >{{
-                    accountLabel(row.account.remark, row.account.username)
+                    accountLabel(row.account.remark, row.account.username, row.account.role_nick)
                   }}</span>
                   <Icon
                     v-if="accountShieldState(row.account)"
@@ -5172,9 +5593,9 @@ function stageDotClass(s: SessionView): string {
                   <span v-if="showingTeams" class="px-1 rounded-[var(--ddt-radius-sm)] text-[10px] shrink-0" :class="channelBadgeClass(accountChannel(row.account))">{{ memberBadge(row.account) }}</span>
                   <span v-if="runningTeamLabel(row.account.id, row.group.id)" class="text-[10px] text-[var(--ddt-text-muted)] shrink-0" :title="runningTeamLabel(row.account.id, row.group.id)">异组</span>
                   <span
-                    v-if="!showingTeams && showSubDetail && row.account.remark"
-                    class="ddt-sidebar-muted font-mono text-[var(--ddt-text-muted)] truncate opacity-80"
-                  >{{ row.account.username }}</span>
+                    v-if="!showingTeams && showSubDetail && row.account.remark && row.account.role_nick && row.account.role_nick.trim() !== row.account.remark.trim()"
+                    class="ddt-sidebar-muted text-[var(--ddt-text-muted)] truncate opacity-80"
+                  >{{ row.account.role_nick }}</span>
                 </div>
 
                 <!-- Isolated Action Cluster: stop click & dblclick so Edit/Delete never trigger login -->
@@ -5342,7 +5763,7 @@ function stageDotClass(s: SessionView): string {
                 ? `直播画布运行中 · ${liveCapture.canvas_width || 1000}×${liveCapture.canvas_height || 600}${liveCapture.locked_session_id ? ` · 锁定：${liveCapture.target_label || '指定账号'}` : liveCapture.target_label ? ` · 跟随：${liveCapture.target_label}` : ''}（点击打开设置）`
                 : '直播画布已在后台待命（点击打开设置）'
           "
-          @click="openSettings('streaming:capture')"
+          @click="openSettings(STREAMER_ENABLED ? 'live_capture' : 'streaming')"
         >
           <span
             class="w-2 h-2 rounded-full shrink-0"
@@ -5523,7 +5944,7 @@ function stageDotClass(s: SessionView): string {
       <button
         type="button"
         class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-2 text-[var(--ddt-accent)] cursor-pointer"
-        @click="closeContextMenu(); openSettings('modules')"
+        @click="closeContextMenu(); openSettings('window#sec-workbench-modules')"
       >
         <Icon name="grid" :size="12" />
         <span>管理功能模块...</span>
@@ -5532,105 +5953,207 @@ function stageDotClass(s: SessionView): string {
 
     <!-- ==================== RIGHT-CLICK RUNNING SESSION CONTEXT MENU ==================== -->
     <div
-      v-if="sessCtxMenu.visible && sessCtxMenu.session"
+      v-if="sessCtxMenu.visible && sessCtxMenu.session && sessCtxMenu.compact"
       data-ddt-part="context-menu"
-      class="fixed z-50 max-w-[calc(100%-8px)] max-h-[calc(100%-8px)] overflow-y-auto thin-scroll w-[160px] py-1 bg-[var(--ddt-bg-menu)] border border-[var(--ddt-border-strong)] text-[var(--ddt-text-primary)] rounded-[var(--ddt-radius-md)] shadow-[var(--ddt-shadow-menu)] text-[12px]"
+      class="fixed z-50 w-[46px] max-w-[calc(100%-8px)] max-h-[calc(100%-8px)] overflow-y-auto thin-scroll py-0.5 px-0.5 bg-[var(--ddt-bg-menu)] border border-[var(--ddt-border-strong)] text-[var(--ddt-text-primary)] rounded-[var(--ddt-radius-md)] shadow-[var(--ddt-shadow-menu)] text-[10px] flex flex-col gap-0.5"
       :style="{ left: `${sessCtxMenu.x}px`, top: `${sessCtxMenu.y}px` }"
       @click.stop
+      @contextmenu.prevent.stop
     >
-      <button v-if="!isMacOS && !isLaunchpad" type="button" class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-2 cursor-pointer"
-        @click="windowAction(sessCtxMenu.session.detached ? 'dock' : 'detach', [sessCtxMenu.session.account_id])">
-        <Icon :name="sessCtxMenu.session.detached ? 'sidebar' : 'external'" :size="12" class="text-[var(--ddt-accent)]" />
-        {{ sessCtxMenu.session.detached ? '收回主工作台' : '弹出独立窗口' }}
+      <button
+        v-if="!isMacOS && !isLaunchpad"
+        type="button"
+        class="w-full h-[22px] px-1 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card-hover)] flex items-center justify-center whitespace-nowrap cursor-pointer"
+        :title="sessCtxMenu.session.detached ? '收回主工作台' : '弹出独立窗口'"
+        @click="windowAction(sessCtxMenu.session.detached ? 'dock' : 'detach', [sessCtxMenu.session.account_id])"
+      >
+        {{ sessCtxMenu.session.detached ? '收回' : '弹出' }}
       </button>
-      <button v-if="!isMacOS && sessCtxMenu.session.detached" type="button" class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-2 cursor-pointer"
-        @click="windowAction('minimize', [sessCtxMenu.session.account_id])">
-        <Icon name="dock-bottom" :size="12" /> 最小化窗口
+      <button
+        v-if="!isMacOS && sessCtxMenu.session.detached"
+        type="button"
+        class="w-full h-[22px] px-1 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card-hover)] flex items-center justify-center whitespace-nowrap cursor-pointer"
+        title="最小化窗口"
+        @click="windowAction('minimize', [sessCtxMenu.session.account_id])"
+      >
+        最小
       </button>
       <button
         v-if="!isMacOS && sessCtxMenu.session.stage !== 'browser_login' && (state?.live_capture?.supported ?? true)"
         type="button"
-        class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-2 cursor-pointer"
+        class="w-full h-[22px] px-1 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card-hover)] flex items-center justify-center whitespace-nowrap cursor-pointer"
+        :class="isLiveLockedSession(sessCtxMenu.session.id) ? 'text-rose-500 font-medium' : ''"
+        :title="isLiveLockedSession(sessCtxMenu.session.id) ? '取消直播锁定' : '锁定为直播画面'"
+        @click="onToggleLiveCaptureLock(sessCtxMenu.session)"
+      >
+        {{ isLiveLockedSession(sessCtxMenu.session.id) ? '解锁' : '直播' }}
+      </button>
+      <button
+        v-if="sessCtxMenu.session.has_secondary_password"
+        type="button"
+        class="w-full h-[22px] px-1 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card-hover)] flex items-center justify-center whitespace-nowrap cursor-pointer"
+        title="复制二级密码"
+        @click="onCopySessionSecondaryPassword(sessCtxMenu.session)"
+      >
+        二密
+      </button>
+      <button
+        type="button"
+        class="w-full h-[22px] px-1 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card-hover)] flex items-center justify-center whitespace-nowrap cursor-pointer"
+        :title="sessCtxMenu.session.muted ? '取消静音' : '静音此号'"
+        @click="onToggleMute(sessCtxMenu.session); closeContextMenu()"
+      >
+        {{ sessCtxMenu.session.muted ? '开声' : '静音' }}
+      </button>
+      <button
+        type="button"
+        class="w-full h-[22px] px-1 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card-hover)] flex items-center justify-center whitespace-nowrap cursor-pointer"
+        :title="browserReloadLabel(sessCtxMenu.session.channel, sessCtxMenu.session.stage)"
+        @click="onReloadSession(sessCtxMenu.session.id); closeContextMenu()"
+      >
+        刷新
+      </button>
+      <button
+        v-if="isBrowserChannel(sessCtxMenu.session.channel) || sessCtxMenu.session.stage === 'browser_login'"
+        type="button"
+        class="w-full h-[22px] px-1 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card-hover)] flex items-center justify-center whitespace-nowrap cursor-pointer text-amber-500"
+        title="清除登录态重登"
+        @click="onClearSessionLogin(sessCtxMenu.session.id)"
+      >
+        清登
+      </button>
+      <button
+        v-else
+        type="button"
+        class="w-full h-[22px] px-1 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card-hover)] flex items-center justify-center whitespace-nowrap cursor-pointer"
+        title="完全重启进程"
+        @click="onRestartSession(sessCtxMenu.session.id)"
+      >
+        重启
+      </button>
+      <button
+        v-if="state?.session_order_customized && displayedSessions.length > 1"
+        type="button"
+        class="w-full h-[22px] px-1 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-bg-card-hover)] flex items-center justify-center whitespace-nowrap cursor-pointer"
+        title="恢复账号列表排序"
+        @click="onResetSessionOrder"
+      >
+        排序
+      </button>
+      <div class="my-0.5 border-t border-[var(--ddt-border)]" />
+      <button
+        type="button"
+        class="w-full h-[22px] px-1 rounded-[var(--ddt-radius-sm)] hover:bg-[var(--ddt-danger-bg)] text-[var(--ddt-danger-text)] flex items-center justify-center whitespace-nowrap cursor-pointer"
+        title="退出账号（中键）"
+        @click="onCloseSession(sessCtxMenu.session.id)"
+      >
+        退出
+      </button>
+    </div>
+
+    <div
+      v-else-if="sessCtxMenu.visible && sessCtxMenu.session"
+      data-ddt-part="context-menu"
+      class="fixed z-50 max-w-[calc(100%-8px)] max-h-[calc(100%-8px)] overflow-y-auto thin-scroll w-[160px] py-1 bg-[var(--ddt-bg-menu)] border border-[var(--ddt-border-strong)] text-[var(--ddt-text-primary)] rounded-[var(--ddt-radius-md)] shadow-[var(--ddt-shadow-menu)] text-[12px]"
+      :style="{ left: `${sessCtxMenu.x}px`, top: `${sessCtxMenu.y}px` }"
+      @click.stop
+      @contextmenu.prevent.stop
+    >
+      <button v-if="!isMacOS && !isLaunchpad" type="button" class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-2 whitespace-nowrap cursor-pointer"
+        @click="windowAction(sessCtxMenu.session.detached ? 'dock' : 'detach', [sessCtxMenu.session.account_id])">
+        <Icon :name="sessCtxMenu.session.detached ? 'sidebar' : 'external'" :size="12" class="text-[var(--ddt-accent)] shrink-0" />
+        <span class="truncate">{{ sessCtxMenu.session.detached ? '收回主工作台' : '弹出独立窗口' }}</span>
+      </button>
+      <button v-if="!isMacOS && sessCtxMenu.session.detached" type="button" class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-2 whitespace-nowrap cursor-pointer"
+        @click="windowAction('minimize', [sessCtxMenu.session.account_id])">
+        <Icon name="dock-bottom" :size="12" class="shrink-0" />
+        <span class="truncate">最小化窗口</span>
+      </button>
+      <button
+        v-if="!isMacOS && sessCtxMenu.session.stage !== 'browser_login' && (state?.live_capture?.supported ?? true)"
+        type="button"
+        class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-2 whitespace-nowrap cursor-pointer"
         @click="onToggleLiveCaptureLock(sessCtxMenu.session)"
       >
         <Icon
           name="video"
           :size="12"
+          class="shrink-0"
           :class="isLiveLockedSession(sessCtxMenu.session.id) ? 'text-rose-500' : 'text-[var(--ddt-accent)]'"
         />
-        <span>{{ isLiveLockedSession(sessCtxMenu.session.id) ? '取消直播锁定' : '锁定为直播画面' }}</span>
+        <span class="truncate">{{ isLiveLockedSession(sessCtxMenu.session.id) ? '取消直播锁定' : '锁定为直播画面' }}</span>
       </button>
 
       <button
         v-if="sessCtxMenu.session.has_secondary_password"
         type="button"
-        class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-2 cursor-pointer"
+        class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-2 whitespace-nowrap cursor-pointer"
         @click="onCopySessionSecondaryPassword(sessCtxMenu.session)"
       >
-        <Icon name="key" :size="12" class="text-[var(--ddt-accent)]" />
-        <span>复制二级密码</span>
+        <Icon name="key" :size="12" class="text-[var(--ddt-accent)] shrink-0" />
+        <span class="truncate">复制二级密码</span>
       </button>
 
       <button
         type="button"
-        class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-2 cursor-pointer"
+        class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-2 whitespace-nowrap cursor-pointer"
         @click="onToggleMute(sessCtxMenu.session); closeContextMenu()"
       >
-        <Icon :name="sessCtxMenu.session.muted ? 'vol-on' : 'vol-off'" :size="12" class="text-[var(--ddt-text-secondary)]" />
-        <span>{{ sessCtxMenu.session.muted ? '取消静音' : '静音此号' }}</span>
+        <Icon :name="sessCtxMenu.session.muted ? 'vol-on' : 'vol-off'" :size="12" class="text-[var(--ddt-text-secondary)] shrink-0" />
+        <span class="truncate">{{ sessCtxMenu.session.muted ? '取消静音' : '静音此号' }}</span>
       </button>
 
       <button
         type="button"
-        class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-2 cursor-pointer"
+        class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-2 whitespace-nowrap cursor-pointer"
         @click="onReloadSession(sessCtxMenu.session.id); closeContextMenu()"
       >
-        <Icon name="refresh" :size="12" class="text-[var(--ddt-text-secondary)]" />
-        <span>{{ browserReloadLabel(sessCtxMenu.session.channel, sessCtxMenu.session.stage) }}</span>
+        <Icon name="refresh" :size="12" class="text-[var(--ddt-text-secondary)] shrink-0" />
+        <span class="truncate">{{ browserReloadLabel(sessCtxMenu.session.channel, sessCtxMenu.session.stage) }}</span>
       </button>
 
       <button
         v-if="isBrowserChannel(sessCtxMenu.session.channel) || sessCtxMenu.session.stage === 'browser_login'"
         type="button"
-        class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-2 cursor-pointer"
+        class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-2 whitespace-nowrap cursor-pointer"
         @click="onClearSessionLogin(sessCtxMenu.session.id)"
       >
-        <Icon name="trash" :size="12" class="text-amber-500" />
-        <span>清除登录态重登</span>
+        <Icon name="trash" :size="12" class="text-amber-500 shrink-0" />
+        <span class="truncate">清除登录态重登</span>
       </button>
 
       <button
         v-else
         type="button"
-        class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-2 cursor-pointer"
+        class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-2 whitespace-nowrap cursor-pointer"
         @click="onRestartSession(sessCtxMenu.session.id)"
       >
-        <Icon name="play" :size="11" class="text-[var(--ddt-accent)]" />
-        <span>完全重启进程</span>
+        <Icon name="play" :size="11" class="text-[var(--ddt-accent)] shrink-0" />
+        <span class="truncate">完全重启进程</span>
       </button>
 
       <button
         v-if="state?.session_order_customized && displayedSessions.length > 1"
         type="button"
-        class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-2 cursor-pointer"
+        class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-bg-card-hover)] flex items-center gap-2 whitespace-nowrap cursor-pointer"
         @click="onResetSessionOrder"
       >
-        <Icon name="refresh" :size="12" class="text-[var(--ddt-accent)]" />
-        <span>恢复账号列表排序</span>
+        <Icon name="refresh" :size="12" class="text-[var(--ddt-accent)] shrink-0" />
+        <span class="truncate">恢复账号列表排序</span>
       </button>
 
       <div class="my-1 border-t border-[var(--ddt-border)]" />
 
       <button
         type="button"
-        class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-danger-bg)] text-[var(--ddt-danger-text)] flex items-center justify-between gap-2 cursor-pointer"
+        class="w-full px-2.5 py-1.5 text-left hover:bg-[var(--ddt-danger-bg)] text-[var(--ddt-danger-text)] flex items-center justify-between gap-2 whitespace-nowrap cursor-pointer"
         @click="onCloseSession(sessCtxMenu.session.id)"
       >
-        <span class="flex items-center gap-2">
-          <Icon name="close" :size="12" />
-          <span>退出账号</span>
+        <span class="flex items-center gap-2 min-w-0">
+          <Icon name="close" :size="12" class="shrink-0" />
+          <span class="truncate">退出账号</span>
         </span>
-        <span class="text-[10px] opacity-75">中键</span>
+        <span class="text-[10px] opacity-75 shrink-0">中键</span>
       </button>
     </div>
 
@@ -6538,6 +7061,14 @@ function stageDotClass(s: SessionView): string {
         </button>
       </div>
     </div>
+
+    <!-- Safe Old Data Directory Cleanup Confirmation Modal -->
+    <DataDirCleanupModal
+      :open="showOldDataCleanupModal"
+      :notice="state?.post_migration_notice || null"
+      @close="showOldDataCleanupModal = false"
+      @notify="(msg, isErr) => notify(msg, isErr)"
+    />
 
     <!-- Minimal Bottom Toast (Width-adaptive for Launchpad vs Sidebar) -->
     <div

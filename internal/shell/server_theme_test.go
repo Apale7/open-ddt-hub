@@ -47,6 +47,7 @@ func (h *themeTestHooks) PickOCXFile() (string, error)               { return ""
 func (h *themeTestHooks) PickWallpaperFile() (string, error)         { return h.pickedBG, nil }
 func (h *themeTestHooks) PickThemeCSSFile() (string, error)          { return h.pickedCSS, nil }
 func (h *themeTestHooks) PickTangoConfigFile() (string, error)       { return "", nil }
+func (h *themeTestHooks) PickDataDirFolder(string) (string, error)   { return "", nil }
 func (h *themeTestHooks) SaveErrorLogFile(string) (string, error)    { return "", nil }
 func (h *themeTestHooks) StageScreenLayout() StageLayoutInfo         { return StageLayoutInfo{} }
 func (h *themeTestHooks) RequestCloseWindow()                        {}

@@ -12,10 +12,37 @@ import (
 )
 
 func TestSpeedBattleSyncLegacyPreferences(t *testing.T) {
+	// Legacy store without bg_sync_default_migrated promotes old default "off" -> "smart" once.
+	t.Run("legacy_off_promoted_to_smart", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "store.json")
+		data := `{"version":4,"preferences":{"background_sync_mode":"off","speed_enabled":false}}`
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		s, err := OpenStore(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := s.Preferences().BackgroundSyncMode; got != "smart" {
+			t.Fatalf("expected legacy off promoted to smart, got %q", got)
+		}
+		// Explicitly choosing "off" after migration is preserved across reloads.
+		if _, err := s.UpdatePreferences(func(p *Preferences) { p.BackgroundSyncMode = "off" }); err != nil {
+			t.Fatal(err)
+		}
+		s2, err := OpenStore(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := s2.Preferences().BackgroundSyncMode; got != "off" {
+			t.Fatalf("expected explicit off preserved after migration, got %q", got)
+		}
+	})
+
 	for _, mode := range []string{"off", "smart", "always"} {
 		t.Run(mode, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "store.json")
-			data := `{"version":4,"preferences":{"background_sync_mode":"` + mode + `","speed_enabled":false}}`
+			data := `{"version":4,"bg_sync_default_migrated":true,"preferences":{"background_sync_mode":"` + mode + `","speed_enabled":false}}`
 			if err := os.WriteFile(path, []byte(data), 0600); err != nil {
 				t.Fatal(err)
 			}
@@ -37,6 +64,73 @@ func TestSpeedBattleSyncLegacyPreferences(t *testing.T) {
 			}
 			open(false)
 		})
+	}
+}
+
+func TestPowerTableCustomizationOverridesCustomAndHidden(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.json")
+	st, err := OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := st.Preferences().BackgroundSyncMode; got != "smart" {
+		t.Fatalf("expected fresh store background_sync_mode=smart, got %q", got)
+	}
+	if st.Preferences().SpeedDisclaimerAccepted {
+		t.Fatal("expected speed_disclaimer_accepted default false")
+	}
+
+	v1, v2 := 15.5, 99.25
+	powers := make([]*float64, 20)
+	powers[0] = &v1
+	powers[19] = &v2
+
+	updated, err := st.UpdatePreferences(func(p *Preferences) {
+		p.PowerTableHiddenBuiltins = []string{"70", "invalid_id", "70"}
+		p.PowerTableOverrides = map[string]PowerMethodConfig{
+			"65":      {ID: "65", Label: "65°自用", WindNote: "0.44风", Powers: powers},
+			"unknown": {ID: "unknown", Label: "ignored", Powers: powers},
+		}
+		p.PowerTableCustomMethods = []PowerMethodConfig{
+			{ID: "my_lob", Label: "满抛表", WindNote: "顺+逆-", Powers: powers},
+		}
+		p.PowerTableMethods = []string{"70", "65", "custom_my_lob"}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(updated.PowerTableHiddenBuiltins) != 1 || updated.PowerTableHiddenBuiltins[0] != "70" {
+		t.Fatalf("unexpected hidden builtins: %v", updated.PowerTableHiddenBuiltins)
+	}
+	if len(updated.PowerTableOverrides) != 1 || updated.PowerTableOverrides["65"].Label != "65°自用" {
+		t.Fatalf("unexpected overrides: %+v", updated.PowerTableOverrides)
+	}
+	if len(updated.PowerTableCustomMethods) != 1 || updated.PowerTableCustomMethods[0].ID != "custom_my_lob" {
+		t.Fatalf("unexpected custom methods: %+v", updated.PowerTableCustomMethods)
+	}
+	// Hidden built-in "70" must be excluded from active selection while custom ID is preserved.
+	if len(updated.PowerTableMethods) != 2 || updated.PowerTableMethods[0] != "65" || updated.PowerTableMethods[1] != "custom_my_lob" {
+		t.Fatalf("unexpected active methods: %v", updated.PowerTableMethods)
+	}
+
+	// Reload from disk and verify persistence + restore hidden built-in.
+	st2, err := OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p2 := st2.Preferences()
+	if len(p2.PowerTableCustomMethods) != 1 || p2.PowerTableOverrides["65"].Powers[0] == nil || *p2.PowerTableOverrides["65"].Powers[0] != 15.5 {
+		t.Fatalf("reloaded custom/override data mismatch: %+v", p2)
+	}
+	restored, err := st2.UpdatePreferences(func(p *Preferences) {
+		p.PowerTableHiddenBuiltins = nil
+		p.PowerTableMethods = append(p.PowerTableMethods, "70")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(restored.PowerTableHiddenBuiltins) != 0 || len(restored.PowerTableMethods) != 3 || restored.PowerTableMethods[0] != "70" {
+		t.Fatalf("unexpected restored state: hidden=%v methods=%v", restored.PowerTableHiddenBuiltins, restored.PowerTableMethods)
 	}
 }
 
@@ -1135,5 +1229,50 @@ func TestFlashQualityV4OneTimeMigration(t *testing.T) {
 	}
 	if got := stMed.Preferences().FlashQuality; got != "medium" {
 		t.Fatalf("expected v3 medium to remain medium, got %q", got)
+	}
+}
+
+func TestStoreCompactWindowBoundsPersistenceAndFloor(t *testing.T) {
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "store.json")
+	st, err := OpenStore(storePath)
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+
+	// Compact shrunk sizes down to the strict DIP minimum must persist cleanly across reloads.
+	for _, tc := range [][2]int{{360, 320}, {379, 192}, {600, 360}, {800, 480}} {
+		got, err := st.UpdatePreferences(func(p *Preferences) {
+			p.WindowWidth = tc[0]
+			p.WindowHeight = tc[1]
+		})
+		if err != nil {
+			t.Fatalf("UpdatePreferences(%v): %v", tc, err)
+		}
+		if got.WindowWidth != tc[0] || got.WindowHeight != tc[1] {
+			t.Fatalf("compact bounds %v were unexpectedly clamped to %dx%d", tc, got.WindowWidth, got.WindowHeight)
+		}
+		reloaded, err := OpenStore(storePath)
+		if err != nil {
+			t.Fatalf("reopen store: %v", err)
+		}
+		rp := reloaded.Preferences()
+		if rp.WindowWidth != tc[0] || rp.WindowHeight != tc[1] {
+			t.Fatalf("reloaded compact bounds mismatch: got %dx%d, want %v", rp.WindowWidth, rp.WindowHeight, tc)
+		}
+	}
+
+	// Corrupt/sub-minimum bounds must still fall back to safe defaults.
+	def := DefaultPreferences()
+	got, err := st.UpdatePreferences(func(p *Preferences) {
+		p.WindowWidth = MinSavedWindowWidthDIP - 1
+		p.WindowHeight = MinSavedWindowHeightDIP - 1
+	})
+	if err != nil {
+		t.Fatalf("UpdatePreferences sub-minimum: %v", err)
+	}
+	if got.WindowWidth != def.WindowWidth || got.WindowHeight != def.WindowHeight {
+		t.Fatalf("sub-minimum bounds did not fall back to defaults: got %dx%d, want %dx%d",
+			got.WindowWidth, got.WindowHeight, def.WindowWidth, def.WindowHeight)
 	}
 }

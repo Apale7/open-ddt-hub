@@ -2,6 +2,17 @@
 
 package flashhost
 
+import "syscall"
+
+func paintUpdateWindowCallback() uintptr {
+	return syscall.NewCallback(func(hwnd uintptr) uintptr {
+		if suppressPaintUpdateWindow(hwnd) != 0 {
+			return 1
+		}
+		return callOrigUpdateWindow(hwnd)
+	})
+}
+
 func syncHotpathPerfFlag(bool)                                     {}
 func syncHotpathClockAddrs()                                       {}
 func syncHotpathSpeedOrigPtrs()                                    {}

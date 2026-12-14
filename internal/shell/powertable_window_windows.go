@@ -138,14 +138,24 @@ func (w *Window) syncPowerDockOnUI() {
 		return
 	}
 	if w.powerDockHWND != 0 {
-		dockFlags := uintptr(swpNoZOrder | swpNoActivate)
-		if vis, _, _ := procIsWindowVisible.Call(w.powerDockHWND); vis == 0 {
-			dockFlags |= swpShowWindowShell
-		}
-		procSetWindowPos.Call(w.powerDockHWND, 0, uintptr(dx), uintptr(dy), uintptr(max(100, dw)), uintptr(max(40, dh)), dockFlags)
-		if w.powerDockCr != nil {
-			_ = w.powerDockCr.Show()
-			w.powerDockCr.Resize()
+		targetW := max(100, dw)
+		targetH := max(40, dh)
+		vis, _, _ := procIsWindowVisible.Call(w.powerDockHWND)
+		alreadyVis := vis != 0
+		if !w.prevDockVisible || !alreadyVis || w.prevDockX != dx || w.prevDockY != dy || w.prevDockW != targetW || w.prevDockH != targetH {
+			dockFlags := uintptr(swpNoZOrder | swpNoActivate)
+			if !alreadyVis {
+				dockFlags |= swpShowWindowShell
+			}
+			procSetWindowPos.Call(w.powerDockHWND, 0, uintptr(dx), uintptr(dy), uintptr(targetW), uintptr(targetH), dockFlags)
+			w.prevDockX, w.prevDockY, w.prevDockW, w.prevDockH = dx, dy, targetW, targetH
+			w.prevDockVisible = true
+			if w.powerDockCr != nil {
+				if !alreadyVis {
+					_ = w.powerDockCr.Show()
+				}
+				w.powerDockCr.Resize()
+			}
 		}
 		return
 	}
@@ -200,6 +210,8 @@ func (w *Window) syncPowerDockOnUI() {
 	}
 	w.powerDockHWND = hwnd
 	w.powerDockCr = cr
+	w.prevDockX, w.prevDockY, w.prevDockW, w.prevDockH = dx, dy, max(100, dw), max(40, dh)
+	w.prevDockVisible = true
 	w.accelReleases = append(w.accelReleases, wv2AddAcceleratorKeyPressed(cr.GetController(), func(vk uint) bool {
 		return w.handleAppAcceleratorKey(vk)
 	}))
@@ -213,6 +225,7 @@ func (w *Window) syncPowerDockOnUI() {
 }
 
 func (w *Window) hidePowerDockOnUI() {
+	w.prevDockVisible = false
 	if w.powerDockHWND == 0 {
 		return
 	}

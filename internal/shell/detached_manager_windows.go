@@ -67,6 +67,31 @@ func (m *Manager) SessionHostHWND(id string) uintptr {
 	return 0
 }
 
+func (m *Manager) SessionFrameChannel(id string) *worker.FrameChannel {
+	if m == nil || id == "" {
+		return nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, ms := range m.sessions {
+		if ms.view.ID == id {
+			return ms.shm
+		}
+	}
+	return nil
+}
+
+func (m *Manager) SessionWorkerPID(id string) uint32 {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, ms := range m.sessions {
+		if ms.view.ID == id && ms.shm != nil {
+			return ms.shm.WorkerPID()
+		}
+	}
+	return 0
+}
+
 func setWorkerLayout(ch *worker.FrameChannel, l StageLayoutInfo) {
 	ch.SetStageLayout(l.MainHWND, l.HostVisible, l.StageX, l.StageY, l.StageW, l.StageH)
 }
@@ -236,6 +261,32 @@ func (m *Manager) hostStageFor(id string) (StageLayoutInfo, bool) {
 }
 
 func (m *Manager) toggleLocalSpeed(id string, value float64) {
+	if value > 0 {
+		value = account.NormalizeSpeedValue(value)
+	}
+	m.mu.RLock()
+	needConfirm := false
+	for _, ms := range m.sessions {
+		if ms.view.ID != id || !ms.view.Detached {
+			continue
+		}
+		if ms.playmodManualSpeedLockedOffLocked() {
+			m.mu.RUnlock()
+			return
+		}
+		if value > 0 {
+			needConfirm = value != 1 && (!ms.speedEnabled || ms.speedTarget != value)
+		} else {
+			needConfirm = !ms.speedEnabled
+		}
+		break
+	}
+	m.mu.RUnlock()
+
+	if needConfirm && !m.ensureSpeedDisclaimerConfirmed(id) {
+		return
+	}
+
 	m.mu.Lock()
 	for _, ms := range m.sessions {
 		if ms.view.ID != id || !ms.view.Detached {
@@ -246,7 +297,6 @@ func (m *Manager) toggleLocalSpeed(id string, value float64) {
 			return
 		}
 		if value > 0 {
-			value = account.NormalizeSpeedValue(value)
 			ms.speedEnabled = value != 1 && (!ms.speedEnabled || ms.speedTarget != value)
 			if value != 1 {
 				ms.speedTarget = value

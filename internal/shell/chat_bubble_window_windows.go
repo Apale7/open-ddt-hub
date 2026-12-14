@@ -293,16 +293,37 @@ func (w *Window) resolveChatBubblePlacementOnUI(snap ChatBubbleSnapshot) (side s
 
 	anchorTopDIP := snap.Items[0].AnchorTopDIP
 	y = int(sideRC.Top) + scaleDIP(anchorTopDIP-chatBubblePadYDIP-3, dpi)
-	minY := int(mainRC.Top) + scaleDIP(24, dpi)
-	if y < minY {
-		y = minY
+	minY := int(mainRC.Top) + scaleDIP(mainCaptionDIP, dpi)
+	if minY < int(workRC.Top) {
+		minY = int(workRC.Top)
 	}
-	maxY := int(workRC.Bottom) - popH
-	if maxY < int(workRC.Top) {
-		maxY = int(workRC.Top)
-	}
-	if y > maxY {
-		y = maxY
+	availH := int(workRC.Bottom) - minY
+	if availH >= scaleDIP(64, dpi) {
+		if popH > availH {
+			popH = availH
+		}
+		maxY := int(workRC.Bottom) - popH
+		if y > maxY {
+			y = maxY
+		}
+		if y < minY {
+			y = minY
+		}
+	} else {
+		workH := int(workRC.Bottom - workRC.Top)
+		if workH > 0 && popH > workH {
+			popH = workH
+		}
+		maxY := int(workRC.Bottom) - popH
+		if maxY < int(workRC.Top) {
+			maxY = int(workRC.Top)
+		}
+		if y > maxY {
+			y = maxY
+		}
+		if y < int(workRC.Top) {
+			y = int(workRC.Top)
+		}
 	}
 	return side, x, y, popW, popH, true
 }

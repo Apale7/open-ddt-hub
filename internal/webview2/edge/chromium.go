@@ -190,6 +190,9 @@ func (e *Chromium) Init(script string) {
 }
 
 func (e *Chromium) Eval(script string) {
+	if e == nil || e.webview == nil {
+		return
+	}
 	_script, err := windows.UTF16PtrFromString(script)
 	if err != nil {
 		log.Printf("[webview2] invalid script: %v", err)

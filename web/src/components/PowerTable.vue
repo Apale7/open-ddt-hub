@@ -6,9 +6,9 @@ import { useStateStream } from '../composables/useStateStream'
 import { syncAppTheme } from '../theme/engine'
 import type { AppState, Preferences } from '../types'
 import {
-  DEFAULT_POWER_METHODS,
-  POWER_METHODS,
   formatPowerCell,
+  resolveCoreDefaultMethodIds,
+  resolvePowerCatalog,
   resolveSelectedMethods,
 } from '../utils/powerTable'
 
@@ -39,8 +39,10 @@ const effectiveState = computed<AppState | null>(() =>
 )
 const prefs = computed<Preferences | undefined>(() => effectiveState.value?.preferences)
 
-const selectedIds = computed<string[]>(() => prefs.value?.power_table_methods ?? DEFAULT_POWER_METHODS)
-const selectedMethods = computed(() => resolveSelectedMethods(selectedIds.value))
+const catalog = computed(() => resolvePowerCatalog(prefs.value))
+const visibleMethods = computed(() => catalog.value.visibleMethods)
+const selectedIds = computed<string[]>(() => prefs.value?.power_table_methods ?? resolveCoreDefaultMethodIds(prefs.value))
+const selectedMethods = computed(() => resolveSelectedMethods(prefs.value))
 const showNotes = computed(() => prefs.value?.power_table_show_notes ?? true)
 const floatTopmost = computed(() => prefs.value?.power_table_float_topmost ?? true)
 const floatLayout = computed<'split' | 'wide'>(() =>
@@ -96,16 +98,20 @@ function toggleMethod(id: string) {
   } else {
     cur.add(id)
   }
-  const ordered = POWER_METHODS.filter((m) => cur.has(m.id)).map((m) => m.id)
+  const ordered = visibleMethods.value.filter((m) => cur.has(m.id)).map((m) => m.id)
   patchPref({ power_table_methods: ordered })
 }
 
 function applyPresetCore() {
-  patchPref({ power_table_methods: [...DEFAULT_POWER_METHODS] })
+  patchPref({ power_table_methods: resolveCoreDefaultMethodIds(prefs.value) })
 }
 
 function applyPresetAll() {
-  patchPref({ power_table_methods: POWER_METHODS.map((m) => m.id) })
+  patchPref({ power_table_methods: visibleMethods.value.map((m) => m.id) })
+}
+
+function openPowerTableSettings() {
+  api.openSettingsWindow('measure#sec-power-table').catch(() => {})
 }
 
 function switchToFloat() {
@@ -181,6 +187,16 @@ function toggleFloatLayout() {
         >
           变角备注
         </button>
+
+        <button
+          type="button"
+          class="h-[20px] px-1.5 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-card)] hover:bg-[var(--ddt-bg-card-hover)] text-[11px] text-[var(--ddt-text-secondary)] hover:text-[var(--ddt-text-primary)] flex items-center gap-1 cursor-pointer transition shrink-0"
+          title="在设置中修改内置力度表、新增自定义力度表或恢复已隐藏内置表"
+          @click="openPowerTableSettings"
+        >
+          <Icon name="edit" :size="11" />
+          <span>自定义</span>
+        </button>
       </div>
 
       <div class="flex items-center gap-1 shrink-0">
@@ -250,7 +266,7 @@ function toggleFloatLayout() {
     >
       <div class="flex flex-wrap items-center gap-1">
         <button
-          v-for="m in POWER_METHODS"
+          v-for="m in visibleMethods"
           :key="m.id"
           type="button"
           class="h-[21px] px-1.5 rounded-[var(--ddt-radius-sm)] border font-mono text-[11px] cursor-pointer transition flex items-center gap-0.5"
@@ -259,6 +275,7 @@ function toggleFloatLayout() {
               ? 'bg-[var(--ddt-accent)] border-[var(--ddt-accent)] text-[var(--ddt-text-on-accent)] font-semibold'
               : 'bg-[var(--ddt-bg-card)] border-[var(--ddt-border)] text-[var(--ddt-text-secondary)] hover:border-[var(--ddt-border-strong)] hover:text-[var(--ddt-text-primary)]'
           "
+          :title="m.isBuiltin ? (m.isModified ? '内置力度表（已自定义修改）' : '内置力度表') : '自定义力度表'"
           @click="toggleMethod(m.id)"
         >
           <span>{{ m.label }}</span>

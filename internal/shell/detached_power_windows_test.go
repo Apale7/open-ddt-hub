@@ -74,8 +74,25 @@ func TestDetachedPowerDockAndRestart(t *testing.T) {
 	if st.Preferences().PowerTableEnabled != p.PowerTableEnabled {
 		t.Fatal("main power preference changed")
 	}
-	if m := powerMethodsByID(); len(m) != 13 || m["65"].Powers[1].String() != "22" || m["75"].Powers[19].String() != "" {
+	if m := builtinPowerMethodsByID(); len(m) != 13 || m["65"].Powers[1] != "22" || m["75"].Powers[19] != "" {
 		t.Fatal("native and web method data incomplete")
+	}
+	// Custom overrides, custom methods, and hidden built-ins reflect in the native dock.
+	v42 := 42.5
+	customPowers := make([]*float64, 20)
+	customPowers[0] = &v42
+	customPrefs := p
+	customPrefs.PowerTableHiddenBuiltins = []string{"70"}
+	customPrefs.PowerTableOverrides = map[string]account.PowerMethodConfig{
+		"65": {ID: "65", Label: "65°改", WindNote: "微调", Powers: customPowers},
+	}
+	customPrefs.PowerTableCustomMethods = []account.PowerMethodConfig{
+		{ID: "custom_lob", Label: "高抛2", WindNote: "自定义", Powers: customPowers},
+	}
+	customPrefs.PowerTableMethods = []string{"70", "65", "custom_lob"}
+	resolved := resolveDetachedPowerMethods(customPrefs)
+	if len(resolved) != 2 || resolved[0].Label != "65°改" || resolved[0].Powers[0] != "42.5" || resolved[1].ID != "custom_lob" {
+		t.Fatalf("unexpected resolved detached methods: %+v", resolved)
 	}
 	testPowerDockPixels(t, f)
 	w.detachedActionOnUI(v.ID, "power")

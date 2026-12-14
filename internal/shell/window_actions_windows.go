@@ -192,7 +192,7 @@ func (w *Window) applyWindowActionOnUI(req windowRequest) (int, error) {
 		}
 	}
 	var list []*gameWindow
-	created := make(map[string]StageLayoutInfo)
+	newlyDetached := make(map[string]bool)
 	for _, v := range views {
 		if action == "restore" {
 			if _, ok := positions[v.AccountID]; !ok {
@@ -206,7 +206,7 @@ func (w *Window) applyWindowActionOnUI(req windowRequest) (int, error) {
 		g, err := w.createFrame(v, p)
 		if err != nil {
 			for _, old := range list {
-				if _, ok := created[old.view.ID]; ok {
+				if newlyDetached[old.view.ID] {
 					w.retireFrame(old)
 				}
 			}
@@ -214,7 +214,7 @@ func (w *Window) applyWindowActionOnUI(req windowRequest) (int, error) {
 		}
 		list = append(list, g)
 		if !v.Detached {
-			created[v.ID] = g.frame.stage()
+			newlyDetached[v.ID] = true
 		}
 	}
 	if len(list) == 0 {
@@ -250,6 +250,7 @@ func (w *Window) applyWindowActionOnUI(req windowRequest) (int, error) {
 		return count, nil
 	case "minimize":
 		for _, g := range list {
+			g.frame.captureMinimizeSnapshot()
 			procShowWindow.Call(g.frame.hwnd, 7)
 		} // SW_SHOWMINNOACTIVE
 		return len(list), nil
@@ -266,20 +267,19 @@ func (w *Window) applyWindowActionOnUI(req windowRequest) (int, error) {
 			mi, dpi = target, placementDPI(w.mainHWND, mon)
 		}
 	}
-	// Size every tile against the same dock height, otherwise a mixed set of
-	// windows with / without a power table could select different grids.
+	// Size every tile against the same dock and ruler heights, otherwise a mixed
+	// set of windows with / without strips could select different grids.
 	maxDock := 0
+	maxRuler := false
 	for _, g := range list {
 		maxDock = max(maxDock, g.frame.dockDIP)
-	}
-	if len(created) > 0 {
-		w.mgr.changeWindowOwners(created, true, StageLayoutInfo{}, "")
-		for _, g := range list {
-			if _, ok := created[g.view.ID]; ok {
-				g.view.Detached = true
-			}
+		if g.frame.showRuler() {
+			maxRuler = true
 		}
 	}
+	// Cancel any in-flight main-stage focus retry timers before revealing detached frames.
+	w.focusGen++
+	created := make(map[string]StageLayoutInfo, len(newlyDetached))
 	for i := len(list) - 1; i >= 0; i-- {
 		g := list[i]
 		f := g.frame
@@ -303,7 +303,7 @@ func (w *Window) applyWindowActionOnUI(req windowRequest) (int, error) {
 				if req.drop != nil {
 					pos = cursorPlacement(f, mi.RcWork, current, dpi, *req.drop)
 				} else {
-					pos = arrangeGameWithDock(mi.RcWork, current, dpi, len(list), i, action == "corners", maxDock, f.dockDIP)
+					pos = arrangeGameWithDockAndRuler(mi.RcWork, current, dpi, len(list), i, action == "corners", maxDock, f.dockDIP, maxRuler, f.showRuler())
 				}
 			}
 			// Use the frame's normal first-show path so pinned frames are put in
@@ -311,12 +311,33 @@ func (w *Window) applyWindowActionOnUI(req windowRequest) (int, error) {
 			procSetWindowPos.Call(hwnd, 0, uintptr(pos.Left), uintptr(pos.Top), uintptr(pos.Right-pos.Left), uintptr(pos.Bottom-pos.Top), swpNoActivate)
 			f.show(false)
 			f.placing = false
+			if f.showNoMargin() {
+				f.snapToNoMargin(0)
+			}
 			procInvalidateRect.Call(hwnd, 0, 0)
 		} else {
+			f.placing = true
 			f.show(false)
 			procSetWindowPos.Call(hwnd, 0, 0, 0, 0, 0, swpNoMove|swpNoSizeShell|swpNoActivate)
+			f.placing = false
 		}
-		w.syncFrameStage(g)
+		if newlyDetached[g.view.ID] {
+			// Capture the final visible stage AFTER ShowWindow so changeWindowOwners
+			// transfers the worker directly to the visible detached frame without an
+			// intermediate HostVisible=false HideOwned() bounce back to mainHWND.
+			created[g.view.ID] = f.stage()
+		}
+	}
+	if len(created) > 0 {
+		w.mgr.changeWindowOwners(created, true, StageLayoutInfo{}, list[0].view.ID)
+		for _, g := range list {
+			if _, ok := created[g.view.ID]; ok {
+				g.view.Detached = true
+			}
+		}
+	}
+	for i := len(list) - 1; i >= 0; i-- {
+		w.syncFrameStage(list[i])
 	}
 	if len(created) > 0 {
 		w.syncChannelBrowserVisibilityOnUI()
@@ -470,18 +491,23 @@ func clampPlacement(area rect, p account.Placement, dpi uint32) rect {
 // The standard four-corner layout is independent of the previous geometry.
 // Use the normal game size even immediately after a compact tiling operation.
 func fourCornerRect(area rect, dpi uint32, index, dockDIP int) rect {
+	return fourCornerRectWithRuler(area, dpi, index, dockDIP, false)
+}
+
+func fourCornerRectWithRuler(area rect, dpi uint32, index, dockDIP int, rulerOn bool) rect {
 	aw, ah := int(area.Right-area.Left), int(area.Bottom-area.Top)
 	// Keep part of the underlying windows reachable on very small screens.
 	margin := scaleDIP(80, dpi)
 	work := rect{Right: int32(max(aw-margin, min(aw, scaleDIP(detachedMinWidthDIP, dpi)))),
 		Bottom: int32(max(ah-margin, min(ah, scaleDIP(detachedMinHeightDIP, dpi))))}
-	w, h := detachedPresetSize(work, dpi, 1000, dockDIP)
+	w, h := detachedPresetSizeWithRuler(work, dpi, 1000, dockDIP, rulerOn)
 	// Cap the distance between opposite corners on a large desktop. Measure
-	// the overlap at the game edges, outside the caption and bottom strip.
+	// the overlap at the game edges, outside the caption and bottom strips.
 	edge, bar := scaleDIP(detachedEdgeDIP, dpi), scaleDIP(detachedCaptionDIP, dpi)
+	ruler := detachedRulerPx(dpi, rulerOn)
 	dock := min(scaleDIP(dockDIP, dpi), h/3)
 	spanW := min(aw, max(w, 2*w-2*edge-margin))
-	spanH := min(ah, max(h, 2*h-2*max(bar, edge+dock)-margin))
+	spanH := min(ah, max(h, 2*h-2*max(bar, edge+ruler+dock)-margin))
 	x, y := (aw-spanW)/2, (ah-spanH)/2
 	if index%2 != 0 {
 		x += spanW - w
@@ -498,27 +524,34 @@ func arrangeGame(area, current rect, dpi uint32, n, index int, corners bool) rec
 }
 
 func arrangeGameWithDock(area, current rect, dpi uint32, n, index int, corners bool, maxDockDIP, dockDIP int) rect {
+	return arrangeGameWithDockAndRuler(area, current, dpi, n, index, corners, maxDockDIP, dockDIP, false, false)
+}
+
+func arrangeGameWithDockAndRuler(area, current rect, dpi uint32, n, index int, corners bool, maxDockDIP, dockDIP int, maxRulerOn, rulerOn bool) rect {
 	if corners && n == 4 {
-		return fourCornerRect(area, dpi, index, dockDIP)
+		return fourCornerRectWithRuler(area, dpi, index, dockDIP, rulerOn)
 	}
 	aw, ah := int(area.Right-area.Left), int(area.Bottom-area.Top)
 	edge, bar := scaleDIP(detachedEdgeDIP, dpi), scaleDIP(detachedCaptionDIP, dpi)
 	maxDock := scaleDIP(max(maxDockDIP, dockDIP), dpi)
+	maxRuler := detachedRulerPx(dpi, maxRulerOn || rulerOn)
+	ruler := detachedRulerPx(dpi, rulerOn)
 	cols, rows, best := 1, 1, -1
 	if corners && n <= 4 {
 		cols, rows = min(2, n), (n+1)/2
 	} else {
 		for c := 1; c <= n; c++ {
 			r := (n + c - 1) / c
-			score := min((aw/c-2*edge)/5, (ah/r-bar-edge-min(maxDock, ah/r/3))/3)
+			score := min((aw/c-2*edge)/5, (ah/r-bar-edge-maxRuler-min(maxDock, ah/r/3))/3)
 			if score > best {
 				cols, rows, best = c, r, score
 			}
 		}
 	}
 	cw, ch := aw/cols, ah/rows
-	w, h := fitExact5x3(cw-2*edge, ch-bar-edge-min(maxDock, ch/3))
-	w, h = w+edge*2, h+bar+edge
+	w, h := fitExact5x3(cw-2*edge, ch-bar-edge-maxRuler-min(maxDock, ch/3))
+	gameBaseH := h + bar + edge
+	w, h = w+edge*2, gameBaseH+maxRuler
 	baseH := h
 	h += min(maxDock, baseH/2)
 	if corners {
@@ -538,8 +571,9 @@ func arrangeGameWithDock(area, current rect, dpi uint32, n, index int, corners b
 		}
 	}
 	if !corners {
-		// Preserve common tile origins while trimming the unused dock area.
-		h = min(h, max(scaleDIP(detachedMinHeightDIP, dpi), baseH+min(scaleDIP(dockDIP, dpi), baseH/2)))
+		// Preserve common tile origins while trimming unused ruler/dock strips.
+		ownBase := gameBaseH + ruler
+		h = min(h, max(scaleDIP(detachedMinHeightDIP, dpi), ownBase+min(scaleDIP(dockDIP, dpi), ownBase/2)))
 	}
 	return rect{area.Left + int32(x), area.Top + int32(y), area.Left + int32(x+w), area.Top + int32(y+h)}
 }

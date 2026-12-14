@@ -344,6 +344,10 @@ func TestInsertAfterAboveOwnerPlacesIncomingWorkerAboveOutgoingSibling(t *testin
 				}
 				if regAtom != 0 {
 					procUnregisterClassW.Call(uintptr(unsafe.Pointer(clsFlash)), hInst)
+				} else {
+					// A prior OCX test registered the real host class. Its WM_DESTROY
+					// posts WM_QUIT; drain it before Go reuses this thread.
+					procPeekMessageWTest.Call(uintptr(unsafe.Pointer(&m)), 0, wmQuitFH, wmQuitFH, 1)
 				}
 				return
 			default:

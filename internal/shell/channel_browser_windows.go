@@ -1226,7 +1226,7 @@ func (w *Window) openChannelBrowserOnUI(req ChannelBrowserRequest) {
 	// Ensure layout exits launchpad before computing stage bounds.
 	w.syncSessionLayoutModeOnUI()
 	w.layoutMu.RLock()
-	sx, sw, sh := w.stageX, w.stageW, w.stageH
+	sx, sy, sw, sh := w.stageX, w.stageY, w.stageW, w.stageH
 	w.layoutMu.RUnlock()
 	if sw < 100 {
 		sw = 100
@@ -1246,7 +1246,7 @@ func (w *Window) openChannelBrowserOnUI(req ChannelBrowserRequest) {
 		uintptr(unsafe.Pointer(clsName)),
 		0,
 		style,
-		uintptr(sx), 0, uintptr(sw), uintptr(sh),
+		uintptr(sx), uintptr(sy), uintptr(sw), uintptr(sh),
 		w.mainHWND,
 		0,
 		hInst,
@@ -1786,9 +1786,9 @@ func (w *Window) destroyChannelBrowserOnUI(sessionID string, clearCookies bool) 
 	}
 	if w.mainHWND != 0 && !w.closingMain && !w.launchpadMode {
 		w.layoutMu.RLock()
-		sx, sw, sh := w.stageX, w.stageW, w.stageH
+		sx, sy, sw, sh := w.stageX, w.stageY, w.stageW, w.stageH
 		w.layoutMu.RUnlock()
-		stageRC := rect{Left: int32(sx), Top: 0, Right: int32(sx + sw), Bottom: int32(sh)}
+		stageRC := rect{Left: int32(sx), Top: int32(sy), Right: int32(sx + sw), Bottom: int32(sy + sh)}
 		procInvalidateRect.Call(w.mainHWND, uintptr(unsafe.Pointer(&stageRC)), 0)
 	}
 }
@@ -1822,7 +1822,7 @@ func (w *Window) syncChannelBrowserVisibilityOnUI() {
 	w.activeBrowserSessionID = activeID
 
 	w.layoutMu.RLock()
-	sx, sw, sh := w.stageX, w.stageW, w.stageH
+	sx, sy, sw, sh := w.stageX, w.stageY, w.stageW, w.stageH
 	w.layoutMu.RUnlock()
 
 	for sid, bv := range w.browserViews {
@@ -1840,7 +1840,7 @@ func (w *Window) syncChannelBrowserVisibilityOnUI() {
 			if sw > 0 && sh > 0 {
 				procSetWindowPos.Call(
 					bv.hostHWND, 0,
-					uintptr(sx), 0, uintptr(sw), uintptr(sh),
+					uintptr(sx), uintptr(sy), uintptr(sw), uintptr(sh),
 					swpNoZOrder|swpNoActivate|swpShowWindowShell,
 				)
 			} else {
@@ -1872,14 +1872,14 @@ func (w *Window) layoutChannelBrowserOnUI() {
 		return
 	}
 	w.layoutMu.RLock()
-	sx, sw, sh := w.stageX, w.stageW, w.stageH
+	sx, sy, sw, sh := w.stageX, w.stageY, w.stageW, w.stageH
 	w.layoutMu.RUnlock()
 	if sw <= 0 || sh <= 0 {
 		return
 	}
 	procSetWindowPos.Call(
 		bv.hostHWND, 0,
-		uintptr(sx), 0, uintptr(sw), uintptr(sh),
+		uintptr(sx), uintptr(sy), uintptr(sw), uintptr(sh),
 		swpNoZOrder|swpNoActivate|swpShowWindowShell,
 	)
 	if bv.cr != nil {

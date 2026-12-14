@@ -190,6 +190,7 @@ func TestLoadingModeLiveFlashPaint(t *testing.T) {
 }
 
 func TestFallbackPassesEveryLowSpeedPaintToFlash(t *testing.T) {
+	initPaintCallbacks()
 	oldInv, oldUpd := origPaintInvalidateRect, origPaintUpdateWindow
 	prev := foregroundDirectPaintBits.Load()
 	defer func() {
@@ -222,7 +223,7 @@ func TestFallbackPassesEveryLowSpeedPaintToFlash(t *testing.T) {
 		gPaintState.mu.Unlock()
 		for i := 0; i < 100; i++ {
 			hookedPaintInvalidateRect(0x1234, 0, 0)
-			hookedPaintUpdateWindow(0x1234)
+			syscall.SyscallN(cbPaintUpdateWindow, 0x1234)
 		}
 		if invalidations.Swap(0) != 100 || updates.Swap(0) != 100 || gPaintHasPending.Load() {
 			t.Fatalf("coalesced a foreground frame at %.1fx", speed)

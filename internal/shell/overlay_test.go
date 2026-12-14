@@ -3,6 +3,7 @@
 package shell
 
 import (
+	"runtime"
 	"testing"
 	"unsafe"
 
@@ -10,6 +11,78 @@ import (
 	"ddt-hub/internal/flashhost"
 	"ddt-hub/internal/theme"
 )
+
+func assertGuidesAligned(t *testing.T, g *guideOverlay, lay StageLayoutInfo) {
+	t.Helper()
+	want := rect{lay.StageX, lay.StageY, lay.StageX + lay.StageW, lay.StageY + lay.StageH}
+	var got rect
+	ok, _, _ := procGetWindowRect.Call(g.hwnd, uintptr(unsafe.Pointer(&got)))
+	vis, _, _ := procIsWindowVisible.Call(g.hwnd)
+	if ok == 0 || vis == 0 || got != want {
+		t.Fatalf("guides visible=%v bounds=%+v, want %+v", vis, got, want)
+	}
+}
+
+// Simulate a popup that has drifted despite the cache matching the stage.
+func displaceGuides(t *testing.T, g *guideOverlay, lay StageLayoutInfo) {
+	t.Helper()
+	assertGuidesAligned(t, g, lay)
+	ok, _, err := procSetWindowPos.Call(g.hwnd, 0, uintptr(lay.StageX+37), uintptr(lay.StageY+19),
+		0, 0, swpNoSizeShell|swpNoZOrder|swpNoActivate)
+	if ok == 0 {
+		t.Fatal(err)
+	}
+}
+
+func TestGuideOverlayRecovery(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	host := createGuidesWindow(0)
+	if host == 0 {
+		t.Fatal("create test host")
+	}
+	defer procDestroyWindow.Call(host)
+	p := &account.Preferences{GuidesEnabled: true, GuidesOpacity: 70}
+	lay := StageLayoutInfo{MainHWND: host, StageX: -12000, StageY: -12000, StageW: 500, StageH: 300}
+	var g guideOverlay
+	defer g.destroy()
+	g.sync(host, lay, p, nil)
+	old := g.hwnd
+	lay.StageX += 80
+	g.sync(host, lay, p, nil)
+	displaceGuides(t, &g, lay)
+	g.checkBounds()
+	g.sync(host, lay, p, nil)
+	assertGuidesAligned(t, &g, lay)
+	if g.hwnd != old {
+		t.Fatal("position correction unnecessarily recreated guides")
+	}
+
+	// Remove the layered style to force a real UpdateLayeredWindow failure.
+	ex, _, _ := procGetWindowLongPtrShell.Call(old, gwlExStyle)
+	procSetWindowLongPtrShell.Call(old, gwlExStyle, ex&^wsExLayered)
+	lay.StageW, lay.StageH = 600, 360
+	g.sync(host, lay, p, nil)
+	assertGuidesAligned(t, &g, lay)
+	if alive, _, _ := procDetachedIsWindow.Call(old); alive != 0 {
+		t.Fatal("broken popup survived redraw failure")
+	}
+
+	// A destroyed popup must not advance the cached coordinates.
+	procDestroyWindow.Call(g.hwnd)
+	lay.StageY += 60
+	if g.move(lay, p) || g.y == lay.StageY {
+		t.Fatal("failed move was cached as successful")
+	}
+	g.sync(host, lay, p, nil)
+	assertGuidesAligned(t, &g, lay)
+	g.hide()
+	if vis, _, _ := procIsWindowVisible.Call(g.hwnd); vis != 0 || g.visible {
+		t.Fatal("guides still visible after hide")
+	}
+	g.sync(host, lay, p, nil)
+	assertGuidesAligned(t, &g, lay)
+}
 
 func TestStageAndRulerStrictAspectAndAlignment(t *testing.T) {
 	cases := []struct {

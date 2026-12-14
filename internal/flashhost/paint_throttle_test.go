@@ -270,9 +270,10 @@ func TestPaintThrottleRatePolicyAndMultiRectUpdateWindow(t *testing.T) {
 		invCalls.Add(1)
 		return 1
 	})
+	initPaintCallbacks()
 	origPaintUpdateWindow = syscall.NewCallback(func(hwnd uintptr) uintptr {
 		updCalls.Add(1)
-		return 1
+		return hwnd // Verify both the argument and result survive the native forwarding path.
 	})
 
 	SetSpeedMultiplier(10.0)
@@ -286,7 +287,9 @@ func TestPaintThrottleRatePolicyAndMultiRectUpdateWindow(t *testing.T) {
 	rc2 := rect{Left: 400, Top: 300, Right: 500, Bottom: 400}
 	hookedPaintInvalidateRect(0x1234, uintptr(unsafe.Pointer(&rc1)), 0)
 	hookedPaintInvalidateRect(0x1234, uintptr(unsafe.Pointer(&rc2)), 0)
-	hookedPaintUpdateWindow(0x1234)
+	if got, _, _ := syscall.SyscallN(cbPaintUpdateWindow, 0x1234); got != 0x1234 {
+		t.Fatalf("forwarded UpdateWindow returned %#x", got)
+	}
 	if invCalls.Load() != 2 || updCalls.Load() != 1 {
 		t.Fatalf("expected multi-rect paintable frame to pass 2 InvalidateRect + 1 UpdateWindow, got inv=%d upd=%d",
 			invCalls.Load(), updCalls.Load())
@@ -294,7 +297,9 @@ func TestPaintThrottleRatePolicyAndMultiRectUpdateWindow(t *testing.T) {
 
 	// Immediately following frame within the 12ms window must coalesce InvalidateRect and suppress UpdateWindow.
 	hookedPaintInvalidateRect(0x1234, uintptr(unsafe.Pointer(&rc1)), 0)
-	hookedPaintUpdateWindow(0x1234)
+	if got, _, _ := syscall.SyscallN(cbPaintUpdateWindow, 0x1234); got != 1 {
+		t.Fatalf("suppressed UpdateWindow returned %#x", got)
+	}
 	if invCalls.Load() != 2 || updCalls.Load() != 1 {
 		t.Fatalf("expected immediate follow-up frame within 12ms to be throttled, got inv=%d upd=%d",
 			invCalls.Load(), updCalls.Load())

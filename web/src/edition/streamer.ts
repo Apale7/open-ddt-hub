@@ -17,6 +17,7 @@ export const StreamerSidebarButton = EmptyStreamerStub
 export const StreamerSettingsSection = EmptyStreamerStub
 export const StreamerPlaymodSettingsTab = EmptyStreamerStub
 export const StreamerPlaymodChoiceWindow = EmptyStreamerStub
+export const StreamerCapturePerspectiveExtra = EmptyStreamerStub
 export const StreamerVersionBadge = EmptyStreamerStub
 export const streamerWorkbenchModules: WorkbenchModuleDef[] = []
 export const streamerSettingsSearchEntries: SettingsSearchEntry[] = []

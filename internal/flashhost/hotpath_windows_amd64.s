@@ -423,6 +423,30 @@ child_ret_zero:
 	XORL	AX, AX
 	RET
 
+// UpdateWindow can synchronously re-enter Flash. If Flash jumps back to its
+// recovery point, it must not skip a live Go callback. Return from the policy
+// callback first, then tail-call USER32 on the caller's original Windows stack.
+TEXT ·paintUpdateWindowThunkABI0(SB),NOSPLIT|NOFRAME,$0
+	SUBQ	$40, SP // 32-byte Win64 shadow space + saved HWND
+	MOVQ	CX, 32(SP)
+	MOVQ	·cbSuppressPaintUpdateWindow(SB), AX
+	CALL	AX
+	MOVQ	32(SP), CX
+	ADDQ	$40, SP
+	TESTQ	AX, AX
+	JNZ	update_return
+	MOVQ	·origPaintUpdateWindow(SB), AX
+	TESTQ	AX, AX
+	JZ	update_return
+	JMP	AX
+update_return:
+	RET
+
+TEXT ·paintUpdateWindowThunkPC(SB),NOSPLIT,$0-8
+	LEAQ	·paintUpdateWindowThunkABI0(SB), AX
+	MOVQ	AX, ret+0(FP)
+	RET
+
 TEXT ·speedQPCThunkPC(SB),NOSPLIT,$0-8
 	LEAQ	·speedQPCThunkABI0(SB), AX
 	MOVQ	AX, ret+0(FP)

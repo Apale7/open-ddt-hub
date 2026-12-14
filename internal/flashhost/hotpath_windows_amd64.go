@@ -4,6 +4,7 @@ package flashhost
 
 import (
 	"sync/atomic"
+	"syscall"
 	"unsafe"
 )
 
@@ -52,6 +53,14 @@ func speedTGTThunkPC() uintptr
 func speedGTCThunkPC() uintptr
 func speedGTC64ThunkPC() uintptr
 func flashChildWndProcThunkPC() uintptr
+func paintUpdateWindowThunkPC() uintptr
+
+var cbSuppressPaintUpdateWindow uintptr
+
+func paintUpdateWindowCallback() uintptr {
+	cbSuppressPaintUpdateWindow = syscall.NewCallback(suppressPaintUpdateWindow)
+	return paintUpdateWindowThunkPC()
+}
 
 func syncHotpathPerfFlag(enabled bool) {
 	var v uint64

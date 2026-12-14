@@ -3,6 +3,7 @@
 package shell
 
 import (
+	"path/filepath"
 	"runtime"
 	"syscall"
 	"testing"
@@ -144,6 +145,12 @@ func TestDetachedFrameCaptionDensity(t *testing.T) {
 				if seen["dock"] || seen["manager"] != (dip >= 560 && grid) {
 					t.Fatalf("incorrect dock/manager for %v: %v", grid, seen)
 				}
+				if seen["ruler"] != (dip >= 500) {
+					t.Fatalf("ruler button visibility mismatch at %d @%d: %v", dip, dpi, seen["ruler"])
+				}
+				if seen["nomargin"] != (dip >= 620) {
+					t.Fatalf("nomargin button visibility mismatch at %d @%d: %v", dip, dpi, seen["nomargin"])
+				}
 			}
 		}
 	}
@@ -253,5 +260,471 @@ func TestDetachedFrameNativeGeometryAndOwnership(t *testing.T) {
 	f.destroy()
 	if ok, _, _ := procDetachedIsWindow.Call(host); ok == 0 {
 		t.Fatal("releasing frame destroyed the owned game window")
+	}
+}
+
+func TestDetachedFrameRulerAndDockAlignmentAcrossDPI(t *testing.T) {
+	for _, dpi := range []uint32{96, 120, 144, 168, 192, 240} {
+		edge, bar := scaleDIP(detachedEdgeDIP, dpi), scaleDIP(detachedCaptionDIP, dpi)
+		rH := detachedRulerPx(dpi, true)
+		for _, dockDIP := range []int{0, 112} {
+			for _, rulerOn := range []bool{false, true} {
+				// 1. Preset sizing must yield zero white margins around 5:3 game + ruler + dock.
+				work := rect{0, 0, int32(scaleDIP(1920, dpi)), int32(scaleDIP(1032, dpi))}
+				w, h := detachedPresetSizeWithRuler(work, dpi, 1000, dockDIP, rulerOn)
+				dockRC := detachedDockRect(w, h, dpi, dockDIP)
+				gameRC, rulerRC, hasRuler := detachedStageAndRulerRect(w, h, dpi, dockDIP, rulerOn)
+				if hasRuler != rulerOn {
+					t.Fatalf("preset @%d dock=%d ruler=%v: hasRuler=%v", dpi, dockDIP, rulerOn, hasRuler)
+				}
+				gw, gh := int(gameRC.Right-gameRC.Left), int(gameRC.Bottom-gameRC.Top)
+				if gw <= 0 || gw*3 != gh*5 {
+					t.Fatalf("preset @%d dock=%d ruler=%v: not 5:3 (%dx%d)", dpi, dockDIP, rulerOn, gw, gh)
+				}
+				if int(gameRC.Left) != edge || int(gameRC.Right) != w-edge || int(gameRC.Top) != bar {
+					t.Fatalf("preset @%d dock=%d ruler=%v: unexpected margin game=%+v in %dx%d", dpi, dockDIP, rulerOn, gameRC, w, h)
+				}
+				if rulerOn {
+					if rulerRC.Left != gameRC.Left || rulerRC.Right != gameRC.Right || rulerRC.Top != gameRC.Bottom || int(rulerRC.Bottom-rulerRC.Top) != rH {
+						t.Fatalf("preset @%d dock=%d: ruler misaligned game=%+v ruler=%+v", dpi, dockDIP, gameRC, rulerRC)
+					}
+					if dockDIP > 0 {
+						if rulerRC.Bottom != dockRC.Top {
+							t.Fatalf("preset @%d dock=%d: gap/overlap ruler=%+v dock=%+v", dpi, dockDIP, rulerRC, dockRC)
+						}
+					} else if int(rulerRC.Bottom) != h-edge {
+						t.Fatalf("preset @%d no-dock: ruler bottom=%d want %d", dpi, rulerRC.Bottom, h-edge)
+					}
+				} else if dockDIP > 0 && gameRC.Bottom != dockRC.Top {
+					t.Fatalf("preset @%d dock-only: game bottom=%d want %d", dpi, gameRC.Bottom, dockRC.Top)
+				}
+
+				// 2. Arbitrary free-resize & maximized ultrawide/tall frames: centered 5:3 + strictly width-matched ruler.
+				for _, sz := range [][2]int{{1920, 1080}, {2560, 1080}, {900, 1200}, {640, 480}, {320, 216}} {
+					fw, fh := scaleDIP(sz[0], dpi), scaleDIP(sz[1], dpi)
+					d := detachedDockRect(fw, fh, dpi, dockDIP)
+					g, r, ok := detachedStageAndRulerRect(fw, fh, dpi, dockDIP, rulerOn)
+					if ok != rulerOn {
+						t.Fatalf("free %v @%d dock=%d ruler=%v: hasRuler=%v", sz, dpi, dockDIP, rulerOn, ok)
+					}
+					fgw, fgh := int(g.Right-g.Left), int(g.Bottom-g.Top)
+					if fgw <= 0 || fgw*3 != fgh*5 {
+						t.Fatalf("free %v @%d: not 5:3 (%dx%d)", sz, dpi, fgw, fgh)
+					}
+					if ok {
+						if r.Left != g.Left || r.Right != g.Right || r.Top != g.Bottom {
+							t.Fatalf("free %v @%d: ruler misaligned game=%+v ruler=%+v", sz, dpi, g, r)
+						}
+						limit := int32(fh - edge)
+						if dockDIP > 0 {
+							limit = d.Top
+						}
+						if r.Bottom > limit {
+							t.Fatalf("free %v @%d: ruler overflowed bottom limit %d: %+v", sz, dpi, limit, r)
+						}
+					}
+				}
+			}
+
+			// 3. Toggling ruler ON/OFF smoothly adjusts outer height while preserving exact 5:3 stage & work-area bounds.
+			work := rect{0, 0, int32(scaleDIP(1920, dpi)), int32(scaleDIP(1032, dpi))}
+			w0, h0 := detachedPresetSizeWithRuler(work, dpi, 1000, dockDIP, false)
+			cur := rect{100, 80, int32(100 + w0), int32(80 + h0)}
+			grown := detachedRectAfterRulerToggle(cur, work, dpi, dockDIP, false, true)
+			if int(grown.Bottom-grown.Top) != h0+rH {
+				t.Fatalf("toggle ON @%d dock=%d: height=%d want %d", dpi, dockDIP, grown.Bottom-grown.Top, h0+rH)
+			}
+			gBefore, _, _ := detachedStageAndRulerRect(w0, h0, dpi, dockDIP, false)
+			gAfter, rAfter, hasAfter := detachedStageAndRulerRect(int(grown.Right-grown.Left), int(grown.Bottom-grown.Top), dpi, dockDIP, true)
+			if !hasAfter || gAfter != gBefore || rAfter.Left != gAfter.Left || rAfter.Right != gAfter.Right {
+				t.Fatalf("toggle ON @%d dock=%d squeezed stage: before=%+v after=%+v ruler=%+v", dpi, dockDIP, gBefore, gAfter, rAfter)
+			}
+			shrunk := detachedRectAfterRulerToggle(grown, work, dpi, dockDIP, true, false)
+			if shrunk != cur {
+				t.Fatalf("toggle OFF @%d dock=%d did not restore bounds: got %+v want %+v", dpi, dockDIP, shrunk, cur)
+			}
+
+			// Near bottom edge of work area: growing slides Top up instead of clipping off bottom.
+			nearBot := rect{100, work.Bottom - int32(h0), int32(100 + w0), work.Bottom}
+			clamped := detachedRectAfterRulerToggle(nearBot, work, dpi, dockDIP, false, true)
+			if clamped.Bottom > work.Bottom || clamped.Top < work.Top {
+				t.Fatalf("toggle ON near bottom escaped work area @%d: %+v vs %+v", dpi, clamped, work)
+			}
+		}
+	}
+}
+
+func TestDetachedRulerIndependentToggleRestartAndThemePaint(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	st, err := account.OpenStore(filepath.Join(t.TempDir(), "store.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Main window ruler OFF initially -> detached frames inherit OFF.
+	p := st.Preferences()
+	m := &Manager{store: st}
+	v1 := SessionView{ID: "s1", AccountID: "a1", Stage: "online", Detached: true}
+	v2 := SessionView{ID: "s2", AccountID: "a2", Stage: "online", Detached: true}
+	m.sessions = []*managedSession{{view: v1}, {view: v2}}
+	w := &Window{mgr: m, nativeTheme: theme.DefaultLightNative()}
+	defer w.destroyFramesOnUI()
+
+	g1, err := w.createFrame(v1, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g2, err := w.createFrame(v2, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g1.rulerOn || g2.rulerOn || g1.frame.showRuler() || g2.frame.showRuler() {
+		t.Fatal("detached frames should start with ruler off when main ruler is off")
+	}
+
+	// Toggle ruler ON for frame 1 only; frame 2 and global preferences remain unaffected.
+	beforeStage1 := g1.frame.stage()
+	w.detachedActionOnUI(v1.ID, "ruler")
+	if !g1.rulerOn || !g1.frame.rulerOn || !g1.frame.title.ruler || !g1.frame.showRuler() {
+		t.Fatal("frame 1 ruler did not activate")
+	}
+	if g2.rulerOn || g2.frame.showRuler() {
+		t.Fatal("toggling frame 1 ruler leaked to frame 2")
+	}
+	if st.Preferences().RulerEnabled {
+		t.Fatal("toggling detached ruler mutated global preferences")
+	}
+	afterStage1 := g1.frame.stage()
+	if afterStage1.StageW != beforeStage1.StageW || afterStage1.StageH != beforeStage1.StageH {
+		t.Fatalf("ruler toggle should preserve 5:3 stage size via height adaptation: before=%+v after=%+v", beforeStage1, afterStage1)
+	}
+	r1 := g1.frame.rulerRect()
+	if r1.Right-r1.Left != afterStage1.StageW || r1.Bottom-r1.Top < 18 {
+		t.Fatalf("invalid frame 1 ruler rect: %+v for stage %+v", r1, afterStage1)
+	}
+
+	// Changing global RulerEnabled + reconcileFramesOnUI must NOT overwrite open frames' independent state.
+	if _, err := st.UpdatePreferences(func(pr *account.Preferences) { pr.RulerEnabled = true }); err != nil {
+		t.Fatal(err)
+	}
+	w.reconcileFramesOnUI()
+	if !g1.rulerOn || g2.rulerOn {
+		t.Fatalf("reconcile overwrote per-window ruler state: g1=%v g2=%v", g1.rulerOn, g2.rulerOn)
+	}
+
+	// Newly popped-out frame 3 inherits main window's RulerEnabled=true.
+	v3 := SessionView{ID: "s3", AccountID: "a3", Stage: "online", Detached: true}
+	m.sessions = append(m.sessions, &managedSession{view: v3})
+	g3, err := w.createFrame(v3, st.Preferences())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !g3.rulerOn || !g3.frame.showRuler() {
+		t.Fatal("new detached frame did not inherit main ruler_enabled=true")
+	}
+
+	// Restart preserves per-window rulerOn (and powerOn) even when global preference differs.
+	if _, err := st.UpdatePreferences(func(pr *account.Preferences) { pr.RulerEnabled = false }); err != nil {
+		t.Fatal(err)
+	}
+	w.detachedActionOnUI(v1.ID, "power")
+	w.restartingFrames.Store(v1.AccountID, &frameRestart{oldID: v1.ID})
+	w.retireFrame(g1)
+	v1Next := v1
+	v1Next.ID = "s1-next"
+	g1Next, err := w.createFrame(v1Next, st.Preferences())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !g1Next.rulerOn || !g1Next.frame.showRuler() || !g1Next.powerOn {
+		t.Fatalf("restart lost frame ruler/power state: ruler=%v power=%v", g1Next.rulerOn, g1Next.powerOn)
+	}
+
+	// Render the native ruler offscreen under both Light and Dark NativeTheme palettes.
+	for name, pal := range map[string]theme.NativeTheme{
+		"light": theme.DefaultLightNative(),
+		"dark":  theme.DefaultDarkNative(),
+	} {
+		g1Next.frame.title.palette = pal
+		r := g1Next.frame.rulerRect()
+		rw, rh := int(r.Right-r.Left), int(r.Bottom-r.Top)
+		dc, _, _ := procGetDC.Call(0)
+		mem, _, _ := procCreateCompatibleDC.Call(dc)
+		hbmp, pix := makeTopDownDIB32(mem, rw, rh)
+		if hbmp == 0 {
+			procDeleteDC.Call(mem)
+			procReleaseDC.Call(0, dc)
+			t.Fatalf("%s: failed to allocate ruler DIB", name)
+		}
+		old, _, _ := procSelectObject.Call(mem, hbmp)
+		g1Next.frame.paintRulerAt(mem, rect{0, 0, int32(rw), int32(rh)}, getDPI(g1Next.frame.hwnd))
+		modGdi32.NewProc("GdiFlush").Call()
+
+		// Verify the ruler contains distinct foreground tick/digit pixels against its theme background
+		// BEFORE deleting the DIB section backing pix.
+		bgBGR := parseHexColorBGR(pal.RulerBgColor, 0xFFFFFF)
+		bgR, bgG, bgB := byte(bgBGR&0xFF), byte((bgBGR>>8)&0xFF), byte((bgBGR>>16)&0xFF)
+		nonBg := 0
+		for i := 0; i+3 < len(pix); i += 4 {
+			if absInt(int(pix[i])-int(bgB))+absInt(int(pix[i+1])-int(bgG))+absInt(int(pix[i+2])-int(bgR)) > 45 {
+				nonBg++
+			}
+		}
+		procSelectObject.Call(mem, old)
+		procDeleteObject.Call(hbmp)
+		procDeleteDC.Call(mem)
+		procReleaseDC.Call(0, dc)
+		if nonBg < 100 {
+			t.Fatalf("%s ruler rendered too few tick/text pixels: %d", name, nonBg)
+		}
+	}
+}
+
+func assertDetachedZeroMargin(t *testing.T, label string, w, h int, dpi uint32, dockDIP int, rulerOn bool) (stageW, stageH int) {
+	t.Helper()
+	edge, bar := scaleDIP(detachedEdgeDIP, dpi), scaleDIP(detachedCaptionDIP, dpi)
+	rH := detachedRulerPx(dpi, rulerOn)
+	dockRC := detachedDockRect(w, h, dpi, dockDIP)
+	gameRC, rulerRC, hasRuler := detachedStageAndRulerRect(w, h, dpi, dockDIP, rulerOn)
+	if hasRuler != rulerOn {
+		t.Fatalf("%s: hasRuler=%v want %v", label, hasRuler, rulerOn)
+	}
+	gw, gh := int(gameRC.Right-gameRC.Left), int(gameRC.Bottom-gameRC.Top)
+	if gw <= 0 || gw*3 != gh*5 {
+		t.Fatalf("%s: stage %dx%d is not 5:3", label, gw, gh)
+	}
+	if int(gameRC.Left) != edge || int(gameRC.Right) != w-edge || int(gameRC.Top) != bar {
+		t.Fatalf("%s: horizontal/top whitespace detected: game=%+v in %dx%d (edge=%d bar=%d)", label, gameRC, w, h, edge, bar)
+	}
+	bottomLimit := h - edge
+	if dockDIP > 0 {
+		if int(dockRC.Left) != edge || int(dockRC.Right) != w-edge || int(dockRC.Bottom) != h-edge {
+			t.Fatalf("%s: dock edges misaligned: dock=%+v in %dx%d", label, dockRC, w, h)
+		}
+		bottomLimit = int(dockRC.Top)
+	}
+	if rulerOn {
+		if rulerRC.Left != gameRC.Left || rulerRC.Right != gameRC.Right || rulerRC.Top != gameRC.Bottom || int(rulerRC.Bottom-rulerRC.Top) != rH {
+			t.Fatalf("%s: ruler misaligned: game=%+v ruler=%+v wantH=%d", label, gameRC, rulerRC, rH)
+		}
+		if int(rulerRC.Bottom) != bottomLimit {
+			t.Fatalf("%s: vertical whitespace below ruler: ruler.Bottom=%d want %d (dock=%+v h=%d)", label, rulerRC.Bottom, bottomLimit, dockRC, h)
+		}
+	} else if int(gameRC.Bottom) != bottomLimit {
+		t.Fatalf("%s: vertical whitespace below stage: game.Bottom=%d want %d (dock=%+v h=%d)", label, gameRC.Bottom, bottomLimit, dockRC, h)
+	}
+	return gw, gh
+}
+
+func TestDetachedFrameNoMarginGeometryAndSizingAllEdgesAcrossDPI(t *testing.T) {
+	edges := []uintptr{
+		wmszLeft, wmszRight, wmszTop, wmszBottom,
+		wmszTopLeft, wmszTopRight, wmszBottomLeft, wmszBottomRight,
+	}
+	for _, dpi := range []uint32{96, 120, 144, 168, 192, 240} {
+		work := rect{0, 0, int32(scaleDIP(1920, dpi)), int32(scaleDIP(1032, dpi))}
+		for _, dockDIP := range []int{0, 112, 276} {
+			for _, rulerOn := range []bool{false, true} {
+				m := makeDetachedFrameMetrics(dpi, dockDIP, rulerOn)
+				minK, maxK := m.kBounds(work)
+				if minK < 1 || maxK < minK {
+					t.Fatalf("dpi=%d dock=%d ruler=%v: invalid kBounds [%d,%d]", dpi, dockDIP, rulerOn, minK, maxK)
+				}
+				// Verify exact 0px whitespace across minimum (including 1/3 dock cap!), mid, and maximum k.
+				for _, k := range []int{minK, minK + 1, (minK + maxK) / 2, maxK - 1, maxK} {
+					if k < minK || k > maxK {
+						continue
+					}
+					w, h := m.sizeForK(k)
+					gw, _ := assertDetachedZeroMargin(t, "sizeForK", w, h, dpi, dockDIP, rulerOn)
+					if gw != 5*k {
+						t.Fatalf("dpi=%d dock=%d ruler=%v k=%d: stageW=%d want %d", dpi, dockDIP, rulerOn, k, gw, 5*k)
+					}
+				}
+
+				startK := min(maxK, max(minK, scaleDIP(1000, dpi)/5))
+				sw, sh := m.sizeForK(startK)
+				cur := rect{120, 90, int32(120 + sw), int32(90 + sh)}
+
+				for _, edge := range edges {
+					for _, delta := range [][2]int32{{-260, -190}, {-73, 41}, {137, -55}, {310, 220}, {4000, 3000}, {-4000, -3000}} {
+						prop := cur
+						switch edge {
+						case wmszLeft:
+							prop.Left += delta[0]
+						case wmszRight:
+							prop.Right += delta[0]
+						case wmszTop:
+							prop.Top += delta[1]
+						case wmszBottom:
+							prop.Bottom += delta[1]
+						case wmszTopLeft:
+							prop.Left += delta[0]
+							prop.Top += delta[1]
+						case wmszTopRight:
+							prop.Right += delta[0]
+							prop.Top += delta[1]
+						case wmszBottomLeft:
+							prop.Left += delta[0]
+							prop.Bottom += delta[1]
+						case wmszBottomRight:
+							prop.Right += delta[0]
+							prop.Bottom += delta[1]
+						}
+						got := constrainDetachedSizingRectNoMargin(prop, cur, work, edge, dpi, dockDIP, rulerOn)
+						if got.Left < work.Left || got.Top < work.Top || got.Right > work.Right || got.Bottom > work.Bottom {
+							t.Fatalf("dpi=%d edge=%d delta=%v escaped work area: got=%+v work=%+v", dpi, edge, delta, got, work)
+						}
+						assertDetachedZeroMargin(t, "WM_SIZING", int(got.Right-got.Left), int(got.Bottom-got.Top), dpi, dockDIP, rulerOn)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestDetachedNoMarginInheritanceIndependentToggleRulerPowerAndRestart(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	st, err := account.OpenStore(filepath.Join(t.TempDir(), "store.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 1. Main window LockStageAspect=false initially -> detached frames inherit false (free resize).
+	if _, err := st.UpdatePreferences(func(pr *account.Preferences) {
+		pr.LockStageAspect = false
+		pr.RulerEnabled = false
+		pr.PowerTableEnabled = false
+		pr.DetachedPowerInherit = true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	m := &Manager{store: st}
+	v1 := SessionView{ID: "nm-s1", AccountID: "nm-a1", Stage: "online", Detached: true}
+	v2 := SessionView{ID: "nm-s2", AccountID: "nm-a2", Stage: "online", Detached: true}
+	m.sessions = []*managedSession{{view: v1}, {view: v2}}
+	w := &Window{mgr: m, nativeTheme: theme.DefaultLightNative()}
+	defer w.destroyFramesOnUI()
+
+	g1, err := w.createFrame(v1, st.Preferences())
+	if err != nil {
+		t.Fatal(err)
+	}
+	g2, err := w.createFrame(v2, st.Preferences())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g1.noMargin || g1.frame.noMargin || g1.frame.title.noMargin || g1.frame.showNoMargin() {
+		t.Fatal("g1 should inherit LockStageAspect=false initially")
+	}
+	if g2.noMargin || g2.frame.showNoMargin() {
+		t.Fatal("g2 should inherit LockStageAspect=false initially")
+	}
+
+	// Distort g1 to an arbitrary non-5:3 outer size while in free mode -> allowed with whitespace.
+	dpi := getDPI(g1.frame.hwnd)
+	procSetWindowPos.Call(g1.frame.hwnd, 0, 100, 80, uintptr(scaleDIP(920, dpi)), uintptr(scaleDIP(740, dpi)), swpNoZOrder|swpNoActivate)
+	var freeRC rect
+	procGetWindowRect.Call(g1.frame.hwnd, uintptr(unsafe.Pointer(&freeRC)))
+	if int(freeRC.Right-freeRC.Left) != scaleDIP(920, dpi) || int(freeRC.Bottom-freeRC.Top) != scaleDIP(740, dpi) {
+		t.Fatalf("free mode unexpectedly snapped window: %+v", freeRC)
+	}
+
+	// 2. Toggle nomargin ON for g1 only -> snaps immediately to 0px margin without mutating global prefs or g2.
+	w.detachedActionOnUI(v1.ID, "nomargin")
+	if !g1.noMargin || !g1.frame.noMargin || !g1.frame.title.noMargin || !g1.frame.showNoMargin() {
+		t.Fatal("g1 nomargin did not activate")
+	}
+	if g2.noMargin || g2.frame.showNoMargin() {
+		t.Fatal("toggling g1 nomargin leaked to sibling g2")
+	}
+	if st.Preferences().LockStageAspect {
+		t.Fatal("toggling per-window detached nomargin mutated global LockStageAspect preference")
+	}
+	var snappedRC rect
+	procGetWindowRect.Call(g1.frame.hwnd, uintptr(unsafe.Pointer(&snappedRC)))
+	stageW0, stageH0 := assertDetachedZeroMargin(t, "after nomargin ON", int(snappedRC.Right-snappedRC.Left), int(snappedRC.Bottom-snappedRC.Top), dpi, g1.frame.dockDIP, g1.frame.showRuler())
+
+	// 3. Toggling ruler and power dock while nomargin is ON preserves exact 5:3 stage size and 0px margins.
+	w.detachedActionOnUI(v1.ID, "ruler")
+	var afterRuler rect
+	procGetWindowRect.Call(g1.frame.hwnd, uintptr(unsafe.Pointer(&afterRuler)))
+	rw, rh := assertDetachedZeroMargin(t, "nomargin+ruler", int(afterRuler.Right-afterRuler.Left), int(afterRuler.Bottom-afterRuler.Top), dpi, g1.frame.dockDIP, g1.frame.showRuler())
+	if rw != stageW0 || rh != stageH0 {
+		t.Fatalf("ruler toggle changed locked stage size: got %dx%d want %dx%d", rw, rh, stageW0, stageH0)
+	}
+
+	w.detachedActionOnUI(v1.ID, "power")
+	var afterPower rect
+	procGetWindowRect.Call(g1.frame.hwnd, uintptr(unsafe.Pointer(&afterPower)))
+	pw, ph := assertDetachedZeroMargin(t, "nomargin+ruler+power", int(afterPower.Right-afterPower.Left), int(afterPower.Bottom-afterPower.Top), dpi, g1.frame.dockDIP, g1.frame.showRuler())
+	if pw != stageW0 || ph != stageH0 {
+		t.Fatalf("power toggle changed locked stage size: got %dx%d want %dx%d", pw, ph, stageW0, stageH0)
+	}
+
+	// External SetWindowPos to an arbitrary non-5:3 size auto-snaps back to 0px margin via WM_SIZE.
+	procSetWindowPos.Call(g1.frame.hwnd, 0, 100, 80, uintptr(scaleDIP(890, dpi)), uintptr(scaleDIP(780, dpi)), swpNoZOrder|swpNoActivate)
+	var afterExt rect
+	procGetWindowRect.Call(g1.frame.hwnd, uintptr(unsafe.Pointer(&afterExt)))
+	assertDetachedZeroMargin(t, "external SetWindowPos auto-snap", int(afterExt.Right-afterExt.Left), int(afterExt.Bottom-afterExt.Top), dpi, g1.frame.dockDIP, g1.frame.showRuler())
+
+	// WM_SIZING message on live HWND constrains proposed rect in-place and returns TRUE (1).
+	prop := rect{100, 80, int32(100 + scaleDIP(777, dpi)), int32(80 + scaleDIP(666, dpi))}
+	ret, _, _ := procSendMessageW.Call(g1.frame.hwnd, wmSizing, wmszBottomRight, uintptr(unsafe.Pointer(&prop)))
+	if ret != 1 {
+		t.Fatalf("WM_SIZING returned %d, want 1", ret)
+	}
+	assertDetachedZeroMargin(t, "live WM_SIZING", int(prop.Right-prop.Left), int(prop.Bottom-prop.Top), dpi, g1.frame.dockDIP, g1.frame.showRuler())
+
+	// 4. Enable global LockStageAspect=true (+ PowerTableEnabled=true):
+	//    - reconcileFramesOnUI must NOT overwrite open g2's independent noMargin=false;
+	//    - newly created g3 MUST inherit noMargin=true and preserve 1000 DIP stage width with 0px margin even with inherited power dock!
+	if _, err := st.UpdatePreferences(func(pr *account.Preferences) {
+		pr.LockStageAspect = true
+		pr.PowerTableEnabled = true
+		pr.DetachedPowerInherit = true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	w.reconcileFramesOnUI()
+	if !g1.noMargin || g2.noMargin {
+		t.Fatalf("reconcile overwrote per-window noMargin state: g1=%v g2=%v", g1.noMargin, g2.noMargin)
+	}
+
+	v3 := SessionView{ID: "nm-s3", AccountID: "nm-a3", Stage: "online", Detached: true}
+	m.sessions = append(m.sessions, &managedSession{view: v3})
+	g3, err := w.createFrame(v3, st.Preferences())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !g3.noMargin || !g3.frame.showNoMargin() || !g3.powerOn {
+		t.Fatalf("g3 did not inherit LockStageAspect=true and powerOn=true: noMargin=%v powerOn=%v", g3.noMargin, g3.powerOn)
+	}
+	var g3RC rect
+	procGetWindowRect.Call(g3.frame.hwnd, uintptr(unsafe.Pointer(&g3RC)))
+	g3StageW, _ := assertDetachedZeroMargin(t, "inherited nomargin+power pop-out", int(g3RC.Right-g3RC.Left), int(g3RC.Bottom-g3RC.Top), dpi, g3.frame.dockDIP, g3.frame.showRuler())
+	mi, ok := detachedMonitorInfo(g3.frame.hwnd)
+	if ok && int(mi.RcWork.Right-mi.RcWork.Left) >= scaleDIP(1200, dpi) && int(mi.RcWork.Bottom-mi.RcWork.Top) >= scaleDIP(800, dpi) {
+		if g3StageW != scaleDIP(1000, dpi) {
+			t.Fatalf("inherited power dock squeezed initial 1000 DIP stage: got %d want %d", g3StageW, scaleDIP(1000, dpi))
+		}
+	}
+
+	// 5. Worker restart preserves per-window noMargin even when global LockStageAspect differs.
+	if _, err := st.UpdatePreferences(func(pr *account.Preferences) { pr.LockStageAspect = false }); err != nil {
+		t.Fatal(err)
+	}
+	w.restartingFrames.Store(v1.AccountID, &frameRestart{oldID: v1.ID})
+	w.retireFrame(g1)
+	v1Next := v1
+	v1Next.ID = "nm-s1-next"
+	g1Next, err := w.createFrame(v1Next, st.Preferences())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !g1Next.noMargin || !g1Next.frame.showNoMargin() || !g1Next.rulerOn || !g1Next.powerOn {
+		t.Fatalf("restart lost per-window noMargin/ruler/power state: noMargin=%v ruler=%v power=%v", g1Next.noMargin, g1Next.rulerOn, g1Next.powerOn)
 	}
 }

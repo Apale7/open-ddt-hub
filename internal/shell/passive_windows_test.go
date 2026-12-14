@@ -61,11 +61,4 @@ func TestPassiveHelpersRejectMouseActivation(t *testing.T) {
 	if liveCanvasWndProc(0, wmMouseActivate, 0, 0) != maNoActivate {
 		t.Fatal("canvas accepted mouse activation")
 	}
-	// Use a synthetic handle; WM_MOUSEACTIVATE must return without entering Win32.
-	h := ^uintptr(0)
-	taskbarProxies.Store(h, &taskGroup{bar: &gameTaskbar{owner: &Window{}}})
-	defer taskbarProxies.Delete(h)
-	if taskGroupProc(h, wmMouseActivate, 0, 0) != maNoActivate {
-		t.Fatal("taskbar proxy accepted mouse activation")
-	}
 }

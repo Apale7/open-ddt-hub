@@ -12,6 +12,7 @@ import (
 
 	"ddt-hub/internal/account"
 	"ddt-hub/internal/diaglog"
+	"ddt-hub/internal/firstrun"
 	appruntime "ddt-hub/internal/runtime"
 	"ddt-hub/internal/shell"
 	"ddt-hub/internal/worker"
@@ -44,7 +45,31 @@ func main() {
 	devUIURL := flag.String("dev-ui", "", "Optional Vite dev server URL (e.g. http://127.0.0.1:5173)")
 	debugUI := flag.Bool("debug-ui", false, "Enable WebView2 DevTools and context menu")
 	storePath := flag.String("store", "", "Optional override path for store.json")
+	fromSetup := flag.Bool("from-setup", false, "Internal flag indicating first launch immediately after placement wizard")
+	skipSetup := flag.Bool("skip-setup", false, "Skip the interactive first-run placement wizard")
+	isMigrateData := flag.Bool("migrate-data", false, "Internal bootstrap mode to migrate data directory after main shell exits")
+	migrateFrom := flag.String("migrate-from", "", "Source data directory for --migrate-data")
+	migrateTo := flag.String("migrate-to", "", "Target data directory for --migrate-data")
+	migrateMode := flag.String("migrate-mode", "", "Target data directory mode (custom|portable|standard)")
+	migrateAction := flag.String("migrate-action", appruntime.DataDirActionMigrate, "Migration action (migrate|use_existing)")
+	migrateWaitPID := flag.Int("migrate-wait-pid", 0, "Main shell PID to wait for before migrating data directory")
+	migrateKeepOld := flag.Bool("migrate-keep-old", false, "Keep old data directory files after migration")
+	migrateExpectedSHA := flag.String("migrate-expected-sha", "", "Expected SHA-256 of existing target store.json confirmed by user")
+	migrateAllowOverwrite := flag.Bool("migrate-allow-overwrite", false, "Explicit user confirmation to overwrite existing target store.json")
 	flag.Parse()
+
+	if *isMigrateData {
+		os.Exit(appruntime.RunDataDirMigrationHelper(appruntime.DataDirMigrationOptions{
+			FromDir:                *migrateFrom,
+			ToDir:                  *migrateTo,
+			TargetMode:             *migrateMode,
+			Action:                 *migrateAction,
+			WaitPID:                *migrateWaitPID,
+			KeepOld:                *migrateKeepOld,
+			ExpectedExistingSHA256: *migrateExpectedSHA,
+			AllowOverwriteExisting: *migrateAllowOverwrite,
+		}))
+	}
 
 	compatCaptureSet := false
 	flag.Visit(func(f *flag.Flag) {
@@ -91,14 +116,55 @@ func main() {
 
 	maybeHandleProMode(proFlags, *storePath)
 
+	// Never open or initialize any store while an out-of-process data migration is active.
+	if appruntime.IsDataDirMigrationInProgress() {
+		appruntime.ShowMigrationInProgressNotice()
+		os.Exit(0)
+	}
+
 	// Derive deterministic per-DataDir mutex name so separate Portable Mode folders never collide,
 	// while duplicate double-clicks on the same installation cleanly bring the existing window forward.
-	activeDataDir := appruntime.DefaultDataDir()
+	var activeDataDir string
+	var resolvedStorePath string
+	var activePortable bool
+	var deferPointerCommit bool
 	if *storePath != "" {
+		resolvedStorePath = *storePath
 		activeDataDir = filepath.Dir(*storePath)
+	} else {
+		setupCfg := firstRunConfig()
+		setupCfg.SkipSetup = *skipSetup || *devUIURL != "" || skipFirstRunForPro(proFlags)
+		setupRes := firstrun.MaybeRun(setupCfg)
+		switch setupRes.Outcome {
+		case firstrun.OutcomeCancelled, firstrun.OutcomeAlreadyOpen, firstrun.OutcomeLaunchedNewProc:
+			os.Exit(0)
+		case firstrun.OutcomeContinue:
+			activeDataDir = setupRes.ActiveDataDir
+			resolvedStorePath = filepath.Join(activeDataDir, "store.json")
+			activePortable = setupRes.Portable
+			deferPointerCommit = setupRes.DeferPointerCommit
+		default:
+			var shouldExit bool
+			activeDataDir, shouldExit = appruntime.EnsureDataDirReadyAtStartup()
+			if shouldExit {
+				os.Exit(0)
+			}
+			resolvedStorePath = filepath.Join(activeDataDir, "store.json")
+			activePortable = appruntime.ResolveDataDirDetail().Portable
+		}
 	}
+	appruntime.SetActiveDataDir(activeDataDir, activePortable)
 	releaseMutex, ok := shell.AcquireSingleInstance(appruntime.MutexNameForDataDir(activeDataDir))
 	if !ok {
+		if appruntime.IsDataDirMigrationInProgress() {
+			appruntime.ShowMigrationInProgressNotice()
+		}
+		os.Exit(0)
+	}
+	// Re-check after acquiring the per-dir mutex to close any startup race with a migration helper.
+	if appruntime.IsDataDirMigrationInProgress() {
+		releaseMutex()
+		appruntime.ShowMigrationInProgressNotice()
 		os.Exit(0)
 	}
 
@@ -122,11 +188,16 @@ func main() {
 	shell.InstallDiagLogCapture()
 
 	guard := beginStartup(proFlags, activeDataDir, *storePath, *devUIURL)
-	store, err := account.OpenStore(*storePath)
+	store, err := account.OpenStore(resolvedStorePath)
 	if err != nil {
 		reportUnguardedFailure(guard, "无法打开账号配置。请保留数据目录，检查磁盘空间或目录权限。")
 		releaseMutex()
 		log.Fatalf("[ddthub] failed to open account store: %v", err)
+	}
+	if deferPointerCommit {
+		if err := appruntime.WriteDataDirPointer(appruntime.DataDirPointerPath(), activeDataDir); err != nil {
+			log.Printf("[ddthub] WARN commit deferred data_dir pointer failed: %v", err)
+		}
 	}
 
 	mgr, err := shell.NewManager(store)
@@ -135,6 +206,15 @@ func main() {
 		releaseMutex()
 		log.Fatalf("[ddthub] failed to initialize shell manager: %v", err)
 	}
+	if *fromSetup {
+		installDir := filepath.Dir(activeDataDir)
+		if exe, exeErr := os.Executable(); exeErr == nil && exe != "" {
+			installDir = filepath.Dir(exe)
+		}
+		mgr.SetPostSetupNotice(installDir, activeDataDir)
+	}
+	mgr.SetCLIStoreOverride(*storePath)
+	mgr.LoadPostMigrationNotice()
 	if compatCaptureSet {
 		mgr.SetLiveCaptureCompatOverride(*compatCapture)
 	}
@@ -175,10 +255,12 @@ func main() {
 		allowUpdate = guard.NormalClose()
 	}
 
-	// Explicitly tear down HTTP server & worker processes BEFORE spawning exit-time silent update
+	// Explicitly tear down HTTP server & worker processes BEFORE spawning exit-time silent update.
+	// Only run silent update when neither data migration nor manual update has claimed the exit slot.
 	_ = srv.Close()
 	mgr.Close()
-	if allowUpdate {
+	exitAct := mgr.ExitAction()
+	if allowUpdate && (exitAct == shell.ExitActionIdle || exitAct == shell.ExitActionClosing) {
 		finishProOnExit(mgr, *storePath)
 	}
 	releaseMutex()

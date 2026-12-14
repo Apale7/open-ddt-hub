@@ -819,7 +819,7 @@ func RunLiveCanvas(shmName string, parentPID int, cliCompat bool) int {
 	outerW := int(rc.Right - rc.Left)
 	outerH := int(rc.Bottom - rc.Top)
 
-	initX, initY := app.computeTargetXY(outerW, outerH)
+	initX, initY, _ := app.computeTargetXY(outerW, outerH)
 
 	hwnd, _, lastErr := procCreateWindowExW.Call(
 		exStyle,
@@ -959,21 +959,58 @@ func (a *liveCanvasApp) syncTimerCadenceOnUI() {
 	}
 }
 
-func (a *liveCanvasApp) computeTargetXY(outerW, outerH int) (int32, int32) {
+// liveCanvasMainVisibleRect trims mainHWND's invisible Win10/11 DWM resize borders from
+// rawMain (GetWindowRect) so coverage checks and centering never let the live canvas peek
+// past the visible opaque edges of the main window.
+func liveCanvasMainVisibleRect(mainHW uintptr, rawMain rect) rect {
+	if mainHW == 0 || rawMain.Right <= rawMain.Left || rawMain.Bottom <= rawMain.Top {
+		return rawMain
+	}
+	zoomed, _, _ := procIsZoomed.Call(mainHW)
+	ncL, ncT, ncR, ncB := mainNonClientInsets(mainHW, getDPI(mainHW), zoomed != 0)
+	return rect{
+		Left:   rawMain.Left + int32(ncL),
+		Top:    rawMain.Top + int32(ncT),
+		Right:  rawMain.Right - int32(ncR),
+		Bottom: rawMain.Bottom - int32(ncB),
+	}
+}
+
+// computeLiveCanvasTarget decides whether the live-canvas window can tuck completely behind
+// mainVisible without any edge peeking out; otherwise it parks offscreen on the virtual desktop
+// using the exact same offscreen path used when the main window is minimized or in the tray.
+func computeLiveCanvasTarget(
+	mainVis bool,
+	mainVisible rect,
+	outerW, outerH int,
+	virtX, virtY int32,
+) (x, y int32, tuckedBehindMain bool) {
+	if mainVis && outerW > 0 && outerH > 0 {
+		mw := int(mainVisible.Right - mainVisible.Left)
+		mh := int(mainVisible.Bottom - mainVisible.Top)
+		if mw >= outerW && mh >= outerH {
+			cx := mainVisible.Left + int32((mw-outerW)/2)
+			cy := mainVisible.Top + int32((mh-outerH)/2)
+			return cx, cy, true
+		}
+	}
+	return int32(int(virtX) - outerW - 240), int32(int(virtY) - outerH - 240), false
+}
+
+func (a *liveCanvasApp) computeTargetXY(outerW, outerH int) (int32, int32, bool) {
 	hdr := a.ch.hdr
 	mainVis := atomic.LoadInt32(&hdr.MainVisible) != 0
-	ml := atomic.LoadInt32(&hdr.MainLeft)
-	mt := atomic.LoadInt32(&hdr.MainTop)
-	mr := atomic.LoadInt32(&hdr.MainRight)
-	mb := atomic.LoadInt32(&hdr.MainBottom)
-	if mainVis && mr > ml && mb > mt {
-		cx := ml + ((mr-ml)-int32(outerW))/2
-		cy := mt + ((mb-mt)-int32(outerH))/2
-		return cx, cy
+	rawMain := rect{
+		Left:   atomic.LoadInt32(&hdr.MainLeft),
+		Top:    atomic.LoadInt32(&hdr.MainTop),
+		Right:  atomic.LoadInt32(&hdr.MainRight),
+		Bottom: atomic.LoadInt32(&hdr.MainBottom),
 	}
+	mainHW := uintptr(atomic.LoadUint64(&hdr.MainHWND))
+	mainVisible := liveCanvasMainVisibleRect(mainHW, rawMain)
 	vx, _, _ := procGetSystemMetricsLC.Call(smXVirtualScreenLC)
 	vy, _, _ := procGetSystemMetricsLC.Call(smYVirtualScreenLC)
-	return int32(int(int32(vx)) - outerW - 240), int32(int(int32(vy)) - outerH - 240)
+	return computeLiveCanvasTarget(mainVis, mainVisible, outerW, outerH, int32(vx), int32(vy))
 }
 
 func (a *liveCanvasApp) syncPlacement(force bool) bool {
@@ -1006,19 +1043,18 @@ func (a *liveCanvasApp) syncPlacement(force bool) bool {
 		resized = true
 	}
 
-	tx, ty := a.computeTargetXY(a.curOuterW, a.curOuterH)
-	mainVis := atomic.LoadInt32(&hdr.MainVisible) != 0
+	tx, ty, tucked := a.computeTargetXY(a.curOuterW, a.curOuterH)
 	mainHW := uintptr(atomic.LoadUint64(&hdr.MainHWND))
 	insertAfter := hwndBottomLC
-	if mainVis && mainHW != 0 {
+	if tucked && mainHW != 0 {
 		insertAfter = mainHW
 	}
 
 	fg, _, _ := procGetForegroundWindow.Call()
-	userInspecting := fg == a.hwnd && mainVis
+	userInspecting := fg == a.hwnd && tucked
 
 	needMove := force || resized || !a.hasPos || tx != a.lastPosX || ty != a.lastPosY || insertAfter != a.lastBehind
-	if !needMove && !userInspecting && mainVis && mainHW != 0 {
+	if !needMove && !userInspecting && tucked && mainHW != 0 {
 		if !isLiveCanvasBehindMain(a.hwnd, mainHW) {
 			needMove = true
 		}

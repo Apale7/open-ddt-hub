@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	goruntime "runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -91,7 +92,7 @@ type Preferences struct {
 	FlashQuality       string `json:"flash_quality"`            // "low" | "medium" | "high" | "best"
 	FlashOCXPath       string `json:"flash_ocx_path,omitempty"`   // "" / "auto" = automatic priority, or explicit OCX file path
 	LoadingAccelMode   string `json:"loading_accel_mode,omitempty"` // standard (baseline), fast (login only), turbo (experimental)
-	BackgroundSyncMode string `json:"background_sync_mode"`       // "off" (default, boot loading guard only) | "smart" (room/battle) | "always"
+	BackgroundSyncMode string `json:"background_sync_mode"`       // "off" (boot loading guard only) | "smart" (default, room/battle) | "always"
 	SpeedBattleSync    bool   `json:"speed_battle_sync"`          // Keep hidden rooms/battles in sync during manual speedup, independent of the 1x policy.
 	BackgroundCapture  bool   `json:"background_capture"`       // Keep background & minimized Flash workers WS_VISIBLE (parked behind shell / off-screen) for external WGC capture
 	LiveCaptureEnabled    bool   `json:"live_capture_enabled"`             // Enable out-of-band WGC live capture onto tucked fixed-size canvas ("直播画布")
@@ -104,6 +105,7 @@ type Preferences struct {
 	WindowWidth        int    `json:"window_width"`         // Logical DIP width
 	WindowHeight       int    `json:"window_height"`        // Logical DIP height
 	WindowMaximized    bool   `json:"window_maximized"`
+	LockStageAspect    bool   `json:"lock_stage_aspect"`    // Force zero margins in aggregated sidebar mode by locking exact 5:3 stage geometry
 	SidebarWidth       int    `json:"sidebar_width"`        // Logical DIP (175..380)
 	SidebarCollapsed   bool   `json:"sidebar_collapsed"`    // True = 54 DIP 2x2 stamp rail
 	HomeLayout         string `json:"home_layout"`          // "sidebar" (single stage) | "launchpad" (independent windows on Windows)
@@ -137,27 +139,31 @@ type Preferences struct {
 	HotkeyToggleGuides    string `json:"hotkey_toggle_guides"`    // e.g. "Alt+G" or ""
 	HeightGuidesEnabled    bool     `json:"height_guides_enabled"`   // Vertical height-difference horizontal dashed lines
 	HeightGuidesDivisions  int      `json:"height_guides_divisions"` // 3 | 4 | 5 | 6 equal vertical divisions
-	PowerTableEnabled      bool     `json:"power_table_enabled"`
-	PowerTableMode         string   `json:"power_table_mode"`          // "dock" | "float"
-	PowerTableMethods      []string `json:"power_table_methods"`       // Ordered subset of valid method IDs
-	PowerTableShowNotes    bool     `json:"power_table_show_notes"`    // Show <=10-char wind-angle notes
-	PowerTableFloatTopmost bool     `json:"power_table_float_topmost"` // Keep floating power table always on top
-	PowerTableFloatLayout  string   `json:"power_table_float_layout"`  // "split" | "wide"
-	PowerTableFloatX       int      `json:"power_table_float_x,omitempty"`
-	PowerTableFloatY       int      `json:"power_table_float_y,omitempty"`
-	PowerTableFloatW       int      `json:"power_table_float_w,omitempty"`
-	PowerTableFloatH       int      `json:"power_table_float_h,omitempty"`
-	PowerTableFloatHasPos  bool     `json:"power_table_float_has_pos,omitempty"`
-	HotkeyTogglePowerTable string   `json:"hotkey_toggle_power_table"` // e.g. "Alt+T" or ""
-	LabyrinthEnabled       bool     `json:"labyrinth_enabled"`
-	LabyrinthFloatTopmost  bool     `json:"labyrinth_float_topmost"` // Keep floating labyrinth assistant always on top
-	LabyrinthAutoOpen      bool     `json:"labyrinth_auto_open"`     // Optional: auto-open float window on entering labyrinth / buff selection
-	LabyrinthFloatX        int      `json:"labyrinth_float_x,omitempty"`
-	LabyrinthFloatY        int      `json:"labyrinth_float_y,omitempty"`
-	LabyrinthFloatW        int      `json:"labyrinth_float_w,omitempty"`
-	LabyrinthFloatH        int      `json:"labyrinth_float_h,omitempty"`
-	LabyrinthFloatHasPos   bool     `json:"labyrinth_float_has_pos,omitempty"`
-	SpeedEnabled         bool      `json:"speed_enabled"`          // Master toggle for Flash speed control (starts false on cold launch)
+	PowerTableEnabled        bool                         `json:"power_table_enabled"`
+	PowerTableMode           string                       `json:"power_table_mode"`                     // "dock" | "float"
+	PowerTableMethods        []string                     `json:"power_table_methods"`                  // Ordered subset of visible method IDs (built-in + custom)
+	PowerTableOverrides      map[string]PowerMethodConfig `json:"power_table_overrides,omitempty"`      // Built-in ID -> user-edited values
+	PowerTableCustomMethods  []PowerMethodConfig          `json:"power_table_custom_methods,omitempty"` // User-created custom methods
+	PowerTableHiddenBuiltins []string                     `json:"power_table_hidden_builtins,omitempty"` // Soft-deleted (UI-hidden) built-in method IDs
+	PowerTableShowNotes      bool                         `json:"power_table_show_notes"`               // Show wind-angle notes
+	PowerTableFloatTopmost   bool                         `json:"power_table_float_topmost"`            // Keep floating power table always on top
+	PowerTableFloatLayout    string                       `json:"power_table_float_layout"`             // "split" | "wide"
+	PowerTableFloatX         int                          `json:"power_table_float_x,omitempty"`
+	PowerTableFloatY         int                          `json:"power_table_float_y,omitempty"`
+	PowerTableFloatW         int                          `json:"power_table_float_w,omitempty"`
+	PowerTableFloatH         int                          `json:"power_table_float_h,omitempty"`
+	PowerTableFloatHasPos    bool                         `json:"power_table_float_has_pos,omitempty"`
+	HotkeyTogglePowerTable   string                       `json:"hotkey_toggle_power_table"` // e.g. "Alt+T" or ""
+	LabyrinthEnabled         bool                         `json:"labyrinth_enabled"`
+	LabyrinthFloatTopmost    bool                         `json:"labyrinth_float_topmost"` // Keep floating labyrinth assistant always on top
+	LabyrinthAutoOpen        bool                         `json:"labyrinth_auto_open"`     // Optional: auto-open float window on entering labyrinth / buff selection
+	LabyrinthFloatX          int                          `json:"labyrinth_float_x,omitempty"`
+	LabyrinthFloatY          int                          `json:"labyrinth_float_y,omitempty"`
+	LabyrinthFloatW          int                          `json:"labyrinth_float_w,omitempty"`
+	LabyrinthFloatH          int                          `json:"labyrinth_float_h,omitempty"`
+	LabyrinthFloatHasPos     bool                         `json:"labyrinth_float_has_pos,omitempty"`
+	SpeedDisclaimerAccepted  bool                         `json:"speed_disclaimer_accepted,omitempty"` // User acknowledged risk notice before enabling speed
+	SpeedEnabled             bool                         `json:"speed_enabled"`                       // Master toggle for Flash speed control (starts false on cold launch)
 	SpeedMultiplier      float64   `json:"speed_multiplier"`       // Target multiplier 0.01..256.0 (<1: 0.01 step; >=1: 0.1 step)
 	SpeedScope           string    `json:"speed_scope"`            // "all" (sync all accounts) | "active" (independent per account)
 	SpeedPresets         []float64 `json:"speed_presets"`          // User-customizable quick/snap speed gears (ordered by user)
@@ -177,6 +183,14 @@ type Preferences struct {
 	StreamerPreferences
 }
 
+// PowerMethodConfig stores either a user-defined shooting method or a user override of a built-in method.
+type PowerMethodConfig struct {
+	ID       string     `json:"id"`
+	Label    string     `json:"label"`
+	WindNote string     `json:"wind_note,omitempty"`
+	Powers   []*float64 `json:"powers"` // Always length 20 (distances 1..20); nil = inapplicable ("—")
+}
+
 func DefaultSpeedPresets() []float64 {
 	return []float64{2, 5, 10, 256, 0.5, 0.25}
 }
@@ -185,22 +199,109 @@ var canonicalPowerMethodOrder = []string{
 	"high_lob", "half_lob", "75", "70", "65", "60", "55", "50", "40", "30", "20", "15", "10",
 }
 
+var builtinPowerMethodSet = func() map[string]struct{} {
+	m := make(map[string]struct{}, len(canonicalPowerMethodOrder))
+	for _, id := range canonicalPowerMethodOrder {
+		m[id] = struct{}{}
+	}
+	return m
+}()
+
+func IsBuiltinPowerMethodID(id string) bool {
+	_, ok := builtinPowerMethodSet[strings.ToLower(strings.TrimSpace(id))]
+	return ok
+}
+
 func DefaultPowerTableMethods() []string {
 	return []string{"70", "65", "60", "50", "30", "20"}
 }
 
-// NormalizePowerTableMethods validates and orders user-selected shooting method IDs.
-// Nil input seeds DefaultPowerTableMethods(); an explicit empty slice []string{} is preserved.
-func NormalizePowerTableMethods(in []string) []string {
-	if in == nil {
-		return DefaultPowerTableMethods()
+func truncateRunes(s string, maxLen int) string {
+	s = strings.TrimSpace(s)
+	if maxLen <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxLen {
+		return s
+	}
+	return strings.TrimSpace(string(runes[:maxLen]))
+}
+
+func sanitizeCustomPowerMethodID(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
+			b.WriteByte(c)
+		}
+	}
+	cleaned := b.String()
+	if cleaned == "" {
+		return ""
+	}
+	if !strings.HasPrefix(cleaned, "custom_") {
+		cleaned = "custom_" + cleaned
+	}
+	if len(cleaned) > 40 {
+		cleaned = cleaned[:40]
+	}
+	if IsBuiltinPowerMethodID(cleaned) {
+		return ""
+	}
+	return cleaned
+}
+
+func normalizePowerValues(in []*float64) []*float64 {
+	out := make([]*float64, 20)
+	for i := 0; i < 20 && i < len(in); i++ {
+		if in[i] == nil {
+			continue
+		}
+		v := *in[i]
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 100 {
+			continue
+		}
+		r := math.Round(v*100.0) / 100.0
+		out[i] = &r
+	}
+	return out
+}
+
+func clonePowerMethodConfig(c PowerMethodConfig) PowerMethodConfig {
+	out := PowerMethodConfig{
+		ID:       c.ID,
+		Label:    c.Label,
+		WindNote: c.WindNote,
+		Powers:   make([]*float64, len(c.Powers)),
+	}
+	for i, p := range c.Powers {
+		if p != nil {
+			v := *p
+			out.Powers[i] = &v
+		}
+	}
+	return out
+}
+
+// NormalizePowerTableHiddenBuiltins validates and orders soft-deleted built-in method IDs.
+func NormalizePowerTableHiddenBuiltins(in []string) []string {
+	if len(in) == 0 {
+		return nil
 	}
 	want := make(map[string]struct{}, len(in))
 	for _, raw := range in {
 		k := strings.ToLower(strings.TrimSpace(raw))
-		if k != "" {
+		if IsBuiltinPowerMethodID(k) {
 			want[k] = struct{}{}
 		}
+	}
+	if len(want) == 0 {
+		return nil
 	}
 	out := make([]string, 0, len(want))
 	for _, id := range canonicalPowerMethodOrder {
@@ -211,6 +312,121 @@ func NormalizePowerTableMethods(in []string) []string {
 	return out
 }
 
+// NormalizePowerTableOverrides sanitizes user overrides for built-in shooting methods.
+func NormalizePowerTableOverrides(in map[string]PowerMethodConfig) map[string]PowerMethodConfig {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]PowerMethodConfig, len(in))
+	for rawKey, cfg := range in {
+		id := strings.ToLower(strings.TrimSpace(rawKey))
+		if id == "" {
+			id = strings.ToLower(strings.TrimSpace(cfg.ID))
+		}
+		if !IsBuiltinPowerMethodID(id) {
+			continue
+		}
+		label := truncateRunes(cfg.Label, 12)
+		if label == "" {
+			label = id
+		}
+		out[id] = PowerMethodConfig{
+			ID:       id,
+			Label:    label,
+			WindNote: truncateRunes(cfg.WindNote, 24),
+			Powers:   normalizePowerValues(cfg.Powers),
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// NormalizePowerTableCustomMethods validates, deduplicates, and caps user-created custom methods.
+func NormalizePowerTableCustomMethods(in []PowerMethodConfig) []PowerMethodConfig {
+	if len(in) == 0 {
+		return nil
+	}
+	const maxCustom = 30
+	seen := make(map[string]struct{}, len(in))
+	out := make([]PowerMethodConfig, 0, min(len(in), maxCustom))
+	for idx, cfg := range in {
+		if len(out) >= maxCustom {
+			break
+		}
+		id := sanitizeCustomPowerMethodID(cfg.ID)
+		if id == "" {
+			id = fmt.Sprintf("custom_%d", idx+1)
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		label := truncateRunes(cfg.Label, 12)
+		if label == "" {
+			label = fmt.Sprintf("自定义%d", len(out)+1)
+		}
+		seen[id] = struct{}{}
+		out = append(out, PowerMethodConfig{
+			ID:       id,
+			Label:    label,
+			WindNote: truncateRunes(cfg.WindNote, 24),
+			Powers:   normalizePowerValues(cfg.Powers),
+		})
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// NormalizePowerTableMethodsWithCatalog validates and orders user-selected shooting method IDs
+// against visible built-in methods (excluding hiddenBuiltins) plus customMethods.
+// Nil input seeds DefaultPowerTableMethods() minus hidden built-ins; an explicit empty slice []string{} is preserved.
+func NormalizePowerTableMethodsWithCatalog(in, hiddenBuiltins []string, customMethods []PowerMethodConfig) []string {
+	hiddenSet := make(map[string]struct{}, len(hiddenBuiltins))
+	for _, id := range hiddenBuiltins {
+		hiddenSet[id] = struct{}{}
+	}
+	if in == nil {
+		out := make([]string, 0, len(DefaultPowerTableMethods()))
+		for _, id := range DefaultPowerTableMethods() {
+			if _, hidden := hiddenSet[id]; !hidden {
+				out = append(out, id)
+			}
+		}
+		return out
+	}
+	want := make(map[string]struct{}, len(in))
+	for _, raw := range in {
+		k := strings.ToLower(strings.TrimSpace(raw))
+		if k != "" {
+			want[k] = struct{}{}
+		}
+	}
+	out := make([]string, 0, len(want))
+	for _, id := range canonicalPowerMethodOrder {
+		if _, hidden := hiddenSet[id]; hidden {
+			continue
+		}
+		if _, ok := want[id]; ok {
+			out = append(out, id)
+		}
+	}
+	for _, cm := range customMethods {
+		if _, ok := want[cm.ID]; ok {
+			out = append(out, cm.ID)
+		}
+	}
+	return out
+}
+
+// NormalizePowerTableMethods validates and orders user-selected built-in shooting method IDs.
+// Nil input seeds DefaultPowerTableMethods(); an explicit empty slice []string{} is preserved.
+func NormalizePowerTableMethods(in []string) []string {
+	return NormalizePowerTableMethodsWithCatalog(in, nil, nil)
+}
+
 func DefaultPreferences() Preferences {
 	home := "sidebar"
 	if goruntime.GOOS == "darwin" {
@@ -219,7 +435,7 @@ func DefaultPreferences() Preferences {
 	return Preferences{
 		FlashQuality:       "high",
 		LoadingAccelMode:   "fast",
-		BackgroundSyncMode: "off",
+		BackgroundSyncMode: "smart",
 		SpeedBattleSync:    true,
 		BackgroundCapture:  false,
 		LiveCaptureEnabled:    false,
@@ -232,6 +448,7 @@ func DefaultPreferences() Preferences {
 		WindowWidth:        1498,
 		WindowHeight:       750,
 		WindowMaximized:    false,
+		LockStageAspect:    false,
 		SidebarWidth:       244,
 		SidebarCollapsed:   false,
 		HomeLayout:         home,
@@ -295,9 +512,10 @@ func DefaultPreferences() Preferences {
 }
 
 type storeFile struct {
-	Version             int                 `json:"version"`
-	WorkbenchModes      bool                `json:"workbench_modes,omitempty"`
-	DefaultGroupsSeeded bool                `json:"default_groups_seeded,omitempty"`
+	Version               int                 `json:"version"`
+	WorkbenchModes        bool                `json:"workbench_modes,omitempty"`
+	BgSyncDefaultMigrated bool                `json:"bg_sync_default_migrated,omitempty"`
+	DefaultGroupsSeeded   bool                `json:"default_groups_seeded,omitempty"`
 	SeededChannels      []string            `json:"seeded_channels,omitempty"`
 	GuidesHotkeyMask    int                 `json:"guides_hotkey_mask,omitempty"` // bit 1 = horizontal distance, bit 2 = vertical height
 	Groups              []Group             `json:"groups"`
@@ -504,6 +722,52 @@ func encryptSecretsConcurrent(plainByKey map[string]string) (map[string]string, 
 	return out, nil
 }
 
+const currentStoreVersion = 4
+
+func init() {
+	appruntime.RegisterStoreValidator(ValidateStoreBytes)
+}
+
+// ValidateStoreBytes performs a strict read-only validation using the exact same storeFile schema
+// that OpenStore decodes, without ever mutating disk or triggering version migration saves.
+func ValidateStoreBytes(raw []byte) error {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &top); err != nil {
+		return fmt.Errorf("JSON 格式损坏: %w", err)
+	}
+	if top == nil {
+		return errors.New("JSON 顶层不能为空值")
+	}
+	// Reject explicit JSON null on structural collection/object fields so files like {"accounts":null}
+	// cannot be mistaken for a valid store and silently rewritten by OpenStore.
+	for _, key := range []string{"groups", "accounts", "teams", "credentials", "preferences"} {
+		if v, ok := top[key]; ok && strings.TrimSpace(string(v)) == "null" {
+			return fmt.Errorf("%s 字段不能为 null", key)
+		}
+	}
+	hasCoreField := false
+	for _, key := range []string{"accounts", "groups", "preferences"} {
+		if _, ok := top[key]; ok {
+			hasCoreField = true
+			break
+		}
+	}
+	if !hasCoreField {
+		return errors.New("缺少 DDT Hub 核心账号或配置字段")
+	}
+	if _, hasVersion := top["version"]; !hasVersion {
+		return errors.New("缺少 DDT Hub 账号配置版本字段 (version)")
+	}
+	f := storeFile{Preferences: DefaultPreferences()}
+	if err := json.Unmarshal(raw, &f); err != nil {
+		return fmt.Errorf("账号配置结构不兼容: %w", err)
+	}
+	if f.Version < 1 || f.Version > currentStoreVersion {
+		return fmt.Errorf("不支持的账号配置版本 v%d（当前支持 v1–v%d）", f.Version, currentStoreVersion)
+	}
+	return nil
+}
+
 // DefaultStorePath returns <ActiveDataDir>\store.json (%AppData%\ddt-hub\store.json by default,
 // or <exeDir>\ddthub-data\store.json in Portable Mode).
 func DefaultStorePath() string {
@@ -544,9 +808,10 @@ func (s *Store) load() error {
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			s.data = storeFile{
-				Version:             4,
-				WorkbenchModes:      goruntime.GOOS != "darwin",
-				DefaultGroupsSeeded: true,
+				Version:               4,
+				WorkbenchModes:        goruntime.GOOS != "darwin",
+				BgSyncDefaultMigrated: true,
+				DefaultGroupsSeeded:   true,
 				SeededChannels:      []string{protocol.Channel7RoadClassic, protocol.ChannelQQGameClassic, protocol.Channel4399Classic},
 				Groups:              buildDefaultGroups(),
 				Teams:               []Team{},
@@ -585,6 +850,16 @@ func (s *Store) load() error {
 		// unless the user explicitly selects independent windows after upgrade.
 		f.Preferences.HomeLayout = "sidebar"
 		f.WorkbenchModes = true
+		needsMigrationSave = true
+	}
+	if !f.BgSyncDefaultMigrated {
+		// One-time default promotion: legacy installs inherited background_sync_mode="off",
+		// causing multi-account background sessions to stall during rooms/battles.
+		// Promote legacy "off" to "smart" once; users who explicitly switch back to "off" afterwards keep it.
+		if strings.EqualFold(strings.TrimSpace(f.Preferences.BackgroundSyncMode), "off") {
+			f.Preferences.BackgroundSyncMode = "smart"
+		}
+		f.BgSyncDefaultMigrated = true
 		needsMigrationSave = true
 	}
 	f.Preferences = normalizePreferences(f.Preferences)
@@ -771,6 +1046,13 @@ func (s *Store) hasPasswordLocked(channel, username string) bool {
 	return s.credByKey[credKey(channel, username)] != ""
 }
 
+const (
+	// MinSavedWindowWidthDIP and MinSavedWindowHeightDIP guard persisted logical DIP bounds
+	// against corrupt/zero values while allowing compact shrunk main windows to be restored.
+	MinSavedWindowWidthDIP  = 360
+	MinSavedWindowHeightDIP = 192
+)
+
 func normalizePreferences(p Preferences) Preferences {
 	def := DefaultPreferences()
 	switch strings.ToLower(strings.TrimSpace(p.FlashQuality)) {
@@ -794,10 +1076,10 @@ func normalizePreferences(p Preferences) Preferences {
 	if p.WindowPreset == "" {
 		p.WindowPreset = def.WindowPreset
 	}
-	if p.WindowWidth < 1054 {
+	if p.WindowWidth < MinSavedWindowWidthDIP {
 		p.WindowWidth = def.WindowWidth
 	}
-	if p.WindowHeight < 600 {
+	if p.WindowHeight < MinSavedWindowHeightDIP {
 		p.WindowHeight = def.WindowHeight
 	}
 	if p.SidebarWidth < 175 || p.SidebarWidth > 420 {
@@ -826,7 +1108,10 @@ func normalizePreferences(p Preferences) Preferences {
 	default:
 		p.PowerTableFloatLayout = "split"
 	}
-	p.PowerTableMethods = NormalizePowerTableMethods(p.PowerTableMethods)
+	p.PowerTableHiddenBuiltins = NormalizePowerTableHiddenBuiltins(p.PowerTableHiddenBuiltins)
+	p.PowerTableOverrides = NormalizePowerTableOverrides(p.PowerTableOverrides)
+	p.PowerTableCustomMethods = NormalizePowerTableCustomMethods(p.PowerTableCustomMethods)
+	p.PowerTableMethods = NormalizePowerTableMethodsWithCatalog(p.PowerTableMethods, p.PowerTableHiddenBuiltins, p.PowerTableCustomMethods)
 	if p.HotkeyTogglePowerTable != "" {
 		for _, other := range []string{p.HotkeyToggleGuides, p.HotkeyToggleSpeed, p.HotkeyPrevSession, p.HotkeyNextSession} {
 			if other != "" && strings.EqualFold(strings.TrimSpace(p.HotkeyTogglePowerTable), strings.TrimSpace(other)) {
@@ -982,7 +1267,30 @@ func isValidSidebarModuleKey(k string) bool {
 
 func clonePreferences(p Preferences) Preferences {
 	p.SpeedPresets = append([]float64(nil), p.SpeedPresets...)
-	p.PowerTableMethods = append([]string(nil), p.PowerTableMethods...)
+	p.PowerTableMethods = slices.Clone(p.PowerTableMethods)
+	if len(p.PowerTableHiddenBuiltins) > 0 {
+		p.PowerTableHiddenBuiltins = append([]string(nil), p.PowerTableHiddenBuiltins...)
+	} else {
+		p.PowerTableHiddenBuiltins = nil
+	}
+	if len(p.PowerTableOverrides) > 0 {
+		cp := make(map[string]PowerMethodConfig, len(p.PowerTableOverrides))
+		for k, v := range p.PowerTableOverrides {
+			cp[k] = clonePowerMethodConfig(v)
+		}
+		p.PowerTableOverrides = cp
+	} else {
+		p.PowerTableOverrides = nil
+	}
+	if len(p.PowerTableCustomMethods) > 0 {
+		cp := make([]PowerMethodConfig, len(p.PowerTableCustomMethods))
+		for i, v := range p.PowerTableCustomMethods {
+			cp[i] = clonePowerMethodConfig(v)
+		}
+		p.PowerTableCustomMethods = cp
+	} else {
+		p.PowerTableCustomMethods = nil
+	}
 	if len(p.SidebarModules) > 0 {
 		cp := make(map[string]bool, len(p.SidebarModules))
 		for k, v := range p.SidebarModules {
@@ -1030,12 +1338,12 @@ func NormalizeLoadingAccelMode(mode string) string {
 // NormalizeBackgroundSyncMode normalizes the 3-tier background sync mode ("off" | "smart" | "always").
 func NormalizeBackgroundSyncMode(mode string) string {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "smart":
-		return "smart"
+	case "off":
+		return "off"
 	case "always":
 		return "always"
 	default:
-		return "off"
+		return "smart"
 	}
 }
 
@@ -1234,6 +1542,15 @@ func (s *Store) Preferences() Preferences {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return clonePreferences(s.data.Preferences)
+}
+
+// CaptureFlags returns LiveCaptureEnabled and BackgroundCapture under a read lock with zero heap allocations.
+func (s *Store) CaptureFlags() (liveCapture, bgCapture bool) {
+	s.mu.RLock()
+	liveCapture = s.data.Preferences.LiveCaptureEnabled
+	bgCapture = s.data.Preferences.BackgroundCapture
+	s.mu.RUnlock()
+	return
 }
 
 func guideMask(p Preferences) int {

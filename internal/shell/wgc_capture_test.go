@@ -909,3 +909,64 @@ func TestLiveTargetSwitchDebouncer(t *testing.T) {
 		t.Fatalf("first capture after Reset should allow immediately, got allow=%v wait=%v", allow, wait)
 	}
 }
+
+func TestLiveCanvasTargetParksOffscreenWhenMainWindowCannotCover(t *testing.T) {
+	const (
+		outerW = 1006
+		outerH = 635
+		virtX  = int32(-1920)
+		virtY  = int32(0)
+	)
+	wantOffX := int32(int(virtX) - outerW - 240)
+	wantOffY := int32(int(virtY) - outerH - 240)
+
+	// 1. Main visible bounds completely cover live canvas -> tuck centered behind main.
+	bigMain := rect{Left: 100, Top: 50, Right: 100 + 1499, Bottom: 50 + 776}
+	x, y, tucked := computeLiveCanvasTarget(true, bigMain, outerW, outerH, virtX, virtY)
+	if !tucked {
+		t.Fatalf("expected canvas to tuck behind larger main window")
+	}
+	if x < bigMain.Left || x+int32(outerW) > bigMain.Right || y < bigMain.Top || y+int32(outerH) > bigMain.Bottom {
+		t.Fatalf("tucked canvas (%d,%d %dx%d) peeked outside mainVisible %+v", x, y, outerW, outerH, bigMain)
+	}
+
+	// 2. Exact boundary fit -> still tucks cleanly with zero overhang.
+	exactMain := rect{Left: 200, Top: 120, Right: 200 + outerW, Bottom: 120 + outerH}
+	ex, ey, exactTucked := computeLiveCanvasTarget(true, exactMain, outerW, outerH, virtX, virtY)
+	if !exactTucked || ex != exactMain.Left || ey != exactMain.Top {
+		t.Fatalf("exact fit got (%d,%d,tucked=%v), want (%d,%d,true)", ex, ey, exactTucked, exactMain.Left, exactMain.Top)
+	}
+
+	// 3. Any shrunk width or height (compact window, compact launchpad, or high-res canvas behind smaller main)
+	//    must fall back to offscreen parking rather than peeking out around main.
+	uncoveredCases := []struct {
+		name string
+		main rect
+	}{
+		{"compact_collapsed_list", rect{Left: 100, Top: 100, Right: 100 + 379, Bottom: 100 + 218}},
+		{"compact_launchpad", rect{Left: 100, Top: 100, Right: 100 + 360, Bottom: 100 + 346}},
+		{"narrower_by_1px", rect{Left: 100, Top: 100, Right: 100 + outerW - 1, Bottom: 100 + outerH + 80}},
+		{"shorter_by_1px", rect{Left: 100, Top: 100, Right: 100 + outerW + 80, Bottom: 100 + outerH - 1}},
+	}
+	for _, tc := range uncoveredCases {
+		ox, oy, isTucked := computeLiveCanvasTarget(true, tc.main, outerW, outerH, virtX, virtY)
+		if isTucked || ox != wantOffX || oy != wantOffY {
+			t.Fatalf("%s: got (%d,%d,tucked=%v), want offscreen (%d,%d,false)", tc.name, ox, oy, isTucked, wantOffX, wantOffY)
+		}
+	}
+
+	// 4. Hidden/minimized main window -> parks offscreen even if cached rect is large.
+	hx, hy, hiddenTucked := computeLiveCanvasTarget(false, bigMain, outerW, outerH, virtX, virtY)
+	if hiddenTucked || hx != wantOffX || hy != wantOffY {
+		t.Fatalf("hidden main got (%d,%d,tucked=%v), want offscreen (%d,%d,false)", hx, hy, hiddenTucked, wantOffX, wantOffY)
+	}
+
+	// 5. Real windowed HWND trims invisible DWM left/right/bottom resize borders.
+	mainHW, cleanup := createSolidTestWindow(t, "LiveCanvasCoverProbe", wsOverlappedWindow, 0, 0, -20000, -20000, 1020, 640, 0x00101010)
+	defer cleanup()
+	raw := rect{Left: 100, Top: 80, Right: 1120, Bottom: 720}
+	vis := liveCanvasMainVisibleRect(mainHW, raw)
+	if vis.Left <= raw.Left || vis.Right >= raw.Right || vis.Bottom >= raw.Bottom || vis.Top != raw.Top {
+		t.Fatalf("expected windowed mainVisible to trim left/right/bottom resize borders only: raw=%+v vis=%+v", raw, vis)
+	}
+}
