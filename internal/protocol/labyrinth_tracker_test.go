@@ -9,6 +9,34 @@ import (
 	"time"
 )
 
+func TestTrackersDiscardPreviousRole(t *testing.T) {
+	lab, room := NewLabyrinthTracker(), NewRoomTracker()
+	login := func(id string) {
+		ev := StreamEvent{Type: EventPlayerProfile, Payload: &PlayerProfile{ID: id}}
+		lab.HandleEvent(ev)
+		room.HandleEvent(ev)
+	}
+	login("101")
+	lab.state = LabyrinthState{HasData: true, InLabyrinth: true, CurFloor: 42}
+	room.state = RoomState{InRoom: true, RoomNo: 7, MyTurn: true}
+	login("101")
+	if lab.State().CurFloor != 42 || !room.State().InRoom {
+		t.Fatal("same-role profile refresh lost current state")
+	}
+	login("102")
+	if room.State().InRoom || room.State().MyTurn || lab.State().HasData {
+		t.Error("old room or progress survived a character change")
+	}
+	if _, changed := lab.HandleEvent(StreamEvent{Type: EventTCPClosed}); changed {
+		t.Error("closing the old connection republished stale progress")
+	}
+	lab.state = LabyrinthState{HasData: true, InLabyrinth: true, CurFloor: 8}
+	lab.Reset()
+	if _, changed := lab.HandleEvent(StreamEvent{Type: EventTCPClosed}); changed || lab.State().HasData {
+		t.Error("reload republished stale progress")
+	}
+}
+
 func TestLabyrinthTrackerReal54FloorBuffData(t *testing.T) {
 	// Real captured S->C code=733 sub=11 payload from Classic 4 (54-floor account).
 	const rawHex = "0b" +

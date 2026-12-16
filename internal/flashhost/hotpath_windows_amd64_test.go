@@ -167,6 +167,39 @@ func TestHotpathFlashChildWndProcThunk(t *testing.T) {
 	}
 }
 
+func TestFlashFocusObserverPreservesForwarding(t *testing.T) {
+	const child = uintptr(0x11224488)
+	h := &Host{hwnd: child}
+	h.focusLog.writing = true // exercise the full pipe case without actually writing
+	gHwndHost.Store(child, h)
+	defer gHwndHost.Delete(child)
+	var got [4]uintptr
+	var calls int
+	orig := syscall.NewCallback(func(hwnd, msg, wp, lp uintptr) uintptr {
+		got = [4]uintptr{hwnd, msg, wp, lp}
+		calls++
+		return 0x5151
+	})
+	thunk := flashChildWndProcCallback(syscall.NewCallback(flashChildWndProc), procCallWindowProcW.Addr())
+	storeFlashChildOrig(child, orig)
+	defer deleteFlashChildOrig(child)
+	for _, fast := range []bool{true, false} {
+		if !fast {
+			clearHotpathFastChild(child)
+		}
+		for _, msg := range []uintptr{wmSetFocus, wmKillFocus} {
+			calls = 0
+			r, _, _ := syscall.SyscallN(thunk, child, msg, 0x1234, 0x5678)
+			if r != 0x5151 || calls != 1 || got != [4]uintptr{child, msg, 0x1234, 0x5678} {
+				t.Fatalf("fast=%v forwarding returned %x, calls=%d args=%x", fast, r, calls, got)
+			}
+			if (msg == wmSetFocus && h.focusLog.childState != "focus") || (msg == wmKillFocus && h.focusLog.childState != "blur") {
+				t.Fatalf("fast=%v message %d not observed", fast, msg)
+			}
+		}
+	}
+}
+
 func BenchmarkSpeedQPCAsmThunk1x(b *testing.B) {
 	goQPC := syscall.NewCallback(hookedSpeedQPC)
 	goGTC := syscall.NewCallback(hookedSpeedGetTickCount)

@@ -161,6 +161,7 @@ func (w *Window) openCloseConfirmOnUI() {
 	}
 	cr.Resize()
 	_ = cr.Show()
+	w.injectUIAuthCookieOnUI(cr)
 	cr.Navigate(buildCloseConfirmURL(w.uiURL))
 	cr.Focus()
 }

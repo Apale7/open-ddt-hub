@@ -231,6 +231,14 @@ export function buildSettingsSearchIndex(opts: {
       desc: '按需开启性能诊断采集（默认关闭），导出完整脱敏错误日志 (.txt) 或复制运行环境摘要',
       keywords: ['日志', '报错', '崩溃', '闪退', '诊断', '排查', '性能', '采集', '卡顿', 'cpu', '内存', '帧率'],
     },
+    {
+      id: 'sec-plugin-api',
+      tab: 'runtime',
+      tabLabel: '存储与维护',
+      title: '本地插件只读 API (v1)',
+      desc: '按需开启本机只读 JSON 接口供第三方多账号看板与角色资料卡插件接入，支持随时关闭与重置访问令牌',
+      keywords: ['插件', 'api', '只读', '开放接口', 'plugin', 'plugin_api', '看板', '令牌', 'token', '本地接口'],
+    },
 
     // --- 关于 (about) ---
     {

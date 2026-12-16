@@ -7,10 +7,10 @@ import (
 )
 
 var (
-	reUserPath    = regexp.MustCompile(`(?i)[a-z]:\\users\\[^\\/\s"']+`)
-	reSecretKV    = regexp.MustCompile(`(?i)\b(pwd|password|pass|key|ticket|token|secret|cookie|session_id|access_key|secret_key|auth|authorization)=([^&\s"',;]+)`)
-	reJSONSecret  = regexp.MustCompile(`(?i)"(password|pwd|pass|token|secret|cookie|cookie_map|access_key|secret_key|session_id)"\s*:\s*"[^"]*"`)
-	reHeaderSec   = regexp.MustCompile(`(?i)\b(Cookie|Set-Cookie|Authorization|X-DDTHub-Token)\s*:\s*[^\r\n]+`)
+	reUserPath   = regexp.MustCompile(`(?i)[a-z]:\\users\\[^\\/\s"']+`)
+	reSecretKV   = regexp.MustCompile(`(?i)\b(pwd|password|pass|key|ticket|token|secret|cookie|session_id|access_key|secret_key|auth|authorization)=([^&\s"',;]+)`)
+	reJSONSecret = regexp.MustCompile(`(?i)"(password|pwd|pass|token|secret|cookie|cookie_map|access_key|secret_key|session_id)"\s*:\s*"[^"]*"`)
+	reHeaderSec  = regexp.MustCompile(`(?i)\b(Cookie|Set-Cookie|Authorization|X-DDTHub-Token|X-DDTHub-UI-Token|X-DDTHub-Bridge-Sig)\s*:\s*[^\r\n]+`)
 )
 
 // SanitizeLine strips control newlines, redacts local usernames and sensitive credentials,

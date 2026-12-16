@@ -119,9 +119,14 @@ func main() {
 		t.Fatalf("build stub failed: %v\n%s", err, string(out))
 	}
 
-	cmd, stdin, outR, err := startWorkerCmd(exePath, "test_shm", "http://127.0.0.1:1/report", "tok123")
+	cmd, stdin, outR, err := startWorkerCmd(exePath, "test_shm", "http://127.0.0.1:1/report")
 	if err != nil {
 		t.Fatalf("startWorkerCmd failed: %v", err)
+	}
+	for _, arg := range cmd.Args {
+		if arg == "--token" {
+			t.Fatalf("worker command line must not pass --token: %v", cmd.Args)
+		}
 	}
 	cap := startWorkerOutputCapture("sess-test", "5", cmd.Process.Pid, outR)
 	if _, err := stdin.Write([]byte("{\"shm\":\"test_shm\"}\n")); err != nil {

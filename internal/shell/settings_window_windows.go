@@ -223,6 +223,7 @@ func (w *Window) openSettingsOnUI(tab string) {
 		_ = settings.PutIsZoomControlEnabled(false)
 	}
 	cr.Resize()
+	w.injectUIAuthCookieOnUI(cr)
 	cr.Navigate(buildSettingsURL(w.uiURL, tab))
 }
 

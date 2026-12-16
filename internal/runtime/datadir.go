@@ -515,8 +515,8 @@ func ValidateStoreFile(path string) (ExistingStoreSummary, string, error) {
 //   - If selectedDir already contains store.json, keep it directly.
 //   - If selectedDir does not exist or is completely empty, keep it directly.
 //   - If selectedDir is a drive root or a non-empty folder without store.json:
-//     * If it is already named ddt-hub/ddthub-data, reject (avoid replacing unknown user files!).
-//     * Otherwise append "ddt-hub", and verify that child subdir does not already hold unrelated non-store files.
+//   - If it is already named ddt-hub/ddthub-data, reject (avoid replacing unknown user files!).
+//   - Otherwise append "ddt-hub", and verify that child subdir does not already hold unrelated non-store files.
 func NormalizeCustomDataDirTarget(selectedDir string) (target string, autoAppended bool, err error) {
 	raw := strings.TrimSpace(selectedDir)
 	if raw == "" {
@@ -759,7 +759,8 @@ func classifyManagedTopEntry(name string) managedEntryKind {
 	if low == "" || low == DataDirPointerFileName || strings.HasPrefix(low, DataDirPointerFileName+".") {
 		return managedNone
 	}
-	if low == PostMigrationFileName || strings.HasPrefix(low, PostMigrationFileName+".") {
+	if low == PostMigrationFileName || strings.HasPrefix(low, PostMigrationFileName+".") ||
+		low == "plugin_api.json" || strings.HasPrefix(low, "plugin_api.json.") {
 		return managedTransientDeleteOnly
 	}
 	switch low {
@@ -1626,6 +1627,7 @@ func isSafePathUnderPhysicalRoot(root, expectedPhysRoot, relPath string) bool {
 //   - For critical files, ALSO verifies the corresponding target copy still exists with matching SHA-256.
 //   - Uses single-attempt os.Remove (no sleep-retry window): locked files are safely preserved.
 //   - Removes store.json LAST after one final target & source SHA-256 verification.
+//
 // Returns true ONLY when every manifest entry was removed.
 func cleanManifestEntriesFromDir(
 	root, expectedPhysRoot, toDir, expectedFinalStoreSHA, srcStoreDigest string,

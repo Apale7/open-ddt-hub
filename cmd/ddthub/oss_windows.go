@@ -31,6 +31,6 @@ func startupFailureHandler() func(string) { return nil }
 
 func beginStartup(proMainFlags, string, string, string) startupGuard { return nil }
 
-func startProServices(mgr *shell.Manager, storePath string) {}
+func startProServices(mgr *shell.Manager, _ proMainFlags, storePath string) {}
 
 func finishProOnExit(mgr *shell.Manager, storePath string) {}

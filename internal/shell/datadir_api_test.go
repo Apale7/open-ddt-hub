@@ -41,6 +41,7 @@ func TestDataDirInspectHTTPAndCLIStoreGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer srv.Close()
+	cli := newShellAuthClient(srv)
 
 	postInspect := func(targetDir, mode string) appruntime.DataDirInspection {
 		t.Helper()
@@ -48,7 +49,7 @@ func TestDataDirInspectHTTPAndCLIStoreGuard(t *testing.T) {
 			"target_dir":  targetDir,
 			"target_mode": mode,
 		})
-		resp, err := http.Post(srv.URL()+"/api/runtime/datadir/inspect", "application/json", bytes.NewReader(body))
+		resp, err := cli.Post(srv.URL()+"/api/runtime/datadir/inspect", "application/json", bytes.NewReader(body))
 		if err != nil {
 			t.Fatal(err)
 		}

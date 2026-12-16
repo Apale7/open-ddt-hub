@@ -176,6 +176,7 @@ func (w *Window) syncLabyrinthFloatOnUI() {
 		w.applyWebView2ThemeBgOnUI(cr)
 		_ = cr.Show()
 		cr.Resize()
+		w.injectUIAuthCookieOnUI(cr)
 		cr.Navigate(buildLabyrinthURL(w.uiURL))
 
 		latest := w.mgr.Store().Preferences()

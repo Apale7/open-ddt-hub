@@ -24,7 +24,6 @@ const (
 	EventLoadBoostHint   = "load_boost_hint"
 	EventPlayerProfile   = "player_profile"
 	EventChannelList     = "channel_list"
-	EventSessionCaptured = "session_captured"
 	EventHTTPData        = "http_data"
 	EventTCPConnected    = "tcp_connected"
 	EventTCPKeyRecovered = "tcp_key_recovered"
@@ -78,12 +77,12 @@ type BridgeSnapshot struct {
 	ServerConfig        *ServerConfig  `json:"server_config,omitempty"`
 	Channels            *ChannelList   `json:"channels,omitempty"`
 	PlayerProfile       *PlayerProfile `json:"player_profile,omitempty"`
-	Session             SessionAuth    `json:"session"`
-	HTTPRequestCount    uint64         `json:"http_request_count"`
-	TCPConnected        bool           `json:"tcp_connected"`
-	TCPChannel          string         `json:"tcp_channel,omitempty"`
-	TCPKeyRecovered     bool           `json:"tcp_key_recovered"`
-	TCPPacketCount      uint64         `json:"tcp_packet_count"`
+	bridgeProSnapshot
+	HTTPRequestCount uint64 `json:"http_request_count"`
+	TCPConnected     bool   `json:"tcp_connected"`
+	TCPChannel       string `json:"tcp_channel,omitempty"`
+	TCPKeyRecovered  bool   `json:"tcp_key_recovered"`
+	TCPPacketCount   uint64 `json:"tcp_packet_count"`
 }
 
 // LoadAttemptSummary reports the outcome and timing of PrepareLoadAttempt's pre-flight gate.
@@ -146,8 +145,8 @@ type ClassicBridge struct {
 	curAttempt               atomic.Pointer[loadAttempt]
 	httpXMLTapAll            bool
 	enableStreamerCatalogTap bool
-	rawStreamTapCount        atomic.Int32
-	configFetchCount         atomic.Int32
+	bridgeProFields
+	configFetchCount atomic.Int32
 
 	regMu             sync.Mutex
 	registeredOrigins map[string]bool
@@ -165,17 +164,19 @@ type ClassicBridge struct {
 	serverConfig        *ServerConfig
 	channels            *ChannelList
 	profile             *PlayerProfile
-	session             SessionAuth
-	activeClient        *RequestClient
 	httpCount           uint64
 	tcpConnected        bool
 	tcpChannel          string
 	tcpKeyRecovered     bool
 	tcpPacketCount      atomic.Uint64
+	tcpSerial           atomic.Uint64
+	tcpCurrent          uint64 // accept order, guarded by mu with TCP event publication
 
-	relayMu  sync.Mutex
-	relays   map[string]int // "realIP:realPort" -> localPort
-	relayLns []net.Listener
+	relayCtx   context.Context
+	stopRelays context.CancelFunc
+	relayMu    sync.Mutex
+	relays     map[string]int // "realIP:realPort" -> localPort
+	relayLns   []net.Listener
 
 	subMu       sync.RWMutex
 	subscribers map[chan StreamEvent]struct{}
@@ -233,22 +234,22 @@ type BridgeIconPackSample struct {
 
 // BridgePerfStats captures cumulative HTTP/TCP proxy activity for a single worker bridge.
 type BridgePerfStats struct {
-	ReqCount       uint64          `json:"req_count"`
-	ReqInFlight    int64           `json:"req_in_flight"`
-	ReqMaxInFlight int64           `json:"req_max_in_flight"`
-	ReqTotalNs     uint64          `json:"req_total_ns"`
-	ReqMaxNs       int64           `json:"req_max_ns"`
-	MovieCount     uint64          `json:"movie_count"`
-	TurboHits      uint64          `json:"turbo_hits"`
-	TCPRxPackets    uint64           `json:"tcp_rx_packets"`
-	TCPRxBytes      uint64           `json:"tcp_rx_bytes"`
-	TCPTxPackets    uint64           `json:"tcp_tx_packets"`
-	TCPTxBytes      uint64           `json:"tcp_tx_bytes"`
-	TCPConnected    bool             `json:"tcp_connected,omitempty"`
-	TCPKeyRecovered bool             `json:"tcp_key_recovered,omitempty"`
-	TCPLastErr      string           `json:"tcp_last_err,omitempty"`
-	SlowReqs        []BridgeSlowReq  `json:"slow_reqs,omitempty"`
-	RecentTCP       []BridgeTCPEvent `json:"recent_tcp,omitempty"`
+	ReqCount        uint64                `json:"req_count"`
+	ReqInFlight     int64                 `json:"req_in_flight"`
+	ReqMaxInFlight  int64                 `json:"req_max_in_flight"`
+	ReqTotalNs      uint64                `json:"req_total_ns"`
+	ReqMaxNs        int64                 `json:"req_max_ns"`
+	MovieCount      uint64                `json:"movie_count"`
+	TurboHits       uint64                `json:"turbo_hits"`
+	TCPRxPackets    uint64                `json:"tcp_rx_packets"`
+	TCPRxBytes      uint64                `json:"tcp_rx_bytes"`
+	TCPTxPackets    uint64                `json:"tcp_tx_packets"`
+	TCPTxBytes      uint64                `json:"tcp_tx_bytes"`
+	TCPConnected    bool                  `json:"tcp_connected,omitempty"`
+	TCPKeyRecovered bool                  `json:"tcp_key_recovered,omitempty"`
+	TCPLastErr      string                `json:"tcp_last_err,omitempty"`
+	SlowReqs        []BridgeSlowReq       `json:"slow_reqs,omitempty"`
+	RecentTCP       []BridgeTCPEvent      `json:"recent_tcp,omitempty"`
 	IconPack        *BridgeIconPackSample `json:"icon_pack,omitempty"`
 }
 
@@ -344,7 +345,7 @@ func (b *ClassicBridge) recordBridgeTCPPacket(pkt TCPPacket) {
 }
 
 func (b *ClassicBridge) recordBridgeTCPErr(stage string, err error) {
-	if err == nil {
+	if err == nil || errors.Is(err, net.ErrClosed) {
 		return
 	}
 	msg := fmt.Sprintf("%s %s: %v", time.Now().Format("15:04:05.000"), stage, err)
@@ -398,20 +399,20 @@ func (b *ClassicBridge) recordBridgeReq(path string, durNs int64, status, bytesL
 
 type BridgeOptions struct {
 	HTTPClient               *http.Client
-	EnableTCPRelay           bool              // default true when using StartClassicBridge
-	BindPolicyPort843        bool              // best-effort bind 127.0.0.1:843 (inline port policy is always active)
-	UpstreamCookies          map[string]string // optional URL/origin/host -> "k1=v1; k2=v2" captured from browser login
-	UpstreamReferer          string            // optional Referer forwarded to upstream config.xml / .ashx
-	HTTPXMLTapAll            bool              // if true, parse every .xml/.ashx for EventHTTPData (legacy behavior); default false uses allowlist
-	EnableStreamerCatalogTap bool              // if true, also parse loadmapsitems/loadallmaps/balllist & lightweight templatealllist
-	SharedAssetCacheURL      string            // optional main-shell /asset-cache/<token> base URL for cross-worker reuse
-	SharedAssetCacheToken    string            // optional X-DDTHub-Token for internal /register & /fetch calls
-	LoginXMLOnly             bool              // cache raw config and XML only until the first successful login or TCP connection
-	EnableFlashSiteCache     bool              // if true and SharedAssetCacheURL is set, proxy HTTP FLASHSITE/SITE via main shell cache
-	EnableMovieProxy         bool              // if true and SharedAssetCacheURL is set, proxy & cache HTTP Loading.swf / DDT_Loading.swf locally
-	EnableSOLDisable         bool              // fail-closed gate: pre-verify LoaderSavingManager SOL-disable patch & activate FLASHSITE/AMF3 only upon delivery
-	EnableTurboAMF3          bool              // experimental: patch DDT_Loading.swf CompressTextLoader in memory & serve AMF3 for heavy XMLs (with automatic fallback)
-	UsePerHostMoviePath      bool              // route proxied Loading.swf/DDT_Loading.swf under /m/<origHost>/ for per-server road.sol isolation
+	EnableTCPRelay           bool                                                        // default true when using StartClassicBridge
+	BindPolicyPort843        bool                                                        // best-effort bind 127.0.0.1:843 (inline port policy is always active)
+	UpstreamCookies          map[string]string                                           // optional URL/origin/host -> "k1=v1; k2=v2" captured from browser login
+	UpstreamReferer          string                                                      // optional Referer forwarded to upstream config.xml / .ashx
+	HTTPXMLTapAll            bool                                                        // if true, parse every .xml/.ashx for EventHTTPData (legacy behavior); default false uses allowlist
+	EnableStreamerCatalogTap bool                                                        // if true, also parse loadmapsitems/loadallmaps/balllist & lightweight templatealllist
+	SharedAssetCacheURL      string                                                      // optional main-shell /asset-cache/<token> base URL for cross-worker reuse
+	SharedAssetCacheToken    string                                                      // optional X-DDTHub-Token for internal /register & /fetch calls
+	LoginXMLOnly             bool                                                        // cache raw config and XML only until the first successful login or TCP connection
+	EnableFlashSiteCache     bool                                                        // if true and SharedAssetCacheURL is set, proxy HTTP FLASHSITE/SITE via main shell cache
+	EnableMovieProxy         bool                                                        // if true and SharedAssetCacheURL is set, proxy & cache HTTP Loading.swf / DDT_Loading.swf locally
+	EnableSOLDisable         bool                                                        // fail-closed gate: pre-verify LoaderSavingManager SOL-disable patch & activate FLASHSITE/AMF3 only upon delivery
+	EnableTurboAMF3          bool                                                        // experimental: patch DDT_Loading.swf CompressTextLoader in memory & serve AMF3 for heavy XMLs (with automatic fallback)
+	UsePerHostMoviePath      bool                                                        // route proxied Loading.swf/DDT_Loading.swf under /m/<origHost>/ for per-server road.sol isolation
 	OnHTTPTrace              func(path string, status int, hdr http.Header, body []byte) // optional test-only observer (nil in production = zero overhead)
 }
 
@@ -484,7 +485,10 @@ func StartClassicBridge(opts BridgeOptions) (*ClassicBridge, error) {
 			cacheURL = ""
 		}
 	}
+	relayCtx, stopRelays := context.WithCancel(context.Background())
 	b := &ClassicBridge{
+		relayCtx:                 relayCtx,
+		stopRelays:               stopRelays,
 		ln:                       ln,
 		httpClient:               hc,
 		listenURL:                "http://" + ln.Addr().String(),
@@ -607,6 +611,13 @@ func (b *ClassicBridge) ResetLoadCycle() {
 	if b == nil {
 		return
 	}
+	// Retire observations from the previous movie, including pending dials.
+	// Flash still owns the underlying connections and may finish using them.
+	b.mu.Lock()
+	b.closeTCPLocked()
+	b.tcpCurrent = b.tcpSerial.Add(1)
+	b.tcpKeyRecovered = false
+	b.mu.Unlock()
 	if prev := b.curAttempt.Swap(nil); prev != nil {
 		prev.retired.Store(true)
 		if prev.finishLogin != nil {
@@ -618,32 +629,12 @@ func (b *ClassicBridge) ResetLoadCycle() {
 	b.turboSWFReady.Store(false)
 }
 
-// SetRawStreamTap increments or decrements the reference count of external raw-stream listeners.
-// When > 0, ClassicBridge temporarily enables full EventHTTPData XML parsing for external consumers.
-func (b *ClassicBridge) SetRawStreamTap(active bool) {
-	if b == nil {
-		return
-	}
-	if active {
-		b.rawStreamTapCount.Add(1)
-		return
-	}
-	for {
-		cur := b.rawStreamTapCount.Load()
-		if cur <= 0 {
-			return
-		}
-		if b.rawStreamTapCount.CompareAndSwap(cur, cur-1) {
-			return
-		}
-	}
-}
-
 func (b *ClassicBridge) ListenURL() string { return b.listenURL }
 func (b *ClassicBridge) ConfigURL() string { return b.listenURL + "/config.xml" }
 
 func (b *ClassicBridge) Close() error {
 	b.finishLogin()
+	b.stopRelays()
 	if b.stopPolicy843 != nil {
 		b.stopPolicy843()
 	}
@@ -980,36 +971,24 @@ func (b *ClassicBridge) prepareLaunchInternal(ctx context.Context, launch *GameL
 	return &cp, summary, nil
 }
 
-// ActiveClient returns a read-only RequestClient wired to upstream REQUEST_PATH and live captured SessionAuth.
-func (b *ClassicBridge) ActiveClient() *RequestClient {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return b.activeClient
-}
-
-func (b *ClassicBridge) Session() SessionAuth {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return b.session
-}
-
 func (b *ClassicBridge) Snapshot() BridgeSnapshot {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	return BridgeSnapshot{
+	snap := BridgeSnapshot{
 		ListenURL:           b.listenURL,
 		UpstreamConfigURL:   b.upstreamConfigURL,
 		UpstreamRequestPath: b.upstreamRequestPath,
 		ServerConfig:        b.serverConfig,
 		Channels:            b.channels,
 		PlayerProfile:       b.profile,
-		Session:             b.session,
 		HTTPRequestCount:    b.httpCount,
 		TCPConnected:        b.tcpConnected,
 		TCPChannel:          b.tcpChannel,
 		TCPKeyRecovered:     b.tcpKeyRecovered,
 		TCPPacketCount:      b.tcpPacketCount.Load(),
 	}
+	b.fillProSnapshotLocked(&snap)
+	return snap
 }
 
 // Subscribe registers a non-blocking real-time event subscriber channel.
@@ -1318,11 +1297,7 @@ func (b *ClassicBridge) handleConfigXML(w http.ResponseWriter, r *http.Request) 
 		b.mu.Lock()
 		b.upstreamRequestPath = cfg.RequestPath
 		b.serverConfig = cfg
-		if b.activeClient == nil || b.activeClient.RequestBase() != cfg.RequestPath {
-			rc := NewRequestClient(cfg.RequestPath, b.httpClient)
-			rc.SetSessionProvider(b.Session)
-			b.activeClient = rc
-		}
+		b.syncProActiveClientLocked(cfg.RequestPath)
 		b.mu.Unlock()
 		b.emit(StreamEvent{
 			Source:   "http",
@@ -1720,77 +1695,18 @@ func (b *ClassicBridge) handleReqProxy(w http.ResponseWriter, r *http.Request) {
 	b.tapHTTPResponse(rel, resp.StatusCode, respBody)
 }
 
-func (b *ClassicBridge) captureSessionFromRequest(query url.Values, body []byte, cookieHdr string) {
-	formVals, _ := url.ParseQuery(string(body))
-	lookup := func(keys ...string) string {
-		for _, k := range keys {
-			if v := strings.TrimSpace(query.Get(k)); v != "" {
-				return v
-			}
-			if v := strings.TrimSpace(formVals.Get(k)); v != "" {
-				return v
-			}
-		}
-		return ""
-	}
-	selfID := lookup("selfid", "selfId")
-	userID := lookup("userid", "userID", "userId")
-	userName := lookup("username", "userName", "user")
-	key := lookup("key", "Key")
-	if selfID == "" && userID == "" && userName == "" && key == "" && cookieHdr == "" {
-		return
-	}
-
-	changed := false
-	b.mu.Lock()
-	if selfID != "" && b.session.SelfID != selfID {
-		b.session.SelfID = selfID
-		changed = true
-	}
-	if userID != "" && b.session.UserID != userID {
-		b.session.UserID = userID
-		changed = true
-	}
-	if userName != "" && b.session.UserName != userName {
-		b.session.UserName = userName
-		changed = true
-	}
-	if key != "" && b.session.Key != key {
-		b.session.Key = key
-		b.session.HasKey = true
-		changed = true
-	}
-	if cookieHdr != "" && b.session.CookieHeader != cookieHdr {
-		b.session.CookieHeader = cookieHdr
-	}
-	if changed {
-		b.session.CapturedAt = time.Now()
-	}
-	snapSess := b.session
-	b.mu.Unlock()
-
-	if changed {
-		b.emit(StreamEvent{
-			Source:  "http",
-			Type:    EventSessionCaptured,
-			Payload: snapSess,
-		})
-	}
-}
-
 func (b *ClassicBridge) httpXMLTapMode(lowRel string) httpTapMode {
 	if !strings.HasSuffix(lowRel, ".ashx") && !strings.HasSuffix(lowRel, ".xml") {
 		return tapModeSkip
 	}
-	if b.httpXMLTapAll || b.rawStreamTapCount.Load() > 0 {
+	if b.httpXMLTapAll || b.isRawStreamTapActive() {
 		return tapModeFull
 	}
-	// Core allowlist consumed across Standard / Pro / OSS trackers:
+	// Core allowlist consumed across Standard / Streamer / OSS trackers:
 	// - WarriorFamSkillList.xml (LabyrinthTracker)
-	// - LoadUserMail.ashx / *mail* (GameObserver)
+	// - LoadUserMail.ashx (MailTracker)
 	if strings.Contains(lowRel, "warriorfamskilllist") ||
-		strings.Contains(lowRel, "loadusermail") ||
-		strings.Contains(lowRel, "mail") {
+		strings.Contains(lowRel, "loadusermail") {
 		return tapModeFull
 	}
 	// Streamer-only catalog allowlist (PVPTracker & FactTracker):
@@ -1846,14 +1762,7 @@ func (b *ClassicBridge) tapHTTPResponse(rel string, status int, rawBody []byte) 
 		if prof, err := ParseLoginProfileXML(rawBody); err == nil {
 			b.mu.Lock()
 			b.profile = prof
-			if prof.ID != "" {
-				if b.session.SelfID == "" {
-					b.session.SelfID = prof.ID
-				}
-				if b.session.UserID == "" {
-					b.session.UserID = prof.ID
-				}
-			}
+			b.noteProProfileIDLocked(prof.ID)
 			b.mu.Unlock()
 			b.emit(StreamEvent{
 				Source:   "http",
@@ -1947,6 +1856,10 @@ func (b *ClassicBridge) rewriteServerListForTCP(xmlText string) string {
 
 func (b *ClassicBridge) ensureTCPRelay(realAddr, channelName string) (int, error) {
 	b.relayMu.Lock()
+	if b.relayCtx.Err() != nil {
+		b.relayMu.Unlock()
+		return 0, net.ErrClosed
+	}
 	if port, ok := b.relays[realAddr]; ok {
 		b.relayMu.Unlock()
 		return port, nil
@@ -1967,14 +1880,24 @@ func (b *ClassicBridge) ensureTCPRelay(realAddr, channelName string) (int, error
 			if err != nil {
 				return
 			}
-			go b.handleTCPConn(c, realAddr, channelName)
+			go b.handleTCPConn(c, realAddr, channelName, b.tcpSerial.Add(1))
 		}
 	}()
 	return localPort, nil
 }
 
-func (b *ClassicBridge) handleTCPConn(clientConn net.Conn, realAddr, channelName string) {
+// Publish the old close before the new connection. Some trackers reset only
+// on close, even when reconnecting to the same channel.
+func (b *ClassicBridge) closeTCPLocked() {
+	if b.tcpConnected {
+		b.tcpConnected = false
+		b.emit(StreamEvent{Source: "tcp", Type: EventTCPClosed, Payload: map[string]string{"channel": b.tcpChannel}})
+	}
+}
+
+func (b *ClassicBridge) handleTCPConn(clientConn net.Conn, realAddr, channelName string, id uint64) {
 	defer clientConn.Close()
+	defer context.AfterFunc(b.relayCtx, func() { _ = clientConn.Close() })()
 
 	firstBuf := make([]byte, 4096)
 	_ = clientConn.SetReadDeadline(time.Now().Add(5 * time.Second))
@@ -1989,30 +1912,46 @@ func (b *ClassicBridge) handleTCPConn(clientConn net.Conn, realAddr, channelName
 		return
 	}
 
-	upConn, err := net.DialTimeout("tcp", realAddr, 10*time.Second)
+	dialer := net.Dialer{Timeout: 10 * time.Second}
+	upConn, err := dialer.DialContext(b.relayCtx, "tcp", realAddr)
 	if err != nil {
 		return
 	}
 	defer upConn.Close()
+	defer context.AfterFunc(b.relayCtx, func() { _ = upConn.Close() })()
 
+	if _, err := upConn.Write(initial); err != nil {
+		return
+	}
+
+	// A slower old dial must not take over from a newer connection. Keep
+	// the generation check and non-blocking emit atomic with a switch.
 	b.mu.Lock()
-	b.tcpConnected = true
-	b.tcpChannel = channelName
-	b.tcpKeyRecovered = false
+	if id > b.tcpCurrent {
+		b.closeTCPLocked()
+		b.tcpCurrent = id
+		b.tcpConnected = true
+		b.tcpChannel = channelName
+		b.tcpKeyRecovered = false
+		b.emit(StreamEvent{
+			Source: "tcp",
+			Type:   EventTCPConnected,
+			Payload: map[string]string{
+				"channel": channelName,
+				"remote":  realAddr,
+			},
+		})
+	}
 	b.mu.Unlock()
-
-	b.emit(StreamEvent{
-		Source: "tcp",
-		Type:   EventTCPConnected,
-		Payload: map[string]string{
-			"channel": channelName,
-			"remote":  realAddr,
-		},
-	})
 
 	decoder := NewClassicTCPDecoder(
 		channelName,
 		func(pkt TCPPacket) {
+			b.mu.RLock()
+			defer b.mu.RUnlock()
+			if id != b.tcpCurrent {
+				return
+			}
 			b.tcpPacketCount.Add(1)
 			if pkt.Direction == "S->C" {
 				b.perfTCPRxPackets.Add(1)
@@ -2029,8 +1968,11 @@ func (b *ClassicBridge) handleTCPConn(clientConn net.Conn, realAddr, channelName
 		},
 		func(ch string) {
 			b.mu.Lock()
+			defer b.mu.Unlock()
+			if id != b.tcpCurrent {
+				return
+			}
 			b.tcpKeyRecovered = true
-			b.mu.Unlock()
 			b.emit(StreamEvent{
 				Source: "tcp",
 				Type:   EventTCPKeyRecovered,
@@ -2042,16 +1984,20 @@ func (b *ClassicBridge) handleTCPConn(clientConn net.Conn, realAddr, channelName
 	)
 	decoder.SetSkipBase64(true)
 
-	if _, err := upConn.Write(initial); err != nil {
-		return
-	}
 	decoder.FeedCS(initial)
 
+	// On EOF or error, interrupt the other pump even if it is blocked
+	// on a read or write with no deadline.
+	stop := sync.OnceFunc(func() {
+		_ = clientConn.Close()
+		_ = upConn.Close()
+	})
 	var wg sync.WaitGroup
 	wg.Add(2)
 
 	go func() {
 		defer wg.Done()
+		defer stop()
 		buf := make([]byte, 16384)
 		for {
 			rn, rerr := clientConn.Read(buf)
@@ -2074,6 +2020,7 @@ func (b *ClassicBridge) handleTCPConn(clientConn net.Conn, realAddr, channelName
 
 	go func() {
 		defer wg.Done()
+		defer stop()
 		buf := make([]byte, 32768)
 		for {
 			rn, rerr := upConn.Read(buf)
@@ -2097,13 +2044,10 @@ func (b *ClassicBridge) handleTCPConn(clientConn net.Conn, realAddr, channelName
 	wg.Wait()
 
 	b.mu.Lock()
-	b.tcpConnected = false
+	if id == b.tcpCurrent {
+		b.closeTCPLocked()
+	}
 	b.mu.Unlock()
-	b.emit(StreamEvent{
-		Source:  "tcp",
-		Type:    EventTCPClosed,
-		Payload: map[string]string{"channel": channelName},
-	})
 }
 
 func startLocalSocketPolicy843() (func(), error) {

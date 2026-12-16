@@ -218,6 +218,7 @@ func (w *Window) syncPowerDockOnUI() {
 	w.applyWebView2ThemeBgOnUI(cr)
 	_ = cr.Show()
 	cr.Resize()
+	w.injectUIAuthCookieOnUI(cr)
 	cr.Navigate(buildPowerTableURL(w.uiURL, "dock"))
 
 	// Re-sync geometry in case window or mode changed while cr.Embed pumped messages
@@ -345,6 +346,7 @@ func (w *Window) syncPowerFloatOnUI() {
 		w.applyWebView2ThemeBgOnUI(cr)
 		_ = cr.Show()
 		cr.Resize()
+		w.injectUIAuthCookieOnUI(cr)
 		cr.Navigate(buildPowerTableURL(w.uiURL, "float"))
 
 		// Re-check latest preferences in case user switched mode while Embed pumped messages

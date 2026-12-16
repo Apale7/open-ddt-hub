@@ -89,65 +89,65 @@ type ResolvedCredentials struct {
 
 // Preferences stores persisted desktop shell layout & visual choices.
 type Preferences struct {
-	FlashQuality       string `json:"flash_quality"`            // "low" | "medium" | "high" | "best"
-	FlashOCXPath       string `json:"flash_ocx_path,omitempty"`   // "" / "auto" = automatic priority, or explicit OCX file path
-	LoadingAccelMode   string `json:"loading_accel_mode,omitempty"` // standard (baseline), fast (login only), turbo (experimental)
-	BackgroundSyncMode string `json:"background_sync_mode"`       // "off" (boot loading guard only) | "smart" (default, room/battle) | "always"
-	SpeedBattleSync    bool   `json:"speed_battle_sync"`          // Keep hidden rooms/battles in sync during manual speedup, independent of the 1x policy.
-	BackgroundCapture  bool   `json:"background_capture"`       // Keep background & minimized Flash workers WS_VISIBLE (parked behind shell / off-screen) for external WGC capture
-	LiveCaptureEnabled    bool   `json:"live_capture_enabled"`             // Enable out-of-band WGC live capture onto tucked fixed-size canvas ("直播画布")
-	LiveCaptureResolution string `json:"live_capture_resolution,omitempty"` // Fixed 5:3 canvas pixels: "1000x600" (default) | "1250x750" | "1500x900"
-	LiveCaptureCursor     bool   `json:"live_capture_cursor"`              // Draw live mouse cursor on capture canvas (auto-hidden when locked in background)
-	LiveCaptureBackdrop   bool   `json:"live_capture_backdrop"`            // Optional fallback: also mirror frames onto main stage backdrop
-	LiveCaptureCompat     bool   `json:"live_capture_compat"`              // Compatibility capture mode: use D3D11 DXGI_SWAP_EFFECT_DISCARD (BufferCount=1) for BitBlt capture
-	FontEnhance        bool   `json:"font_enhance"`             // true = enhanced device fonts + AA (default), false = native SimSun
-	WindowPreset       string `json:"window_preset"`        // "compact" | "medium" | "large" | "maximized" | "custom"
-	WindowWidth        int    `json:"window_width"`         // Logical DIP width
-	WindowHeight       int    `json:"window_height"`        // Logical DIP height
-	WindowMaximized    bool   `json:"window_maximized"`
-	LockStageAspect    bool   `json:"lock_stage_aspect"`    // Force zero margins in aggregated sidebar mode by locking exact 5:3 stage geometry
-	SidebarWidth       int    `json:"sidebar_width"`        // Logical DIP (175..380)
-	SidebarCollapsed   bool   `json:"sidebar_collapsed"`    // True = 54 DIP 2x2 stamp rail
-	HomeLayout         string `json:"home_layout"`          // "sidebar" (single stage) | "launchpad" (independent windows on Windows)
-	AccountViewMode    string `json:"account_view_mode"`    // "all" (server catalog) | "teams" (saved collections)
-	DetachedPowerInherit bool `json:"detached_power_inherit"`
-	CloseAction        string `json:"close_action"`         // "ask" (default) | "tray" | "exit"
-	ActivePaneHeight   int    `json:"active_pane_height"`
-	SecActiveOpen      bool   `json:"sec_active_open"`
-	SecExplorerOpen    bool   `json:"sec_explorer_open"`
-	GlobalMute         bool   `json:"global_mute"`          // L1 master mute: silences all sessions & turn alert sound
-	AudioFollow        bool   `json:"audio_follow"`
-	TurnAlertEnabled   bool   `json:"turn_alert_enabled"`   // Highlight background accounts when it's their battle turn
-	TurnAlertSound     bool   `json:"turn_alert_sound"`     // Play original game chime when background account is muted by audio_follow
-	ChatAlertEnabled      bool   `json:"chat_alert_enabled"`                // Master switch for multi-account chat red-dot + bubble alerts (default true)
-	ChatAlertDirection    string `json:"chat_alert_direction,omitempty"`    // "auto" (prefer left outside window, fallback right over top-left) | "right" | "left"
-	ChatAlertStyle        string `json:"chat_alert_style,omitempty"`        // "native" | "graphite" | "slim" | "fluent"
-	ChatAlertWidth        int    `json:"chat_alert_width,omitempty"`        // Bubble width in logical DIP (180..360, default 236)
-	ChatAlertOpacity      int    `json:"chat_alert_opacity,omitempty"`      // Idle opacity 45..100 (hover raises to 100, default 92)
-	ChatAlertBlur         int    `json:"chat_alert_blur,omitempty"`         // Backdrop blur 0..18 px (default 12)
-	ChatAlertContrast     int    `json:"chat_alert_contrast,omitempty"`     // Visual contrast percentage 90..130 (default 100)
-	ChatAlertDurationSec  int    `json:"chat_alert_duration_sec"`           // Auto-collapse bubble to red dot in seconds (0 = stay open, default 7)
-	ChatAlertClickMode    string `json:"chat_alert_click_mode,omitempty"`   // "switch" (click bubble to focus session) | "passthrough" (mouse click-through)
-	ChatAlertIncludeRoom  bool   `json:"chat_alert_include_room,omitempty"` // Also alert on in-room/team chat
-	ChatAlertIncludeGuild bool   `json:"chat_alert_include_guild,omitempty"` // Also alert on guild chat
-	ChatAlertCustomCSS    string `json:"chat_alert_custom_css,omitempty"`   // Optional AI/user single-file CSS skin overriding bubble tokens
-	RulerEnabled          bool   `json:"ruler_enabled"`
-	GuidesEnabled         bool   `json:"guides_enabled"`
-	GuidesShowLabels      bool   `json:"guides_show_labels"`
-	GuidesColor           string `json:"guides_color"`            // "#RRGGBB", e.g. "#00E5FF"
-	GuidesOpacity         int    `json:"guides_opacity"`          // 15..95
-	HotkeyToggleGuides    string `json:"hotkey_toggle_guides"`    // e.g. "Alt+G" or ""
-	HeightGuidesEnabled    bool     `json:"height_guides_enabled"`   // Vertical height-difference horizontal dashed lines
-	HeightGuidesDivisions  int      `json:"height_guides_divisions"` // 3 | 4 | 5 | 6 equal vertical divisions
+	FlashQuality             string                       `json:"flash_quality"`                     // "low" | "medium" | "high" | "best"
+	FlashOCXPath             string                       `json:"flash_ocx_path,omitempty"`          // "" / "auto" = automatic priority, or explicit OCX file path
+	LoadingAccelMode         string                       `json:"loading_accel_mode,omitempty"`      // standard (baseline), fast (login only), turbo (experimental)
+	BackgroundSyncMode       string                       `json:"background_sync_mode"`              // "off" (boot loading guard only) | "smart" (default, room/battle) | "always"
+	SpeedBattleSync          bool                         `json:"speed_battle_sync"`                 // Keep hidden rooms/battles in sync during manual speedup, independent of the 1x policy.
+	BackgroundCapture        bool                         `json:"background_capture"`                // Keep background & minimized Flash workers WS_VISIBLE (parked behind shell / off-screen) for external WGC capture
+	LiveCaptureEnabled       bool                         `json:"live_capture_enabled"`              // Enable out-of-band WGC live capture onto tucked fixed-size canvas ("直播画布")
+	LiveCaptureResolution    string                       `json:"live_capture_resolution,omitempty"` // Fixed 5:3 canvas pixels: "1000x600" (default) | "1250x750" | "1500x900"
+	LiveCaptureCursor        bool                         `json:"live_capture_cursor"`               // Draw live mouse cursor on capture canvas (auto-hidden when locked in background)
+	LiveCaptureBackdrop      bool                         `json:"live_capture_backdrop"`             // Optional fallback: also mirror frames onto main stage backdrop
+	LiveCaptureCompat        bool                         `json:"live_capture_compat"`               // Compatibility capture mode: use D3D11 DXGI_SWAP_EFFECT_DISCARD (BufferCount=1) for BitBlt capture
+	FontEnhance              bool                         `json:"font_enhance"`                      // true = enhanced device fonts + AA (default), false = native SimSun
+	WindowPreset             string                       `json:"window_preset"`                     // "compact" | "medium" | "large" | "maximized" | "custom"
+	WindowWidth              int                          `json:"window_width"`                      // Logical DIP width
+	WindowHeight             int                          `json:"window_height"`                     // Logical DIP height
+	WindowMaximized          bool                         `json:"window_maximized"`
+	LockStageAspect          bool                         `json:"lock_stage_aspect"` // Force zero margins in aggregated sidebar mode by locking exact 5:3 stage geometry
+	SidebarWidth             int                          `json:"sidebar_width"`     // Logical DIP (175..380)
+	SidebarCollapsed         bool                         `json:"sidebar_collapsed"` // True = 54 DIP 2x2 stamp rail
+	HomeLayout               string                       `json:"home_layout"`       // "sidebar" (single stage) | "launchpad" (independent windows on Windows)
+	AccountViewMode          string                       `json:"account_view_mode"` // "all" (server catalog) | "teams" (saved collections)
+	DetachedPowerInherit     bool                         `json:"detached_power_inherit"`
+	CloseAction              string                       `json:"close_action"` // "ask" (default) | "tray" | "exit"
+	ActivePaneHeight         int                          `json:"active_pane_height"`
+	SecActiveOpen            bool                         `json:"sec_active_open"`
+	SecExplorerOpen          bool                         `json:"sec_explorer_open"`
+	GlobalMute               bool                         `json:"global_mute"` // L1 master mute: silences all sessions & turn alert sound
+	AudioFollow              bool                         `json:"audio_follow"`
+	TurnAlertEnabled         bool                         `json:"turn_alert_enabled"`                 // Highlight background accounts when it's their battle turn
+	TurnAlertSound           bool                         `json:"turn_alert_sound"`                   // Play original game chime when background account is muted by audio_follow
+	ChatAlertEnabled         bool                         `json:"chat_alert_enabled"`                 // Master switch for multi-account chat red-dot + bubble alerts (default true)
+	ChatAlertDirection       string                       `json:"chat_alert_direction,omitempty"`     // "auto" (prefer left outside window, fallback right over top-left) | "right" | "left"
+	ChatAlertStyle           string                       `json:"chat_alert_style,omitempty"`         // "native" | "graphite" | "slim" | "fluent"
+	ChatAlertWidth           int                          `json:"chat_alert_width,omitempty"`         // Bubble width in logical DIP (180..360, default 236)
+	ChatAlertOpacity         int                          `json:"chat_alert_opacity,omitempty"`       // Idle opacity 45..100 (hover raises to 100, default 92)
+	ChatAlertBlur            int                          `json:"chat_alert_blur,omitempty"`          // Backdrop blur 0..18 px (default 12)
+	ChatAlertContrast        int                          `json:"chat_alert_contrast,omitempty"`      // Visual contrast percentage 90..130 (default 100)
+	ChatAlertDurationSec     int                          `json:"chat_alert_duration_sec"`            // Auto-collapse bubble to red dot in seconds (0 = stay open, default 7)
+	ChatAlertClickMode       string                       `json:"chat_alert_click_mode,omitempty"`    // "switch" (click bubble to focus session) | "passthrough" (mouse click-through)
+	ChatAlertIncludeRoom     bool                         `json:"chat_alert_include_room,omitempty"`  // Also alert on in-room/team chat
+	ChatAlertIncludeGuild    bool                         `json:"chat_alert_include_guild,omitempty"` // Also alert on guild chat
+	ChatAlertCustomCSS       string                       `json:"chat_alert_custom_css,omitempty"`    // Optional AI/user single-file CSS skin overriding bubble tokens
+	RulerEnabled             bool                         `json:"ruler_enabled"`
+	GuidesEnabled            bool                         `json:"guides_enabled"`
+	GuidesShowLabels         bool                         `json:"guides_show_labels"`
+	GuidesColor              string                       `json:"guides_color"`            // "#RRGGBB", e.g. "#00E5FF"
+	GuidesOpacity            int                          `json:"guides_opacity"`          // 15..95
+	HotkeyToggleGuides       string                       `json:"hotkey_toggle_guides"`    // e.g. "Alt+G" or ""
+	HeightGuidesEnabled      bool                         `json:"height_guides_enabled"`   // Vertical height-difference horizontal dashed lines
+	HeightGuidesDivisions    int                          `json:"height_guides_divisions"` // 3 | 4 | 5 | 6 equal vertical divisions
 	PowerTableEnabled        bool                         `json:"power_table_enabled"`
-	PowerTableMode           string                       `json:"power_table_mode"`                     // "dock" | "float"
-	PowerTableMethods        []string                     `json:"power_table_methods"`                  // Ordered subset of visible method IDs (built-in + custom)
-	PowerTableOverrides      map[string]PowerMethodConfig `json:"power_table_overrides,omitempty"`      // Built-in ID -> user-edited values
-	PowerTableCustomMethods  []PowerMethodConfig          `json:"power_table_custom_methods,omitempty"` // User-created custom methods
+	PowerTableMode           string                       `json:"power_table_mode"`                      // "dock" | "float"
+	PowerTableMethods        []string                     `json:"power_table_methods"`                   // Ordered subset of visible method IDs (built-in + custom)
+	PowerTableOverrides      map[string]PowerMethodConfig `json:"power_table_overrides,omitempty"`       // Built-in ID -> user-edited values
+	PowerTableCustomMethods  []PowerMethodConfig          `json:"power_table_custom_methods,omitempty"`  // User-created custom methods
 	PowerTableHiddenBuiltins []string                     `json:"power_table_hidden_builtins,omitempty"` // Soft-deleted (UI-hidden) built-in method IDs
-	PowerTableShowNotes      bool                         `json:"power_table_show_notes"`               // Show wind-angle notes
-	PowerTableFloatTopmost   bool                         `json:"power_table_float_topmost"`            // Keep floating power table always on top
-	PowerTableFloatLayout    string                       `json:"power_table_float_layout"`             // "split" | "wide"
+	PowerTableShowNotes      bool                         `json:"power_table_show_notes"`                // Show wind-angle notes
+	PowerTableFloatTopmost   bool                         `json:"power_table_float_topmost"`             // Keep floating power table always on top
+	PowerTableFloatLayout    string                       `json:"power_table_float_layout"`              // "split" | "wide"
 	PowerTableFloatX         int                          `json:"power_table_float_x,omitempty"`
 	PowerTableFloatY         int                          `json:"power_table_float_y,omitempty"`
 	PowerTableFloatW         int                          `json:"power_table_float_w,omitempty"`
@@ -164,21 +164,22 @@ type Preferences struct {
 	LabyrinthFloatHasPos     bool                         `json:"labyrinth_float_has_pos,omitempty"`
 	SpeedDisclaimerAccepted  bool                         `json:"speed_disclaimer_accepted,omitempty"` // User acknowledged risk notice before enabling speed
 	SpeedEnabled             bool                         `json:"speed_enabled"`                       // Master toggle for Flash speed control (starts false on cold launch)
-	SpeedMultiplier      float64   `json:"speed_multiplier"`       // Target multiplier 0.01..256.0 (<1: 0.01 step; >=1: 0.1 step)
-	SpeedScope           string    `json:"speed_scope"`            // "all" (sync all accounts) | "active" (independent per account)
-	SpeedPresets         []float64 `json:"speed_presets"`          // User-customizable quick/snap speed gears (ordered by user)
-	SpeedPresetHotkeys   bool      `json:"speed_preset_hotkeys"`   // Enable Alt+1..9 direct speed-preset hotkeys
-	SecSpeedOpen         bool      `json:"sec_speed_open"`         // Expand/collapse speed slider & presets body in sidebar
-	PerfTelemetryEnabled bool      `json:"perf_telemetry_enabled"` // Opt-in troubleshooting performance telemetry (default false)
-	HotkeyToggleSpeed  string    `json:"hotkey_toggle_speed"`  // e.g. "Alt+S" or ""
-	HotkeyPrevSession  string    `json:"hotkey_prev_session"`  // Optional extra shortcut for previous logged-in account
-	HotkeyNextSession  string    `json:"hotkey_next_session"`  // Optional extra shortcut for next logged-in account
-	ThemeID             string `json:"theme_id"`              // "light" (default) | "dark" | "custom:<slug>"
-	ThemeWallpaperScope string `json:"theme_wallpaper_scope"` // "global" | "sidebar"
-	ThemeWallpaperBlur  int    `json:"theme_wallpaper_blur"`  // 0..24 px
-	ThemeWallpaperDim   int             `json:"theme_wallpaper_dim"`       // 0..85 %
-	ThemeSurfaceOpacity int             `json:"theme_surface_opacity"`     // 35..100 % (when wallpaper is active)
-	SidebarModules      map[string]bool `json:"sidebar_modules,omitempty"` // Per-module visibility overrides for optional sidebar/toolbar modules
+	SpeedMultiplier          float64                      `json:"speed_multiplier"`                    // Target multiplier 0.01..256.0 (<1: 0.01 step; >=1: 0.1 step)
+	SpeedScope               string                       `json:"speed_scope"`                         // "all" (sync all accounts) | "active" (independent per account)
+	SpeedPresets             []float64                    `json:"speed_presets"`                       // User-customizable quick/snap speed gears (ordered by user)
+	SpeedPresetHotkeys       bool                         `json:"speed_preset_hotkeys"`                // Enable Alt+1..9 direct speed-preset hotkeys
+	SecSpeedOpen             bool                         `json:"sec_speed_open"`                      // Expand/collapse speed slider & presets body in sidebar
+	PerfTelemetryEnabled     bool                         `json:"perf_telemetry_enabled"`              // Opt-in troubleshooting performance telemetry (default false)
+	PluginAPIEnabled         bool                         `json:"plugin_api_enabled"`                  // Opt-in local read-only Plugin API v1 (default false)
+	HotkeyToggleSpeed        string                       `json:"hotkey_toggle_speed"`                 // e.g. "Alt+S" or ""
+	HotkeyPrevSession        string                       `json:"hotkey_prev_session"`                 // Optional extra shortcut for previous logged-in account
+	HotkeyNextSession        string                       `json:"hotkey_next_session"`                 // Optional extra shortcut for next logged-in account
+	ThemeID                  string                       `json:"theme_id"`                            // "light" (default) | "dark" | "custom:<slug>"
+	ThemeWallpaperScope      string                       `json:"theme_wallpaper_scope"`               // "global" | "sidebar"
+	ThemeWallpaperBlur       int                          `json:"theme_wallpaper_blur"`                // 0..24 px
+	ThemeWallpaperDim        int                          `json:"theme_wallpaper_dim"`                 // 0..85 %
+	ThemeSurfaceOpacity      int                          `json:"theme_surface_opacity"`               // 35..100 % (when wallpaper is active)
+	SidebarModules           map[string]bool              `json:"sidebar_modules,omitempty"`           // Per-module visibility overrides for optional sidebar/toolbar modules
 	ProPreferences
 	StreamerPreferences
 }
@@ -433,52 +434,52 @@ func DefaultPreferences() Preferences {
 		home = "launchpad" // macOS still uses the pre-login grid and a shared stage.
 	}
 	return Preferences{
-		FlashQuality:       "high",
-		LoadingAccelMode:   "fast",
-		BackgroundSyncMode: "smart",
-		SpeedBattleSync:    true,
-		BackgroundCapture:  false,
-		LiveCaptureEnabled:    false,
-		LiveCaptureResolution: "1000x600",
-		LiveCaptureCursor:     true,
-		LiveCaptureBackdrop:   false,
-		LiveCaptureCompat:     false,
-		FontEnhance:        true,
-		WindowPreset:       "medium",
-		WindowWidth:        1498,
-		WindowHeight:       750,
-		WindowMaximized:    false,
-		LockStageAspect:    false,
-		SidebarWidth:       244,
-		SidebarCollapsed:   false,
-		HomeLayout:         home,
-		AccountViewMode:    "all",
-		CloseAction:        "ask",
-		ActivePaneHeight:   164,
-		SecActiveOpen:      true,
-		SecExplorerOpen:    true,
-		GlobalMute:         false,
-		AudioFollow:        true,
-		TurnAlertEnabled:      true,
-		TurnAlertSound:        true,
-		ChatAlertEnabled:      true,
-		ChatAlertDirection:    "auto",
-		ChatAlertStyle:        "native",
-		ChatAlertWidth:        236,
-		ChatAlertOpacity:      92,
-		ChatAlertBlur:         12,
-		ChatAlertContrast:     100,
-		ChatAlertDurationSec:  7,
-		ChatAlertClickMode:    "switch",
-		ChatAlertIncludeRoom:  false,
-		ChatAlertIncludeGuild: false,
-		ChatAlertCustomCSS:    "",
-		RulerEnabled:          false,
-		GuidesEnabled:         false,
-		GuidesShowLabels:      true,
-		GuidesColor:           "#00E5FF",
-		GuidesOpacity:         65,
-		HotkeyToggleGuides:    "Alt+G",
+		FlashQuality:           "high",
+		LoadingAccelMode:       "fast",
+		BackgroundSyncMode:     "smart",
+		SpeedBattleSync:        true,
+		BackgroundCapture:      false,
+		LiveCaptureEnabled:     false,
+		LiveCaptureResolution:  "1000x600",
+		LiveCaptureCursor:      true,
+		LiveCaptureBackdrop:    false,
+		LiveCaptureCompat:      false,
+		FontEnhance:            true,
+		WindowPreset:           "medium",
+		WindowWidth:            1498,
+		WindowHeight:           750,
+		WindowMaximized:        false,
+		LockStageAspect:        false,
+		SidebarWidth:           244,
+		SidebarCollapsed:       false,
+		HomeLayout:             home,
+		AccountViewMode:        "all",
+		CloseAction:            "ask",
+		ActivePaneHeight:       164,
+		SecActiveOpen:          true,
+		SecExplorerOpen:        true,
+		GlobalMute:             false,
+		AudioFollow:            true,
+		TurnAlertEnabled:       true,
+		TurnAlertSound:         true,
+		ChatAlertEnabled:       true,
+		ChatAlertDirection:     "auto",
+		ChatAlertStyle:         "native",
+		ChatAlertWidth:         236,
+		ChatAlertOpacity:       92,
+		ChatAlertBlur:          12,
+		ChatAlertContrast:      100,
+		ChatAlertDurationSec:   7,
+		ChatAlertClickMode:     "switch",
+		ChatAlertIncludeRoom:   false,
+		ChatAlertIncludeGuild:  false,
+		ChatAlertCustomCSS:     "",
+		RulerEnabled:           false,
+		GuidesEnabled:          false,
+		GuidesShowLabels:       true,
+		GuidesColor:            "#00E5FF",
+		GuidesOpacity:          65,
+		HotkeyToggleGuides:     "Alt+G",
 		HeightGuidesEnabled:    false,
 		HeightGuidesDivisions:  3,
 		PowerTableEnabled:      false,
@@ -491,23 +492,23 @@ func DefaultPreferences() Preferences {
 		LabyrinthEnabled:       false,
 		LabyrinthFloatTopmost:  true,
 		LabyrinthAutoOpen:      false,
-		SpeedEnabled:         false,
-		SpeedMultiplier:      2.0,
-		SpeedScope:           "all",
-		SpeedPresets:         DefaultSpeedPresets(),
-		SpeedPresetHotkeys:   true,
-		SecSpeedOpen:         true,
-		PerfTelemetryEnabled: false,
-		HotkeyToggleSpeed:  "Alt+S",
-		HotkeyPrevSession:  "",
-		HotkeyNextSession:  "",
-		ThemeID:             "light",
-		ThemeWallpaperScope: "global",
-		ThemeWallpaperBlur:  0,
-		ThemeWallpaperDim:   25,
-		ThemeSurfaceOpacity: 86,
-		ProPreferences:      defaultProPreferences(),
-		StreamerPreferences: defaultStreamerPreferences(),
+		SpeedEnabled:           false,
+		SpeedMultiplier:        2.0,
+		SpeedScope:             "all",
+		SpeedPresets:           DefaultSpeedPresets(),
+		SpeedPresetHotkeys:     true,
+		SecSpeedOpen:           true,
+		PerfTelemetryEnabled:   false,
+		HotkeyToggleSpeed:      "Alt+S",
+		HotkeyPrevSession:      "",
+		HotkeyNextSession:      "",
+		ThemeID:                "light",
+		ThemeWallpaperScope:    "global",
+		ThemeWallpaperBlur:     0,
+		ThemeWallpaperDim:      25,
+		ThemeSurfaceOpacity:    86,
+		ProPreferences:         defaultProPreferences(),
+		StreamerPreferences:    defaultStreamerPreferences(),
 	}
 }
 
@@ -516,13 +517,13 @@ type storeFile struct {
 	WorkbenchModes        bool                `json:"workbench_modes,omitempty"`
 	BgSyncDefaultMigrated bool                `json:"bg_sync_default_migrated,omitempty"`
 	DefaultGroupsSeeded   bool                `json:"default_groups_seeded,omitempty"`
-	SeededChannels      []string            `json:"seeded_channels,omitempty"`
-	GuidesHotkeyMask    int                 `json:"guides_hotkey_mask,omitempty"` // bit 1 = horizontal distance, bit 2 = vertical height
-	Groups              []Group             `json:"groups"`
-	Teams               []Team              `json:"teams"`
-	Credentials         []ChannelCredential `json:"credentials,omitempty"`
-	Accounts            []AccountRecord     `json:"accounts"`
-	Preferences         Preferences         `json:"preferences"`
+	SeededChannels        []string            `json:"seeded_channels,omitempty"`
+	GuidesHotkeyMask      int                 `json:"guides_hotkey_mask,omitempty"` // bit 1 = horizontal distance, bit 2 = vertical height
+	Groups                []Group             `json:"groups"`
+	Teams                 []Team              `json:"teams"`
+	Credentials           []ChannelCredential `json:"credentials,omitempty"`
+	Accounts              []AccountRecord     `json:"accounts"`
+	Preferences           Preferences         `json:"preferences"`
 	ProStoreFields
 }
 
@@ -812,12 +813,12 @@ func (s *Store) load() error {
 				WorkbenchModes:        goruntime.GOOS != "darwin",
 				BgSyncDefaultMigrated: true,
 				DefaultGroupsSeeded:   true,
-				SeededChannels:      []string{protocol.Channel7RoadClassic, protocol.ChannelQQGameClassic, protocol.Channel4399Classic},
-				Groups:              buildDefaultGroups(),
-				Teams:               []Team{},
-				Credentials:         []ChannelCredential{},
-				Accounts:            []AccountRecord{},
-				Preferences:         DefaultPreferences(),
+				SeededChannels:        []string{protocol.Channel7RoadClassic, protocol.ChannelQQGameClassic, protocol.Channel4399Classic},
+				Groups:                buildDefaultGroups(),
+				Teams:                 []Team{},
+				Credentials:           []ChannelCredential{},
+				Accounts:              []AccountRecord{},
+				Preferences:           DefaultPreferences(),
 			}
 			s.catalogRev = 1
 			return s.saveLocked()

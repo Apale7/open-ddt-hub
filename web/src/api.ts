@@ -11,6 +11,7 @@ import type {
   LiveCaptureStatus,
   NativePopupMenuItem,
   PerfOverview,
+  PluginAPIStatus,
   Preferences,
   RuntimeStatus,
   SpeedScope,
@@ -363,6 +364,9 @@ export const api = {
   getPerfOverview: () => req<PerfOverview>('/api/perf'),
 
   resetPerfTelemetry: () => req<PerfOverview>('/api/perf/reset', { method: 'POST' }),
+
+  rotatePluginAPIToken: () =>
+    req<{ ok: boolean; plugin_api: PluginAPIStatus }>('/api/plugin-api/rotate-token', { method: 'POST' }),
 
   importOCX: (path: string) =>
     req('/api/runtime/import-ocx', { method: 'POST', body: JSON.stringify({ path }) }),

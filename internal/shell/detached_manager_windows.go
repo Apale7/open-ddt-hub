@@ -147,10 +147,11 @@ func (m *Manager) changeWindowOwners(layouts map[string]StageLayoutInfo, detach 
 	if detach && first >= 0 {
 		m.dockedSessionID = m.nearestDockedLocked(first)
 	}
-	if focus != "" {
+	if focus != "" && focus != m.activeSessionID {
 		for _, ms := range m.sessions {
 			if ms.view.ID == focus {
 				m.activeSessionID = focus
+				m.bumpPublicRev()
 				break
 			}
 		}
@@ -187,6 +188,7 @@ func (m *Manager) observeWindowFocus(id string) {
 			continue
 		}
 		m.activeSessionID = id
+		m.bumpPublicRev()
 		cleared := m.clearSessionChatsLocked(ms)
 		m.syncActiveAndAudioLocked(p.GlobalMute, p.AudioFollow, false)
 		m.syncWorkersBackgroundCaptureLocked(p)

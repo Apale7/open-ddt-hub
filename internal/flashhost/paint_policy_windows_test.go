@@ -154,6 +154,62 @@ func TestLoadingModeLiveFlashPaint(t *testing.T) {
 	host.SetMovieSettled(true)
 	host.SetBackgroundSyncActive(false)
 	host.HideOwned()
+	checkHiddenManualWake(t, host)
+}
+
+func TestInitiallyHiddenLoginSuppressesPaint(t *testing.T) {
+	ocxPath := locateTestFlashOCX()
+	if ocxPath == "" {
+		t.Skip("no local Flash OCX")
+	}
+	path := filepath.Join(t.TempDir(), "hidden.swf")
+	if err := os.WriteFile(path, buildAnimatedDirtyVectorSWF(75), 0600); err != nil {
+		t.Fatal(err)
+	}
+	defer SetSpeedMultiplier(1)
+	defer SetManualPaintPacing(false)
+	defer SetPerfTelemetryEnabled(false)
+	host, err := Start(Config{
+		OCXPath: ocxPath, Movie: path, WMode: "Window", Scale: "ShowAll", Quality: "High",
+		Width: 1000, Height: 600, BorderlessPopup: true, StartHidden: true,
+		InitialSpeed: 1, InitialPerfTelemetry: true, InitialBgSync: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		host.Close()
+		host.Wait()
+	}()
+	// A batch-launched background worker never calls ApplyDirectNativeRect or HideOwned.
+	if host.paintHidden.Load() {
+		t.Fatal("suppressed paint during login")
+	}
+	host.SetMovieSettled(true)
+	deadline := time.Now().Add(2 * time.Second)
+	start := ReadPerfCounters(false)
+	for {
+		now := ReadPerfCounters(false)
+		if host.paintHidden.Load() && now.UpdateHidden > start.UpdateHidden {
+			t.Logf("first hidden update suppressed after %d Flash messages", now.MsgFlashTick-start.MsgFlashTick)
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("hidden=%t, updates=%d, suppressed=%d", host.paintHidden.Load(),
+				now.UpdateTotal-start.UpdateTotal, now.UpdateHidden-start.UpdateHidden)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	host.SetBackgroundSyncActive(false)
+	checkHiddenManualWake(t, host)
+	host.ApplyDirectNativeRect(0, -20000, -20000, 1000, 600, false)
+	if host.paintHidden.Load() {
+		t.Fatal("first foreground presentation still suppresses paint")
+	}
+}
+
+func checkHiddenManualWake(t *testing.T, host *Host) {
+	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		w := &host.hiddenWait

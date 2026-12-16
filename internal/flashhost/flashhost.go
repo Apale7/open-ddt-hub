@@ -1073,6 +1073,7 @@ type Host struct {
 	hwndAtomic   atomic.Uintptr
 	parent       uintptr
 	ownerHWND    uintptr
+	focusLog     focusTrace
 	ocxMu        sync.Mutex
 	hOcx         uintptr
 	uiThreadID   atomic.Uint32
@@ -1152,11 +1153,20 @@ type Host struct {
 }
 
 func (h *Host) scheduleScaleCheckAsync() {
-	if h == nil || !h.proportionalScale || h.hwnd == 0 {
+	if h != nil && h.proportionalScale {
+		h.postScaleCheck()
+	}
+}
+
+// Worker requests may arrive before the first foreground layout enables
+// proportional scaling. Only the UI thread may inspect that layout state.
+func (h *Host) postScaleCheck() {
+	hwnd := h.hwndAtomic.Load()
+	if hwnd == 0 {
 		return
 	}
 	if h.scaleCheckPosted.CompareAndSwap(false, true) {
-		r, _, _ := procPostMessageW.Call(h.hwnd, wmDDTCheckScale, 0, 0)
+		r, _, _ := procPostMessageW.Call(hwnd, wmDDTCheckScale, 0, 0)
 		if r == 0 {
 			h.scaleCheckPosted.Store(false)
 		}
@@ -1430,7 +1440,6 @@ func (h *Host) SetStageRefLocked(locked bool) {
 //            EXIT_FRAME reliably reset StageReferance.stageWidth/stageHeight back to 1000x600 even across XML stalls.
 //   Phase 2: Switch to ShowAll + clear SAlign("") + expand ObjectRects to full strict 5:3 client rect.
 func (h *Host) checkScaleGuardOnUI() {
-	FlushPendingPaintOnUI()
 	if h.trimFastGuardPending.Swap(false) {
 		capUntil := time.Now().Add(scaleGuardPostSettleWindow)
 		if h.guardFastUntil.After(capUntil) && !h.scaleHealing {
@@ -1440,6 +1449,7 @@ func (h *Host) checkScaleGuardOnUI() {
 			h.SetPaintHidden(true)
 		}
 	}
+	FlushPendingPaintOnUI()
 	if h.proportionalScale {
 		h.syncScaleGuardTimerOnUI()
 	}
@@ -1617,6 +1627,7 @@ func flashHostWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 			} else {
 				h.onWindowDeactivatedOnUI()
 			}
+			h.traceFocusOnUI(wmActivate, wParam&0xffff != 0, lParam)
 		}
 		return r
 
@@ -1658,9 +1669,7 @@ func flashHostWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 	case wmDDTCheckScale:
 		if h != nil {
 			h.scaleCheckPosted.Store(false)
-			if h.proportionalScale {
-				h.checkScaleGuardOnUI()
-			}
+			h.checkScaleGuardOnUI()
 		}
 		return 0
 
@@ -1708,6 +1717,7 @@ func flashHostWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 
 	case WmHostActivateFocus:
 		if h != nil {
+			h.noteFocusRequestOnUI("activate", 0, 0)
 			h.activateForegroundAndFocusOnUI()
 		}
 		return 0
@@ -2714,6 +2724,8 @@ func (h *Host) LoadMovie(movie, flashVars, baseURL string) error {
 		h.movieSettled.Store(false)
 		h.trimFastGuardPending.Store(false)
 		h.salignCleared = false
+		h.focusLog.childState = ""
+		h.noteFocusRequestOnUI("reload", 0, 0)
 		h.cachedChildHWND = 0
 		h.subclassedChildHWND = 0
 		h.SetPaintHidden(false)
@@ -2918,6 +2930,8 @@ func callFlashChildOrig(orig, hwnd, msg, wParam, lParam uintptr) uintptr {
 
 func flashChildWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 	switch msg {
+	case wmSetFocus, wmKillFocus:
+		traceFlashFocus(hwnd, msg, wParam)
 	case wmRButtonDown, wmRButtonUp, wmRButtonDblClk, wmContextMenu:
 		// Suppress Flash native context menu completely across the game stage.
 		return 0
@@ -3400,15 +3414,21 @@ func (h *Host) SetReturnValue(retXML string) error {
 	return nil
 }
 
+// SetMuted only touches this process's audio sessions. Enumerating devices can
+// block on the audio driver, so use the caller's thread, never the Flash pump.
 func (h *Host) SetMuted(muted bool) (int, error) {
-	var n int
-	ok := h.runOnUI(func() {
-		n = setProcessAudioMuted(muted)
-	})
-	if !ok {
+	if h == nil || h.hwndAtomic.Load() == 0 {
 		return 0, errors.New("host closed")
 	}
-	return n, nil
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	hr, _, _ := procOleInitialize.Call(0)
+	if hrSucceeded(hr) {
+		defer procOleUninitialize.Call()
+	} else if uint32(hr) != rpcEChangedMode {
+		return 0, fmt.Errorf("audio OleInitialize failed: 0x%08X", uint32(hr))
+	}
+	return setProcessAudioMuted(muted), nil
 }
 
 func (h *Host) CapturePNG(outPath string) (int, int, error) {

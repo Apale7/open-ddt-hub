@@ -175,6 +175,7 @@ var defaultLabyrinthByID = func() map[int]LabyrinthBuffSpec {
 // floor progress, 3-suit synergy counts, 16 single-buff pick counts, and live total stat effects.
 type LabyrinthTracker struct {
 	mu               sync.Mutex
+	roleID           string
 	state            LabyrinthState
 	catalogByID      map[int]LabyrinthBuffSpec
 	selectionApplied bool
@@ -195,6 +196,20 @@ func (t *LabyrinthTracker) State() LabyrinthState {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.state.Clone()
+}
+
+// Reset clears player progress before the old movie's TCP close is reported.
+func (t *LabyrinthTracker) Reset() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.resetRoleLocked()
+}
+
+func (t *LabyrinthTracker) resetRoleLocked() {
+	t.roleID = ""
+	t.state = LabyrinthState{SiteURL: t.state.SiteURL, CatalogOverrides: t.state.CatalogOverrides}
+	t.selectionApplied = false
+	t.blood25InTotals = false
 }
 
 // HandleEvent processes a ClassicBridge StreamEvent and returns (newState, true) whenever LabyrinthState changes.
@@ -218,7 +233,7 @@ func (t *LabyrinthTracker) HandleEvent(ev StreamEvent) (LabyrinthState, bool) {
 			!(tcpPkt.Code == ddtCodeSceneLogin && tcpPkt.Direction == "C->S") {
 			return LabyrinthState{}, false
 		}
-	case EventConfigLoaded, EventHTTPData, EventTCPClosed:
+	case EventPlayerProfile, EventConfigLoaded, EventHTTPData, EventTCPClosed:
 	default:
 		return LabyrinthState{}, false
 	}
@@ -233,6 +248,15 @@ func (t *LabyrinthTracker) HandleEvent(ev StreamEvent) (LabyrinthState, bool) {
 
 	changed := false
 	switch ev.Type {
+	case EventPlayerProfile:
+		if p, ok := ev.Payload.(*PlayerProfile); ok && p != nil {
+			if id := strings.TrimSpace(p.ID); id != "" {
+				if t.roleID != "" && t.roleID != id {
+					t.resetRoleLocked()
+				}
+				t.roleID = id
+			}
+		}
 	case EventConfigLoaded:
 		if cfg, ok := ev.Payload.(*ServerConfig); ok && cfg != nil {
 			site := strings.TrimSpace(cfg.Site)

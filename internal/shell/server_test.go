@@ -50,6 +50,7 @@ func TestShellServerAPIEndToEnd(t *testing.T) {
 		t.Fatalf("StartServer: %v", err)
 	}
 	defer srv.Close()
+	cli := newShellAuthClient(srv)
 
 	// 1. Embedded Vue index.html served cleanly
 	resp, err := http.Get(srv.URL() + "/")
@@ -63,7 +64,7 @@ func TestShellServerAPIEndToEnd(t *testing.T) {
 	}
 
 	// 2. GET /api/state verifies 3 merged classic servers
-	resp, err = http.Get(srv.URL() + "/api/state")
+	resp, err = cli.Get(srv.URL() + "/api/state")
 	if err != nil {
 		t.Fatalf("GET /api/state: %v", err)
 	}
@@ -92,7 +93,7 @@ func TestShellServerAPIEndToEnd(t *testing.T) {
 	}
 
 	// 2b. POST /api/accounts/batch imports multiple accounts atomically
-	bResp, err := http.Post(srv.URL()+"/api/accounts/batch", "application/json",
+	bResp, err := cli.Post(srv.URL()+"/api/accounts/batch", "application/json",
 		bytes.NewBufferString(`{"group_id":"`+st.Groups[1].ID+`","accounts":[{"username":"batch_a","password":"pa","remark":"A"},{"username":"batch_b","password":"pb","remark":"B"}]}`))
 	if err != nil || bResp.StatusCode != 200 {
 		t.Fatalf("POST /api/accounts/batch failed: err=%v status=%v", err, bResp)
@@ -105,21 +106,21 @@ func TestShellServerAPIEndToEnd(t *testing.T) {
 	_ = bResp.Body.Close()
 
 	// 2c. Reorder groups and accounts via HTTP and verify GET /api/state reflects new order
-	rgResp, err := http.Post(srv.URL()+"/api/groups/reorder", "application/json",
+	rgResp, err := cli.Post(srv.URL()+"/api/groups/reorder", "application/json",
 		bytes.NewBufferString(`{"ids":["`+st.Groups[2].ID+`","`+st.Groups[0].ID+`","`+st.Groups[1].ID+`"]}`))
 	if err != nil || rgResp.StatusCode != 200 {
 		t.Fatalf("POST /api/groups/reorder failed: err=%v status=%v", err, rgResp)
 	}
 	_ = rgResp.Body.Close()
 
-	raResp, err := http.Post(srv.URL()+"/api/accounts/reorder", "application/json",
+	raResp, err := cli.Post(srv.URL()+"/api/accounts/reorder", "application/json",
 		bytes.NewBufferString(`{"group_id":"`+st.Groups[1].ID+`","ids":["`+batchPayload.Accounts[1].ID+`","`+batchPayload.Accounts[0].ID+`"]}`))
 	if err != nil || raResp.StatusCode != 200 {
 		t.Fatalf("POST /api/accounts/reorder failed: err=%v status=%v", err, raResp)
 	}
 	_ = raResp.Body.Close()
 
-	stAfterReorderResp, err := http.Get(srv.URL() + "/api/state")
+	stAfterReorderResp, err := cli.Get(srv.URL() + "/api/state")
 	if err != nil {
 		t.Fatalf("GET /api/state after reorder: %v", err)
 	}
@@ -134,7 +135,7 @@ func TestShellServerAPIEndToEnd(t *testing.T) {
 	}
 
 	// 3. Create group + account via HTTP and verify password is never exposed in GET /api/state
-	gResp, err := http.Post(srv.URL()+"/api/groups", "application/json",
+	gResp, err := cli.Post(srv.URL()+"/api/groups", "application/json",
 		bytes.NewBufferString(`{"name":"一至三区主力","server_key":"classic_1_3"}`))
 	if err != nil || gResp.StatusCode != 200 {
 		t.Fatalf("POST /api/groups failed: err=%v status=%v", err, gResp)
@@ -144,14 +145,14 @@ func TestShellServerAPIEndToEnd(t *testing.T) {
 	_ = gResp.Body.Close()
 
 	secret := "MyTopSecretPass_99"
-	aResp, err := http.Post(srv.URL()+"/api/accounts", "application/json",
+	aResp, err := cli.Post(srv.URL()+"/api/accounts", "application/json",
 		bytes.NewBufferString(`{"group_id":"`+grp.ID+`","username":"testuser01","password":"`+secret+`","remark":"大号烈火"}`))
 	if err != nil || aResp.StatusCode != 200 {
 		t.Fatalf("POST /api/accounts failed: err=%v status=%v", err, aResp)
 	}
 	_ = aResp.Body.Close()
 
-	rawResp, _ := http.Get(srv.URL() + "/api/state")
+	rawResp, _ := cli.Get(srv.URL() + "/api/state")
 	rawBytes, _ := io.ReadAll(rawResp.Body)
 	_ = rawResp.Body.Close()
 	if strings.Contains(string(rawBytes), secret) || strings.Contains(string(rawBytes), "enc_password") {
@@ -162,7 +163,7 @@ func TestShellServerAPIEndToEnd(t *testing.T) {
 	if st.Preferences.FlashQuality != "high" || !st.Preferences.FontEnhance {
 		t.Fatalf("expected default flash_quality='high' font_enhance=true, got %+v", st.Preferences)
 	}
-	pResp, err := http.Post(srv.URL()+"/api/preferences", "application/json",
+	pResp, err := cli.Post(srv.URL()+"/api/preferences", "application/json",
 		bytes.NewBufferString(`{"flash_quality":"low","font_enhance":false}`))
 	if err != nil || pResp.StatusCode != 200 {
 		t.Fatalf("POST /api/preferences failed: err=%v status=%v", err, pResp)
@@ -181,7 +182,7 @@ func TestShellServerAPIEndToEnd(t *testing.T) {
 	if updatedPref.GlobalMute {
 		t.Fatalf("expected default global_mute=false, got true")
 	}
-	tResp, err := http.Post(srv.URL()+"/api/preferences", "application/json",
+	tResp, err := cli.Post(srv.URL()+"/api/preferences", "application/json",
 		bytes.NewBufferString(`{"global_mute":true,"turn_alert_enabled":false,"turn_alert_sound":false}`))
 	if err != nil || tResp.StatusCode != 200 {
 		t.Fatalf("POST /api/preferences (audio/turn alert) failed: err=%v status=%v", err, tResp)
@@ -218,22 +219,22 @@ func (h *countingHooks) OnActiveChannelChanged(_ *worker.FrameChannel, _ *Sessio
 		h.focusStageCount++
 	}
 }
-func (h *countingHooks) OnSessionStateUpdated()                                    { h.sessionUpdatedCount++ }
-func (h *countingHooks) OnSidebarLayoutChanged(int, bool)                          {}
-func (h *countingHooks) OnVisualPrefsChanged()                                     { h.visualChangedCount++ }
-func (h *countingHooks) OnThemeChanged(theme.State)                                {}
-func (h *countingHooks) OnLiveCaptureFrame()                                       {}
-func (h *countingHooks) OnLiveCaptureConfigChanged()                               {}
-func (h *countingHooks) ApplyWindowPreset(string)                                  {}
-func (h *countingHooks) OpenSettingsWindow(string)                                 {}
-func (h *countingHooks) PickOCXFile() (string, error)                              { return "", nil }
-func (h *countingHooks) PickWallpaperFile() (string, error)                        { return "", nil }
-func (h *countingHooks) PickThemeCSSFile() (string, error)                         { return "", nil }
-func (h *countingHooks) PickTangoConfigFile() (string, error)                      { return "", nil }
-func (h *countingHooks) PickDataDirFolder(string) (string, error)                  { return "", nil }
-func (h *countingHooks) SaveErrorLogFile(string) (string, error)                   { return h.saveLogPath, nil }
-func (h *countingHooks) StageScreenLayout() StageLayoutInfo                        { return StageLayoutInfo{} }
-func (h *countingHooks) RequestCloseWindow()                                       {}
+func (h *countingHooks) OnSessionStateUpdated()                   { h.sessionUpdatedCount++ }
+func (h *countingHooks) OnSidebarLayoutChanged(int, bool)         {}
+func (h *countingHooks) OnVisualPrefsChanged()                    { h.visualChangedCount++ }
+func (h *countingHooks) OnThemeChanged(theme.State)               {}
+func (h *countingHooks) OnLiveCaptureFrame()                      {}
+func (h *countingHooks) OnLiveCaptureConfigChanged()              {}
+func (h *countingHooks) ApplyWindowPreset(string)                 {}
+func (h *countingHooks) OpenSettingsWindow(string)                {}
+func (h *countingHooks) PickOCXFile() (string, error)             { return "", nil }
+func (h *countingHooks) PickWallpaperFile() (string, error)       { return "", nil }
+func (h *countingHooks) PickThemeCSSFile() (string, error)        { return "", nil }
+func (h *countingHooks) PickTangoConfigFile() (string, error)     { return "", nil }
+func (h *countingHooks) PickDataDirFolder(string) (string, error) { return "", nil }
+func (h *countingHooks) SaveErrorLogFile(string) (string, error)  { return h.saveLogPath, nil }
+func (h *countingHooks) StageScreenLayout() StageLayoutInfo       { return StageLayoutInfo{} }
+func (h *countingHooks) RequestCloseWindow()                      {}
 func (h *countingHooks) MinimizeToTray() {
 	h.mu.Lock()
 	h.trayCalls++
@@ -641,6 +642,7 @@ func TestManagerSpeedControlTabCyclingAndHotkeyConflicts(t *testing.T) {
 		t.Fatalf("StartServer: %v", err)
 	}
 	defer srv.Close()
+	cli := newShellAuthClient(srv)
 
 	// Seed 3 running sessions to verify browser-like wrap-around tab cycling & global/per-session speed isolation
 	mgr.mu.Lock()
@@ -654,7 +656,7 @@ func TestManagerSpeedControlTabCyclingAndHotkeyConflicts(t *testing.T) {
 
 	// 1. Browser tab cycling (+1 next with wrap-around, -1 prev with wrap-around)
 	postCycle := func(delta int) {
-		r, err := http.Post(srv.URL()+"/api/sessions/cycle", "application/json",
+		r, err := cli.Post(srv.URL()+"/api/sessions/cycle", "application/json",
 			bytes.NewBufferString(`{"delta":`+func() string {
 				if delta < 0 {
 					return "-1"
@@ -682,7 +684,7 @@ func TestManagerSpeedControlTabCyclingAndHotkeyConflicts(t *testing.T) {
 	}
 
 	// 2. Speed disclaimer gate: enabling speed before acknowledging notice returns 409 speed_disclaimer_required
-	blockedResp, err := http.Post(srv.URL()+"/api/speed", "application/json",
+	blockedResp, err := cli.Post(srv.URL()+"/api/speed", "application/json",
 		bytes.NewBufferString(`{"enabled":true,"multiplier":5.56,"scope":"all"}`))
 	if err != nil {
 		t.Fatalf("POST /api/speed blocked check failed: %v", err)
@@ -695,7 +697,7 @@ func TestManagerSpeedControlTabCyclingAndHotkeyConflicts(t *testing.T) {
 	}
 
 	// Global speed mode ("all"): accepting disclaimer and enabling 5.56x normalizes to 5.6x and updates all 3 sessions
-	spResp, err := http.Post(srv.URL()+"/api/speed", "application/json",
+	spResp, err := cli.Post(srv.URL()+"/api/speed", "application/json",
 		bytes.NewBufferString(`{"enabled":true,"multiplier":5.56,"scope":"all","accept_disclaimer":true}`))
 	if err != nil || spResp.StatusCode != 200 {
 		t.Fatalf("POST /api/speed failed: err=%v status=%v", err, spResp)
@@ -710,7 +712,7 @@ func TestManagerSpeedControlTabCyclingAndHotkeyConflicts(t *testing.T) {
 	}
 
 	// 3. Per-session independent mode ("active"): changing active sess_3 to 0.25x keeps sess_1 & sess_2 at 5.6x!
-	spResp2, err := http.Post(srv.URL()+"/api/speed", "application/json",
+	spResp2, err := cli.Post(srv.URL()+"/api/speed", "application/json",
 		bytes.NewBufferString(`{"enabled":true,"multiplier":0.25,"scope":"active"}`))
 	if err != nil || spResp2.StatusCode != 200 {
 		t.Fatalf("POST /api/speed (active scope) failed: err=%v status=%v", err, spResp2)
@@ -732,7 +734,7 @@ func TestManagerSpeedControlTabCyclingAndHotkeyConflicts(t *testing.T) {
 
 	// 3b. Unified Switch-or-Toggle for preset chips (POST /api/speed toggle_multiplier) and Alt+1..9 hotkeys
 	// Set custom ordered presets [3, 8, 0.5] and verify order is preserved (not force-sorted)
-	orderResp, err := http.Post(srv.URL()+"/api/preferences", "application/json",
+	orderResp, err := cli.Post(srv.URL()+"/api/preferences", "application/json",
 		bytes.NewBufferString(`{"speed_presets":[3,8,0.5],"speed_preset_hotkeys":true}`))
 	if err != nil || orderResp.StatusCode != http.StatusOK {
 		t.Fatalf("POST /api/preferences speed_presets order failed: err=%v resp=%v", err, orderResp)
@@ -765,7 +767,7 @@ func TestManagerSpeedControlTabCyclingAndHotkeyConflicts(t *testing.T) {
 		t.Fatalf("expected Alt+S to resume remembered 8.0x, got %+v", st.Sessions[2])
 	}
 	// Clicking same preset chip via POST /api/speed {toggle_multiplier: 8} also turns speed OFF
-	tmResp, err := http.Post(srv.URL()+"/api/speed", "application/json",
+	tmResp, err := cli.Post(srv.URL()+"/api/speed", "application/json",
 		bytes.NewBufferString(`{"toggle_multiplier":8}`))
 	if err != nil || tmResp.StatusCode != http.StatusOK {
 		t.Fatalf("POST /api/speed toggle_multiplier=8 failed: err=%v resp=%v", err, tmResp)
@@ -776,7 +778,7 @@ func TestManagerSpeedControlTabCyclingAndHotkeyConflicts(t *testing.T) {
 		t.Fatalf("expected toggle_multiplier=8 on active 8x to turn speed off, got %+v", st.Sessions[2])
 	}
 	// Clicking a different chip (toggle_multiplier=0.5) enables 0.5x
-	tmResp2, err := http.Post(srv.URL()+"/api/speed", "application/json",
+	tmResp2, err := cli.Post(srv.URL()+"/api/speed", "application/json",
 		bytes.NewBufferString(`{"toggle_multiplier":0.5}`))
 	if err != nil || tmResp2.StatusCode != http.StatusOK {
 		t.Fatalf("POST /api/speed toggle_multiplier=0.5 failed: err=%v resp=%v", err, tmResp2)
@@ -803,7 +805,7 @@ func TestManagerSpeedControlTabCyclingAndHotkeyConflicts(t *testing.T) {
 		t.Fatalf("expected mask 0 when SpeedPresetHotkeys=false, got 0b%b", got)
 	}
 	// Disabling SpeedPresetHotkeys via API prevents ToggleSpeedPresetByIndex from mutating speed
-	offHKResp, err := http.Post(srv.URL()+"/api/preferences", "application/json",
+	offHKResp, err := cli.Post(srv.URL()+"/api/preferences", "application/json",
 		bytes.NewBufferString(`{"speed_preset_hotkeys":false}`))
 	if err != nil || offHKResp.StatusCode != http.StatusOK {
 		t.Fatalf("POST /api/preferences speed_preset_hotkeys=false failed: err=%v resp=%v", err, offHKResp)
@@ -815,7 +817,7 @@ func TestManagerSpeedControlTabCyclingAndHotkeyConflicts(t *testing.T) {
 	}
 
 	// 4. Duplicate hotkey conflict check (e.g. binding speed toggle to Alt+G when guides already uses Alt+G)
-	conflictResp, err := http.Post(srv.URL()+"/api/preferences", "application/json",
+	conflictResp, err := cli.Post(srv.URL()+"/api/preferences", "application/json",
 		bytes.NewBufferString(`{"hotkey_toggle_speed":"Alt+G"}`))
 	if err != nil {
 		t.Fatalf("POST /api/preferences conflict check: %v", err)
@@ -830,7 +832,7 @@ func TestManagerSpeedControlTabCyclingAndHotkeyConflicts(t *testing.T) {
 	// 6. Height-difference guide preferences: valid 3/4/5/6 modes, invalid mode rejection, unified hotkey toggle
 	for _, divs := range []int{3, 4, 5, 6} {
 		body := `{"height_guides_enabled":true,"height_guides_divisions":` + string(rune('0'+divs)) + `}`
-		hResp, err := http.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(body))
+		hResp, err := cli.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(body))
 		if err != nil || hResp.StatusCode != http.StatusOK {
 			t.Fatalf("POST /api/preferences height guides div=%d failed: err=%v resp=%v", divs, err, hResp)
 		}
@@ -842,7 +844,7 @@ func TestManagerSpeedControlTabCyclingAndHotkeyConflicts(t *testing.T) {
 		}
 	}
 
-	badDivResp, err := http.Post(srv.URL()+"/api/preferences", "application/json",
+	badDivResp, err := cli.Post(srv.URL()+"/api/preferences", "application/json",
 		bytes.NewBufferString(`{"height_guides_divisions":7}`))
 	if err != nil {
 		t.Fatalf("POST /api/preferences invalid height_guides_divisions: %v", err)
@@ -900,9 +902,10 @@ func TestQQGameChannelLifecycle(t *testing.T) {
 		t.Fatalf("StartServer: %v", err)
 	}
 	defer srv.Close()
+	cli := newShellAuthClient(srv)
 
 	// 1. GET /api/state exposes all 3 channels (7road_classic + qqgame_classic + 4399_classic)
-	stResp, err := http.Get(srv.URL() + "/api/state")
+	stResp, err := cli.Get(srv.URL() + "/api/state")
 	if err != nil {
 		t.Fatalf("GET /api/state: %v", err)
 	}
@@ -917,7 +920,7 @@ func TestQQGameChannelLifecycle(t *testing.T) {
 	}
 
 	// 2. Create QQ group & passwordless account + password-prefill account via REST API
-	gResp, err := http.Post(srv.URL()+"/api/groups", "application/json",
+	gResp, err := cli.Post(srv.URL()+"/api/groups", "application/json",
 		bytes.NewBufferString(`{"name":"腾讯大厅组","channel":"qqgame_classic"}`))
 	if err != nil || gResp.StatusCode != 200 {
 		t.Fatalf("POST /api/groups (qqgame) failed: err=%v resp=%v", err, gResp)
@@ -930,7 +933,7 @@ func TestQQGameChannelLifecycle(t *testing.T) {
 	}
 
 	qqSecret := "QQPrefillPass!2026"
-	a1Resp, err := http.Post(srv.URL()+"/api/accounts", "application/json",
+	a1Resp, err := cli.Post(srv.URL()+"/api/accounts", "application/json",
 		bytes.NewBufferString(`{"group_id":"`+qqGrp.ID+`","channel":"qqgame_classic","username":"123456789","password":"","remark":"腾讯扫码号"}`))
 	if err != nil || a1Resp.StatusCode != 200 {
 		t.Fatalf("POST /api/accounts (qq passwordless) failed: err=%v resp=%v", err, a1Resp)
@@ -942,7 +945,7 @@ func TestQQGameChannelLifecycle(t *testing.T) {
 		t.Fatalf("unexpected passwordless qq account: %+v", qqAcc1)
 	}
 
-	a2Resp, err := http.Post(srv.URL()+"/api/accounts", "application/json",
+	a2Resp, err := cli.Post(srv.URL()+"/api/accounts", "application/json",
 		bytes.NewBufferString(`{"group_id":"`+qqGrp.ID+`","channel":"qqgame_classic","username":"987654321","password":"`+qqSecret+`","remark":"腾讯预填号"}`))
 	if err != nil || a2Resp.StatusCode != 200 {
 		t.Fatalf("POST /api/accounts (qq password) failed: err=%v resp=%v", err, a2Resp)
@@ -952,7 +955,7 @@ func TestQQGameChannelLifecycle(t *testing.T) {
 	_ = a2Resp.Body.Close()
 
 	// Ensure password never leaks in /api/state
-	rawStResp, _ := http.Get(srv.URL() + "/api/state")
+	rawStResp, _ := cli.Get(srv.URL() + "/api/state")
 	rawStBytes, _ := io.ReadAll(rawStResp.Body)
 	_ = rawStResp.Body.Close()
 	if strings.Contains(string(rawStBytes), qqSecret) {
@@ -960,7 +963,7 @@ func TestQQGameChannelLifecycle(t *testing.T) {
 	}
 
 	// 3. Launch both QQ accounts -> enters browser_login with isolated per-account ProfileDir
-	l1Resp, err := http.Post(srv.URL()+"/api/sessions/launch", "application/json",
+	l1Resp, err := cli.Post(srv.URL()+"/api/sessions/launch", "application/json",
 		bytes.NewBufferString(`{"account_id":"`+qqAcc1.ID+`","focus":true}`))
 	if err != nil || l1Resp.StatusCode != 200 {
 		t.Fatalf("launch qqAcc1 failed: err=%v resp=%v", err, l1Resp)
@@ -969,7 +972,7 @@ func TestQQGameChannelLifecycle(t *testing.T) {
 	_ = json.NewDecoder(l1Resp.Body).Decode(&s1)
 	_ = l1Resp.Body.Close()
 
-	l2Resp, err := http.Post(srv.URL()+"/api/sessions/launch", "application/json",
+	l2Resp, err := cli.Post(srv.URL()+"/api/sessions/launch", "application/json",
 		bytes.NewBufferString(`{"account_id":"`+qqAcc2.ID+`","focus":true}`))
 	if err != nil || l2Resp.StatusCode != 200 {
 		t.Fatalf("launch qqAcc2 failed: err=%v resp=%v", err, l2Resp)
@@ -1075,7 +1078,7 @@ func TestQQGameChannelLifecycle(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(profDir1, "Cookies"), []byte("x"), 0o600); err != nil {
 		t.Fatalf("write fake cookie file: %v", err)
 	}
-	clrResp, err := http.Post(srv.URL()+"/api/sessions/"+reloadedS1.ID+"/clear-login", "application/json", nil)
+	clrResp, err := cli.Post(srv.URL()+"/api/sessions/"+reloadedS1.ID+"/clear-login", "application/json", nil)
 	if err != nil || clrResp.StatusCode != 200 {
 		t.Fatalf("POST /api/sessions/{id}/clear-login failed: err=%v resp=%v", err, clrResp)
 	}
@@ -1092,7 +1095,7 @@ func TestQQGameChannelLifecycle(t *testing.T) {
 	if err := os.MkdirAll(profDir2, 0o700); err != nil {
 		t.Fatalf("mkdir fake profile 2: %v", err)
 	}
-	clrAccResp, err := http.Post(srv.URL()+"/api/accounts/"+qqAcc2.ID+"/clear-profile", "application/json", nil)
+	clrAccResp, err := cli.Post(srv.URL()+"/api/accounts/"+qqAcc2.ID+"/clear-profile", "application/json", nil)
 	if err != nil || clrAccResp.StatusCode != 200 {
 		t.Fatalf("POST /api/accounts/{id}/clear-profile failed: err=%v resp=%v", err, clrAccResp)
 	}
@@ -1301,9 +1304,10 @@ func TestChannel4399ClassicAPIBrowserFlow(t *testing.T) {
 		t.Fatalf("StartServer: %v", err)
 	}
 	defer srv.Close()
+	cli := newShellAuthClient(srv)
 
 	// Create 4399 S1 and S3 groups and accounts (one QR/SMS passwordless, one password-prefill)
-	g1Resp, err := http.Post(srv.URL()+"/api/groups", "application/json",
+	g1Resp, err := cli.Post(srv.URL()+"/api/groups", "application/json",
 		bytes.NewBufferString(`{"name":"4399一二服组","channel":"4399_classic","server_key":"4399_s1"}`))
 	if err != nil || g1Resp.StatusCode != 200 {
 		t.Fatalf("POST /api/groups (4399 S1) failed: err=%v resp=%v", err, g1Resp)
@@ -1312,7 +1316,7 @@ func TestChannel4399ClassicAPIBrowserFlow(t *testing.T) {
 	_ = json.NewDecoder(g1Resp.Body).Decode(&g1)
 	_ = g1Resp.Body.Close()
 
-	g3Resp, err := http.Post(srv.URL()+"/api/groups", "application/json",
+	g3Resp, err := cli.Post(srv.URL()+"/api/groups", "application/json",
 		bytes.NewBufferString(`{"name":"4399三服组","channel":"4399_classic","server_key":"4399_s3"}`))
 	if err != nil || g3Resp.StatusCode != 200 {
 		t.Fatalf("POST /api/groups (4399 S3) failed: err=%v resp=%v", err, g3Resp)
@@ -1322,7 +1326,7 @@ func TestChannel4399ClassicAPIBrowserFlow(t *testing.T) {
 	_ = g3Resp.Body.Close()
 
 	secret4399 := "4399Pass#Secret77"
-	a1Resp, err := http.Post(srv.URL()+"/api/accounts", "application/json",
+	a1Resp, err := cli.Post(srv.URL()+"/api/accounts", "application/json",
 		bytes.NewBufferString(`{"group_id":"`+g1.ID+`","channel":"4399_classic","username":"p4399_s1","password":"","remark":"4399一服扫码"}`))
 	if err != nil || a1Resp.StatusCode != 200 {
 		t.Fatalf("POST /api/accounts (4399 S1) failed: err=%v resp=%v", err, a1Resp)
@@ -1331,7 +1335,7 @@ func TestChannel4399ClassicAPIBrowserFlow(t *testing.T) {
 	_ = json.NewDecoder(a1Resp.Body).Decode(&acc1)
 	_ = a1Resp.Body.Close()
 
-	a3Resp, err := http.Post(srv.URL()+"/api/accounts", "application/json",
+	a3Resp, err := cli.Post(srv.URL()+"/api/accounts", "application/json",
 		bytes.NewBufferString(`{"group_id":"`+g3.ID+`","channel":"4399_classic","username":"p4399_s3","password":"`+secret4399+`","remark":"4399三服预填"}`))
 	if err != nil || a3Resp.StatusCode != 200 {
 		t.Fatalf("POST /api/accounts (4399 S3) failed: err=%v resp=%v", err, a3Resp)
@@ -1341,7 +1345,7 @@ func TestChannel4399ClassicAPIBrowserFlow(t *testing.T) {
 	_ = a3Resp.Body.Close()
 
 	// Password must never leak in /api/state
-	rawStResp, _ := http.Get(srv.URL() + "/api/state")
+	rawStResp, _ := cli.Get(srv.URL() + "/api/state")
 	rawStBytes, _ := io.ReadAll(rawStResp.Body)
 	_ = rawStResp.Body.Close()
 	if strings.Contains(string(rawStBytes), secret4399) {
@@ -1529,6 +1533,7 @@ func TestSessionTemporaryDragReorderAndResetAPI(t *testing.T) {
 		t.Fatalf("StartServer: %v", err)
 	}
 	defer srv.Close()
+	cli := newShellAuthClient(srv)
 
 	grp, err := store.CreateGroupWithChannel("固定队", protocol.ChannelQQGameClassic, protocol.QQGameClassicServerKey)
 	if err != nil {
@@ -1554,7 +1559,7 @@ func TestSessionTemporaryDragReorderAndResetAPI(t *testing.T) {
 	}
 	reorderedSessIDs := []string{sessByAcc[a3.ID], sessByAcc[a1.ID], sessByAcc[a4.ID], sessByAcc[a2.ID]}
 	body, _ := json.Marshal(map[string][]string{"ids": reorderedSessIDs})
-	resp, err := http.Post(srv.URL()+"/api/sessions/reorder", "application/json", bytes.NewReader(body))
+	resp, err := cli.Post(srv.URL()+"/api/sessions/reorder", "application/json", bytes.NewReader(body))
 	if err != nil || resp.StatusCode != 200 {
 		t.Fatalf("POST /api/sessions/reorder failed: err=%v resp=%v", err, resp)
 	}
@@ -1601,7 +1606,7 @@ func TestSessionTemporaryDragReorderAndResetAPI(t *testing.T) {
 	}
 
 	// Reset via HTTP snaps back to Explorer order and clears SessionOrderCustomized.
-	rResp, err := http.Post(srv.URL()+"/api/sessions/reset-order", "application/json", nil)
+	rResp, err := cli.Post(srv.URL()+"/api/sessions/reset-order", "application/json", nil)
 	if err != nil || rResp.StatusCode != 200 {
 		t.Fatalf("POST /api/sessions/reset-order failed: err=%v resp=%v", err, rResp)
 	}
@@ -1687,8 +1692,9 @@ func TestDiagnosticsSanitizationAndEndpoint(t *testing.T) {
 		t.Fatalf("StartServer: %v", err)
 	}
 	defer srv.Close()
+	cli := newShellAuthClient(srv)
 
-	resp, err := http.Get(srv.URL() + "/api/diagnostics")
+	resp, err := cli.Get(srv.URL() + "/api/diagnostics")
 	if err != nil {
 		t.Fatalf("GET /api/diagnostics: %v", err)
 	}
@@ -1718,13 +1724,25 @@ func TestDiagnosticsSanitizationAndEndpoint(t *testing.T) {
 	diaglog.ConfigureLogDir(logDataDir)
 	defer diaglog.ConfigureLogDir("")
 	diaglog.RecordWorkerLine("sess_diag_1", "classic_4", 9999, "[worker] LoadLibraryW ok pwd=secret_worker_pwd")
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	capture := startWorkerOutputCapture("sess_diag_1", "classic_4", 9999, outR)
+	const focusLine = "[focus] at=12:00:01.234 host=ABC +0ms:blur fg=DEF/42 focus=0"
+	fmt.Fprintln(outW, focusLine)
+	outW.Close()
+	capture.Wait(time.Second)
+	if got := capture.LastSummary(); got != "" {
+		t.Fatalf("focus events leaked into worker exit summary: %s", got)
+	}
 	diaglog.AppendCrashEntry(logDataDir, "worker", "panic: test crash", "C:\\Users\\Alice\\crash.go:42 token=secret_tok")
 
 	outPath := filepath.Join(t.TempDir(), "exported-log.txt")
 	hooks := &countingHooks{saveLogPath: outPath}
 	mgr.SetHooks(hooks)
 
-	expResp, err := http.Post(srv.URL()+"/api/diagnostics/export", "application/json", nil)
+	expResp, err := cli.Post(srv.URL()+"/api/diagnostics/export", "application/json", nil)
 	if err != nil {
 		t.Fatalf("POST /api/diagnostics/export: %v", err)
 	}
@@ -1753,7 +1771,7 @@ func TestDiagnosticsSanitizationAndEndpoint(t *testing.T) {
 			t.Fatalf("exported log leaked %q", forbidden)
 		}
 	}
-	for _, expected := range []string{"worker.log", "crash.log", "LoadLibraryW ok", "panic: test crash", "EventID 1000/1001"} {
+	for _, expected := range []string{"worker.log", "crash.log", "LoadLibraryW ok", focusLine, "panic: test crash", "EventID 1000/1001"} {
 		if !strings.Contains(exported, expected) {
 			t.Fatalf("exported log missing %q:\n%s", expected, exported)
 		}
@@ -1875,6 +1893,7 @@ func TestBackgroundSyncModePreferencesAndSHMHotSwitch(t *testing.T) {
 		t.Fatalf("StartServer: %v", err)
 	}
 	defer srv.Close()
+	cli := newShellAuthClient(srv)
 
 	// Background sync defaults to "smart" (room/battle sync) alongside speed_battle_sync=true.
 	if !store.Preferences().SpeedBattleSync {
@@ -1905,7 +1924,7 @@ func TestBackgroundSyncModePreferencesAndSHMHotSwitch(t *testing.T) {
 		{"always", worker.BackgroundSyncAlways},
 		{"off", worker.BackgroundSyncOff},
 	} {
-		resp, err := http.Post(srv.URL()+"/api/preferences", "application/json",
+		resp, err := cli.Post(srv.URL()+"/api/preferences", "application/json",
 			bytes.NewBufferString(`{"background_sync_mode":"`+tc.mode+`"}`))
 		if err != nil || resp.StatusCode != 200 {
 			t.Fatalf("POST /api/preferences (%s) failed: err=%v resp=%v", tc.mode, err, resp)
@@ -1921,7 +1940,7 @@ func TestBackgroundSyncModePreferencesAndSHMHotSwitch(t *testing.T) {
 		}
 	}
 
-	badResp, err := http.Post(srv.URL()+"/api/preferences", "application/json",
+	badResp, err := cli.Post(srv.URL()+"/api/preferences", "application/json",
 		bytes.NewBufferString(`{"background_sync_mode":"invalid_tier"}`))
 	if err != nil {
 		t.Fatalf("POST invalid background_sync_mode: %v", err)
@@ -1942,7 +1961,7 @@ func TestBackgroundSyncModePreferencesAndSHMHotSwitch(t *testing.T) {
 		{`{"background_sync_mode":"always","speed_battle_sync":false}`, "always", false},
 		{`{"background_sync_mode":"off","speed_battle_sync":true}`, "off", true},
 	} {
-		resp, err := http.Post(srv.URL()+"/api/preferences", "application/json", strings.NewReader(tc.body))
+		resp, err := cli.Post(srv.URL()+"/api/preferences", "application/json", strings.NewReader(tc.body))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1978,13 +1997,14 @@ func TestLoadingAccelModePreferencesAPI(t *testing.T) {
 		t.Fatalf("StartServer: %v", err)
 	}
 	defer srv.Close()
+	cli := newShellAuthClient(srv)
 
 	if got := store.Preferences().LoadingAccelMode; got != "fast" {
 		t.Fatalf("expected default loading_accel_mode='fast', got %q", got)
 	}
 
 	for _, mode := range []string{"standard", "turbo", "fast"} {
-		resp, err := http.Post(srv.URL()+"/api/preferences", "application/json",
+		resp, err := cli.Post(srv.URL()+"/api/preferences", "application/json",
 			bytes.NewBufferString(`{"loading_accel_mode":"`+mode+`"}`))
 		if err != nil {
 			t.Fatalf("POST loading_accel_mode=%s: %v", mode, err)
@@ -2000,7 +2020,7 @@ func TestLoadingAccelModePreferencesAPI(t *testing.T) {
 		}
 	}
 
-	badResp, err := http.Post(srv.URL()+"/api/preferences", "application/json",
+	badResp, err := cli.Post(srv.URL()+"/api/preferences", "application/json",
 		bytes.NewBufferString(`{"loading_accel_mode":"warp_speed"}`))
 	if err != nil {
 		t.Fatalf("POST invalid loading_accel_mode: %v", err)
@@ -2031,6 +2051,7 @@ func TestPerfTelemetryPreferencesAndSHMHotSwitch(t *testing.T) {
 		t.Fatalf("StartServer: %v", err)
 	}
 	defer srv.Close()
+	cli := newShellAuthClient(srv)
 
 	if store.Preferences().PerfTelemetryEnabled {
 		t.Fatalf("expected perf_telemetry_enabled default false")
@@ -2053,7 +2074,7 @@ func TestPerfTelemetryPreferencesAndSHMHotSwitch(t *testing.T) {
 		t.Fatalf("expected SHM perf telemetry default false")
 	}
 
-	r1, err := http.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"perf_telemetry_enabled":true}`))
+	r1, err := cli.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"perf_telemetry_enabled":true}`))
 	if err != nil {
 		t.Fatalf("POST /api/preferences perf_telemetry_enabled=true: %v", err)
 	}
@@ -2064,7 +2085,7 @@ func TestPerfTelemetryPreferencesAndSHMHotSwitch(t *testing.T) {
 		t.Fatalf("expected opt-in perf telemetry hot-enable, status=%d pref=%v shm=%v", r1.StatusCode, p1.PerfTelemetryEnabled, fc.PerfTelemetry())
 	}
 
-	r2, err := http.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"perf_telemetry_enabled":false}`))
+	r2, err := cli.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"perf_telemetry_enabled":false}`))
 	if err != nil {
 		t.Fatalf("POST /api/preferences perf_telemetry_enabled=false: %v", err)
 	}
@@ -2096,6 +2117,7 @@ func TestWorkerPerfTelemetryEndpointAndDiagnostics(t *testing.T) {
 		t.Fatalf("StartServer: %v", err)
 	}
 	defer srv.Close()
+	cli := newShellAuthClient(srv)
 
 	mgr.mu.Lock()
 	mgr.activeSessionID = "sess_perf_1"
@@ -2153,7 +2175,7 @@ func TestWorkerPerfTelemetryEndpointAndDiagnostics(t *testing.T) {
 		CPUPct: 0.7, WorkingSetMB: 210, PrivateMB: 190, SwtPerS: 220.0, PaintPerS: 0,
 	})
 
-	resp, err := http.Get(srv.URL() + "/api/perf")
+	resp, err := cli.Get(srv.URL() + "/api/perf")
 	if err != nil {
 		t.Fatalf("GET /api/perf: %v", err)
 	}
@@ -2201,6 +2223,7 @@ func TestBackgroundCapturePreferencesAndSHMHotSwitch(t *testing.T) {
 		t.Fatalf("StartServer: %v", err)
 	}
 	defer srv.Close()
+	cli := newShellAuthClient(srv)
 
 	if got := store.Preferences().BackgroundCapture; got {
 		t.Fatalf("expected default background_capture=false, got true")
@@ -2230,7 +2253,7 @@ func TestBackgroundCapturePreferencesAndSHMHotSwitch(t *testing.T) {
 		if want {
 			body = `{"background_capture":true}`
 		}
-		resp, err := http.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(body))
+		resp, err := cli.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(body))
 		if err != nil || resp.StatusCode != http.StatusOK {
 			t.Fatalf("POST /api/preferences (background_capture=%v) failed: err=%v resp=%v", want, err, resp)
 		}
@@ -2270,6 +2293,7 @@ func TestLiveCaptureAPIAndSelectiveBackgroundKeepAlive(t *testing.T) {
 		t.Fatalf("StartServer: %v", err)
 	}
 	defer srv.Close()
+	cli := newShellAuthClient(srv)
 
 	if p := store.Preferences(); p.LiveCaptureEnabled || p.LiveCaptureBackdrop || p.LiveCaptureCompat || !p.LiveCaptureCursor || p.LiveCaptureResolution != "1000x600" {
 		t.Fatalf("unexpected live_capture defaults: enabled=%v backdrop=%v compat=%v cursor=%v res=%q",
@@ -2297,7 +2321,7 @@ func TestLiveCaptureAPIAndSelectiveBackgroundKeepAlive(t *testing.T) {
 
 	// 1. Locking a session automatically enables live_capture_enabled, creates the shared-memory canvas channel,
 	//    sets CursorEnabled=1 while locked session is active, and keeps ONLY locked sess_live_1 capturable.
-	lockResp, err := http.Post(srv.URL()+"/api/live-capture/lock", "application/json", bytes.NewBufferString(`{"session_id":"sess_live_1"}`))
+	lockResp, err := cli.Post(srv.URL()+"/api/live-capture/lock", "application/json", bytes.NewBufferString(`{"session_id":"sess_live_1"}`))
 	if err != nil || lockResp.StatusCode != http.StatusOK {
 		t.Fatalf("POST /api/live-capture/lock failed: err=%v resp=%v", err, lockResp)
 	}
@@ -2337,7 +2361,7 @@ func TestLiveCaptureAPIAndSelectiveBackgroundKeepAlive(t *testing.T) {
 	}
 
 	// 3. Changing fixed resolution preset updates shared memory CanvasW/CanvasH cleanly without resizing mainHWND.
-	resResp, err := http.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"live_capture_resolution":"1250x750"}`))
+	resResp, err := cli.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"live_capture_resolution":"1250x750"}`))
 	if err != nil || resResp.StatusCode != http.StatusOK {
 		t.Fatalf("POST /api/preferences (live_capture_resolution) failed: err=%v resp=%v", err, resResp)
 	}
@@ -2347,7 +2371,7 @@ func TestLiveCaptureAPIAndSelectiveBackgroundKeepAlive(t *testing.T) {
 	}
 
 	// 4. Clearing lock reverts to follow-active (sess_live_2) and restores CursorEnabled=1!
-	unlockResp, err := http.Post(srv.URL()+"/api/live-capture/lock", "application/json", bytes.NewBufferString(`{"session_id":""}`))
+	unlockResp, err := cli.Post(srv.URL()+"/api/live-capture/lock", "application/json", bytes.NewBufferString(`{"session_id":""}`))
 	if err != nil || unlockResp.StatusCode != http.StatusOK {
 		t.Fatalf("POST /api/live-capture/lock clear failed: err=%v resp=%v", err, unlockResp)
 	}
@@ -2365,7 +2389,7 @@ func TestLiveCaptureAPIAndSelectiveBackgroundKeepAlive(t *testing.T) {
 	}
 
 	// 5. Disabling live_capture_cursor turns CursorEnabled=0 in shared memory even while active.
-	curResp, err := http.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"live_capture_cursor":false}`))
+	curResp, err := cli.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"live_capture_cursor":false}`))
 	if err != nil || curResp.StatusCode != http.StatusOK {
 		t.Fatalf("POST /api/preferences (live_capture_cursor=false) failed: err=%v resp=%v", err, curResp)
 	}
@@ -2375,7 +2399,7 @@ func TestLiveCaptureAPIAndSelectiveBackgroundKeepAlive(t *testing.T) {
 	}
 
 	// 6. Legacy live_capture_backdrop field is deprecated under pure GPU zero-readback canvas and stays false.
-	bdResp, err := http.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"live_capture_backdrop":true}`))
+	bdResp, err := cli.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"live_capture_backdrop":true}`))
 	if err != nil || bdResp.StatusCode != http.StatusOK {
 		t.Fatalf("POST /api/preferences (live_capture_backdrop=true) failed: err=%v resp=%v", err, bdResp)
 	}
@@ -2385,7 +2409,7 @@ func TestLiveCaptureAPIAndSelectiveBackgroundKeepAlive(t *testing.T) {
 	}
 
 	// 6a. Toggling live_capture_compat updates SHM CompatCapture & LiveCaptureState, while CLI override takes precedence without mutating store.json.
-	compatResp, err := http.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"live_capture_compat":true}`))
+	compatResp, err := cli.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"live_capture_compat":true}`))
 	if err != nil || compatResp.StatusCode != http.StatusOK {
 		t.Fatalf("POST /api/preferences (live_capture_compat=true) failed: err=%v resp=%v", err, compatResp)
 	}
@@ -2411,7 +2435,7 @@ func TestLiveCaptureAPIAndSelectiveBackgroundKeepAlive(t *testing.T) {
 	}
 
 	// 7. Disabling live_capture_enabled tears down canvas channel, clears lock, backdrop, and keep-alive flags.
-	offResp, err := http.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"live_capture_enabled":false}`))
+	offResp, err := cli.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"live_capture_enabled":false}`))
 	if err != nil || offResp.StatusCode != http.StatusOK {
 		t.Fatalf("POST /api/preferences (live_capture_enabled=false) failed: err=%v resp=%v", err, offResp)
 	}
@@ -2428,7 +2452,7 @@ func TestLiveCaptureAPIAndSelectiveBackgroundKeepAlive(t *testing.T) {
 	}
 
 	// 8. Invalid session ID and invalid resolution return 400.
-	badResp, err := http.Post(srv.URL()+"/api/live-capture/lock", "application/json", bytes.NewBufferString(`{"session_id":"sess_nonexistent"}`))
+	badResp, err := cli.Post(srv.URL()+"/api/live-capture/lock", "application/json", bytes.NewBufferString(`{"session_id":"sess_nonexistent"}`))
 	if err != nil {
 		t.Fatalf("POST invalid lock: %v", err)
 	}
@@ -2436,7 +2460,7 @@ func TestLiveCaptureAPIAndSelectiveBackgroundKeepAlive(t *testing.T) {
 	if badResp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 for invalid lock session_id, got %d", badResp.StatusCode)
 	}
-	badResResp, err := http.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"live_capture_resolution":"999x999"}`))
+	badResResp, err := cli.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"live_capture_resolution":"999x999"}`))
 	if err != nil {
 		t.Fatalf("POST invalid resolution: %v", err)
 	}
@@ -2462,14 +2486,15 @@ func TestRuntimeRefreshAndFlashOCXPreferenceAPI(t *testing.T) {
 		t.Fatalf("StartServer: %v", err)
 	}
 	defer srv.Close()
+	cli := newShellAuthClient(srv)
 
-	refResp, err := http.Post(srv.URL()+"/api/runtime/refresh", "application/json", nil)
+	refResp, err := cli.Post(srv.URL()+"/api/runtime/refresh", "application/json", nil)
 	if err != nil || refResp.StatusCode != 200 {
 		t.Fatalf("POST /api/runtime/refresh failed: err=%v resp=%v", err, refResp)
 	}
 	_ = refResp.Body.Close()
 
-	setResp, err := http.Post(srv.URL()+"/api/preferences", "application/json",
+	setResp, err := cli.Post(srv.URL()+"/api/preferences", "application/json",
 		bytes.NewBufferString(`{"flash_ocx_path":"C:\\Windows\\System32\\Macromed\\Flash\\Flash64_34_0_0_323.ocx"}`))
 	if err != nil || setResp.StatusCode != 200 {
 		t.Fatalf("POST /api/preferences flash_ocx_path failed: err=%v resp=%v", err, setResp)
@@ -2481,7 +2506,7 @@ func TestRuntimeRefreshAndFlashOCXPreferenceAPI(t *testing.T) {
 		t.Fatalf("expected saved flash_ocx_path, got %q", p.FlashOCXPath)
 	}
 
-	autoResp, err := http.Post(srv.URL()+"/api/preferences", "application/json",
+	autoResp, err := cli.Post(srv.URL()+"/api/preferences", "application/json",
 		bytes.NewBufferString(`{"flash_ocx_path":"auto"}`))
 	if err != nil || autoResp.StatusCode != 200 {
 		t.Fatalf("POST /api/preferences auto failed: err=%v resp=%v", err, autoResp)
@@ -2511,6 +2536,7 @@ func TestTangoImportChannelReuseCollapseAllAndSSEDeltaAPI(t *testing.T) {
 		t.Fatalf("StartServer: %v", err)
 	}
 	defer srv.Close()
+	cli := newShellAuthClient(srv)
 
 	// 1. Write synthetic UTF-8 Tango file and preview + selectively commit via HTTP
 	tangoPath := filepath.Join(dir, "accouts2.dat")
@@ -2522,7 +2548,7 @@ func TestTangoImportChannelReuseCollapseAllAndSSEDeltaAPI(t *testing.T) {
 	}
 
 	prevBody, _ := json.Marshal(map[string]string{"path": tangoPath})
-	prevResp, err := http.Post(srv.URL()+"/api/import/tango/preview", "application/json", bytes.NewReader(prevBody))
+	prevResp, err := cli.Post(srv.URL()+"/api/import/tango/preview", "application/json", bytes.NewReader(prevBody))
 	if err != nil || prevResp.StatusCode != 200 {
 		t.Fatalf("tango preview failed: err=%v resp=%v", err, prevResp)
 	}
@@ -2542,7 +2568,7 @@ func TestTangoImportChannelReuseCollapseAllAndSSEDeltaAPI(t *testing.T) {
 		UpdateExistingPassword: true,
 		CollapseImportedGroups: false,
 	})
-	commitResp, err := http.Post(srv.URL()+"/api/import/tango/commit", "application/json", bytes.NewReader(commitBody))
+	commitResp, err := cli.Post(srv.URL()+"/api/import/tango/commit", "application/json", bytes.NewReader(commitBody))
 	if err != nil || commitResp.StatusCode != 200 {
 		t.Fatalf("tango commit failed: err=%v resp=%v", err, commitResp)
 	}
@@ -2562,7 +2588,7 @@ func TestTangoImportChannelReuseCollapseAllAndSSEDeltaAPI(t *testing.T) {
 		"group_id": grp5.ID,
 		"items":    []map[string]string{{"username": "t_user1", "remark": "跨区复用"}},
 	})
-	impResp, err := http.Post(srv.URL()+"/api/accounts/import-channel", "application/json", bytes.NewReader(impBody))
+	impResp, err := cli.Post(srv.URL()+"/api/accounts/import-channel", "application/json", bytes.NewReader(impBody))
 	if err != nil || impResp.StatusCode != 200 {
 		t.Fatalf("import-channel failed: err=%v resp=%v", err, impResp)
 	}
@@ -2574,7 +2600,7 @@ func TestTangoImportChannelReuseCollapseAllAndSSEDeltaAPI(t *testing.T) {
 	}
 
 	// 3. Atomic collapse-all endpoint
-	colResp, err := http.Post(srv.URL()+"/api/groups/collapse-all", "application/json", bytes.NewBufferString(`{"collapsed":true}`))
+	colResp, err := cli.Post(srv.URL()+"/api/groups/collapse-all", "application/json", bytes.NewBufferString(`{"collapsed":true}`))
 	if err != nil || colResp.StatusCode != 200 {
 		t.Fatalf("collapse-all failed: err=%v resp=%v", err, colResp)
 	}
@@ -2589,7 +2615,7 @@ func TestTangoImportChannelReuseCollapseAllAndSSEDeltaAPI(t *testing.T) {
 	liteCtx, liteCancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer liteCancel()
 	liteReq, _ := http.NewRequestWithContext(liteCtx, http.MethodGet, srv.URL()+"/api/events?lite=1", nil)
-	liteResp, err := http.DefaultClient.Do(liteReq)
+	liteResp, err := cli.Do(liteReq)
 	if err != nil {
 		t.Fatalf("SSE lite connect: %v", err)
 	}
@@ -2603,7 +2629,7 @@ func TestTangoImportChannelReuseCollapseAllAndSSEDeltaAPI(t *testing.T) {
 	deltaCtx, deltaCancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer deltaCancel()
 	deltaReq, _ := http.NewRequestWithContext(deltaCtx, http.MethodGet, srv.URL()+"/api/events?delta=1", nil)
-	deltaResp, err := http.DefaultClient.Do(deltaReq)
+	deltaResp, err := cli.Do(deltaReq)
 	if err != nil {
 		t.Fatalf("SSE delta connect: %v", err)
 	}
@@ -2616,14 +2642,14 @@ func TestTangoImportChannelReuseCollapseAllAndSSEDeltaAPI(t *testing.T) {
 	}
 
 	// Trigger preference-only update (catalogRev unchanged)
-	_, _ = http.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"global_mute":true}`))
+	_, _ = cli.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"global_mute":true}`))
 	frame2 := readNextSSEDataFromReader(t, br)
 	if !strings.Contains(frame2, `"catalog_unchanged":true`) || strings.Contains(frame2, `"accounts":`) {
 		t.Fatalf("expected ?delta=1 preference frame to omit accounts, got: %s", frame2)
 	}
 
 	// Trigger catalog update (collapse-all false bumps catalogRev)
-	_, _ = http.Post(srv.URL()+"/api/groups/collapse-all", "application/json", bytes.NewBufferString(`{"collapsed":false}`))
+	_, _ = cli.Post(srv.URL()+"/api/groups/collapse-all", "application/json", bytes.NewBufferString(`{"collapsed":false}`))
 	frame3 := readNextSSEDataFromReader(t, br)
 	if !strings.Contains(frame3, `"accounts":[`) || strings.Contains(frame3, `"catalog_unchanged":true`) {
 		t.Fatalf("expected ?delta=1 catalog-change frame to include full accounts, got: %s", frame3)
@@ -2665,6 +2691,7 @@ func TestSecondaryPasswordHTTPAndClipboardAPI(t *testing.T) {
 		t.Fatalf("StartServer: %v", err)
 	}
 	defer srv.Close()
+	cli := newShellAuthClient(srv)
 
 	origWriteClip := writeClipboardText
 	var copied []string
@@ -2688,7 +2715,7 @@ func TestSecondaryPasswordHTTPAndClipboardAPI(t *testing.T) {
 		"remark":             "好友共享号",
 		"secondary_password": secInitial,
 	})
-	resp, err := http.Post(srv.URL()+"/api/accounts", "application/json", bytes.NewReader(createBody))
+	resp, err := cli.Post(srv.URL()+"/api/accounts", "application/json", bytes.NewReader(createBody))
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("POST /api/accounts failed: err=%v resp=%v", err, resp)
 	}
@@ -2706,7 +2733,7 @@ func TestSecondaryPasswordHTTPAndClipboardAPI(t *testing.T) {
 	}
 
 	// GET /api/state must expose only boolean flag, never plaintext
-	stResp, err := http.Get(srv.URL() + "/api/state")
+	stResp, err := cli.Get(srv.URL() + "/api/state")
 	if err != nil || stResp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /api/state failed: err=%v resp=%v", err, stResp)
 	}
@@ -2717,7 +2744,7 @@ func TestSecondaryPasswordHTTPAndClipboardAPI(t *testing.T) {
 	}
 
 	// Copy from account list endpoint
-	copyAccResp, err := http.Post(srv.URL()+"/api/accounts/"+created.ID+"/copy-secondary-password", "application/json", nil)
+	copyAccResp, err := cli.Post(srv.URL()+"/api/accounts/"+created.ID+"/copy-secondary-password", "application/json", nil)
 	if err != nil || copyAccResp.StatusCode != http.StatusOK {
 		t.Fatalf("POST copy account secondary password failed: err=%v resp=%v", err, copyAccResp)
 	}
@@ -2749,7 +2776,7 @@ func TestSecondaryPasswordHTTPAndClipboardAPI(t *testing.T) {
 		t.Fatalf("expected RefreshAccountLabels to sync SessionView.HasSecondaryPassword=true, got %+v", snap.Sessions)
 	}
 
-	copySessResp, err := http.Post(srv.URL()+"/api/sessions/sess_sec_1/copy-secondary-password", "application/json", nil)
+	copySessResp, err := cli.Post(srv.URL()+"/api/sessions/sess_sec_1/copy-secondary-password", "application/json", nil)
 	if err != nil || copySessResp.StatusCode != http.StatusOK {
 		t.Fatalf("POST copy session secondary password failed: err=%v resp=%v", err, copySessResp)
 	}
@@ -2767,7 +2794,7 @@ func TestSecondaryPasswordHTTPAndClipboardAPI(t *testing.T) {
 	updBody, _ := json.Marshal(map[string]any{"secondary_password": secUpdated})
 	updReq, _ := http.NewRequest(http.MethodPut, srv.URL()+"/api/accounts/"+created.ID, bytes.NewReader(updBody))
 	updReq.Header.Set("Content-Type", "application/json")
-	updResp, err := http.DefaultClient.Do(updReq)
+	updResp, err := cli.Do(updReq)
 	if err != nil || updResp.StatusCode != http.StatusOK {
 		t.Fatalf("PUT /api/accounts update secondary password failed: err=%v resp=%v", err, updResp)
 	}
@@ -2777,7 +2804,7 @@ func TestSecondaryPasswordHTTPAndClipboardAPI(t *testing.T) {
 		t.Fatalf("PUT response leaked plaintext secondary password!")
 	}
 
-	copySess2, err := http.Post(srv.URL()+"/api/sessions/sess_sec_1/copy-secondary-password", "application/json", nil)
+	copySess2, err := cli.Post(srv.URL()+"/api/sessions/sess_sec_1/copy-secondary-password", "application/json", nil)
 	if err != nil || copySess2.StatusCode != http.StatusOK {
 		t.Fatalf("POST copy updated session secondary password failed: err=%v resp=%v", err, copySess2)
 	}
@@ -2790,7 +2817,7 @@ func TestSecondaryPasswordHTTPAndClipboardAPI(t *testing.T) {
 	clrBody, _ := json.Marshal(map[string]any{"clear_secondary_password": true})
 	clrReq, _ := http.NewRequest(http.MethodPut, srv.URL()+"/api/accounts/"+created.ID, bytes.NewReader(clrBody))
 	clrReq.Header.Set("Content-Type", "application/json")
-	clrResp, err := http.DefaultClient.Do(clrReq)
+	clrResp, err := cli.Do(clrReq)
 	if err != nil || clrResp.StatusCode != http.StatusOK {
 		t.Fatalf("PUT clear_secondary_password failed: err=%v resp=%v", err, clrResp)
 	}
@@ -2799,7 +2826,7 @@ func TestSecondaryPasswordHTTPAndClipboardAPI(t *testing.T) {
 	if snap := mgr.State(); len(snap.Sessions) != 1 || snap.Sessions[0].HasSecondaryPassword {
 		t.Fatalf("expected SessionView.HasSecondaryPassword=false after clearing, got %+v", snap.Sessions)
 	}
-	failResp, err := http.Post(srv.URL()+"/api/accounts/"+created.ID+"/copy-secondary-password", "application/json", nil)
+	failResp, err := cli.Post(srv.URL()+"/api/accounts/"+created.ID+"/copy-secondary-password", "application/json", nil)
 	if err != nil {
 		t.Fatalf("POST copy cleared secondary password: %v", err)
 	}
@@ -2876,9 +2903,10 @@ func TestSidebarModulesPreferencesMergePatch(t *testing.T) {
 		t.Fatalf("StartServer: %v", err)
 	}
 	defer srv.Close()
+	cli := newShellAuthClient(srv)
 
 	// 1. Hide speed and labyrinth modules.
-	resp1, err := http.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"sidebar_modules":{"speed":false,"labyrinth":false}}`))
+	resp1, err := cli.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"sidebar_modules":{"speed":false,"labyrinth":false}}`))
 	if err != nil || resp1.StatusCode != http.StatusOK {
 		t.Fatalf("POST /api/preferences #1 failed: err=%v resp=%v", err, resp1)
 	}
@@ -2890,7 +2918,7 @@ func TestSidebarModulesPreferencesMergePatch(t *testing.T) {
 	}
 
 	// 2. Patch a different module key (flash_quality) — previous overrides must be preserved (merge patch).
-	resp2, err := http.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"sidebar_modules":{"flash_quality":false,"speed":true}}`))
+	resp2, err := cli.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"sidebar_modules":{"flash_quality":false,"speed":true}}`))
 	if err != nil || resp2.StatusCode != http.StatusOK {
 		t.Fatalf("POST /api/preferences #2 failed: err=%v resp=%v", err, resp2)
 	}
@@ -2902,7 +2930,7 @@ func TestSidebarModulesPreferencesMergePatch(t *testing.T) {
 	}
 
 	// 3. Verify GET /api/state reflects merged preferences.
-	stResp, err := http.Get(srv.URL() + "/api/state")
+	stResp, err := cli.Get(srv.URL() + "/api/state")
 	if err != nil || stResp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /api/state failed: err=%v resp=%v", err, stResp)
 	}
@@ -2934,6 +2962,7 @@ func TestHomeLayoutPreferencesAPIAndWindowDecision(t *testing.T) {
 		t.Fatalf("StartServer: %v", err)
 	}
 	defer srv.Close()
+	cli := newShellAuthClient(srv)
 
 	w := &Window{mgr: mgr}
 	if w.shouldUseLaunchpad() {
@@ -2941,7 +2970,7 @@ func TestHomeLayoutPreferencesAPIAndWindowDecision(t *testing.T) {
 	}
 
 	// Switch to classic sidebar layout when 0 sessions are running.
-	resp, err := http.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"home_layout":"sidebar"}`))
+	resp, err := cli.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"home_layout":"sidebar"}`))
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("POST /api/preferences sidebar failed: err=%v resp=%v", err, resp)
 	}
@@ -2959,7 +2988,7 @@ func TestHomeLayoutPreferencesAPIAndWindowDecision(t *testing.T) {
 	}
 
 	// Reject invalid values.
-	badResp, err := http.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"home_layout":"invalid"}`))
+	badResp, err := cli.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"home_layout":"invalid"}`))
 	if err != nil {
 		t.Fatalf("POST invalid home_layout error: %v", err)
 	}
@@ -2969,7 +2998,7 @@ func TestHomeLayoutPreferencesAPIAndWindowDecision(t *testing.T) {
 	}
 
 	// Switch back to launchpad.
-	resp2, err := http.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"home_layout":"launchpad"}`))
+	resp2, err := cli.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"home_layout":"launchpad"}`))
 	if err != nil || resp2.StatusCode != http.StatusOK {
 		t.Fatalf("POST /api/preferences launchpad failed: err=%v resp=%v", err, resp2)
 	}
@@ -3003,9 +3032,10 @@ func TestLaunchBatchAPIAndSkipOnline(t *testing.T) {
 		t.Fatalf("StartServer: %v", err)
 	}
 	defer srv.Close()
+	cli := newShellAuthClient(srv)
 
 	// 1. Empty or invalid account_ids -> 400
-	badResp, err := http.Post(srv.URL()+"/api/sessions/launch-batch", "application/json", bytes.NewBufferString(`{"account_ids":[]}`))
+	badResp, err := cli.Post(srv.URL()+"/api/sessions/launch-batch", "application/json", bytes.NewBufferString(`{"account_ids":[]}`))
 	if err != nil {
 		t.Fatalf("POST empty launch-batch: %v", err)
 	}
@@ -3044,7 +3074,7 @@ func TestLaunchBatchAPIAndSkipOnline(t *testing.T) {
 		"account_ids": []string{a1.ID, a2.ID, a1.ID, "nonexistent"},
 		"focus_first": true,
 	})
-	resp1, err := http.Post(srv.URL()+"/api/sessions/launch-batch", "application/json", bytes.NewReader(body1))
+	resp1, err := cli.Post(srv.URL()+"/api/sessions/launch-batch", "application/json", bytes.NewReader(body1))
 	if err != nil || resp1.StatusCode != http.StatusOK {
 		t.Fatalf("POST launch-batch #1 failed: err=%v resp=%v", err, resp1)
 	}
@@ -3073,7 +3103,7 @@ func TestLaunchBatchAPIAndSkipOnline(t *testing.T) {
 		"account_ids": []string{a2.ID, a3.ID},
 		"focus_first": false,
 	})
-	resp2, err := http.Post(srv.URL()+"/api/sessions/launch-batch", "application/json", bytes.NewReader(body2))
+	resp2, err := cli.Post(srv.URL()+"/api/sessions/launch-batch", "application/json", bytes.NewReader(body2))
 	if err != nil || resp2.StatusCode != http.StatusOK {
 		t.Fatalf("POST launch-batch #2 failed: err=%v resp=%v", err, resp2)
 	}
@@ -3098,7 +3128,7 @@ func TestLaunchBatchAPIAndSkipOnline(t *testing.T) {
 		"account_ids": []string{a2.ID, a3.ID},
 		"focus_first": true,
 	})
-	resp3, err := http.Post(srv.URL()+"/api/sessions/launch-batch", "application/json", bytes.NewReader(body3))
+	resp3, err := cli.Post(srv.URL()+"/api/sessions/launch-batch", "application/json", bytes.NewReader(body3))
 	if err != nil || resp3.StatusCode != http.StatusOK {
 		t.Fatalf("POST launch-batch #3 failed: err=%v resp=%v", err, resp3)
 	}
@@ -3226,12 +3256,13 @@ func TestCloseActionPreferencesAndDecisionAPI(t *testing.T) {
 		t.Fatalf("StartServer: %v", err)
 	}
 	defer srv.Close()
+	cli := newShellAuthClient(srv)
 
 	if got := store.Preferences().CloseAction; got != "ask" {
 		t.Fatalf("expected default close_action=ask, got %q", got)
 	}
 
-	resp, err := http.Post(srv.URL()+"/api/window/close-decision", "application/json", bytes.NewBufferString(`{"action":"cancel","remember":true}`))
+	resp, err := cli.Post(srv.URL()+"/api/window/close-decision", "application/json", bytes.NewBufferString(`{"action":"cancel","remember":true}`))
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("cancel close-decision failed: err=%v resp=%v", err, resp)
 	}
@@ -3243,7 +3274,7 @@ func TestCloseActionPreferencesAndDecisionAPI(t *testing.T) {
 		t.Fatalf("cancel must not mutate close_action, got %q", got)
 	}
 
-	resp, err = http.Post(srv.URL()+"/api/window/close-decision", "application/json", bytes.NewBufferString(`{"action":"tray","remember":false}`))
+	resp, err = cli.Post(srv.URL()+"/api/window/close-decision", "application/json", bytes.NewBufferString(`{"action":"tray","remember":false}`))
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("tray close-decision failed: err=%v resp=%v", err, resp)
 	}
@@ -3255,7 +3286,7 @@ func TestCloseActionPreferencesAndDecisionAPI(t *testing.T) {
 		t.Fatalf("expected close_action=ask when remember=false, got %q", got)
 	}
 
-	resp, err = http.Post(srv.URL()+"/api/window/close-decision", "application/json", bytes.NewBufferString(`{"action":"tray","remember":true}`))
+	resp, err = cli.Post(srv.URL()+"/api/window/close-decision", "application/json", bytes.NewBufferString(`{"action":"tray","remember":true}`))
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("tray remember close-decision failed: err=%v resp=%v", err, resp)
 	}
@@ -3267,7 +3298,7 @@ func TestCloseActionPreferencesAndDecisionAPI(t *testing.T) {
 		t.Fatalf("expected persisted close_action=tray, got %q", got)
 	}
 
-	resp, err = http.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"close_action":"exit"}`))
+	resp, err = cli.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"close_action":"exit"}`))
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("PATCH close_action=exit failed: err=%v resp=%v", err, resp)
 	}
@@ -3276,7 +3307,7 @@ func TestCloseActionPreferencesAndDecisionAPI(t *testing.T) {
 		t.Fatalf("expected close_action=exit, got %q", got)
 	}
 
-	resp, err = http.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"close_action":"invalid"}`))
+	resp, err = cli.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"close_action":"invalid"}`))
 	if err != nil || resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 for invalid close_action, got err=%v resp=%v", err, resp)
 	}
@@ -3299,6 +3330,7 @@ func TestShellAssetCacheRoutesNoCORSAndDiagnostics(t *testing.T) {
 		t.Fatalf("StartServer: %v", err)
 	}
 	defer srv.Close()
+	cli := newShellAuthClient(srv)
 
 	// 1. /crossdomain.xml serves Flash policy WITHOUT browser CORS headers
 	cdResp, err := http.Get(srv.URL() + "/crossdomain.xml")
@@ -3325,7 +3357,7 @@ func TestShellAssetCacheRoutesNoCORSAndDiagnostics(t *testing.T) {
 	}
 
 	// 3. /api/perf exposes asset_cache.enabled=true and diagnostics includes 资源缓存 line
-	perfResp, err := http.Get(srv.URL() + "/api/perf")
+	perfResp, err := cli.Get(srv.URL() + "/api/perf")
 	if err != nil || perfResp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /api/perf failed: err=%v resp=%v", err, perfResp)
 	}
@@ -3341,11 +3373,11 @@ func TestShellAssetCacheRoutesNoCORSAndDiagnostics(t *testing.T) {
 }
 
 type failingSSEWriter struct {
-	header      http.Header
-	writesLeft  int
-	writeErr    error
-	flushed     int
-	writtenBuf  bytes.Buffer
+	header     http.Header
+	writesLeft int
+	writeErr   error
+	flushed    int
+	writtenBuf bytes.Buffer
 }
 
 func (w *failingSSEWriter) Header() http.Header {
@@ -3386,6 +3418,7 @@ func TestShellSSEHeartbeatWriteErrorAndMonotonicStateRev(t *testing.T) {
 		t.Fatalf("StartServer: %v", err)
 	}
 	defer srv.Close()
+	cli := newShellAuthClient(srv)
 
 	// 1. Live SSE stream delivers initial state_rev, periodic event: ping heartbeats,
 	//    and monotonically non-decreasing state_rev under concurrent BroadcastState() load.
@@ -3395,7 +3428,7 @@ func TestShellSSEHeartbeatWriteErrorAndMonotonicStateRev(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRequest: %v", err)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := cli.Do(req)
 	if err != nil {
 		t.Fatalf("GET /api/events: %v", err)
 	}
@@ -3560,6 +3593,7 @@ func TestShellSessionNotFoundIdempotentCloseAndReconcileBroadcast(t *testing.T) 
 		t.Fatalf("StartServer: %v", err)
 	}
 	defer srv.Close()
+	cli := newShellAuthClient(srv)
 
 	ch, unsub := mgr.Subscribe()
 	defer unsub()
@@ -3567,7 +3601,7 @@ func TestShellSessionNotFoundIdempotentCloseAndReconcileBroadcast(t *testing.T) 
 	// 1. Closing a non-existent (already exited) session is idempotent (HTTP 200 already_closed=true)
 	//    and broadcasts fresh state so stale UI clients reconcile.
 	revBeforeClose := mgr.CurrentStateRev()
-	closeResp, err := http.Post(srv.URL()+"/api/sessions/stale_session_999/close", "application/json", nil)
+	closeResp, err := cli.Post(srv.URL()+"/api/sessions/stale_session_999/close", "application/json", nil)
 	if err != nil {
 		t.Fatalf("POST /api/sessions/.../close: %v", err)
 	}
@@ -3593,7 +3627,7 @@ func TestShellSessionNotFoundIdempotentCloseAndReconcileBroadcast(t *testing.T) 
 
 	// 2. Activating a non-existent session still returns 400 "会话不存在" AND broadcasts fresh state.
 	revBeforeAct := mgr.CurrentStateRev()
-	actResp, err := http.Post(srv.URL()+"/api/sessions/stale_session_999/activate", "application/json", nil)
+	actResp, err := cli.Post(srv.URL()+"/api/sessions/stale_session_999/activate", "application/json", nil)
 	if err != nil {
 		t.Fatalf("POST /api/sessions/.../activate: %v", err)
 	}
@@ -3631,6 +3665,7 @@ func TestShellPerfResetAndDeepDiagnosticsReport(t *testing.T) {
 		t.Fatalf("StartServer: %v", err)
 	}
 	defer srv.Close()
+	cli := newShellAuthClient(srv)
 
 	fc, err := worker.CreateFrameChannel(fmt.Sprintf("Local\\DDTHub_TestPerfReset_%d", os.Getpid()))
 	if err != nil {
@@ -3654,9 +3689,9 @@ func TestShellPerfResetAndDeepDiagnosticsReport(t *testing.T) {
 	}
 
 	mgr.HandleWorkerPerf(worker.WorkerPerfSnapshot{
-		SessionID: "sess_deep_1",
-		PID:       4242,
-		CPUPct:    3.2,
+		SessionID:   "sess_deep_1",
+		PID:         4242,
+		CPUPct:      3.2,
 		PresentMode: "fg",
 		TopThreads: []worker.WorkerThreadHotspot{
 			{TID: 9001, Label: "UI", UserMsPerS: 180.5, KernMsPerS: 25.0},
@@ -3678,7 +3713,7 @@ func TestShellPerfResetAndDeepDiagnosticsReport(t *testing.T) {
 		IconPack: &protocol.BridgeIconPackSample{StartedMs: time.Now().UnixMilli(), Result: "ok", Icons: 128, Bytes: 98304, HeadersMs: 2, TotalMs: 8},
 	})
 
-	resp, err := http.Get(srv.URL() + "/api/perf")
+	resp, err := cli.Get(srv.URL() + "/api/perf")
 	if err != nil {
 		t.Fatalf("GET /api/perf: %v", err)
 	}
@@ -3714,7 +3749,7 @@ func TestShellPerfResetAndDeepDiagnosticsReport(t *testing.T) {
 	}
 
 	seqBefore := fc.PerfResetSeq()
-	resetResp, err := http.Post(srv.URL()+"/api/perf/reset", "application/json", nil)
+	resetResp, err := cli.Post(srv.URL()+"/api/perf/reset", "application/json", nil)
 	if err != nil {
 		t.Fatalf("POST /api/perf/reset: %v", err)
 	}
@@ -3851,9 +3886,10 @@ func TestSpeedDisclaimerNativePromptAndPowerTableCustomAPI(t *testing.T) {
 		t.Fatalf("StartServer: %v", err)
 	}
 	defer srv.Close()
+	cli := newShellAuthClient(srv)
 
 	// 1. Without native hook, prompt_native falls back to 409 speed_disclaimer_required so Web UI modal can prompt.
-	resp, err := http.Post(srv.URL()+"/api/speed", "application/json",
+	resp, err := cli.Post(srv.URL()+"/api/speed", "application/json",
 		bytes.NewBufferString(`{"toggle":true,"prompt_native":true}`))
 	if err != nil || resp.StatusCode != http.StatusConflict {
 		t.Fatalf("expected 409 without native hook, got err=%v resp=%v", err, resp)
@@ -3863,7 +3899,7 @@ func TestSpeedDisclaimerNativePromptAndPowerTableCustomAPI(t *testing.T) {
 	// 2. With native hook returning false (user declined), returns 200 OK silently without enabling speed.
 	hooks := &mockDisclaimerHooks{allow: false}
 	mgr.SetHooks(hooks)
-	resp2, err := http.Post(srv.URL()+"/api/speed", "application/json",
+	resp2, err := cli.Post(srv.URL()+"/api/speed", "application/json",
 		bytes.NewBufferString(`{"toggle":true,"prompt_native":true}`))
 	if err != nil || resp2.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 on declined native prompt, got err=%v resp=%v", err, resp2)
@@ -3877,7 +3913,7 @@ func TestSpeedDisclaimerNativePromptAndPowerTableCustomAPI(t *testing.T) {
 
 	// 3. With native hook returning true (user accepted), persists acceptance and enables speed immediately.
 	hooks.allow = true
-	resp3, err := http.Post(srv.URL()+"/api/speed", "application/json",
+	resp3, err := cli.Post(srv.URL()+"/api/speed", "application/json",
 		bytes.NewBufferString(`{"toggle":true,"prompt_native":true}`))
 	if err != nil || resp3.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 on accepted native prompt, got err=%v resp=%v", err, resp3)
@@ -3890,7 +3926,7 @@ func TestSpeedDisclaimerNativePromptAndPowerTableCustomAPI(t *testing.T) {
 	}
 
 	// 4. Revoking speed_disclaimer_accepted via /api/preferences immediately stops active speed.
-	resp4, err := http.Post(srv.URL()+"/api/preferences", "application/json",
+	resp4, err := cli.Post(srv.URL()+"/api/preferences", "application/json",
 		bytes.NewBufferString(`{"speed_disclaimer_accepted":false}`))
 	if err != nil || resp4.StatusCode != http.StatusOK {
 		t.Fatalf("revoke disclaimer failed: err=%v resp=%v", err, resp4)
@@ -3904,7 +3940,7 @@ func TestSpeedDisclaimerNativePromptAndPowerTableCustomAPI(t *testing.T) {
 
 	// 5. Power table customization via /api/preferences (override + custom + soft-hide + visual notify).
 	beforeVisual := hooks.visualChangedCount
-	ptResp, err := http.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{
+	ptResp, err := cli.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{
 		"power_table_overrides":{"65":{"id":"65","label":"65°自改","wind_note":"顺+逆-","powers":[16,23,29,34,39]}},
 		"power_table_custom_methods":[{"id":"custom_demo","label":"定力45°","wind_note":"测试","powers":[12,20,28]}],
 		"power_table_hidden_builtins":["70"],
@@ -3928,10 +3964,10 @@ func TestSpeedDisclaimerNativePromptAndPowerTableCustomAPI(t *testing.T) {
 	if len(ptPrefs.PowerTableMethods) != 2 || ptPrefs.PowerTableMethods[0] != "65" || ptPrefs.PowerTableMethods[1] != "custom_demo" {
 		t.Fatalf("hidden built-in 70 should be stripped from methods: %+v", ptPrefs.PowerTableMethods)
 	}
-	empty, err := http.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"power_table_methods":[]}`))
+	empty, err := cli.Post(srv.URL()+"/api/preferences", "application/json", bytes.NewBufferString(`{"power_table_methods":[]}`))
 	if err != nil {
 		t.Fatal(err)
-}
+	}
 	defer empty.Body.Close()
 	if err := json.NewDecoder(empty.Body).Decode(&ptPrefs); err != nil || ptPrefs.PowerTableMethods == nil || len(ptPrefs.PowerTableMethods) != 0 {
 		t.Fatalf("empty selection response: %v %v", ptPrefs.PowerTableMethods, err)

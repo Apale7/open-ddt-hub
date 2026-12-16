@@ -465,6 +465,10 @@ func audioHRSucceeded(hr uintptr) bool {
 	return int32(uint32(hr)) >= 0
 }
 
+// WASAPI writes through output pointers passed as uintptr. Keep their storage
+// stable even if this wrapper grows the goroutine stack before SyscallN.
+//
+//go:uintptrescapes
 func audioComCall(obj uintptr, methodIdx int, args ...uintptr) uintptr {
 	vtable := *(*uintptr)(unsafe.Pointer(obj))
 	fn := *(*uintptr)(unsafe.Pointer(vtable + uintptr(methodIdx)*unsafe.Sizeof(uintptr(0))))

@@ -218,7 +218,7 @@ func main() {
 	if compatCaptureSet {
 		mgr.SetLiveCaptureCompatOverride(*compatCapture)
 	}
-	startProServices(mgr, *storePath)
+	startProServices(mgr, proFlags, *storePath)
 	mgr.StartChannelRefresh()
 	mgr.WarmTurnAlertSound("")
 
@@ -240,6 +240,7 @@ func main() {
 
 	targetURL := srv.URL()
 	if *devUIURL != "" {
+		srv.SetDevUIOrigin(*devUIURL)
 		targetURL = *devUIURL
 	}
 	log.Printf("[ddthub] Local UI/API server ready at %s", srv.URL())

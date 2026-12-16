@@ -15,6 +15,15 @@ import (
 	"ddt-hub/internal/theme"
 )
 
+func destroyTestMainWindow(hwnd uintptr) {
+	procDestroyWindow.Call(hwnd)
+	// mainWndProc posts WM_QUIT on destroy. Consume it before a WebView2
+	// test reuses this thread and mistakes it for a shutdown request.
+	const wmQuit = 0x0012
+	var m msg
+	modUser32.NewProc("PeekMessageW").Call(uintptr(unsafe.Pointer(&m)), 0, wmQuit, wmQuit, 1)
+}
+
 func TestMainNonClientInsetsWindowedAndMaximized(t *testing.T) {
 	for _, dpi := range []uint32{96, 120, 144, 192, 240} {
 		l, top, r, b := mainNonClientInsets(0, dpi, false)
@@ -212,7 +221,7 @@ func TestRealMainWindowInitialNCCalcSizeAndBorderHitTest(t *testing.T) {
 		}
 		gWindows.Store(hwnd, w)
 		defer func() {
-			procDestroyWindow.Call(hwnd)
+			destroyTestMainWindow(hwnd)
 			gWindows.Delete(hwnd)
 		}()
 
@@ -362,7 +371,7 @@ func TestRealMainWindowExternalWMSizeSchedulesNoMarginSnap(t *testing.T) {
 		}
 		gWindows.Store(hwnd, w)
 		defer func() {
-			procDestroyWindow.Call(hwnd)
+			destroyTestMainWindow(hwnd)
 			gWindows.Delete(hwnd)
 		}()
 
@@ -473,7 +482,7 @@ func TestRealMainWindowCompactMinTrackAndModeExpandGuard(t *testing.T) {
 		}
 		gWindows.Store(hwnd, w)
 		defer func() {
-			procDestroyWindow.Call(hwnd)
+			destroyTestMainWindow(hwnd)
 			gWindows.Delete(hwnd)
 		}()
 

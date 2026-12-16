@@ -83,12 +83,12 @@ const (
 	vtblCookieListGetValueAtIndex = 4
 
 	// ICoreWebView2Cookie
-	vtblCookieGetName        = 3
-	vtblCookieGetValue       = 4
-	vtblCookieGetDomain      = 6
-	vtblCookieGetPath        = 7
-	vtblCookiePutIsHttpOnly  = 11
-	vtblCookiePutIsSecure    = 15
+	vtblCookieGetName       = 3
+	vtblCookieGetValue      = 4
+	vtblCookieGetDomain     = 6
+	vtblCookieGetPath       = 7
+	vtblCookiePutIsHttpOnly = 11
+	vtblCookiePutIsSecure   = 15
 )
 
 var (
@@ -724,6 +724,41 @@ func wv2SetCookies(wv2 uintptr, deleteURI string, cookies []protocol.SessionCook
 		}
 	}
 	return written
+}
+
+// wv2InjectUIAuthCookie writes the per-launch HttpOnly workbench auth cookie into WebView2's
+// CookieManager before navigating to the local shell UI origin.
+func wv2InjectUIAuthCookie(ctrl *edge.ICoreWebView2Controller, targetURL, token string) bool {
+	if ctrl == nil || strings.TrimSpace(targetURL) == "" || strings.TrimSpace(token) == "" {
+		return false
+	}
+	u, err := url.Parse(strings.TrimSpace(targetURL))
+	if err != nil || u.Hostname() == "" {
+		return false
+	}
+	wv := wv2GetCoreWebView2(ctrl)
+	if wv == 0 {
+		return false
+	}
+	defer comRelease(wv)
+	wv2 := wv2QueryWebView2_2(wv)
+	if wv2 == 0 {
+		return false
+	}
+	defer comRelease(wv2)
+	// The workbench and docked power table share a profile. A pending
+	// DeleteCookies from either view can erase the other view's fresh cookie.
+	// AddOrUpdateCookie already replaces this exact name/domain/path.
+	written := wv2SetCookies(wv2, "", []protocol.SessionCookie{
+		{
+			Name:     uiAuthCookieName,
+			Value:    token,
+			Domain:   u.Hostname(),
+			Path:     "/",
+			HttpOnly: true,
+		},
+	})
+	return written > 0
 }
 
 // buildCookieMapFromEntries constructs a URL/domain -> "k1=v1; k2=v2" map matching the target game launch URLs

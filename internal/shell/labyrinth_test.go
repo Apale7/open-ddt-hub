@@ -98,10 +98,11 @@ func TestLabyrinthPreferencesAndWorkerReport(t *testing.T) {
 	defer srv.Close()
 
 	// Patch Labyrinth preferences via REST API.
+	cli := newShellAuthClient(srv)
 	body := `{"labyrinth_enabled":true,"labyrinth_float_topmost":false,"labyrinth_auto_open":true}`
 	req, _ := http.NewRequest(http.MethodPatch, srv.URL()+"/api/preferences", bytes.NewBufferString(body))
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := cli.Do(req)
 	if err != nil {
 		t.Fatalf("PATCH preferences: %v", err)
 	}

@@ -399,6 +399,29 @@ TEXT ·flashChildWndProcThunkABI0(SB),NOSPLIT|NOFRAME,$0
 	TESTQ	AX, AX
 	JZ	child_go_fallback
 
+	// Observe only WM_SETFOCUS / WM_KILLFOCUS. Return from Go before
+	// entering Flash, preserving the original native forwarding path.
+	LEAL	-7(DX), R11
+	CMPL	R11, $1
+	JA	child_forward
+	SUBQ	$88, SP
+	MOVQ	CX, 32(SP)
+	MOVQ	DX, 40(SP)
+	MOVQ	R8, 48(SP)
+	MOVQ	R9, 56(SP)
+	MOVQ	R10, 64(SP)
+	MOVQ	AX, 72(SP)
+	MOVQ	·cbTraceFlashFocus(SB), AX
+	CALL	AX
+	MOVQ	32(SP), CX
+	MOVQ	40(SP), DX
+	MOVQ	48(SP), R8
+	MOVQ	56(SP), R9
+	MOVQ	64(SP), R10
+	MOVQ	72(SP), AX
+	ADDQ	$88, SP
+
+child_forward:
 	// CallWindowProcW(orig, hwnd, msg, wParam, lParam)
 	SUBQ	$56, SP
 	MOVQ	R9, 32(SP)		// arg5: lParam

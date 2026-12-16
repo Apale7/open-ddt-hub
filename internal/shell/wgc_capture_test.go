@@ -7,6 +7,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -468,6 +469,61 @@ func TestLiveCanvasMetadataSHMAndCursorRaster(t *testing.T) {
 	}
 	if w, h := ParseLiveCaptureResolution("unknown"); w != 1000 || h != 600 {
 		t.Fatalf("ParseLiveCaptureResolution(unknown) = %dx%d", w, h)
+	}
+}
+
+func TestLiveCanvasCloseDuringPolling(t *testing.T) {
+	m := newBaselineManager(t)
+	h := m.liveCanvas
+	stats := liveCanvasPerfStats{PresentCount: 17, WGCFrameCount: 20, PresentFPS: 25}
+	// Exercise host startup, a Manager writer and performance polling together.
+	// The test executable uses a real mapping but does not launch a GPU process.
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	defer wg.Wait()
+	defer close(stop)
+	for _, poll := range []func(){
+		func() { m.PerfSnapshot() },
+		func() { m.SetReportURL("") },
+		func() { h.Info() },
+	} {
+		wg.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					poll()
+					runtime.Gosched()
+				}
+			}
+		})
+	}
+	for range 32 {
+		if err := h.EnsureRunning("canvas.test.exe", nil, m.applyLiveCanvasStateToChannel); err != nil {
+			t.Fatal(err)
+		}
+		ch := h.Channel()
+		ch.WritePerfStats(stats)
+		if got := ch.ReadPerfStats(); got != stats {
+			t.Fatalf("live stats = %+v", got)
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			ch.WakeCanvas()
+			ch.CompatCapture()
+			ch.WritePerfStats(stats)
+			ch.IsShutdownRequested()
+			ch.ReadPerfStats()
+		}()
+		h.Stop()
+		<-done
+		ch.RequestShutdown()
+		ch.WritePerfStats(stats)
+		if !ch.IsShutdownRequested() || ch.IsCanvasReady() || ch.CompatCapture() || ch.ReadPerfStats() != (liveCanvasPerfStats{}) {
+			t.Fatal("closed canvas still exposes mapped state")
+		}
 	}
 }
 

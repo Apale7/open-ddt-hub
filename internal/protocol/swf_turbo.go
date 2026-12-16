@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/zlib"
 	"crypto/sha256"
+	_ "embed"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -14,6 +15,9 @@ import (
 )
 
 const maxDecompressedSWFBytes = 16 << 20 // 16 MiB hard decompression ceiling
+
+//go:embed as3/MailFocus.abc
+var mailFocusABC []byte
 
 // DDTPatchOptions controls which in-memory AVM2 bytecode patches are applied to DDT_Loading.swf.
 type DDTPatchOptions struct {
@@ -213,11 +217,20 @@ func applyDDTLoadingPatchesToFWS(fws []byte, wantSOL, requireSOL, wantTurbo bool
 					}
 				case "Loading", "DDT_Loading":
 					if wantSOL {
-						if newABC, pErr := patchBootStageScaleABC(body[abcOff:]); pErr == nil {
-							newBody := append(append([]byte(nil), body[:abcOff]...), newABC...)
-							writeSWFLongTag(&out, 82, newBody)
-							continue
+						abc := body[abcOff:]
+						if scaled, err := patchBootStageScaleABC(abc); err == nil {
+							abc = scaled
 						}
+						// Only the Turbo game loader, including its AMF3 fallback.
+						// Leave the boot movie and the original game assets alone.
+						if requireSOL && name == "DDT_Loading" {
+							if patched, ok := patchMailFocusABC(abc); ok {
+								writeSWFLongTag(&out, 82, append([]byte("\x01\x00\x00\x00ddthub/MailFocus\x00"), mailFocusABC...))
+								abc = patched
+							}
+						}
+						writeSWFLongTag(&out, 82, append(body[:abcOff:abcOff], abc...))
+						continue
 					}
 				case "com/pickgliss/toplevel/StageReferance":
 					if wantSOL && requireSOL {
@@ -1949,6 +1962,43 @@ func patchBootStageScaleABC(rawABC []byte) ([]byte, error) {
 		return nil, fmt.Errorf("self-verify patched boot scale ABC: %w", err)
 	}
 	return encoded, nil
+}
+
+// Install the listener once in DDT_Loading.init, when the stage is available.
+// Prepending after pushscope keeps all original relative branches intact.
+// Skip unfamiliar loaders and exception tables with absolute code offsets.
+func patchMailFocusABC(raw []byte) ([]byte, bool) {
+	a, err := parseABC(raw)
+	if err != nil || a.findQNameByName("stage") == 0 || a.findQNameByName("MailFocus") != 0 {
+		return nil, false
+	}
+	_, _, methods, found, err := a.findInstanceClassIndex("", "DDT_Loading")
+	init, ok := methods[abcTraitKey{name: "init", kind: 1}]
+	if err != nil || !found || !ok {
+		return nil, false
+	}
+	for i := range a.bodies {
+		body := &a.bodies[i]
+		if body.methodIdx != init {
+			continue
+		}
+		if !bytes.HasPrefix(body.code, []byte{0xd0, 0x30}) || !bytes.Equal(body.exceptionsRaw, []byte{0}) {
+			return nil, false
+		}
+		g := newABCAsm()
+		g.Raw(body.code[:2])
+		g.OpU30(0x60, a.addPublicQName("ddthub", "MailFocus"))
+		g.OpU30(0x60, a.addPublicQName("", "stage"))
+		g.OpU30Arg(0x4f, a.addPublicQName("", "install"), 1)
+		g.Raw(body.code[2:])
+		body.code, err = g.Build()
+		if err != nil {
+			return nil, false
+		}
+		body.maxStack = max(body.maxStack, 2)
+		return a.encode(), true
+	}
+	return nil, false
 }
 
 // ---------------- Patch 4: StageReferance (1000x600 Lock) ----------------

@@ -41,6 +41,12 @@ const perfOverview = ref<PerfOverview | null>(null)
 let copiedDiagTimer: number | undefined
 let perfPollTimer: number | undefined
 
+const busyPluginAPIToggle = ref(false)
+const busyRotatePluginToken = ref(false)
+const copiedPluginPath = ref(false)
+let copiedPluginPathTimer: number | undefined
+const pluginAPI = computed(() => props.state?.plugin_api)
+
 const busyDataDirPick = ref(false)
 const busyDataDirMigrate = ref(false)
 const dataDirInspect = ref<DataDirInspection | null>(null)
@@ -445,10 +451,53 @@ onMounted(() => {
   syncPerfPolling()
 })
 
+async function onTogglePluginAPI(enabled: boolean) {
+  if (busyPluginAPIToggle.value) return
+  busyPluginAPIToggle.value = true
+  try {
+    await api.updatePreferences({ plugin_api_enabled: enabled })
+    emit('notify', enabled ? '已开启本地插件只读 API (v1)' : '已关闭本地插件只读 API，连接凭据已清理')
+  } catch (e) {
+    emit('notify', (e as Error).message, true)
+  } finally {
+    busyPluginAPIToggle.value = false
+  }
+}
+
+async function onRotatePluginAPIToken() {
+  if (busyRotatePluginToken.value) return
+  busyRotatePluginToken.value = true
+  try {
+    await api.rotatePluginAPIToken()
+    emit('notify', '已重置插件访问令牌，旧令牌立即失效')
+  } catch (e) {
+    emit('notify', (e as Error).message, true)
+  } finally {
+    busyRotatePluginToken.value = false
+  }
+}
+
+async function onCopyPluginDiscoveryPath() {
+  const path = pluginAPI.value?.discovery_path || ''
+  if (!path) return
+  try {
+    await navigator.clipboard.writeText(path)
+    copiedPluginPath.value = true
+    window.clearTimeout(copiedPluginPathTimer)
+    copiedPluginPathTimer = window.setTimeout(() => {
+      copiedPluginPath.value = false
+    }, 1800)
+    emit('notify', '已复制发现文件路径')
+  } catch {
+    emit('notify', '复制失败，请手动选中路径复制', true)
+  }
+}
+
 onBeforeUnmount(() => {
   document.removeEventListener('visibilitychange', syncPerfPolling)
   stopPerfPolling()
   window.clearTimeout(copiedDiagTimer)
+  window.clearTimeout(copiedPluginPathTimer)
 })
 </script>
 
@@ -977,6 +1026,99 @@ onBeforeUnmount(() => {
             <div v-else class="text-[var(--ddt-text-muted)]">暂无运行中账号会话</div>
           </div>
           <div v-else class="text-[10.5px] text-[var(--ddt-text-muted)]">正在拉取实时性能采样...</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3.5 Local Read-Only Plugin API v1 -->
+    <section
+      v-if="!isMacOS"
+      id="sec-plugin-api"
+      class="rounded-[var(--ddt-radius-md)] border border-[var(--ddt-border)] bg-[var(--ddt-bg-subtle)] p-4 space-y-3"
+    >
+      <div class="flex items-start justify-between gap-3">
+        <div class="min-w-0">
+          <div class="flex items-center gap-2 flex-wrap">
+            <h3 class="text-[12.5px] font-semibold text-[var(--ddt-text-primary)]">本地插件只读 API (v1)</h3>
+            <span
+              class="px-1.5 py-0.5 rounded-[var(--ddt-radius-sm)] text-[10px] font-medium border"
+              :class="
+                pluginAPI?.running
+                  ? 'bg-[var(--ddt-success-bg)] text-[var(--ddt-success-text)] border-[var(--ddt-success-border)]'
+                  : 'bg-[var(--ddt-bg-card)] text-[var(--ddt-text-muted)] border-[var(--ddt-border)]'
+              "
+            >
+              {{ pluginAPI?.running ? '运行中 · 仅本机只读' : '已关闭（默认）' }}
+            </span>
+          </div>
+          <p class="text-[11px] text-[var(--ddt-text-muted)] mt-0.5 leading-relaxed">
+            向本机第三方小工具（多账号看板、角色资料卡、资产与秘境统计）开放受控只读 JSON 接口。仅监听 127.0.0.1，使用独立访问令牌，不含登录凭据、原始数据流或游戏控制能力。
+          </p>
+        </div>
+        <label class="flex items-center gap-2 shrink-0 pt-0.5 cursor-pointer">
+          <input
+            type="checkbox"
+            class="w-4 h-4 accent-[var(--ddt-accent)] cursor-pointer disabled:opacity-50"
+            :disabled="busyPluginAPIToggle"
+            :checked="prefs?.plugin_api_enabled ?? false"
+            @change="onTogglePluginAPI(($event.target as HTMLInputElement).checked)"
+          />
+        </label>
+      </div>
+
+      <div
+        v-if="pluginAPI?.last_error"
+        class="px-2.5 py-1.5 rounded-[var(--ddt-radius-sm)] bg-[var(--ddt-warn-bg)] border border-[var(--ddt-warn-border)] text-[var(--ddt-warn-text)] text-[11px]"
+      >
+        启动本地插件 API 失败：{{ pluginAPI.last_error }}
+      </div>
+
+      <div
+        v-if="pluginAPI?.running"
+        class="p-2.5 rounded-[var(--ddt-radius-sm)] bg-[var(--ddt-bg-card)] border border-[var(--ddt-border)] space-y-2 text-[11px]"
+      >
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-[var(--ddt-text-muted)]">监听地址</span>
+          <span class="font-mono text-[var(--ddt-text-primary)] select-all">{{ pluginAPI.base_url }}/api/v1</span>
+        </div>
+        <div class="space-y-1">
+          <div class="text-[var(--ddt-text-muted)]">发现文件（含本机只读 Bearer 令牌）</div>
+          <div
+            class="px-2 py-1 rounded-[var(--ddt-radius-sm)] bg-[var(--ddt-bg-subtle)] border border-[var(--ddt-border)] font-mono text-[10.5px] text-[var(--ddt-text-secondary)] break-all select-all"
+          >
+            {{ pluginAPI.discovery_path }}
+          </div>
+        </div>
+        <div class="flex items-center flex-wrap gap-1.5 pt-1">
+          <button
+            type="button"
+            class="px-2.5 py-1 rounded-[var(--ddt-radius-sm)] border text-[11px] font-medium flex items-center gap-1 cursor-pointer transition"
+            :class="
+              copiedPluginPath
+                ? 'bg-emerald-600 text-white border-emerald-600'
+                : 'bg-[var(--ddt-bg-subtle)] hover:bg-[var(--ddt-bg-card-hover)] border-[var(--ddt-border-strong)] text-[var(--ddt-text-primary)]'
+            "
+            @click="onCopyPluginDiscoveryPath"
+          >
+            <Icon :name="copiedPluginPath ? 'check' : 'clipboard'" :size="11" />
+            <span>{{ copiedPluginPath ? '已复制路径' : '复制发现路径' }}</span>
+          </button>
+          <button
+            type="button"
+            class="px-2.5 py-1 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-border-strong)] bg-[var(--ddt-bg-subtle)] hover:bg-[var(--ddt-bg-card-hover)] text-[11px] text-[var(--ddt-text-secondary)] cursor-pointer"
+            @click="onOpenDataDir"
+          >
+            打开所在目录
+          </button>
+          <button
+            type="button"
+            :disabled="busyRotatePluginToken"
+            class="px-2.5 py-1 rounded-[var(--ddt-radius-sm)] border border-[var(--ddt-warn-border)] bg-[var(--ddt-warn-bg)] hover:opacity-90 text-[11px] font-medium text-[var(--ddt-warn-text)] cursor-pointer disabled:opacity-50"
+            title="立即作废当前插件令牌并生成新令牌，需外部插件重新读取 plugin_api.json"
+            @click="onRotatePluginAPIToken"
+          >
+            {{ busyRotatePluginToken ? '重置中...' : '重置访问令牌' }}
+          </button>
         </div>
       </div>
     </section>

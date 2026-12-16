@@ -143,12 +143,11 @@ func (m *Manager) resolveWorkerExePath() (string, error) {
 	return resolved, nil
 }
 
-func buildWorkerCommand(exePath, shmName, reportURL, authToken string, attachOutputPipe bool) (*exec.Cmd, io.WriteCloser, *os.File, *os.File, error) {
+func buildWorkerCommand(exePath, shmName, reportURL string, attachOutputPipe bool) (*exec.Cmd, io.WriteCloser, *os.File, *os.File, error) {
 	cmd := exec.Command(exePath,
 		"--worker",
 		"--shm", shmName,
 		"--report", reportURL,
-		"--token", authToken,
 	)
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindowFlag}
 
@@ -173,9 +172,9 @@ func buildWorkerCommand(exePath, shmName, reportURL, authToken string, attachOut
 	return cmd, stdin, outR, outW, nil
 }
 
-func startWorkerCmd(exePath, shmName, reportURL, authToken string) (*exec.Cmd, io.WriteCloser, *os.File, error) {
+func startWorkerCmd(exePath, shmName, reportURL string) (*exec.Cmd, io.WriteCloser, *os.File, error) {
 	tryStart := func(targetExe string, withPipe bool) (*exec.Cmd, io.WriteCloser, *os.File, error) {
-		cmd, stdin, outR, outW, err := buildWorkerCommand(targetExe, shmName, reportURL, authToken, withPipe)
+		cmd, stdin, outR, outW, err := buildWorkerCommand(targetExe, shmName, reportURL, withPipe)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -273,6 +272,10 @@ func startWorkerOutputCapture(sessID, srvKey string, pid int, outR *os.File) *wo
 				_, _ = os.Stderr.WriteString(raw + "\n")
 			}
 			diaglog.RecordWorkerLine(sessID, srvKey, pid, raw)
+			// Routine focus transitions belong in worker.log, not the exit error summary.
+			if strings.Contains(raw, "[focus] at=") {
+				continue
+			}
 			clean := diaglog.SanitizeLine(raw, 220)
 			if clean == "" {
 				continue

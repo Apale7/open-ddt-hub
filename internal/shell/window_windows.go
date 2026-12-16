@@ -81,19 +81,19 @@ var (
 	procGetDC                    = modUser32.NewProc("GetDC")
 	procReleaseDC                = modUser32.NewProc("ReleaseDC")
 
-	procCreateSolidBrush         = modGdi32.NewProc("CreateSolidBrush")
-	procDeleteObject             = modGdi32.NewProc("DeleteObject")
-	procCreateCompatibleDC       = modGdi32.NewProc("CreateCompatibleDC")
-	procDeleteDC                 = modGdi32.NewProc("DeleteDC")
-	procCreateCompatibleBitmap   = modGdi32.NewProc("CreateCompatibleBitmap")
-	procCreateDIBSection         = modGdi32.NewProc("CreateDIBSection")
-	procSelectObject             = modGdi32.NewProc("SelectObject")
-	procBitBlt                   = modGdi32.NewProc("BitBlt")
-	procSetBkMode                = modGdi32.NewProc("SetBkMode")
-	procSetTextColor             = modGdi32.NewProc("SetTextColor")
-	procCreateFontW              = modGdi32.NewProc("CreateFontW")
-	procOleInitialize            = modOle32.NewProc("OleInitialize")
-	procOleUninitialize          = modOle32.NewProc("OleUninitialize")
+	procCreateSolidBrush       = modGdi32.NewProc("CreateSolidBrush")
+	procDeleteObject           = modGdi32.NewProc("DeleteObject")
+	procCreateCompatibleDC     = modGdi32.NewProc("CreateCompatibleDC")
+	procDeleteDC               = modGdi32.NewProc("DeleteDC")
+	procCreateCompatibleBitmap = modGdi32.NewProc("CreateCompatibleBitmap")
+	procCreateDIBSection       = modGdi32.NewProc("CreateDIBSection")
+	procSelectObject           = modGdi32.NewProc("SelectObject")
+	procBitBlt                 = modGdi32.NewProc("BitBlt")
+	procSetBkMode              = modGdi32.NewProc("SetBkMode")
+	procSetTextColor           = modGdi32.NewProc("SetTextColor")
+	procCreateFontW            = modGdi32.NewProc("CreateFontW")
+	procOleInitialize          = modOle32.NewProc("OleInitialize")
+	procOleUninitialize        = modOle32.NewProc("OleUninitialize")
 
 	modDwmapi              = syscall.NewLazyDLL("dwmapi.dll")
 	procDwmSetWindowAttrib = modDwmapi.NewProc("DwmSetWindowAttribute")
@@ -188,18 +188,18 @@ const (
 	wmMouseLeave    = 0x02A3
 	wmDpiChanged    = 0x02E0
 	wmApp           = 0x8000
-	wmShellRunUI  = wmApp + 301
-	wmShellRender = wmApp + 302
+	wmShellRunUI    = wmApp + 301
+	wmShellRender   = wmApp + 302
 
 	sashDIPWidth           = 5
 	collapsedRailDIP       = 54
 	minSidebarDIP          = 175
 	maxSidebarDIP          = 380
 	snapCollapseDIP        = 112
-	minMainGameStageWDIP   = 320 // Exact 5:3 (64*5): matches detached window's ~315x189 compact scale while keeping ruler/controls usable
-	minMainGameStageHDIP   = 192 // Exact 5:3 (64*3)
-	minLaunchpadClientWDIP = 360 // Keeps top menus + caption drag handle + single-column account cards usable
-	minLaunchpadBodyHDIP   = 320 // Keeps wrapped toolbar + scrollable account list usable
+	minMainGameStageWDIP   = 320                                                    // Exact 5:3 (64*5): matches detached window's ~315x189 compact scale while keeping ruler/controls usable
+	minMainGameStageHDIP   = 192                                                    // Exact 5:3 (64*3)
+	minLaunchpadClientWDIP = 360                                                    // Keeps top menus + caption drag handle + single-column account cards usable
+	minLaunchpadBodyHDIP   = 320                                                    // Keeps wrapped toolbar + scrollable account list usable
 	minOuterClientWDIP     = collapsedRailDIP + sashDIPWidth + minMainGameStageWDIP // 54px rail + 5px sash + 320px game stage
 	minOuterClientHDIP     = minMainGameStageHDIP                                   // 192px game stage body height
 )
@@ -291,15 +291,15 @@ type Window struct {
 	hasFrames              atomic.Bool
 	trayHintShown          bool
 	frameSyncing           bool
-	mgr          *Manager
-	uiURL        string
-	debugUI      bool
-	mainHWND     uintptr
-	sideHWND     uintptr
-	sashHWND     uintptr
-	chromium     *edge.Chromium
-	webViewDir   string
-	startup      StartupOptions
+	mgr                    *Manager
+	uiURL                  string
+	debugUI                bool
+	mainHWND               uintptr
+	sideHWND               uintptr
+	sashHWND               uintptr
+	chromium               *edge.Chromium
+	webViewDir             string
+	startup                StartupOptions
 	settingsHWND           uintptr
 	settingsCr             *edge.Chromium
 	closeConfirmHWND       uintptr
@@ -392,22 +392,22 @@ type Window struct {
 	prevDockW        int
 	prevDockH        int
 	prevDockVisible  bool
-	sidebarSeq    atomic.Uint64
-	sidebarSaveMu sync.Mutex
-	nativeTheme   theme.NativeTheme
-	brushApp      uintptr
-	brushIdle     uintptr
-	brushHot      uintptr
-	brushCanvas   uintptr
-	layoutMu      sync.RWMutex
-	stageX        int
-	stageY        int
-	stageW        int
-	stageH        int
-	dockX         int
-	dockY         int
-	dockW         int
-	dockH         int
+	sidebarSeq       atomic.Uint64
+	sidebarSaveMu    sync.Mutex
+	nativeTheme      theme.NativeTheme
+	brushApp         uintptr
+	brushIdle        uintptr
+	brushHot         uintptr
+	brushCanvas      uintptr
+	layoutMu         sync.RWMutex
+	stageX           int
+	stageY           int
+	stageW           int
+	stageH           int
+	dockX            int
+	dockY            int
+	dockW            int
+	dockH            int
 }
 
 type StartupOptions struct {
@@ -659,9 +659,17 @@ func (w *Window) createWindowsOnUI(prefs account.Preferences) error {
 			w.layoutChildrenOnUI()
 		}
 	}
+	w.injectUIAuthCookieOnUI(cr)
 	cr.Navigate(w.uiURL)
 	w.syncAnchorOnUI()
 	return nil
+}
+
+func (w *Window) injectUIAuthCookieOnUI(cr *edge.Chromium) {
+	if w == nil || cr == nil || w.mgr == nil {
+		return
+	}
+	wv2InjectUIAuthCookie(cr.GetController(), w.uiURL, w.mgr.UIAuthToken())
 }
 
 func (w *Window) layoutChildrenOnUI() {
@@ -2381,7 +2389,7 @@ func mainWndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 		if (wParam & 0xFFF0) == scKeyMenu {
 			return 0
 		}
-		if (wParam & 0xFFF0) == scMinimize && w != nil && w.mgr != nil {
+		if (wParam&0xFFF0) == scMinimize && w != nil && w.mgr != nil {
 			if w.mgr.HasAnyCapturableBackgroundSession() {
 				// Park the canvas before the workbench stops covering it.
 				lay := w.computeStageLayoutOnUI()

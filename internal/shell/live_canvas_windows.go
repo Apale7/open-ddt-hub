@@ -261,6 +261,8 @@ type liveCanvasHeader struct {
 
 // liveCanvasChannel wraps a lightweight (~65 KB) Windows shared-memory control & overlay metadata
 // channel between the main shell and the isolated --live-canvas GPU subprocess.
+// In the shell, hold mu through the last access to mapped memory. Atomic fields
+// synchronize with the other process but do not prevent a local Close from unmapping them.
 type liveCanvasChannel struct {
 	name   string
 	handle uintptr
@@ -373,12 +375,14 @@ func (c *liveCanvasChannel) RequestShutdown() {
 	}
 	c.mu.Lock()
 	hdr := c.hdr
-	c.mu.Unlock()
 	if hdr == nil {
+		c.mu.Unlock()
 		return
 	}
 	atomic.StoreInt32(&hdr.Shutdown, 1)
-	if hw := uintptr(atomic.LoadUint64(&hdr.CanvasHWND)); hw != 0 {
+	hw := uintptr(atomic.LoadUint64(&hdr.CanvasHWND))
+	c.mu.Unlock()
+	if hw != 0 {
 		procShowWindowAsyncShell.Call(hw, swHide)
 		procPostMessageW.Call(hw, wmLiveCanvasShutdown, 0, 0)
 	}
@@ -389,14 +393,8 @@ func (c *liveCanvasChannel) WakeCanvas() {
 		return
 	}
 	c.mu.Lock()
-	hdr := c.hdr
+	c.wakeLocked()
 	c.mu.Unlock()
-	if hdr == nil {
-		return
-	}
-	if hw := uintptr(atomic.LoadUint64(&hdr.CanvasHWND)); hw != 0 {
-		procPostMessageW.Call(hw, wmLiveCanvasWake, 0, 0)
-	}
 }
 
 func (c *liveCanvasChannel) IsCanvasReady() bool {
@@ -404,12 +402,8 @@ func (c *liveCanvasChannel) IsCanvasReady() bool {
 		return false
 	}
 	c.mu.Lock()
-	hdr := c.hdr
-	c.mu.Unlock()
-	if hdr == nil {
-		return false
-	}
-	return atomic.LoadInt32(&hdr.CanvasReady) != 0
+	defer c.mu.Unlock()
+	return c.hdr != nil && atomic.LoadInt32(&c.hdr.CanvasReady) != 0
 }
 
 func (c *liveCanvasChannel) IsShutdownRequested() bool {
@@ -417,12 +411,8 @@ func (c *liveCanvasChannel) IsShutdownRequested() bool {
 		return true
 	}
 	c.mu.Lock()
-	hdr := c.hdr
-	c.mu.Unlock()
-	if hdr == nil {
-		return true
-	}
-	return atomic.LoadInt32(&hdr.Shutdown) != 0
+	defer c.mu.Unlock()
+	return c.hdr == nil || atomic.LoadInt32(&c.hdr.Shutdown) != 0
 }
 
 func (c *liveCanvasChannel) SetCaptureTarget(targetHWND uintptr, sessionID string, mode int32) {
@@ -483,12 +473,8 @@ func (c *liveCanvasChannel) CompatCapture() bool {
 		return false
 	}
 	c.mu.Lock()
-	hdr := c.hdr
-	c.mu.Unlock()
-	if hdr == nil {
-		return false
-	}
-	return atomic.LoadInt32(&hdr.CompatCapture) != 0
+	defer c.mu.Unlock()
+	return c.hdr != nil && atomic.LoadInt32(&c.hdr.CompatCapture) != 0
 }
 
 func (c *liveCanvasChannel) ReadCaptureTarget() (hwnd uintptr, sessionID string, mode int32, enabled bool) {
@@ -1598,9 +1584,8 @@ func (h *liveCanvasHost) EnsureRunning(exePath string, job *worker.ProcessJob, i
 		if capOut != nil {
 			capOut.Wait(350 * time.Millisecond)
 		}
-		close(done)
-
 		shutdownReq := c.IsShutdownRequested()
+		close(done) // Stop can now close its mapping.
 		var respawn bool
 		var delay time.Duration
 		var respawnExe string
@@ -1729,7 +1714,12 @@ func (h *liveCanvasHost) PerfStats() liveCanvasPerfStats {
 }
 
 func (c *liveCanvasChannel) WritePerfStats(st liveCanvasPerfStats) {
-	if c == nil || c.hdr == nil {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.hdr == nil {
 		return
 	}
 	atomic.StoreUint64(&c.hdr.PerfPresentCount, st.PresentCount)
@@ -1741,7 +1731,12 @@ func (c *liveCanvasChannel) WritePerfStats(st liveCanvasPerfStats) {
 }
 
 func (c *liveCanvasChannel) ReadPerfStats() liveCanvasPerfStats {
-	if c == nil || c.hdr == nil {
+	if c == nil {
+		return liveCanvasPerfStats{}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.hdr == nil {
 		return liveCanvasPerfStats{}
 	}
 	return liveCanvasPerfStats{

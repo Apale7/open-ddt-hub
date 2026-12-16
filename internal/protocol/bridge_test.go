@@ -1,7 +1,6 @@
 package protocol
 
 import (
-	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
@@ -9,7 +8,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -249,11 +247,8 @@ func TestClassicBridgeEndToEndHTTPAndTCPStream(t *testing.T) {
 
 	time.Sleep(150 * time.Millisecond)
 
-	// 5. Verify active read-only HTTP query works using passively captured selfid/key!
-	activeRes, err := bridge.ActiveClient().QueryEndpoint(context.Background(), http.MethodGet, "consortialist.ashx", url.Values{"page": {"1"}})
-	if err != nil || len(activeRes.Items) != 1 || activeRes.Items[0]["ConsortiaName"] != "经典公会" {
-		t.Fatalf("active consortialist query failed: res=%+v err=%v", activeRes, err)
-	}
+	// 5. Verify optional Pro active query client (no-op in OSS builds)
+	verifyBridgeActiveClient(t, bridge)
 
 	// 6. Verify unified stream emitted HTTP + TCP key recovery + decoded S->C & C->S packets!
 	snap := bridge.Snapshot()
@@ -351,8 +346,8 @@ func TestClassicBridgeSecurePolicyAndUpstreamCookieReferer(t *testing.T) {
 
 	// 3. Verify subdomain cookie matching helper for channel sibling domains
 	bridge.upstreamCookies = map[string]string{
-		"qqopenapp.com":                "pf=qqgame; openid=ABC",
-		"https://s1.qqopenapp.com/":    "sid=S1",
+		"qqopenapp.com":             "pf=qqgame; openid=ABC",
+		"https://s1.qqopenapp.com/": "sid=S1",
 	}
 	if got := bridge.lookupUpstreamCookie("https://quest.qqopenapp.com/config.xml"); got != "pf=qqgame; openid=ABC" {
 		t.Fatalf("expected parent domain cookie match for sibling subdomain, got %q", got)

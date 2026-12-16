@@ -388,7 +388,7 @@ func CurrentSpeedMultiplier() (uiMult, effMult float64) {
 func (h *Host) SetSpeedMultiplier(uiMult float64) {
 	SetSpeedMultiplier(uiMult)
 	if h != nil && paintThrottleIntervalForRate(EffectiveEngineMultiplier(uiMult)) == 0 && gPaintHasPending.Load() {
-		h.scheduleScaleCheckAsync()
+		h.postScaleCheck()
 	}
 }
 

@@ -93,6 +93,8 @@ func (m *Manager) notifyExtPro() {}
 
 func (m *Manager) isExtObserverDemandedPro() bool { return false }
 
+func (m *Manager) isExtBridgeEnabledPro() bool { return false }
+
 func (m *Manager) prepareSevenRoadRechargeSessionPro(
 	_ context.Context,
 	_, accountID string,

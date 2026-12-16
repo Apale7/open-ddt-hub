@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,10 +15,12 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"path"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"ddt-hub/internal/account"
@@ -27,14 +30,20 @@ import (
 	"ddt-hub/internal/worker"
 )
 
+const (
+	uiAuthCookieName = "ddthub_ui_auth"
+	uiAuthHeaderName = "X-DDTHub-UI-Token"
+)
+
 // Server serves the embedded Vue 3 SPA and local REST + SSE control APIs on 127.0.0.1.
 type Server struct {
-	mgr    *Manager
-	ln     net.Listener
-	srv    *http.Server
-	url    string
-	uiFS   fs.FS
-	devURL string
+	mgr         *Manager
+	ln          net.Listener
+	srv         *http.Server
+	url         string
+	uiFS        fs.FS
+	devMu       sync.RWMutex
+	devUIOrigin string
 }
 
 func StartServer(mgr *Manager, uiFS fs.FS) (*Server, error) {
@@ -106,6 +115,7 @@ func StartServer(mgr *Manager, uiFS fs.FS) (*Server, error) {
 	mux.HandleFunc("/api/diagnostics/export", s.handleExportErrorLog)
 	mux.HandleFunc("/api/perf", s.handlePerf)
 	mux.HandleFunc("/api/perf/reset", s.handlePerfReset)
+	mux.HandleFunc("/api/plugin-api/rotate-token", s.handlePluginAPIRotateToken)
 	mux.HandleFunc("/api/runtime/import-ocx", s.handleImportOCX)
 	mux.HandleFunc("/api/runtime/refresh", s.handleRefreshRuntime)
 	mux.HandleFunc("/api/theme", s.handleThemeState)
@@ -143,12 +153,48 @@ func StartServer(mgr *Manager, uiFS fs.FS) (*Server, error) {
 		mux.HandleFunc("/", newEmbeddedUIHandler(uiFS, fileSrv))
 	}
 
-	s.srv = &http.Server{Handler: withCORS(mux)}
+	s.srv = &http.Server{Handler: s.withSecurity(mux)}
 	go func() { _ = s.srv.Serve(ln) }()
 	return s, nil
 }
 
 func (s *Server) URL() string { return s.url }
+
+func (s *Server) UIAuthToken() string {
+	if s == nil || s.mgr == nil {
+		return ""
+	}
+	return s.mgr.UIAuthToken()
+}
+
+// SetDevUIOrigin allows an explicit loopback Vite dev server origin (--dev-ui) to access /api/*.
+func (s *Server) SetDevUIOrigin(rawURL string) {
+	if s == nil {
+		return
+	}
+	origin := normalizeLoopbackOrigin(rawURL)
+	s.devMu.Lock()
+	s.devUIOrigin = origin
+	s.devMu.Unlock()
+}
+
+func (s *Server) devOrigin() string {
+	s.devMu.RLock()
+	defer s.devMu.RUnlock()
+	return s.devUIOrigin
+}
+
+func normalizeLoopbackOrigin(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return ""
+	}
+	host := strings.ToLower(u.Hostname())
+	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
+}
 
 func newEmbeddedUIHandler(uiFS fs.FS, fallback http.Handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -1026,52 +1072,52 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		FlashQuality           *string          `json:"flash_quality"`
-		FlashOCXPath           *string          `json:"flash_ocx_path"`
-		LoadingAccelMode       *string          `json:"loading_accel_mode"`
-		BackgroundSyncMode     *string          `json:"background_sync_mode"`
-		SpeedBattleSync        *bool            `json:"speed_battle_sync"`
-		BackgroundCapture      *bool            `json:"background_capture"`
-		LiveCaptureEnabled     *bool            `json:"live_capture_enabled"`
-		LiveCaptureResolution  *string          `json:"live_capture_resolution"`
-		LiveCaptureCursor      *bool            `json:"live_capture_cursor"`
-		LiveCaptureBackdrop    *bool            `json:"live_capture_backdrop"`
-		LiveCaptureCompat      *bool            `json:"live_capture_compat"`
-		FontEnhance            *bool            `json:"font_enhance"`
-		SidebarWidth           *int             `json:"sidebar_width"`
-		SidebarCollapsed       *bool            `json:"sidebar_collapsed"`
-		LockStageAspect        *bool            `json:"lock_stage_aspect"`
-		AccountViewMode        *string          `json:"account_view_mode"`
-		DetachedPowerInherit   *bool            `json:"detached_power_inherit"`
-		HomeLayout             *string          `json:"home_layout"`
-		CloseAction            *string          `json:"close_action"`
-		ActivePaneHeight       *int             `json:"active_pane_height"`
-		SecActiveOpen          *bool            `json:"sec_active_open"`
-		SecExplorerOpen        *bool            `json:"sec_explorer_open"`
-		GlobalMute             *bool            `json:"global_mute"`
-		AudioFollow            *bool            `json:"audio_follow"`
-		TurnAlertEnabled       *bool            `json:"turn_alert_enabled"`
-		TurnAlertSound         *bool            `json:"turn_alert_sound"`
-		ChatAlertEnabled       *bool            `json:"chat_alert_enabled"`
-		ChatAlertDirection     *string          `json:"chat_alert_direction"`
-		ChatAlertStyle         *string          `json:"chat_alert_style"`
-		ChatAlertWidth         *int             `json:"chat_alert_width"`
-		ChatAlertOpacity       *int             `json:"chat_alert_opacity"`
-		ChatAlertBlur          *int             `json:"chat_alert_blur"`
-		ChatAlertContrast      *int             `json:"chat_alert_contrast"`
-		ChatAlertDurationSec   *int             `json:"chat_alert_duration_sec"`
-		ChatAlertClickMode     *string          `json:"chat_alert_click_mode"`
-		ChatAlertIncludeRoom   *bool            `json:"chat_alert_include_room"`
-		ChatAlertIncludeGuild  *bool            `json:"chat_alert_include_guild"`
-		ChatAlertCustomCSS     *string          `json:"chat_alert_custom_css"`
-		RulerEnabled           *bool            `json:"ruler_enabled"`
-		GuidesEnabled          *bool            `json:"guides_enabled"`
-		GuidesShowLabels       *bool            `json:"guides_show_labels"`
-		GuidesColor            *string          `json:"guides_color"`
-		GuidesOpacity          *int             `json:"guides_opacity"`
-		HotkeyToggleGuides     *string          `json:"hotkey_toggle_guides"`
-		HeightGuidesEnabled    *bool            `json:"height_guides_enabled"`
-		HeightGuidesDivisions  *int             `json:"height_guides_divisions"`
+		FlashQuality             *string                               `json:"flash_quality"`
+		FlashOCXPath             *string                               `json:"flash_ocx_path"`
+		LoadingAccelMode         *string                               `json:"loading_accel_mode"`
+		BackgroundSyncMode       *string                               `json:"background_sync_mode"`
+		SpeedBattleSync          *bool                                 `json:"speed_battle_sync"`
+		BackgroundCapture        *bool                                 `json:"background_capture"`
+		LiveCaptureEnabled       *bool                                 `json:"live_capture_enabled"`
+		LiveCaptureResolution    *string                               `json:"live_capture_resolution"`
+		LiveCaptureCursor        *bool                                 `json:"live_capture_cursor"`
+		LiveCaptureBackdrop      *bool                                 `json:"live_capture_backdrop"`
+		LiveCaptureCompat        *bool                                 `json:"live_capture_compat"`
+		FontEnhance              *bool                                 `json:"font_enhance"`
+		SidebarWidth             *int                                  `json:"sidebar_width"`
+		SidebarCollapsed         *bool                                 `json:"sidebar_collapsed"`
+		LockStageAspect          *bool                                 `json:"lock_stage_aspect"`
+		AccountViewMode          *string                               `json:"account_view_mode"`
+		DetachedPowerInherit     *bool                                 `json:"detached_power_inherit"`
+		HomeLayout               *string                               `json:"home_layout"`
+		CloseAction              *string                               `json:"close_action"`
+		ActivePaneHeight         *int                                  `json:"active_pane_height"`
+		SecActiveOpen            *bool                                 `json:"sec_active_open"`
+		SecExplorerOpen          *bool                                 `json:"sec_explorer_open"`
+		GlobalMute               *bool                                 `json:"global_mute"`
+		AudioFollow              *bool                                 `json:"audio_follow"`
+		TurnAlertEnabled         *bool                                 `json:"turn_alert_enabled"`
+		TurnAlertSound           *bool                                 `json:"turn_alert_sound"`
+		ChatAlertEnabled         *bool                                 `json:"chat_alert_enabled"`
+		ChatAlertDirection       *string                               `json:"chat_alert_direction"`
+		ChatAlertStyle           *string                               `json:"chat_alert_style"`
+		ChatAlertWidth           *int                                  `json:"chat_alert_width"`
+		ChatAlertOpacity         *int                                  `json:"chat_alert_opacity"`
+		ChatAlertBlur            *int                                  `json:"chat_alert_blur"`
+		ChatAlertContrast        *int                                  `json:"chat_alert_contrast"`
+		ChatAlertDurationSec     *int                                  `json:"chat_alert_duration_sec"`
+		ChatAlertClickMode       *string                               `json:"chat_alert_click_mode"`
+		ChatAlertIncludeRoom     *bool                                 `json:"chat_alert_include_room"`
+		ChatAlertIncludeGuild    *bool                                 `json:"chat_alert_include_guild"`
+		ChatAlertCustomCSS       *string                               `json:"chat_alert_custom_css"`
+		RulerEnabled             *bool                                 `json:"ruler_enabled"`
+		GuidesEnabled            *bool                                 `json:"guides_enabled"`
+		GuidesShowLabels         *bool                                 `json:"guides_show_labels"`
+		GuidesColor              *string                               `json:"guides_color"`
+		GuidesOpacity            *int                                  `json:"guides_opacity"`
+		HotkeyToggleGuides       *string                               `json:"hotkey_toggle_guides"`
+		HeightGuidesEnabled      *bool                                 `json:"height_guides_enabled"`
+		HeightGuidesDivisions    *int                                  `json:"height_guides_divisions"`
 		PowerTableEnabled        *bool                                 `json:"power_table_enabled"`
 		PowerTableMode           *string                               `json:"power_table_mode"`
 		PowerTableMethods        *[]string                             `json:"power_table_methods"`
@@ -1087,20 +1133,21 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 		LabyrinthAutoOpen        *bool                                 `json:"labyrinth_auto_open"`
 		SpeedDisclaimerAccepted  *bool                                 `json:"speed_disclaimer_accepted"`
 		SpeedEnabled             *bool                                 `json:"speed_enabled"`
-		SpeedMultiplier        *float64         `json:"speed_multiplier"`
-		SpeedScope             *string          `json:"speed_scope"`
-		SpeedPresets           *[]float64       `json:"speed_presets"`
-		SpeedPresetHotkeys     *bool            `json:"speed_preset_hotkeys"`
-		SecSpeedOpen           *bool            `json:"sec_speed_open"`
-		PerfTelemetryEnabled   *bool            `json:"perf_telemetry_enabled"`
-		HotkeyToggleSpeed      *string          `json:"hotkey_toggle_speed"`
-		HotkeyPrevSession      *string          `json:"hotkey_prev_session"`
-		HotkeyNextSession      *string          `json:"hotkey_next_session"`
-		ThemeWallpaperScope    *string          `json:"theme_wallpaper_scope"`
-		ThemeWallpaperBlur     *int             `json:"theme_wallpaper_blur"`
-		ThemeWallpaperDim      *int             `json:"theme_wallpaper_dim"`
-		ThemeSurfaceOpacity    *int             `json:"theme_surface_opacity"`
-		SidebarModules         *map[string]bool `json:"sidebar_modules"`
+		SpeedMultiplier          *float64                              `json:"speed_multiplier"`
+		SpeedScope               *string                               `json:"speed_scope"`
+		SpeedPresets             *[]float64                            `json:"speed_presets"`
+		SpeedPresetHotkeys       *bool                                 `json:"speed_preset_hotkeys"`
+		SecSpeedOpen             *bool                                 `json:"sec_speed_open"`
+		PerfTelemetryEnabled     *bool                                 `json:"perf_telemetry_enabled"`
+		PluginAPIEnabled         *bool                                 `json:"plugin_api_enabled"`
+		HotkeyToggleSpeed        *string                               `json:"hotkey_toggle_speed"`
+		HotkeyPrevSession        *string                               `json:"hotkey_prev_session"`
+		HotkeyNextSession        *string                               `json:"hotkey_next_session"`
+		ThemeWallpaperScope      *string                               `json:"theme_wallpaper_scope"`
+		ThemeWallpaperBlur       *int                                  `json:"theme_wallpaper_blur"`
+		ThemeWallpaperDim        *int                                  `json:"theme_wallpaper_dim"`
+		ThemeSurfaceOpacity      *int                                  `json:"theme_surface_opacity"`
+		SidebarModules           *map[string]bool                      `json:"sidebar_modules"`
 		proPreferencesPatch
 		streamerPreferencesPatch
 	}
@@ -1231,6 +1278,12 @@ func (s *Server) handlePreferences(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.PerfTelemetryEnabled != nil {
 		if _, err := s.mgr.SetPerfTelemetryEnabled(*req.PerfTelemetryEnabled); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	if req.PluginAPIEnabled != nil {
+		if _, err := s.mgr.SetPluginAPIEnabled(*req.PluginAPIEnabled); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -1647,7 +1700,7 @@ func (s *Server) handleWorkerReport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "POST required")
 		return
 	}
-	if r.Header.Get("X-DDTHub-Token") != s.mgr.AuthToken() {
+	if subtle.ConstantTimeCompare([]byte(r.Header.Get("X-DDTHub-Token")), []byte(s.mgr.AuthToken())) != 1 {
 		writeErr(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
@@ -1670,7 +1723,7 @@ func (s *Server) handleWorkerNavigate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "POST required")
 		return
 	}
-	if r.Header.Get("X-DDTHub-Token") != s.mgr.AuthToken() {
+	if subtle.ConstantTimeCompare([]byte(r.Header.Get("X-DDTHub-Token")), []byte(s.mgr.AuthToken())) != 1 {
 		writeErr(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
@@ -1688,7 +1741,7 @@ func (s *Server) handleWorkerPerf(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "POST required")
 		return
 	}
-	if r.Header.Get("X-DDTHub-Token") != s.mgr.AuthToken() {
+	if subtle.ConstantTimeCompare([]byte(r.Header.Get("X-DDTHub-Token")), []byte(s.mgr.AuthToken())) != 1 {
 		writeErr(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
@@ -1715,6 +1768,22 @@ func (s *Server) handlePerfReset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, s.mgr.ResetPerfTelemetry())
+}
+
+func (s *Server) handlePluginAPIRotateToken(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	st, err := s.mgr.RotatePluginAPIToken()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"plugin_api": st,
+	})
 }
 
 func (s *Server) handleWindowSettings(w http.ResponseWriter, r *http.Request) {
@@ -2049,19 +2118,74 @@ func (s *Server) handleChatAlertCustomCSS(w http.ResponseWriter, r *http.Request
 	})
 }
 
-func withCORS(next http.Handler) http.Handler {
+func (s *Server) isAllowedUIOrigin(origin string) bool {
+	origin = strings.TrimSpace(origin)
+	if origin == "" {
+		return true
+	}
+	if strings.EqualFold(origin, s.url) {
+		return true
+	}
+	if dev := s.devOrigin(); dev != "" && strings.EqualFold(origin, dev) {
+		return true
+	}
+	return false
+}
+
+func (s *Server) hasValidUIAuth(r *http.Request) bool {
+	expected := s.UIAuthToken()
+	if expected == "" {
+		return false
+	}
+	if hdr := strings.TrimSpace(r.Header.Get(uiAuthHeaderName)); hdr != "" {
+		if subtle.ConstantTimeCompare([]byte(hdr), []byte(expected)) == 1 {
+			return true
+		}
+	}
+	if ck, err := r.Cookie(uiAuthCookieName); err == nil && ck != nil && ck.Value != "" {
+		if subtle.ConstantTimeCompare([]byte(ck.Value), []byte(expected)) == 1 {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) withSecurity(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Never expose /asset-cache/ or /crossdomain.xml via browser CORS.
-		if strings.HasPrefix(r.URL.Path, "/asset-cache/") || r.URL.Path == "/crossdomain.xml" {
+		p := r.URL.Path
+		// Flash policy, worker IPC, and capability-gated asset cache never emit browser CORS.
+		if strings.HasPrefix(p, "/asset-cache/") || strings.HasPrefix(p, "/internal/") || p == "/crossdomain.xml" {
 			next.ServeHTTP(w, r)
 			return
 		}
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-DDTHub-Token")
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
-			return
+		if strings.HasPrefix(p, "/api/") {
+			origin := strings.TrimSpace(r.Header.Get("Origin"))
+			if !s.isAllowedUIOrigin(origin) {
+				writeErr(w, http.StatusForbidden, "forbidden origin")
+				return
+			}
+			if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+				writeErr(w, http.StatusForbidden, "cross-site request rejected")
+				return
+			}
+			if dev := s.devOrigin(); dev != "" && origin != "" && strings.EqualFold(origin, dev) {
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Set("Access-Control-Allow-Credentials", "true")
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, "+uiAuthHeaderName)
+				w.Header().Add("Vary", "Origin")
+				if r.Method == http.MethodOptions {
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+			} else if r.Method == http.MethodOptions {
+				writeErr(w, http.StatusMethodNotAllowed, "preflight disabled")
+				return
+			}
+			if !s.hasValidUIAuth(r) {
+				writeErr(w, http.StatusUnauthorized, "unauthorized")
+				return
+			}
 		}
 		next.ServeHTTP(w, r)
 	})

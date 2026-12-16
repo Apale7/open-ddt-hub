@@ -138,6 +138,9 @@ func (t *RoomTracker) HandleEvent(ev StreamEvent) (RoomState, bool) {
 	case EventPlayerProfile:
 		if p, ok := ev.Payload.(*PlayerProfile); ok && p != nil {
 			if id, err := strconv.ParseInt(strings.TrimSpace(p.ID), 10, 64); err == nil && id > 0 {
+				if t.selfRoleID != 0 && t.selfRoleID != id {
+					t.resetRoomLocked()
+				}
 				t.selfRoleID = id
 			}
 		}
@@ -155,10 +158,7 @@ func (t *RoomTracker) HandleEvent(ev StreamEvent) (RoomState, bool) {
 		}
 
 	case EventTCPClosed:
-		t.state = RoomState{}
-		t.lastBattleEndAt = time.Time{}
-		t.roomTimeType = 0
-		t.resetBattleTurnLocked()
+		t.resetRoomLocked()
 
 	case EventTCPPacket:
 		pkt, ok := ev.Payload.(TCPPacket)
@@ -602,6 +602,13 @@ func (t *RoomTracker) clearPendingTurnLocked() {
 	t.pendingTurnSec = 0
 	t.pendingTurnAt = time.Time{}
 	t.pendingPlayers = nil
+}
+
+func (t *RoomTracker) resetRoomLocked() {
+	t.state = RoomState{}
+	t.lastBattleEndAt = time.Time{}
+	t.roomTimeType = 0
+	t.resetBattleTurnLocked()
 }
 
 func (t *RoomTracker) resetBattleTurnLocked() {

@@ -15,25 +15,25 @@ import (
 )
 
 var (
-	chatBubbleCBOnce       sync.Once
-	chatBubbleWndProcCB    uintptr
-	gChatBubbleWindows     sync.Map // chatBubbleHWND -> *Window
-	procDwmExtendFrame     = modDwmapi.NewProc("DwmExtendFrameIntoClientArea")
-	procGetStockObjectCB   = modGdi32.NewProc("GetStockObject")
+	chatBubbleCBOnce     sync.Once
+	chatBubbleWndProcCB  uintptr
+	gChatBubbleWindows   sync.Map // chatBubbleHWND -> *Window
+	procDwmExtendFrame   = modDwmapi.NewProc("DwmExtendFrameIntoClientArea")
+	procGetStockObjectCB = modGdi32.NewProc("GetStockObject")
 )
 
 const (
-	dwmwaNCRenderingPolicy    = 2
-	dwmncrpDisabled           = 1
-	dwmwaWindowCornerPref     = 33
-	dwmwcpDoNotRound          = 1
-	dwmwaBorderColor          = 34
-	dwmwaColorNone            = 0xFFFFFFFE
-	stockBlackBrush           = 4
-	chatBubblePadXDIP         = 14
-	chatBubblePadYDIP         = 10
-	chatBubbleMinHeightDIP    = 58
-	chatBubbleMaxHeightDIP    = 390
+	dwmwaNCRenderingPolicy = 2
+	dwmncrpDisabled        = 1
+	dwmwaWindowCornerPref  = 33
+	dwmwcpDoNotRound       = 1
+	dwmwaBorderColor       = 34
+	dwmwaColorNone         = 0xFFFFFFFE
+	stockBlackBrush        = 4
+	chatBubblePadXDIP      = 14
+	chatBubblePadYDIP      = 10
+	chatBubbleMinHeightDIP = 58
+	chatBubbleMaxHeightDIP = 390
 )
 
 type dwmMargins struct {
@@ -217,10 +217,10 @@ func estimateChatBubblesHeightDIP(snap ChatBubbleSnapshot) int {
 }
 
 // resolveChatBubblePlacementOnUI implements A + D adaptive placement:
-// - When direction is "auto" (default) and desktop space to the left of mainHWND >= bubble width,
-//   pops OUTWARD LEFT (Scheme D, 0% game occlusion);
-// - When mainHWND is near the monitor's left edge / maximized (or user chose "right"),
-//   flips seamlessly to OUTBOARD RIGHT (Scheme A, translucent over top-left safe area of stage).
+//   - When direction is "auto" (default) and desktop space to the left of mainHWND >= bubble width,
+//     pops OUTWARD LEFT (Scheme D, 0% game occlusion);
+//   - When mainHWND is near the monitor's left edge / maximized (or user chose "right"),
+//     flips seamlessly to OUTBOARD RIGHT (Scheme A, translucent over top-left safe area of stage).
 func (w *Window) resolveChatBubblePlacementOnUI(snap ChatBubbleSnapshot) (side string, x, y, width, height int, ok bool) {
 	if w.mainHWND == 0 || w.mgr == nil || len(snap.Items) == 0 {
 		return "", 0, 0, 0, 0, false
@@ -420,6 +420,7 @@ func (w *Window) syncChatBubbleWindowOnUI() {
 		w.chatBubblePassthrough = wantPassthrough
 		_ = cr.Show()
 		cr.Resize()
+		w.injectUIAuthCookieOnUI(cr)
 		cr.Navigate(buildChatBubbleURL(w.uiURL, side))
 		// Re-sync once after nested message loop inside cr.Embed returns
 		w.runOnUI(func() {

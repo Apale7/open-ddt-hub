@@ -104,7 +104,7 @@ func TestMainWindowResizeMoveOrderAndMidDragZeroLag(t *testing.T) {
 	gWindows.Store(mainHWND, w)
 	defer func() {
 		gWindows.Delete(mainHWND)
-		procDestroyWindow.Call(mainHWND)
+		destroyTestMainWindow(mainHWND)
 	}()
 
 	sideHWND, _, _ := procCreateWindowExW.Call(
@@ -617,7 +617,7 @@ func TestInteractiveStageProxyCloakCompositingAndZeroFlickerHandoff(t *testing.T
 	defer func() {
 		w.stageProxy.release(mainHWND)
 		gWindows.Delete(mainHWND)
-		procDestroyWindow.Call(mainHWND)
+		destroyTestMainWindow(mainHWND)
 	}()
 
 	sideHWND, _, _ := procCreateWindowExW.Call(

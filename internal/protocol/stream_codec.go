@@ -252,6 +252,12 @@ func (d *ClassicTCPDecoder) FeedCS(chunk []byte) {
 	}
 	d.csBuf = append(d.csBuf, chunk...)
 	pkts := d.drainCSLocked(now)
+	// Only one packet can be needed to finish LOGIN. Bound any further
+	// client backlog while waiting for the first server packet.
+	if !d.keyRecovered && len(d.csBuf) > maxDDTPacketSize {
+		d.csDesynced = true
+		d.csBuf = nil
+	}
 	d.mu.Unlock()
 	d.emitPackets(pkts)
 }
@@ -276,6 +282,11 @@ func (d *ClassicTCPDecoder) FeedSC(chunk []byte) {
 			d.scKey = key
 			d.csKey = key
 			justRecovered = true
+		} else if len(d.scBuf) >= maxDDTPacketSize {
+			// The first packet must be complete by now. More bytes cannot
+			// fix its header or checksum. Stop observing, keep relaying.
+			d.scDesynced, d.csDesynced = true, true
+			d.scBuf, d.csBuf = nil, nil
 		}
 	}
 

@@ -32,33 +32,33 @@ type themeTestHooks struct {
 }
 
 func (h *themeTestHooks) OnActiveChannelChanged(*worker.FrameChannel, *SessionView, bool) {}
-func (h *themeTestHooks) OnSessionStateUpdated()                                         {}
-func (h *themeTestHooks) OnSidebarLayoutChanged(int, bool)                               {}
-func (h *themeTestHooks) OnVisualPrefsChanged()                                          {}
+func (h *themeTestHooks) OnSessionStateUpdated()                                          {}
+func (h *themeTestHooks) OnSidebarLayoutChanged(int, bool)                                {}
+func (h *themeTestHooks) OnVisualPrefsChanged()                                           {}
 func (h *themeTestHooks) OnThemeChanged(st theme.State) {
 	h.themeChanges.Add(1)
 	h.lastActiveID.Store(st.ActiveID)
 }
-func (h *themeTestHooks) OnLiveCaptureFrame()                        {}
-func (h *themeTestHooks) OnLiveCaptureConfigChanged()                {}
-func (h *themeTestHooks) ApplyWindowPreset(string)                   {}
-func (h *themeTestHooks) OpenSettingsWindow(string)                  {}
-func (h *themeTestHooks) PickOCXFile() (string, error)               { return "", nil }
-func (h *themeTestHooks) PickWallpaperFile() (string, error)         { return h.pickedBG, nil }
-func (h *themeTestHooks) PickThemeCSSFile() (string, error)          { return h.pickedCSS, nil }
-func (h *themeTestHooks) PickTangoConfigFile() (string, error)       { return "", nil }
-func (h *themeTestHooks) PickDataDirFolder(string) (string, error)   { return "", nil }
-func (h *themeTestHooks) SaveErrorLogFile(string) (string, error)    { return "", nil }
-func (h *themeTestHooks) StageScreenLayout() StageLayoutInfo         { return StageLayoutInfo{} }
-func (h *themeTestHooks) RequestCloseWindow()                        {}
-func (h *themeTestHooks) MinimizeToTray()                            {}
-func (h *themeTestHooks) ForceCloseWindow()                          {}
-func (h *themeTestHooks) CancelCloseConfirm()                        {}
-func (h *themeTestHooks) OpenChannelBrowser(ChannelBrowserRequest)   {}
-func (h *themeTestHooks) ReloadChannelBrowser(string, string)        {}
-func (h *themeTestHooks) CloseChannelBrowser(string)                 {}
-func (h *themeTestHooks) CloseChannelBrowserSync(string, bool)       {}
-func (h *themeTestHooks) OpenRechargeWindow(RechargeWindowRequest)   {}
+func (h *themeTestHooks) OnLiveCaptureFrame()                      {}
+func (h *themeTestHooks) OnLiveCaptureConfigChanged()              {}
+func (h *themeTestHooks) ApplyWindowPreset(string)                 {}
+func (h *themeTestHooks) OpenSettingsWindow(string)                {}
+func (h *themeTestHooks) PickOCXFile() (string, error)             { return "", nil }
+func (h *themeTestHooks) PickWallpaperFile() (string, error)       { return h.pickedBG, nil }
+func (h *themeTestHooks) PickThemeCSSFile() (string, error)        { return h.pickedCSS, nil }
+func (h *themeTestHooks) PickTangoConfigFile() (string, error)     { return "", nil }
+func (h *themeTestHooks) PickDataDirFolder(string) (string, error) { return "", nil }
+func (h *themeTestHooks) SaveErrorLogFile(string) (string, error)  { return "", nil }
+func (h *themeTestHooks) StageScreenLayout() StageLayoutInfo       { return StageLayoutInfo{} }
+func (h *themeTestHooks) RequestCloseWindow()                      {}
+func (h *themeTestHooks) MinimizeToTray()                          {}
+func (h *themeTestHooks) ForceCloseWindow()                        {}
+func (h *themeTestHooks) CancelCloseConfirm()                      {}
+func (h *themeTestHooks) OpenChannelBrowser(ChannelBrowserRequest) {}
+func (h *themeTestHooks) ReloadChannelBrowser(string, string)      {}
+func (h *themeTestHooks) CloseChannelBrowser(string)               {}
+func (h *themeTestHooks) CloseChannelBrowserSync(string, bool)     {}
+func (h *themeTestHooks) OpenRechargeWindow(RechargeWindowRequest) {}
 
 func startThemeTestServer(t *testing.T) (*account.Store, *Manager, *Server, *themeTestHooks) {
 	t.Helper()
@@ -91,7 +91,7 @@ func startThemeTestServer(t *testing.T) (*account.Store, *Manager, *Server, *the
 	return store, mgr, srv, hooks
 }
 
-func doJSONReq(t *testing.T, method, target string, payload any, out any) (int, []byte) {
+func doJSONReq(t *testing.T, cli *http.Client, method, target string, payload any, out any) (int, []byte) {
 	t.Helper()
 	var body io.Reader
 	if payload != nil {
@@ -108,7 +108,7 @@ func doJSONReq(t *testing.T, method, target string, payload any, out any) (int, 
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := cli.Do(req)
 	if err != nil {
 		t.Fatalf("HTTP %s %s failed: %v", method, target, err)
 	}
@@ -141,11 +141,12 @@ func makeTestPNG(t *testing.T) []byte {
 
 func TestServerThemeLifecycleAndAIImport(t *testing.T) {
 	store, _, srv, hooks := startThemeTestServer(t)
+	cli := newShellAuthClient(srv)
 	base := srv.URL()
 
 	// 1. Default state should start on light with only 2 built-in themes.
 	var st theme.State
-	code, _ := doJSONReq(t, http.MethodGet, base+"/api/theme", nil, &st)
+	code, _ := doJSONReq(t, cli, http.MethodGet, base+"/api/theme", nil, &st)
 	if code != http.StatusOK {
 		t.Fatalf("GET /api/theme status = %d", code)
 	}
@@ -157,7 +158,7 @@ func TestServerThemeLifecycleAndAIImport(t *testing.T) {
 	}
 
 	// 2. Select built-in dark theme directly (preview=false).
-	code, _ = doJSONReq(t, http.MethodPost, base+"/api/theme/select", map[string]any{
+	code, _ = doJSONReq(t, cli, http.MethodPost, base+"/api/theme/select", map[string]any{
 		"id":      theme.BuiltinDarkID,
 		"preview": false,
 	}, &st)
@@ -172,7 +173,7 @@ func TestServerThemeLifecycleAndAIImport(t *testing.T) {
 	}
 
 	// 3. Reject remote @import or external URLs on import.
-	code, raw := doJSONReq(t, http.MethodPost, base+"/api/theme/import", map[string]any{
+	code, raw := doJSONReq(t, cli, http.MethodPost, base+"/api/theme/import", map[string]any{
 		"name": "evil",
 		"text": "@import url(\"https://evil.example/steal.css\");\n:root { --ddt-accent: red; }",
 	}, nil)
@@ -202,7 +203,7 @@ func TestServerThemeLifecycleAndAIImport(t *testing.T) {
 		Theme theme.ThemeInfo `json:"theme"`
 		State theme.State     `json:"state"`
 	}
-	code, raw = doJSONReq(t, http.MethodPost, base+"/api/theme/import", map[string]any{
+	code, raw = doJSONReq(t, cli, http.MethodPost, base+"/api/theme/import", map[string]any{
 		"name":    "",
 		"text":    aiReply,
 		"apply":   true,
@@ -226,7 +227,7 @@ func TestServerThemeLifecycleAndAIImport(t *testing.T) {
 	}
 
 	// Check wrapped /api/theme/css and raw /api/theme/source/<id>.
-	cssResp, err := http.Get(base + "/api/theme/css")
+	cssResp, err := cli.Get(base + "/api/theme/css")
 	if err != nil {
 		t.Fatalf("GET /api/theme/css failed: %v", err)
 	}
@@ -244,13 +245,13 @@ func TestServerThemeLifecycleAndAIImport(t *testing.T) {
 		Filename string `json:"filename"`
 		CSS      string `json:"css"`
 	}
-	code, _ = doJSONReq(t, http.MethodGet, base+"/api/theme/source/"+url.PathEscape(customID), nil, &srcResp)
+	code, _ = doJSONReq(t, cli, http.MethodGet, base+"/api/theme/source/"+url.PathEscape(customID), nil, &srcResp)
 	if code != http.StatusOK || !strings.Contains(srcResp.CSS, "霓虹赛博") {
 		t.Fatalf("GET /api/theme/source failed: %d %+v", code, srcResp)
 	}
 
 	// 5. Cancel preview should roll back to dark and leave persisted pref untouched.
-	code, _ = doJSONReq(t, http.MethodPost, base+"/api/theme/cancel", map[string]any{}, &st)
+	code, _ = doJSONReq(t, cli, http.MethodPost, base+"/api/theme/cancel", map[string]any{}, &st)
 	if code != http.StatusOK || st.ActiveID != theme.BuiltinDarkID || st.Previewing {
 		t.Fatalf("POST /api/theme/cancel mismatch: %d %+v", code, st)
 	}
@@ -259,14 +260,14 @@ func TestServerThemeLifecycleAndAIImport(t *testing.T) {
 	}
 
 	// 6. Select custom theme in preview mode and confirm -> persists to store.
-	code, _ = doJSONReq(t, http.MethodPost, base+"/api/theme/select", map[string]any{
+	code, _ = doJSONReq(t, cli, http.MethodPost, base+"/api/theme/select", map[string]any{
 		"id":      customID,
 		"preview": true,
 	}, &st)
 	if code != http.StatusOK || !st.Previewing || st.ActiveID != customID {
 		t.Fatalf("preview select failed: %d %+v", code, st)
 	}
-	code, _ = doJSONReq(t, http.MethodPost, base+"/api/theme/confirm", map[string]any{}, &st)
+	code, _ = doJSONReq(t, cli, http.MethodPost, base+"/api/theme/confirm", map[string]any{}, &st)
 	if code != http.StatusOK || st.Previewing || st.ActiveID != customID {
 		t.Fatalf("confirm failed: %d %+v", code, st)
 	}
@@ -279,7 +280,7 @@ func TestServerThemeLifecycleAndAIImport(t *testing.T) {
 		Theme theme.ThemeInfo `json:"theme"`
 		State theme.State     `json:"state"`
 	}
-	code, raw = doJSONReq(t, http.MethodPost, base+"/api/theme/import", map[string]any{
+	code, raw = doJSONReq(t, cli, http.MethodPost, base+"/api/theme/import", map[string]any{
 		"name":      "黑金赛博改版",
 		"text":      aiReply,
 		"target_id": customID,
@@ -289,7 +290,7 @@ func TestServerThemeLifecycleAndAIImport(t *testing.T) {
 	if code != http.StatusOK || renameResp.Theme.Name != "黑金赛博改版" || renameResp.State.ActiveName != "黑金赛博改版" {
 		t.Fatalf("explicit rename on import failed: %d (%s)", code, string(raw))
 	}
-	code, _ = doJSONReq(t, http.MethodPost, base+"/api/theme/reload", map[string]any{}, &st)
+	code, _ = doJSONReq(t, cli, http.MethodPost, base+"/api/theme/reload", map[string]any{}, &st)
 	if code != http.StatusOK || st.ActiveName != "黑金赛博改版" {
 		t.Fatalf("expected Reload to preserve renamed theme, got %d %+v", code, st)
 	}
@@ -305,18 +306,18 @@ func TestServerThemeLifecycleAndAIImport(t *testing.T) {
 		Theme     theme.ThemeInfo `json:"theme"`
 		State     theme.State     `json:"state"`
 	}
-	code, raw = doJSONReq(t, http.MethodPost, base+"/api/theme/pick-css", map[string]any{}, &pickResp)
+	code, raw = doJSONReq(t, cli, http.MethodPost, base+"/api/theme/pick-css", map[string]any{}, &pickResp)
 	if code != http.StatusOK || pickResp.Cancelled || pickResp.Theme.Name != "浅蓝微光" || pickResp.Theme.Mode != "light" {
 		t.Fatalf("POST /api/theme/pick-css failed: %d (%s)", code, string(raw))
 	}
 
-	code, _ = doJSONReq(t, http.MethodPost, base+"/api/theme/reset", map[string]any{}, &st)
+	code, _ = doJSONReq(t, cli, http.MethodPost, base+"/api/theme/reset", map[string]any{}, &st)
 	if code != http.StatusOK || st.ActiveID != theme.BuiltinLightID || st.Previewing {
 		t.Fatalf("POST /api/theme/reset failed: %d %+v", code, st)
 	}
 
 	// Delete the imported custom theme and check reload.
-	code, _ = doJSONReq(t, http.MethodPost, base+"/api/theme/delete", map[string]any{"id": customID}, &st)
+	code, _ = doJSONReq(t, cli, http.MethodPost, base+"/api/theme/delete", map[string]any{"id": customID}, &st)
 	if code != http.StatusOK {
 		t.Fatalf("POST /api/theme/delete failed: %d", code)
 	}
@@ -324,6 +325,7 @@ func TestServerThemeLifecycleAndAIImport(t *testing.T) {
 
 func TestServerWallpaperUploadFetchClearAndPrefs(t *testing.T) {
 	_, _, srv, _ := startThemeTestServer(t)
+	cli := newShellAuthClient(srv)
 	base := srv.URL()
 	pngBytes := makeTestPNG(t)
 
@@ -345,7 +347,7 @@ func TestServerWallpaperUploadFetchClearAndPrefs(t *testing.T) {
 		t.Fatalf("NewRequest upload failed: %v", err)
 	}
 	req.Header.Set("Content-Type", mw.FormDataContentType())
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := cli.Do(req)
 	if err != nil {
 		t.Fatalf("upload wallpaper HTTP failed: %v", err)
 	}
@@ -366,7 +368,7 @@ func TestServerWallpaperUploadFetchClearAndPrefs(t *testing.T) {
 	}
 
 	// Verify wallpaper binary serving.
-	getResp, err := http.Get(base + "/api/theme/wallpaper")
+	getResp, err := cli.Get(base + "/api/theme/wallpaper")
 	if err != nil {
 		t.Fatalf("GET /api/theme/wallpaper failed: %v", err)
 	}
@@ -380,7 +382,7 @@ func TestServerWallpaperUploadFetchClearAndPrefs(t *testing.T) {
 	}
 
 	// Update scope / blur / dim / surface_opacity preferences and verify clamping + persistence in /api/state.
-	code, rawPref := doJSONReq(t, http.MethodPatch, base+"/api/preferences", map[string]any{
+	code, rawPref := doJSONReq(t, cli, http.MethodPatch, base+"/api/preferences", map[string]any{
 		"theme_wallpaper_scope": "sidebar",
 		"theme_wallpaper_blur":  14,
 		"theme_wallpaper_dim":   50,
@@ -391,7 +393,7 @@ func TestServerWallpaperUploadFetchClearAndPrefs(t *testing.T) {
 	}
 
 	var appSt AppState
-	code, _ = doJSONReq(t, http.MethodGet, base+"/api/state", nil, &appSt)
+	code, _ = doJSONReq(t, cli, http.MethodGet, base+"/api/state", nil, &appSt)
 	if code != http.StatusOK {
 		t.Fatalf("GET /api/state failed: %d", code)
 	}
@@ -400,24 +402,24 @@ func TestServerWallpaperUploadFetchClearAndPrefs(t *testing.T) {
 	}
 
 	// Unknown scope falls back to global.
-	code, _ = doJSONReq(t, http.MethodPatch, base+"/api/preferences", map[string]any{
+	code, _ = doJSONReq(t, cli, http.MethodPatch, base+"/api/preferences", map[string]any{
 		"theme_wallpaper_scope": "weird",
 	}, nil)
 	if code != http.StatusOK {
 		t.Fatalf("PATCH invalid scope failed: %d", code)
 	}
-	code, _ = doJSONReq(t, http.MethodGet, base+"/api/state", nil, &appSt)
+	code, _ = doJSONReq(t, cli, http.MethodGet, base+"/api/state", nil, &appSt)
 	if code != http.StatusOK || appSt.Preferences.ThemeWallpaperScope != "global" {
 		t.Fatalf("expected invalid scope to normalize to global, got %q", appSt.Preferences.ThemeWallpaperScope)
 	}
 
 	// Clear wallpaper -> 404 on subsequent GET.
 	var cleared theme.State
-	code, _ = doJSONReq(t, http.MethodDelete, base+"/api/theme/wallpaper", nil, &cleared)
+	code, _ = doJSONReq(t, cli, http.MethodDelete, base+"/api/theme/wallpaper", nil, &cleared)
 	if code != http.StatusOK || cleared.Wallpaper.Exists {
 		t.Fatalf("DELETE /api/theme/wallpaper failed: %d %+v", code, cleared)
 	}
-	afterDelResp, err := http.Get(base + "/api/theme/wallpaper")
+	afterDelResp, err := cli.Get(base + "/api/theme/wallpaper")
 	if err != nil {
 		t.Fatalf("GET wallpaper after delete failed: %v", err)
 	}

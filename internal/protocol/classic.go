@@ -3,13 +3,10 @@ package protocol
 import (
 	"bytes"
 	"compress/zlib"
-	"context"
 	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,16 +15,16 @@ import (
 
 // ServerConfig represents parsed endpoints from a Classic server's config.xml.
 type ServerConfig struct {
-	ConfigURL    string `json:"config_url"`
-	FlashSite    string `json:"flash_site"`
-	Site         string `json:"site"`
-	ResourceSite string `json:"resource_site,omitempty"`
-	RequestPath  string `json:"request_path"`
-	LoginPath    string `json:"login_path,omitempty"`
+	ConfigURL          string `json:"config_url"`
+	FlashSite          string `json:"flash_site"`
+	Site               string `json:"site"`
+	ResourceSite       string `json:"resource_site,omitempty"`
+	RequestPath        string `json:"request_path"`
+	LoginPath          string `json:"login_path,omitempty"`
 	FillPath           string `json:"fill_path,omitempty"`
 	ResourceUpFileName string `json:"resource_upfile_name,omitempty"`
 	Language           string `json:"language,omitempty"`
-	UseMD5       bool   `json:"use_md5"`
+	UseMD5             bool   `json:"use_md5"`
 }
 
 // ChannelInfo represents a single TCP game channel returned by ServerList.ashx.
@@ -75,16 +72,60 @@ type PlayerProfile struct {
 	RawAttrs      map[string]string `json:"raw_attrs,omitempty"`
 }
 
-// SessionAuth holds non-secret identifiers and passively captured .ashx session tokens
-// so Go can issue active read-only HTTP queries without kicking Flash offline.
-type SessionAuth struct {
-	SelfID       string    `json:"self_id,omitempty"`
-	UserID       string    `json:"user_id,omitempty"`
-	UserName     string    `json:"user_name,omitempty"`
-	Key          string    `json:"-"` // never exposed in JSON
-	CookieHeader string    `json:"-"` // never exposed in JSON
-	HasKey       bool      `json:"has_key"`
-	CapturedAt   time.Time `json:"captured_at,omitempty"`
+// PlayerProfileSummary is the sanitized character profile snapshot extracted from Login.ashx.
+// It intentionally excludes login usernames, credentials, and raw XML attributes.
+type PlayerProfileSummary struct {
+	RoleID        string    `json:"role_id"`
+	NickName      string    `json:"nick_name"`
+	Grade         int       `json:"grade"`
+	FightPower    int64     `json:"fight_power"`
+	Attack        int       `json:"attack"`
+	Defence       int       `json:"defence"`
+	Agility       int       `json:"agility"`
+	Luck          int       `json:"luck"`
+	HP            int       `json:"hp"`
+	Gold          int64     `json:"gold"`
+	Money         int64     `json:"money"`
+	GiftToken     int64     `json:"gift_token"`
+	GP            int64     `json:"gp"`
+	VIPLevel      int       `json:"vip_level"`
+	ConsortiaID   int       `json:"consortia_id"`
+	ConsortiaName string    `json:"consortia_name,omitempty"`
+	WinCount      int       `json:"win_count"`
+	TotalCount    int       `json:"total_count"`
+	CapturedAt    time.Time `json:"captured_at"`
+}
+
+// Summary returns a sanitized copy of PlayerProfile safe for cross-process status reporting.
+func (p *PlayerProfile) Summary() *PlayerProfileSummary {
+	if p == nil {
+		return nil
+	}
+	captured := p.CapturedAt
+	if captured.IsZero() {
+		captured = time.Now().UTC()
+	}
+	return &PlayerProfileSummary{
+		RoleID:        strings.TrimSpace(p.ID),
+		NickName:      p.NickName,
+		Grade:         p.Grade,
+		FightPower:    p.FightPower,
+		Attack:        p.Attack,
+		Defence:       p.Defence,
+		Agility:       p.Agility,
+		Luck:          p.Luck,
+		HP:            p.HP,
+		Gold:          p.Gold,
+		Money:         p.Money,
+		GiftToken:     p.GiftToken,
+		GP:            p.GP,
+		VIPLevel:      p.VIPLevel,
+		ConsortiaID:   p.ConsortiaID,
+		ConsortiaName: p.ConsortiaName,
+		WinCount:      p.WinCount,
+		TotalCount:    p.TotalCount,
+		CapturedAt:    captured.UTC(),
+	}
 }
 
 // XMLRecordResult is a generic JSON-friendly representation of any DDTank .ashx/.xml response.
@@ -424,131 +465,6 @@ func ParseLoginProfileXML(raw []byte) (*PlayerProfile, error) {
 		CapturedAt:    time.Now(),
 		RawAttrs:      m,
 	}, nil
-}
-
-// RequestClient issues active read-only HTTP .ashx/.xml queries directly to a Classic server's REQUEST_PATH,
-// reusing captured live session credentials (selfid/userid/key/rnd) without interfering with Flash.
-type RequestClient struct {
-	requestBase string
-	httpClient  *http.Client
-
-	mu        sync.RWMutex
-	sessionFn func() SessionAuth
-}
-
-func NewRequestClient(requestBase string, httpClient *http.Client) *RequestClient {
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 12 * time.Second}
-	}
-	return &RequestClient{
-		requestBase: ensureTrailingSlash(requestBase),
-		httpClient:  httpClient,
-	}
-}
-
-func (c *RequestClient) RequestBase() string {
-	return c.requestBase
-}
-
-func (c *RequestClient) SetSessionProvider(fn func() SessionAuth) {
-	c.mu.Lock()
-	c.sessionFn = fn
-	c.mu.Unlock()
-}
-
-// QueryEndpoint executes a read-only .ashx/.xml request against REQUEST_PATH (GET by default on Classic servers),
-// automatically injecting captured selfid/userid/key/rnd parameters if absent.
-func (c *RequestClient) QueryEndpoint(ctx context.Context, method, endpoint string, params url.Values) (*XMLRecordResult, error) {
-	if !isAllowedReadOnlyEndpoint(endpoint) {
-		return nil, fmt.Errorf("endpoint %q is blocked by read-only safety guard", endpoint)
-	}
-	ep := strings.TrimLeft(strings.TrimSpace(endpoint), "/")
-	if method == "" {
-		method = http.MethodGet
-	}
-
-	merged := url.Values{}
-	for k, vals := range params {
-		for _, v := range vals {
-			merged.Add(k, v)
-		}
-	}
-
-	var sess *SessionAuth
-	c.mu.RLock()
-	fn := c.sessionFn
-	c.mu.RUnlock()
-	if fn != nil {
-		s := fn()
-		sess = &s
-		if merged.Get("selfid") == "" && s.SelfID != "" {
-			merged.Set("selfid", s.SelfID)
-		}
-		if merged.Get("userid") == "" && s.UserID != "" {
-			merged.Set("userid", s.UserID)
-		}
-		if merged.Get("key") == "" && s.Key != "" {
-			merged.Set("key", s.Key)
-		}
-	}
-	if merged.Get("rnd") == "" {
-		merged.Set("rnd", fmt.Sprintf("0.%d", time.Now().UnixNano()%1000000000))
-	}
-
-	target := c.requestBase + ep
-	var bodyReader io.Reader
-	if strings.EqualFold(method, http.MethodPost) {
-		bodyReader = strings.NewReader(merged.Encode())
-	} else if len(merged) > 0 {
-		sep := "?"
-		if strings.Contains(target, "?") {
-			sep = "&"
-		}
-		target += sep + merged.Encode()
-	}
-
-	req, err := http.NewRequestWithContext(ctx, method, target, bodyReader)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("User-Agent", DefaultUserAgent)
-	if bodyReader != nil {
-		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	}
-	if sess != nil && sess.CookieHeader != "" {
-		req.Header.Set("Cookie", sess.CookieHeader)
-	}
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%s HTTP %d", ep, resp.StatusCode)
-	}
-	return ParseGenericXMLRecords(ep, raw)
-}
-
-func isAllowedReadOnlyEndpoint(endpoint string) bool {
-	ep := strings.ToLower(strings.TrimLeft(strings.TrimSpace(endpoint), "/"))
-	if ep == "" || strings.Contains(ep, "..") || strings.Contains(ep, "://") {
-		return false
-	}
-	if idx := strings.IndexByte(ep, '?'); idx >= 0 {
-		ep = ep[:idx]
-	}
-	blocked := []string{"login.ashx", "createlogin", "charge", "buy", "delete", "rename", "pass", "updateversion"}
-	for _, b := range blocked {
-		if strings.Contains(ep, b) {
-			return false
-		}
-	}
-	return strings.HasSuffix(ep, ".xml") || strings.HasSuffix(ep, ".ashx")
 }
 
 func xmlAttrValue(attrs []xml.Attr, name string) string {

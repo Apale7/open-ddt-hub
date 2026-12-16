@@ -557,6 +557,7 @@ func (h *Host) yieldForegroundOnUI(targetPID uint32, targetHWND uintptr) {
 	if fg != h.hwnd {
 		return
 	}
+	h.noteFocusRequestOnUI("yield", targetHWND, targetPID)
 	if targetPID != 0 {
 		procAllowSetForegroundWindowFH.Call(uintptr(targetPID))
 	} else {
@@ -794,6 +795,9 @@ func (h *Host) ApplyDirectNativeRectWithHooks(ownerHWND uintptr, screenX, screen
 			h.ownerHWND = ownerHWND
 		}
 
+		if activateFocus {
+			h.noteFocusRequestOnUI("layout", 0, 0)
+		}
 		// Attach OwnerHWND dynamically so Windows keeps this popup cleanly above mainHWND (and below other apps)
 		// without cross-process SetParent AttachThreadInput deadlock.
 		ownerChanged := false
@@ -1009,6 +1013,7 @@ func (h *Host) HideOwned() {
 		if h.proportionalScale {
 			h.checkScaleGuardOnUI()
 		}
+		h.noteFocusRequestOnUI("hide", 0, 0)
 		// Never let hiding the active foreground popup drop OS GetForegroundWindow() to NULL (0):
 		// if no sibling worker has claimed foreground yet (e.g. switching to a still-loading session or closing),
 		// hand OS foreground cleanly back to ownerHWND (mainHWND) before hiding!
@@ -1085,6 +1090,7 @@ func (h *Host) ParkCapturableBackground(ownerHWND uintptr, dockBehindOwner bool,
 		h.setCloakedOnUI(false)
 		h.SetPaintHidden(false)
 		h.SetBackgroundCapturePaintCap(true)
+		h.noteFocusRequestOnUI("park", 0, 0)
 		// Hand OS foreground cleanly back to mainHWND before stepping out of foreground so
 		// GetForegroundWindow() never drops to NULL when switching to a loading session.
 		if ownerHWND != 0 && isWindowVisible(ownerHWND) && !isWindowIconic(ownerHWND) {
@@ -1383,7 +1389,8 @@ func (h *Host) SetMovieSettled(settled bool) {
 	prev := h.movieSettled.Swap(settled)
 	if settled && !prev {
 		h.trimFastGuardPending.Store(true)
-		h.scheduleScaleCheckAsync()
+		// A worker launched in the background may never have been shown.
+		h.postScaleCheck()
 	}
 }
 

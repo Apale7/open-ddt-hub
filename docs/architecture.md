@@ -68,7 +68,8 @@
 
 - `internal/protocol/bridge.go` 在工作进程本地启动 `127.0.0.1` 透明 HTTP 与 TCP 转发器（含本地 `843` / 内联 `<policy-file-request/>` 策略响应）：仅在发往 Flash 的 `config.xml` 与 `ServerList.ashx` 响应中将通讯指向本地回环端口，不安装系统驱动，不修改任何 SWF，不向服务端注入额外数据包。
 - `internal/protocol/stream_codec.go` 通过比对经典服服务端下行首包已知 20 字节包头结构纯数学还原出 8 字节滚动会话密钥（并校验 `(0x77 + sum(plain[6:])) & 0x7F7F`），无需内存读取即可连续解码双向明文业务帧。
-- `internal/protocol/room_tracker.go` 基于解帧结果被动维护 `RoomState`（频道号、房间号、副本名称、难度、`InBattle`、`MyTurn` 与回合截止时间戳 `TurnDeadlineMs`），并在界面高亮闪烁提示 + 触发可控 WebAudio 轮到出手音效。
+- `internal/protocol/room_tracker.go`、`internal/protocol/labyrinth_tracker.go` 与 `internal/protocol/mail_tracker.go` 基于解帧结果被动维护房间/副本/回合状态、60 层勇士秘境进度与邮箱纯计数摘要，供内置界面与可选的本地只读插件 API（[docs/plugin-api-v1.md](plugin-api-v1.md)）复用。
+- 本地插件只读 API（`internal/shell/plugin_api_windows.go`）默认关闭，仅在用户主动开启后监听本机 `127.0.0.1` 独立端口并写入 `<dataDir>/plugin_api.json`，使用与工作台和 Worker 完全隔离的只读 Bearer 令牌，严格通过显式白名单输出公开 JSON 契约。
 
 ---
 

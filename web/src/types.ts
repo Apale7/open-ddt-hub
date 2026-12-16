@@ -160,6 +160,7 @@ export interface Preferences extends EditionPreferencesFields {
   speed_preset_hotkeys: boolean
   sec_speed_open: boolean
   perf_telemetry_enabled: boolean
+  plugin_api_enabled?: boolean
   hotkey_toggle_speed: string
   hotkey_prev_session: string
   hotkey_next_session: string
@@ -476,6 +477,16 @@ export interface OldDataDirCleanupResult {
   source_store_modified?: boolean
 }
 
+export interface PluginAPIStatus {
+  enabled: boolean
+  running: boolean
+  api_version: string
+  base_url?: string
+  discovery_path?: string
+  started_at?: string
+  last_error?: string
+}
+
 export interface AppState extends EditionAppStateFields {
   app_version?: string
   state_rev?: number
@@ -493,6 +504,7 @@ export interface AppState extends EditionAppStateFields {
   session_order_customized?: boolean
   theme?: ThemeState
   live_capture?: LiveCaptureStatus
+  plugin_api?: PluginAPIStatus
   post_setup_notice?: PostSetupNotice
   post_migration_notice?: PostMigrationNotice
 }

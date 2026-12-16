@@ -91,6 +91,9 @@ type managedSession struct {
 	movieHost        string
 	movieProxyPrefix string
 	room             protocol.RoomState
+	publicProfile    *protocol.PlayerProfileSummary
+	mailSummary      *protocol.MailSummaryState
+	publicUpdatedAt  time.Time
 	unreadChats      []protocol.ChatMessage
 	perf             *worker.WorkerPerfSnapshot
 	shm              *worker.FrameChannel
@@ -100,23 +103,54 @@ type managedSession struct {
 	playmodSessionFields
 }
 
+func (ms *managedSession) clearLivePublicDataLocked(now time.Time) {
+	if ms == nil {
+		return
+	}
+	ms.publicProfile = nil
+	ms.mailSummary = nil
+	ms.view.Labyrinth = nil
+	ms.view.TCPKeyReady = false
+	ms.clearRoomFieldsLocked()
+	ms.publicUpdatedAt = now.UTC()
+}
+
+func (ms *managedSession) clearRoomFieldsLocked() {
+	if ms == nil {
+		return
+	}
+	ms.room = protocol.RoomState{}
+	ms.view.ChannelNo = 0
+	ms.view.ChannelName = ""
+	ms.view.InRoom = false
+	ms.view.InBattle = false
+	ms.view.RoomNo = 0
+	ms.view.DungeonName = ""
+	ms.view.Difficulty = ""
+	ms.view.RoomStarted = false
+	ms.view.Attention = ""
+	ms.view.TurnCountdown = 0
+	ms.view.TurnDeadlineMs = 0
+}
+
 // AppState is the single unified state payload pushed over SSE and returned by GET /api/state.
 type AppState struct {
-	Teams                  []account.Team                 `json:"teams"`
-	AppVersion             string                         `json:"app_version,omitempty"`
-	StateRev               uint64                         `json:"state_rev,omitempty"`
-	CatalogRev             uint64                         `json:"catalog_rev"`
-	Groups                 []account.Group                `json:"groups"`
-	Accounts               []account.AccountView          `json:"accounts"`
-	Servers                []protocol.ClassicServerOption `json:"servers"`
-	Channels               []protocol.ChannelOption       `json:"channels"`
-	Preferences            account.Preferences            `json:"preferences"`
-	Runtime                appruntime.Status              `json:"runtime"`
-	Sessions               []SessionView                  `json:"sessions"`
-	ActiveSessionID        string                         `json:"active_session_id"`
-	SessionOrderCustomized bool                           `json:"session_order_customized"`
+	Teams                  []account.Team                  `json:"teams"`
+	AppVersion             string                          `json:"app_version,omitempty"`
+	StateRev               uint64                          `json:"state_rev,omitempty"`
+	CatalogRev             uint64                          `json:"catalog_rev"`
+	Groups                 []account.Group                 `json:"groups"`
+	Accounts               []account.AccountView           `json:"accounts"`
+	Servers                []protocol.ClassicServerOption  `json:"servers"`
+	Channels               []protocol.ChannelOption        `json:"channels"`
+	Preferences            account.Preferences             `json:"preferences"`
+	Runtime                appruntime.Status               `json:"runtime"`
+	Sessions               []SessionView                   `json:"sessions"`
+	ActiveSessionID        string                          `json:"active_session_id"`
+	SessionOrderCustomized bool                            `json:"session_order_customized"`
 	Theme                  theme.State                     `json:"theme"`
 	LiveCapture            LiveCaptureStatus               `json:"live_capture"`
+	PluginAPI              PluginAPIStatus                 `json:"plugin_api"`
 	PostSetupNotice        *PostSetupNotice                `json:"post_setup_notice,omitempty"`
 	PostMigrationNotice    *appruntime.PostMigrationStatus `json:"post_migration_notice,omitempty"`
 	ProAppState
@@ -151,19 +185,20 @@ type LiveCaptureStatus struct {
 // AppStateLite is the compact SSE delta/lite projection that omits large groups/accounts slices
 // when the catalog revision has not changed (or for auxiliary windows like Settings / PowerTable).
 type AppStateLite struct {
-	AppVersion             string                         `json:"app_version,omitempty"`
-	StateRev               uint64                         `json:"state_rev,omitempty"`
-	CatalogRev             uint64                         `json:"catalog_rev"`
-	CatalogUnchanged       bool                           `json:"catalog_unchanged"`
-	Servers                []protocol.ClassicServerOption `json:"servers"`
-	Channels               []protocol.ChannelOption       `json:"channels"`
-	Preferences            account.Preferences            `json:"preferences"`
-	Runtime                appruntime.Status              `json:"runtime"`
-	Sessions               []SessionView                  `json:"sessions"`
-	ActiveSessionID        string                         `json:"active_session_id"`
-	SessionOrderCustomized bool                           `json:"session_order_customized"`
+	AppVersion             string                          `json:"app_version,omitempty"`
+	StateRev               uint64                          `json:"state_rev,omitempty"`
+	CatalogRev             uint64                          `json:"catalog_rev"`
+	CatalogUnchanged       bool                            `json:"catalog_unchanged"`
+	Servers                []protocol.ClassicServerOption  `json:"servers"`
+	Channels               []protocol.ChannelOption        `json:"channels"`
+	Preferences            account.Preferences             `json:"preferences"`
+	Runtime                appruntime.Status               `json:"runtime"`
+	Sessions               []SessionView                   `json:"sessions"`
+	ActiveSessionID        string                          `json:"active_session_id"`
+	SessionOrderCustomized bool                            `json:"session_order_customized"`
 	Theme                  theme.State                     `json:"theme"`
 	LiveCapture            LiveCaptureStatus               `json:"live_capture"`
+	PluginAPI              PluginAPIStatus                 `json:"plugin_api"`
 	PostSetupNotice        *PostSetupNotice                `json:"post_setup_notice,omitempty"`
 	PostMigrationNotice    *appruntime.PostMigrationStatus `json:"post_migration_notice,omitempty"`
 	ProAppState
@@ -186,6 +221,7 @@ func (st AppState) Lite() AppStateLite {
 		SessionOrderCustomized: st.SessionOrderCustomized,
 		Theme:                  st.Theme,
 		LiveCapture:            st.LiveCapture,
+		PluginAPI:              st.PluginAPI,
 		PostSetupNotice:        st.PostSetupNotice,
 		PostMigrationNotice:    st.PostMigrationNotice,
 		ProAppState:            st.ProAppState,
@@ -300,6 +336,7 @@ type Manager struct {
 	store        *account.Store
 	job          *worker.ProcessJob
 	authToken    string
+	uiAuthToken  string
 	exePath      string
 	turnSound    *turnSoundPlayer
 	themeMgr     *theme.Manager
@@ -330,6 +367,10 @@ type Manager struct {
 
 	broadcastMu        sync.Mutex
 	stateRev           atomic.Uint64
+	publicRev          atomic.Uint64
+	pluginControlMu    sync.Mutex // serialize listener changes and discovery file writes
+	pluginAPI          *pluginAPIServer
+	pluginAPIErr       string
 	shellPerf          shellPerfTracker
 	cliStoreOverride   string
 	exitAction         atomic.Int32
@@ -358,14 +399,17 @@ func NewManager(store *account.Store) (*Manager, error) {
 	if err != nil {
 		return nil, fmt.Errorf("resolve executable path: %w", err)
 	}
-	var tokBytes [16]byte
+	var tokBytes [32]byte
 	_, _ = rand.Read(tokBytes[:])
+	var uiTokBytes [32]byte
+	_, _ = rand.Read(uiTokBytes[:])
 
 	rt := appruntime.EnsureRuntimeWithPreference(store.Preferences().FlashOCXPath)
 	m := &Manager{
 		store:             store,
 		job:               job,
 		authToken:         hex.EncodeToString(tokBytes[:]),
+		uiAuthToken:       hex.EncodeToString(uiTokBytes[:]),
 		exePath:           exe,
 		rtStatus:          rt,
 		sessions:          make([]*managedSession, 0),
@@ -373,6 +417,7 @@ func NewManager(store *account.Store) (*Manager, error) {
 		subscribers:       make(map[chan *StateBroadcast]struct{}),
 	}
 	m.stateRev.Store(1)
+	m.publicRev.Store(1)
 	m.shellPerf.InitBaseline()
 	m.liveCanvas = newLiveCanvasHost(m.BroadcastState)
 	if strings.TrimSpace(os.Getenv("DDTHUB_DISABLE_ASSET_CACHE")) != "1" {
@@ -400,6 +445,7 @@ func NewManager(store *account.Store) (*Manager, error) {
 	})
 	m.initPro(rt)
 	m.initPlaymodManager()
+	m.initPluginAPI()
 	return m, nil
 }
 
@@ -483,6 +529,8 @@ func (m *Manager) workerCacheURL(mode string) string {
 
 func (m *Manager) AuthToken() string { return m.authToken }
 
+func (m *Manager) UIAuthToken() string { return m.uiAuthToken }
+
 func (m *Manager) Store() *account.Store { return m.store }
 
 func (m *Manager) SessionCount() int {
@@ -528,6 +576,13 @@ func (m *Manager) RefreshRuntime() appruntime.Status {
 	return st
 }
 
+func (m *Manager) bumpPublicRev() {
+	if m == nil {
+		return
+	}
+	m.publicRev.Add(1)
+}
+
 // Close shuts down all worker processes cleanly and releases shared memory & Job Object.
 func (m *Manager) Close() {
 	m.TryBeginExitAction(ExitActionClosing)
@@ -542,6 +597,10 @@ func (m *Manager) Close() {
 	m.liveCaptureLockedSessionID = ""
 	hooks := m.hooks
 	m.mu.Unlock()
+	m.bumpPublicRev()
+	m.pluginControlMu.Lock()
+	m.stopPluginAPI()
+	m.pluginControlMu.Unlock()
 
 	if m.liveCanvas != nil {
 		m.liveCanvas.Stop()
@@ -719,6 +778,7 @@ func (m *Manager) State() AppState {
 		SessionOrderCustomized: orderCustomized,
 		Theme:                  m.themeMgr.State(),
 		LiveCapture:            m.LiveCaptureState(),
+		PluginAPI:              m.PluginAPIStatus(),
 		PostSetupNotice:        setupNotice,
 		PostMigrationNotice:    migrationNotice,
 	}
@@ -759,6 +819,7 @@ func (m *Manager) StateLite() AppStateLite {
 		SessionOrderCustomized: orderCustomized,
 		Theme:                  m.themeMgr.State(),
 		LiveCapture:            m.LiveCaptureState(),
+		PluginAPI:              m.PluginAPIStatus(),
 		PostSetupNotice:        setupNotice,
 		PostMigrationNotice:    migrationNotice,
 	}
@@ -795,19 +856,20 @@ func marshalSSEStateFrame(payload any) []byte {
 }
 
 type appStateLiteWire struct {
-	AppVersion             string              `json:"app_version,omitempty"`
-	StateRev               uint64              `json:"state_rev,omitempty"`
-	CatalogRev             uint64              `json:"catalog_rev"`
-	CatalogUnchanged       bool                `json:"catalog_unchanged"`
-	Servers                json.RawMessage     `json:"servers"`
-	Channels               json.RawMessage     `json:"channels"`
-	Preferences            account.Preferences `json:"preferences"`
-	Runtime                appruntime.Status   `json:"runtime"`
-	Sessions               []SessionView       `json:"sessions"`
-	ActiveSessionID        string              `json:"active_session_id"`
-	SessionOrderCustomized bool                `json:"session_order_customized"`
-	Theme                  theme.State         `json:"theme"`
+	AppVersion             string                          `json:"app_version,omitempty"`
+	StateRev               uint64                          `json:"state_rev,omitempty"`
+	CatalogRev             uint64                          `json:"catalog_rev"`
+	CatalogUnchanged       bool                            `json:"catalog_unchanged"`
+	Servers                json.RawMessage                 `json:"servers"`
+	Channels               json.RawMessage                 `json:"channels"`
+	Preferences            account.Preferences             `json:"preferences"`
+	Runtime                appruntime.Status               `json:"runtime"`
+	Sessions               []SessionView                   `json:"sessions"`
+	ActiveSessionID        string                          `json:"active_session_id"`
+	SessionOrderCustomized bool                            `json:"session_order_customized"`
+	Theme                  theme.State                     `json:"theme"`
 	LiveCapture            LiveCaptureStatus               `json:"live_capture"`
+	PluginAPI              PluginAPIStatus                 `json:"plugin_api"`
 	PostSetupNotice        *PostSetupNotice                `json:"post_setup_notice,omitempty"`
 	PostMigrationNotice    *appruntime.PostMigrationStatus `json:"post_migration_notice,omitempty"`
 	ProAppState
@@ -859,6 +921,7 @@ func (b *StateBroadcast) LiteSSEFrame() []byte {
 					SessionOrderCustomized: b.lite.SessionOrderCustomized,
 					Theme:                  b.lite.Theme,
 					LiveCapture:            b.lite.LiveCapture,
+					PluginAPI:              b.lite.PluginAPI,
 					PostSetupNotice:        b.lite.PostSetupNotice,
 					PostMigrationNotice:    b.lite.PostMigrationNotice,
 					ProAppState:            b.lite.ProAppState,
@@ -1130,6 +1193,7 @@ func (m *Manager) launchAccount(accountID string, focus bool, previous *reloadCo
 		}
 		m.sessions = append(kept, ms)
 		m.sortSessionsLocked(rank)
+		ms.publicUpdatedAt = time.Now().UTC()
 		becomesActive := focus || m.activeSessionID == ""
 		if becomesActive {
 			m.activeSessionID = sessID
@@ -1137,6 +1201,7 @@ func (m *Manager) launchAccount(accountID string, focus bool, previous *reloadCo
 		}
 		v := ms.view
 		m.mu.Unlock()
+		m.bumpPublicRev()
 
 		req := m.buildChannelBrowserRequest(sessID, resolved, becomesActive)
 		resolved.Password = ""
@@ -1228,6 +1293,8 @@ func (m *Manager) startWorkerSubprocess(
 		fc.SetStageLayout(lay.MainHWND, lay.HostVisible, lay.StageX, lay.StageY, lay.StageW, lay.StageH)
 	}
 	payload.OwnerHWND = uint64(ownerHWND)
+	payload.AuthToken = m.authToken
+	payload.EnableExtObserver = m.isExtBridgeEnabledPro()
 
 	exePath, err := m.resolveWorkerExePath()
 	if err != nil {
@@ -1235,7 +1302,7 @@ func (m *Manager) startWorkerSubprocess(
 		return nil, nil, nil, err
 	}
 
-	cmd, stdin, outR, err := startWorkerCmd(exePath, shmName, reportURL, m.authToken)
+	cmd, stdin, outR, err := startWorkerCmd(exePath, shmName, reportURL)
 	if err != nil {
 		fc.Close()
 		recordDiagEvent("[worker] spawn failed (%s): %v", payload.ServerKey, err)
@@ -1308,8 +1375,10 @@ func (m *Manager) CompleteBrowserLogin(sessionID string, launch *protocol.GameLa
 	target.view.LoadingAccelMode = account.NormalizeLoadingAccelMode(prefs.LoadingAccelMode)
 	target.view.Error = ""
 	target.view.ErrorCode = ""
+	target.clearLivePublicDataLocked(time.Now())
 	target.markLaunchedNowPro()
 	m.mu.Unlock()
+	m.bumpPublicRev()
 
 	if !rt.OCXReady || rt.OCXPath == "" {
 		rt = m.RefreshRuntime()
@@ -1395,6 +1464,7 @@ func (m *Manager) FailBrowserLogin(sessionID, msg string) {
 			ms.view.Stage = "error"
 			ms.view.Error = cleanMsg
 			ms.view.ErrorCode = "browser_login_failed"
+			ms.clearLivePublicDataLocked(time.Now())
 			updated = true
 			hooks = m.hooks
 			break
@@ -1402,6 +1472,7 @@ func (m *Manager) FailBrowserLogin(sessionID, msg string) {
 	}
 	m.mu.Unlock()
 	if updated {
+		m.bumpPublicRev()
 		recordDiagEvent("[browser_login] error: %s", cleanMsg)
 		if hooks != nil {
 			hooks.OnSessionStateUpdated()
@@ -1444,10 +1515,7 @@ func (m *Manager) watchWorkerExit(sessID string, cmd *exec.Cmd, outCap *workerOu
 	var reportMissingFunnel bool
 	if target.view.Stage != "error" {
 		target.view.Stage = "error"
-		target.view.InBattle = false
-		target.view.Attention = ""
-		target.view.TurnCountdown = 0
-		target.view.TurnDeadlineMs = 0
+		target.clearLivePublicDataLocked(time.Now())
 		unexpectedExit = true
 		exitSrvKey = target.view.ServerKey
 		exitElapsedMs, reportMissingFunnel = target.recordSessionExitPro()
@@ -1468,6 +1536,7 @@ func (m *Manager) watchWorkerExit(sessID string, cmd *exec.Cmd, outCap *workerOu
 	}
 	hooks := m.hooks
 	m.mu.Unlock()
+	m.bumpPublicRev()
 	m.trackWorkerExitPro(unexpectedExit, exitSrvKey, exitElapsedMs, reportMissingFunnel, err)
 	if hooks != nil {
 		hooks.OnSessionStateUpdated()
@@ -1770,6 +1839,7 @@ func (m *Manager) SyncSessionsToAccountOrder() {
 		return
 	}
 	m.sortSessionsLocked(rank)
+	m.bumpPublicRev()
 	hooks := m.hooks
 	m.mu.Unlock()
 	if hooks != nil {
@@ -1827,6 +1897,7 @@ func (m *Manager) ReorderSessions(orderedIDs []string) error {
 	}
 	hooks := m.hooks
 	m.mu.Unlock()
+	m.bumpPublicRev()
 
 	if hooks != nil {
 		hooks.OnSessionStateUpdated()
@@ -1844,6 +1915,7 @@ func (m *Manager) ResetSessionOrder() {
 	m.sortSessionsLocked(rank)
 	hooks := m.hooks
 	m.mu.Unlock()
+	m.bumpPublicRev()
 
 	if hooks != nil {
 		hooks.OnSessionStateUpdated()
@@ -1872,6 +1944,7 @@ func (m *Manager) ActivateSession(sessionID string) error {
 	m.syncActiveAndAudioLocked(prefs.GlobalMute, prefs.AudioFollow, true)
 	m.syncWorkersBackgroundCaptureLocked(prefs)
 	m.mu.Unlock()
+	m.bumpPublicRev()
 
 	m.syncEditionSessionContext()
 	m.notifyActiveHooks(true)
@@ -2282,13 +2355,14 @@ func (m *Manager) reloadSession(sessionID string, forceRestart bool) error {
 		// new window and should not display the startup placeholder again.
 		if target.shm != nil {
 			target.movieProxyPrefix = ""
-			target.view.TCPKeyReady = false
+			target.clearLivePublicDataLocked(time.Now())
 			if m.assetCache != nil && view.LoadingAccelMode != loading.Standard {
 				m.assetCache.SetSessionBootCritical(view.ID, true)
 			}
 			target.shm.RequestReload()
 		}
 		m.mu.Unlock()
+		m.bumpPublicRev()
 		return nil
 	}
 	focus := forceRestart || view.ID == m.activeSessionID
@@ -2330,6 +2404,8 @@ func (m *Manager) closeSessionInternal(sessionID string, recordClosed bool) erro
 	}
 	hooks := m.hooks
 	m.sessions = append(m.sessions[:idx], m.sessions[idx+1:]...)
+	closing.clearLivePublicDataLocked(time.Now())
+	m.bumpPublicRev()
 	if m.assetCache != nil {
 		m.assetCache.SetSessionBootCritical(sessionID, false)
 	}
@@ -2573,19 +2649,8 @@ func (m *Manager) PerfSnapshot() PerfOverview {
 		SpeedScope:      prefs.SpeedScope,
 		Sessions:        make([]SessionPerfEntry, 0, len(m.sessions)),
 	}
-	if m.liveCanvas != nil {
-		if lcp := m.liveCanvas.PerfStats(); lcp.PresentCount > 0 || lcp.WGCFrameCount > 0 {
-			out.LiveCanvas = &LiveCanvasPerfView{
-				PresentFPS:     lcp.PresentFPS,
-				PresentCount:   lcp.PresentCount,
-				WGCFrameCount:  lcp.WGCFrameCount,
-				CoalescedCount: lcp.CoalescedCount,
-				AvgPresentUs:   lcp.AvgPresentUs,
-				MaxPresentUs:   lcp.MaxPresentUs,
-			}
-		}
-	}
 	ac := m.assetCache
+	canvas := m.liveCanvas
 	cacheEnabled := loading.For(prefs.LoadingAccelMode).LoginXML
 	var totalCPU, totalWS, totalPriv float64
 	for i, ms := range m.sessions {
@@ -2613,6 +2678,20 @@ func (m *Manager) PerfSnapshot() PerfOverview {
 		out.Sessions = append(out.Sessions, entry)
 	}
 	m.mu.RUnlock()
+	// Canvas startup takes its host lock before reading Manager state.
+	// Never wait for the host while holding even a read lock on Manager.
+	if canvas != nil {
+		if lcp := canvas.PerfStats(); lcp.PresentCount > 0 || lcp.WGCFrameCount > 0 {
+			out.LiveCanvas = &LiveCanvasPerfView{
+				PresentFPS:     lcp.PresentFPS,
+				PresentCount:   lcp.PresentCount,
+				WGCFrameCount:  lcp.WGCFrameCount,
+				CoalescedCount: lcp.CoalescedCount,
+				AvgPresentUs:   lcp.AvgPresentUs,
+				MaxPresentUs:   lcp.MaxPresentUs,
+			}
+		}
+	}
 	// Sample shared asset cache metrics outside m.mu.RLock() so 3s UI perf polling never contends with Manager writers.
 	if ac != nil && cacheEnabled {
 		acs := ac.Stats()
@@ -2665,7 +2744,8 @@ func (m *Manager) HandleWorkerReport(rep worker.WorkerReport) {
 			m.mu.Unlock()
 		}
 		if rep.MovieHost == "" && rep.Stage == "" && rep.Error == "" && rep.RoleNick == "" && rep.RoleGrade == 0 &&
-			rep.RoleFightPower == 0 && !rep.TCPKeyReady && rep.Room == nil && rep.Labyrinth == nil && rep.Chat == nil &&
+			rep.RoleFightPower == 0 && rep.Profile == nil && rep.MailSummary == nil && !rep.TCPKeyReady && !rep.TCPDisconnected &&
+			rep.Room == nil && rep.Labyrinth == nil && rep.Chat == nil &&
 			!hasStreamerWorkerReport(rep) &&
 			rep.Attention == "" && rep.TurnDeadlineMs == 0 {
 			return
@@ -2712,9 +2792,20 @@ func (m *Manager) HandleWorkerReport(rep worker.WorkerReport) {
 		prevStage := found.view.Stage
 		prevErr := found.view.Error
 		prevInBattle := found.view.InBattle
+		prevInRoom := found.view.InRoom
+		prevRoomNo := found.view.RoomNo
+		prevRoomType := found.room.RoomType
+		prevRoomStarted := found.view.RoomStarted
+		prevChannelNo := found.view.ChannelNo
+		prevChannelName := found.view.ChannelName
+		prevDungeon := found.view.DungeonName
+		prevDifficulty := found.view.Difficulty
+		prevTCPKeyReady := found.view.TCPKeyReady
 		prevRoleNick := found.view.RoleNick
 		prevAttention := found.view.Attention
 		prevDeadline := found.view.TurnDeadlineMs
+		publicChanged := false
+		nowUTC := time.Now().UTC()
 		var prevLabAutoSeq uint64
 		if found.view.Labyrinth != nil {
 			prevLabAutoSeq = found.view.Labyrinth.AutoOpenSeq
@@ -2760,6 +2851,29 @@ func (m *Manager) HandleWorkerReport(rep worker.WorkerReport) {
 		if rep.RoleID != "" {
 			found.roleID = rep.RoleID
 		}
+		if rep.Profile != nil {
+			cpProf := *rep.Profile
+			if found.publicProfile != nil && found.publicProfile.RoleID != "" && cpProf.RoleID != "" && found.publicProfile.RoleID != cpProf.RoleID {
+				// Character changed within the same session: invalidate old character's derived data.
+				found.view.Labyrinth = nil
+				found.mailSummary = nil
+				found.clearRoomFieldsLocked()
+			}
+			found.publicProfile = &cpProf
+			if cpProf.RoleID != "" {
+				found.roleID = cpProf.RoleID
+			}
+			if cpProf.NickName != "" {
+				found.view.RoleNick = cpProf.NickName
+			}
+			if cpProf.Grade > 0 {
+				found.view.RoleGrade = cpProf.Grade
+			}
+			if cpProf.FightPower > 0 {
+				found.view.RoleFightPower = cpProf.FightPower
+			}
+			publicChanged = true
+		}
 		if rep.RoleNick != "" {
 			found.view.RoleNick = rep.RoleNick
 		}
@@ -2769,8 +2883,22 @@ func (m *Manager) HandleWorkerReport(rep worker.WorkerReport) {
 		if rep.RoleFightPower > 0 {
 			found.view.RoleFightPower = rep.RoleFightPower
 		}
+		if rep.MailSummary != nil {
+			cpMail := *rep.MailSummary
+			found.mailSummary = &cpMail
+			publicChanged = true
+		}
+		if rep.TCPDisconnected {
+			found.view.TCPKeyReady = false
+			found.clearRoomFieldsLocked()
+			publicChanged = true
+		}
 		if rep.TCPKeyReady {
 			found.view.TCPKeyReady = true
+		}
+		if rep.Stage == "error" || rep.Stage == "closed" {
+			found.clearLivePublicDataLocked(nowUTC)
+			publicChanged = true
 		}
 		if rep.Labyrinth != nil {
 			cpLab := rep.Labyrinth.Clone()
@@ -2779,6 +2907,7 @@ func (m *Manager) HandleWorkerReport(rep worker.WorkerReport) {
 			}
 			if cpLab.HasData {
 				found.view.Labyrinth = &cpLab
+				publicChanged = true
 				if isAct && cpLab.AutoOpenSeq > prevLabAutoSeq {
 					labyrinthAutoOpenTrigger = true
 				}
@@ -2820,6 +2949,21 @@ func (m *Manager) HandleWorkerReport(rep worker.WorkerReport) {
 			found.view.Error != prevErr ||
 			found.view.InBattle != prevInBattle ||
 			found.view.RoleNick != prevRoleNick
+		if publicChanged ||
+			found.view.Stage != prevStage ||
+			found.view.TCPKeyReady != prevTCPKeyReady ||
+			found.view.InRoom != prevInRoom ||
+			found.view.InBattle != prevInBattle ||
+			found.view.RoomNo != prevRoomNo ||
+			found.room.RoomType != prevRoomType ||
+			found.view.RoomStarted != prevRoomStarted ||
+			found.view.ChannelNo != prevChannelNo ||
+			found.view.ChannelName != prevChannelName ||
+			found.view.DungeonName != prevDungeon ||
+			found.view.Difficulty != prevDifficulty {
+			found.publicUpdatedAt = nowUTC
+			m.bumpPublicRev()
+		}
 		becameNewTurn := found.view.Attention == "my_turn" &&
 			(prevAttention != "my_turn" || (found.view.TurnDeadlineMs > 0 && found.view.TurnDeadlineMs != prevDeadline))
 		if !isAct && found.view.Muted && becameNewTurn {
@@ -2830,7 +2974,7 @@ func (m *Manager) HandleWorkerReport(rep worker.WorkerReport) {
 		if rep.Chat != nil {
 			chatAlertTriggered = m.ingestChatMessageLocked(found, *rep.Chat)
 		}
-		if extChanged && !stageOrBattleChanged && !pvpChanged && !chatAlertTriggered && rep.Stage == "" && rep.Room == nil && rep.Labyrinth == nil && rep.Chat == nil {
+		if extChanged && !stageOrBattleChanged && !publicChanged && !pvpChanged && !chatAlertTriggered && rep.Stage == "" && rep.Room == nil && rep.Labyrinth == nil && rep.Chat == nil {
 			m.mu.Unlock()
 			m.notifyExtPro()
 			return

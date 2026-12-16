@@ -56,6 +56,7 @@ func flashChildWndProcThunkPC() uintptr
 func paintUpdateWindowThunkPC() uintptr
 
 var cbSuppressPaintUpdateWindow uintptr
+var cbTraceFlashFocus = syscall.NewCallback(traceFlashFocus)
 
 func paintUpdateWindowCallback() uintptr {
 	cbSuppressPaintUpdateWindow = syscall.NewCallback(suppressPaintUpdateWindow)

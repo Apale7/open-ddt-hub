@@ -26,50 +26,55 @@ import (
 
 // LaunchPayload is sent once from the main shell to the worker process via stdin (never via CLI args).
 type LaunchPayload struct {
-	SessionID         string                     `json:"session_id"`
-	AccountID         string                     `json:"account_id"`
-	Channel           string                     `json:"channel,omitempty"`
-	Username          string                     `json:"username"`
-	Password          string                     `json:"password,omitempty"`
-	ServerKey         string                     `json:"server_key"`
-	ServerName        string                     `json:"server_name"`
-	EndpointID        string                     `json:"endpoint_id,omitempty"`
-	PlayURL           string                     `json:"play_url,omitempty"`
-	PreResolvedLaunch *protocol.GameLaunchParams `json:"pre_resolved_launch,omitempty"`
-	CookieMap         map[string]string          `json:"cookie_map,omitempty"`
-	Referer           string                     `json:"referer,omitempty"`
-	OCXPath           string                     `json:"ocx_path"`
-	InitialMuted       bool                       `json:"initial_muted"`
-	FlashQuality       string                     `json:"flash_quality"`                  // "low" | "medium" | "high" | "best"
-	LoadingAccelMode   string                     `json:"loading_accel_mode,omitempty"`   // "standard" | "fast" (default) | "turbo"
-	BackgroundSyncMode string                     `json:"background_sync_mode,omitempty"` // "off" | "smart" | "always"
-	BackgroundCapture  bool                       `json:"background_capture,omitempty"`   // Keep background/minimized workers WS_VISIBLE for external capture
-	FontEnhance        bool                       `json:"font_enhance"`                   // true = enhanced device fonts + AA, false = native SimSun
+	SessionID           string                     `json:"session_id"`
+	AccountID           string                     `json:"account_id"`
+	Channel             string                     `json:"channel,omitempty"`
+	Username            string                     `json:"username"`
+	Password            string                     `json:"password,omitempty"`
+	ServerKey           string                     `json:"server_key"`
+	ServerName          string                     `json:"server_name"`
+	EndpointID          string                     `json:"endpoint_id,omitempty"`
+	PlayURL             string                     `json:"play_url,omitempty"`
+	PreResolvedLaunch   *protocol.GameLaunchParams `json:"pre_resolved_launch,omitempty"`
+	CookieMap           map[string]string          `json:"cookie_map,omitempty"`
+	Referer             string                     `json:"referer,omitempty"`
+	OCXPath             string                     `json:"ocx_path"`
+	InitialMuted        bool                       `json:"initial_muted"`
+	FlashQuality        string                     `json:"flash_quality"`                  // "low" | "medium" | "high" | "best"
+	LoadingAccelMode    string                     `json:"loading_accel_mode,omitempty"`   // "standard" | "fast" (default) | "turbo"
+	BackgroundSyncMode  string                     `json:"background_sync_mode,omitempty"` // "off" | "smart" | "always"
+	BackgroundCapture   bool                       `json:"background_capture,omitempty"`   // Keep background/minimized workers WS_VISIBLE for external capture
+	FontEnhance         bool                       `json:"font_enhance"`                   // true = enhanced device fonts + AA, false = native SimSun
 	InitialSpeed        float64                    `json:"initial_speed,omitempty"`
 	OwnerHWND           uint64                     `json:"owner_hwnd,omitempty"`
 	SharedAssetCacheURL string                     `json:"shared_asset_cache_url,omitempty"`
+	AuthToken           string                     `json:"auth_token,omitempty"`
+	EnableExtObserver   bool                       `json:"enable_ext_observer,omitempty"`
 }
 
 // WorkerReport is pushed to the main shell over localhost HTTP to keep UI & state synchronized.
 type WorkerReport struct {
-	PerfIncident     *PerfIncident            `json:"perf_incident,omitempty"`
-	SessionID      string              `json:"session_id"`
-	AccountID      string              `json:"account_id"`
-	Stage          string              `json:"stage"` // "logging_in" | "resolving" | "loading" | "online" | "error" | "closed"
-	Error          string              `json:"error,omitempty"`
-	ErrorCode      string              `json:"error_code,omitempty"`
-	RoleID         string              `json:"role_id,omitempty"`
-	RoleNick       string              `json:"role_nick,omitempty"`
-	RoleGrade      int                 `json:"role_grade,omitempty"`
-	RoleFightPower int64               `json:"role_fight_power,omitempty"`
-	TCPKeyReady    bool                `json:"tcp_key_ready,omitempty"`
-	TCPPackets     int64               `json:"tcp_packets,omitempty"`
-	FlashSite        string                   `json:"flash_site,omitempty"`
-	MovieHost        string                   `json:"movie_host,omitempty"`
-	MovieProxyPrefix string                   `json:"movie_proxy_prefix,omitempty"`
-	Room           *protocol.RoomState      `json:"room,omitempty"`
-	Labyrinth      *protocol.LabyrinthState `json:"labyrinth,omitempty"`
-	Chat           *protocol.ChatMessage    `json:"chat,omitempty"`
+	PerfIncident     *PerfIncident                  `json:"perf_incident,omitempty"`
+	SessionID        string                         `json:"session_id"`
+	AccountID        string                         `json:"account_id"`
+	Stage            string                         `json:"stage"` // "logging_in" | "resolving" | "loading" | "online" | "error" | "closed"
+	Error            string                         `json:"error,omitempty"`
+	ErrorCode        string                         `json:"error_code,omitempty"`
+	RoleID           string                         `json:"role_id,omitempty"`
+	RoleNick         string                         `json:"role_nick,omitempty"`
+	RoleGrade        int                            `json:"role_grade,omitempty"`
+	RoleFightPower   int64                          `json:"role_fight_power,omitempty"`
+	Profile          *protocol.PlayerProfileSummary `json:"profile,omitempty"`
+	MailSummary      *protocol.MailSummaryState     `json:"mail_summary,omitempty"`
+	TCPKeyReady      bool                           `json:"tcp_key_ready,omitempty"`
+	TCPDisconnected  bool                           `json:"tcp_disconnected,omitempty"`
+	TCPPackets       int64                          `json:"tcp_packets,omitempty"`
+	FlashSite        string                         `json:"flash_site,omitempty"`
+	MovieHost        string                         `json:"movie_host,omitempty"`
+	MovieProxyPrefix string                         `json:"movie_proxy_prefix,omitempty"`
+	Room             *protocol.RoomState            `json:"room,omitempty"`
+	Labyrinth        *protocol.LabyrinthState       `json:"labyrinth,omitempty"`
+	Chat             *protocol.ChatMessage          `json:"chat,omitempty"`
 	// Battle turn detection fields (event-driven deadline timestamp avoids per-second IPC traffic)
 	Attention         string `json:"attention,omitempty"`          // "" | "my_turn"
 	AttentionExplicit bool   `json:"attention_explicit,omitempty"` // true when fallback explicitly sets or clears Attention without Room
@@ -112,6 +117,10 @@ func RunWorker(shmName, reportURL, authToken string) int {
 		log.Printf("[worker] invalid launch payload: %v", err)
 		return 2
 	}
+	if authToken == "" && payload.AuthToken != "" {
+		authToken = payload.AuthToken
+	}
+	payload.AuthToken = ""
 	policy := loading.For(payload.LoadingAccelMode)
 	accelMode := policy.Mode
 	payload.LoadingAccelMode = accelMode
@@ -355,11 +364,12 @@ func RunWorker(shmName, reportURL, authToken string) int {
 	roomTracker := protocol.NewRoomTracker()
 	labyrinthTracker := protocol.NewLabyrinthTracker()
 	chatTracker := protocol.NewChatTracker()
+	mailTracker := protocol.NewMailTracker()
 	pvpBridge := startWorkerPVPBridge(sendReport)
 	defer pvpBridge.Close()
 	pmBridge := startWorkerPlaymodBridge(payload.SessionID, authToken, sendReport)
 	defer pmBridge.Close()
-	extObs := startWorkerExtObserver(bridge, authToken, sendReport)
+	extObs := startWorkerExtObserver(payload.EnableExtObserver, bridge, authToken, sendReport)
 	defer extObs.Close()
 	lastExtObserverActive := fc.ExtObserverActive()
 	extObs.SetActive(lastExtObserverActive)
@@ -422,6 +432,7 @@ func RunWorker(shmName, reportURL, authToken string) int {
 			roomSt, roomChanged := roomTracker.HandleEvent(ev)
 			labSt, labChanged := labyrinthTracker.HandleEvent(ev)
 			chatMsg, hasChat := chatTracker.HandleEvent(ev, roomSt.InRoom)
+			mailSt, mailChanged := mailTracker.HandleEvent(ev)
 			var labPtr *protocol.LabyrinthState
 			if labChanged {
 				cpLab := labSt
@@ -431,6 +442,11 @@ func RunWorker(shmName, reportURL, authToken string) int {
 			if hasChat {
 				cpChat := chatMsg
 				chatPtr = &cpChat
+			}
+			var mailPtr *protocol.MailSummaryState
+			if mailChanged {
+				cpMail := mailSt
+				mailPtr = &cpMail
 			}
 			switch ev.Type {
 			case protocol.EventLoadBoostHint:
@@ -452,11 +468,23 @@ func RunWorker(shmName, reportURL, authToken string) int {
 				bgPolicy.UpdateRoom(now, roomSt.InRoom, roomSt.InBattle)
 				nudgeSync()
 			case protocol.EventTCPClosed:
-				tcpKeyReady.Store(false)
+				wasReady := tcpKeyReady.Swap(false)
 				tcpConnectedAtNano.Store(0)
 				turnFallback.SetTCPClosed()
 				bgPolicy.UpdateRoom(now, roomSt.InRoom, roomSt.InBattle)
 				nudgeSync()
+				if wasReady || roomChanged || labChanged {
+					cpRoom := roomSt
+					sendReport(WorkerReport{
+						Stage:           "online",
+						TCPKeyReady:     false,
+						TCPDisconnected: true,
+						Room:            &cpRoom,
+						Labyrinth:       labPtr,
+						MailSummary:     mailPtr,
+					})
+					continue
+				}
 			case protocol.EventTCPPacket:
 				if pkt, ok := ev.Payload.(protocol.TCPPacket); ok {
 					turnFallback.ObserveTCPPacket(pkt.ChecksumOK)
@@ -500,6 +528,8 @@ func RunWorker(shmName, reportURL, authToken string) int {
 						RoleNick:       p.NickName,
 						RoleGrade:      p.Grade,
 						RoleFightPower: p.FightPower,
+						Profile:        p.Summary(),
+						MailSummary:    mailPtr,
 						TCPKeyReady:    tcpKeyReady.Load(),
 						Room:           &cpRoom,
 						Labyrinth:      labPtr,
@@ -530,17 +560,19 @@ func RunWorker(shmName, reportURL, authToken string) int {
 					TCPKeyReady:    true,
 					Room:           &cpRoom,
 					Labyrinth:      labPtr,
+					MailSummary:    mailPtr,
 				}
 				fillReportTurnFields(&rep, cpRoom)
 				sendReport(rep)
 				continue
 			}
-			if roomChanged || labChanged || chatPtr != nil {
+			if roomChanged || labChanged || chatPtr != nil || mailPtr != nil {
 				rep := WorkerReport{
 					Stage:       "online",
 					TCPKeyReady: tcpKeyReady.Load(),
 					Labyrinth:   labPtr,
 					Chat:        chatPtr,
+					MailSummary: mailPtr,
 				}
 				if roomChanged {
 					bgPolicy.UpdateRoom(now, roomSt.InRoom, roomSt.InBattle)
@@ -590,17 +622,17 @@ func RunWorker(shmName, reportURL, authToken string) int {
 		InitialSpeed:         initSpeed,
 		InitialPerfTelemetry: initPerfTelemetry,
 		InitialBgSync:        initialBgSync,
-		BGColor:         "000000",
-		Width:           FrameWidth,
-		Height:          FrameHeight,
-		DesignWidth:     FrameWidth,
-		DesignHeight:    FrameHeight,
-		StageRefLocked:  attemptSum.StageRefLocked,
-		BorderlessPopup: true,
-		StartHidden:     true,
-		OwnerHWND:       ownerHWND,
-		InitialMuted:    payload.InitialMuted,
-		RegFreeStrict:   false,
+		BGColor:              "000000",
+		Width:                FrameWidth,
+		Height:               FrameHeight,
+		DesignWidth:          FrameWidth,
+		DesignHeight:         FrameHeight,
+		StageRefLocked:       attemptSum.StageRefLocked,
+		BorderlessPopup:      true,
+		StartHidden:          true,
+		OwnerHWND:            ownerHWND,
+		InitialMuted:         payload.InitialMuted,
+		RegFreeStrict:        false,
 		OnEvent: func(h *flashhost.Host, ev flashhost.Event) {
 			switch ev.Type {
 			case flashhost.EventNavigateURL:
@@ -660,6 +692,9 @@ func RunWorker(shmName, reportURL, authToken string) int {
 	// Step 5: Event-driven layout, audio, reload, background sync, 1ms timer pacing & live Quality2 loop
 	var syncMu sync.Mutex
 	lastMuted := payload.InitialMuted
+	muteChanges := make(muteUpdates, 1)
+	defer close(muteChanges)
+	go muteChanges.run(lastMuted, host.SetMuted)
 	lastReload := fc.ReloadSeq()
 	lastQuality := FlashQualityCode(initQuality)
 	lastFocusSeq := uint32(0)
@@ -826,10 +861,10 @@ func RunWorker(shmName, reportURL, authToken string) int {
 			lastPlaymodActive = wantPlaymodActive
 		}
 
-		// Sync per-process WASAPI mute state
+		// Never delay presentation while the audio driver is busy.
 		wantMuted := fc.IsMuted()
 		if wantMuted != lastMuted {
-			_, _ = host.SetMuted(wantMuted)
+			muteChanges.replace(wantMuted)
 			lastMuted = wantMuted
 		}
 
@@ -840,6 +875,11 @@ func RunWorker(shmName, reportURL, authToken string) int {
 			tcpKeyReady.Store(false)
 			tcpConnectedAtNano.Store(0)
 			movieSettled.Store(false)
+			latestNick.Store("")
+			latestGrade.Store(0)
+			latestFP.Store(0)
+			mailTracker.Reset()
+			labyrinthTracker.Reset()
 			lastSettled = false
 			lastSX, lastSY, lastSW, lastSH = 0, 0, 0, 0
 			var rSum protocol.LoadAttemptSummary

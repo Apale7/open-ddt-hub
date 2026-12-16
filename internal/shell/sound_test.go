@@ -274,7 +274,8 @@ func TestHandleTestTurnSoundReturnsSyncedVolume(t *testing.T) {
 	}
 	defer srv.Close()
 
-	resp, err := http.Post(srv.URL()+"/api/actions/test-turn-sound", "application/json", nil)
+	cli := newShellAuthClient(srv)
+	resp, err := cli.Post(srv.URL()+"/api/actions/test-turn-sound", "application/json", nil)
 	if err != nil {
 		t.Fatalf("POST test-turn-sound: %v", err)
 	}

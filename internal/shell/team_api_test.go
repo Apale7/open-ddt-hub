@@ -5,7 +5,6 @@ package shell
 import (
 	"bytes"
 	"encoding/json"
-	"net/http"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -28,9 +27,10 @@ func TestTeamMutationAPICatalogAndNoLogin(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer srv.Close()
+	cli := newShellAuthClient(srv)
 	post := func(path, body string, want int, dest any) {
 		t.Helper()
-		resp, err := http.Post(srv.URL()+path, "application/json", strings.NewReader(body))
+		resp, err := cli.Post(srv.URL()+path, "application/json", strings.NewReader(body))
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -305,6 +305,10 @@ func TestExecuteDataDirMigrationManifestCleanupAndPathRewrite(t *testing.T) {
 	if err := os.WriteFile(userNote, []byte("do not delete"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// Transient runtime discovery file plugin_api.json must NOT be copied to dstDir and stale copy cleaned from stdDir.
+	if err := os.WriteFile(filepath.Join(stdDir, "plugin_api.json"), []byte(`{"url":"http://127.0.0.1:9999"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	ptrPath := filepath.Join(stdDir, DataDirPointerFileName)
 	res, err := ExecuteDataDirMigration(DataDirMigrationOptions{
@@ -335,6 +339,12 @@ func TestExecuteDataDirMigrationManifestCleanupAndPathRewrite(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(stdDir, profile, file)); err != nil {
 			t.Fatalf("removed uncopied file %s", file)
 		}
+	}
+	if _, err := os.Stat(filepath.Join(dstDir, "plugin_api.json")); !os.IsNotExist(err) {
+		t.Fatalf("copied transient plugin_api.json to dstDir")
+	}
+	if _, err := os.Stat(filepath.Join(stdDir, "plugin_api.json")); !os.IsNotExist(err) {
+		t.Fatalf("stale transient plugin_api.json was not cleaned from stdDir")
 	}
 	// Verify pointer exists in stdDir, stays tiny (<1KB), and resolves to dstDir.
 	resolved := resolveDataDirDetail(exeDir, stdDir)

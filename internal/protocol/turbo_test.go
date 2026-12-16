@@ -321,6 +321,9 @@ func TestPatchDDTLoadingRealCachedSWF(t *testing.T) {
 	if gotLen := int(binary.LittleEndian.Uint32(patched[4:8])); gotLen != len(patched) {
 		t.Fatalf("SWF header length %d != actual %d", gotLen, len(patched))
 	}
+	if bytes.Count(patched, mailFocusABC) != 1 {
+		t.Fatal("expected one paid mail focus helper in the Turbo loader")
+	}
 
 	nbits := int(patched[8] >> 3)
 	p := 8 + (5+nbits*4+7)/8 + 4
@@ -362,6 +365,9 @@ func TestPatchDDTLoadingRealCachedSWF(t *testing.T) {
 			}
 			if !hasShowAll {
 				t.Fatalf("patched %s missing showAll replacement string", name)
+			}
+			if name == "DDT_Loading" && (a.findQNameByName("MailFocus") == 0 || a.findQNameByName("install") == 0) {
+				t.Fatal("DDT_Loading missing paid mail focus installation")
 			}
 		case "com/pickgliss/toplevel/StageReferance":
 			a, err := parseABC(abcBytes)
@@ -511,6 +517,9 @@ func TestPatchDDTLoadingRealCachedSWF(t *testing.T) {
 	}
 	if bytes.Contains(solOnly.Bytes, []byte("__ddtTurboDone")) {
 		t.Fatalf("SOL-only patch must NOT inject __ddtTurboDone")
+	}
+	if bytes.Count(solOnly.Bytes, mailFocusABC) != 1 {
+		t.Fatal("AMF3 fallback lost paid mail focus helper")
 	}
 
 	// Verify patchLoaderManagerABC leaves unrelated `pushbyte 8` intact while raising LoaderManager concurrency 8 -> 48.
